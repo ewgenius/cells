@@ -1,0 +1,728 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Tesseract 4D — Hyper-Cathedral Universe</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <style>
+    :root {
+      --bg: #02030a;
+      --glass: rgba(8, 9, 24, 0.78);
+      --glass-hi: rgba(16, 18, 42, 0.90);
+      --border: rgba(162, 174, 232, 0.24);
+      --border-hi: rgba(188, 128, 255, 0.62);
+      --ink: #f1f3fc;
+      --ink-dim: rgba(241, 243, 252, 0.64);
+      --violet: #bc80ff;
+      --cyan: #38ecff;
+      --gold: #ffbf52;
+      --rose: #ff5ea8;
+      --emerald: #67e6b2;
+      --debug-h: 268px;
+      --panel-w: 304px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    #tess-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: default;
+      touch-action: none;
+    }
+    body.hover-grabbable #tess-canvas { cursor: grab; }
+    body.grabbing-obj #tess-canvas { cursor: grabbing; }
+    body.debug-open #tess-canvas { cursor: crosshair; }
+    body.debug-open.hover-grabbable #tess-canvas { cursor: grab; }
+    body.debug-open.grabbing-obj #tess-canvas { cursor: grabbing; }
+
+    #grab-overlay {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 8;
+    }
+    #grab-overlay.hidden { display: none; }
+
+    #inspect-reticle {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: 0;
+      height: 0;
+      pointer-events: none;
+      z-index: 9;
+      transform: translate3d(0, 0, 0);
+    }
+    #inspect-reticle.hidden { display: none; }
+    #inspect-reticle .ret-box {
+      position: absolute;
+      left: -15px;
+      top: -15px;
+      width: 30px;
+      height: 30px;
+      border: 1.5px solid rgba(180, 124, 255, 0.92);
+      box-shadow: 0 0 0 1px rgba(4, 5, 12, 0.7), 0 0 12px rgba(180, 124, 255, 0.35), inset 0 0 6px rgba(56, 226, 255, 0.16);
+    }
+    #inspect-reticle .ret-lbl {
+      position: absolute;
+      left: 20px;
+      top: -11px;
+      padding: 2px 6px;
+      background: rgba(6, 7, 17, 0.92);
+      border: 1px solid rgba(180, 124, 255, 0.62);
+      color: #e8dcff;
+      font-family: var(--mono);
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      white-space: nowrap;
+      text-transform: uppercase;
+    }
+
+    #top-bar {
+      position: fixed;
+      top: 14px;
+      left: 16px;
+      right: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      pointer-events: none;
+      z-index: 14;
+    }
+
+    .brand-block {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      line-height: 1;
+      text-shadow: 0 1px 10px rgba(4, 5, 12, 0.85);
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 700;
+      font-size: 16px;
+      line-height: 1;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .brand:hover { color: #ffffff; }
+
+    .brand-logo {
+      width: 22px;
+      height: 22px;
+      display: block;
+      flex: 0 0 auto;
+    }
+
+    .brand-sub {
+      display: inline-flex;
+      align-items: center;
+      padding-left: 10px;
+      border-left: 1px solid rgba(154, 168, 218, 0.34);
+      font-size: 12px;
+      font-weight: 400;
+      line-height: 1;
+      letter-spacing: 0.01em;
+      color: rgba(238, 241, 250, 0.82);
+    }
+
+    #top-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    .top-pill {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 6px 12px;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-dim);
+      font-variant-numeric: tabular-nums;
+    }
+    .top-pill strong { color: var(--ink); font-weight: 600; }
+    #stat-preset { color: var(--violet); }
+    #stat-wslice { color: var(--cyan); }
+    #stat-slices { color: var(--rose); }
+
+    #btn-audio {
+      pointer-events: auto;
+      appearance: none;
+      width: 32px;
+      height: 32px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--glass);
+      color: var(--ink);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+    }
+    #btn-audio:hover { border-color: var(--border-hi); background: var(--glass-hi); }
+    #btn-audio .ico-off { display: none; }
+    #btn-audio.muted { color: var(--ink-dim); }
+    #btn-audio.muted .ico-on { display: none; }
+    #btn-audio.muted .ico-off { display: block; }
+
+    #hint-pill {
+      position: fixed;
+      top: 52px;
+      left: 16px;
+      padding: 4px 10px;
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--ink-dim);
+      background: rgba(8, 10, 22, 0.56);
+      border: 1px solid rgba(154, 168, 218, 0.14);
+      border-radius: 999px;
+      pointer-events: none;
+      z-index: 8;
+    }
+
+    #status-banner {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      padding: 14px 22px;
+      background: rgba(6, 7, 17, 0.94);
+      border: 1px solid var(--border-hi);
+      border-radius: 10px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--ink);
+      text-align: center;
+      max-width: 90vw;
+      z-index: 50;
+    }
+    #status-banner.error { border-color: var(--rose); color: #ffd4e0; }
+    #status-banner.hidden { display: none; }
+
+    /* Right-side collapsible Control Panel */
+    #control-panel {
+      position: fixed;
+      top: 56px;
+      right: 16px;
+      bottom: 66px;
+      width: var(--panel-w);
+      display: flex;
+      flex-direction: column;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-radius: 10px;
+      z-index: 13;
+      overflow: hidden;
+      transition: transform 0.18s ease, opacity 0.18s ease, bottom 0.16s ease;
+    }
+    body.debug-open #control-panel {
+      bottom: calc(var(--debug-h, 268px) + 56px);
+    }
+    body.panel-collapsed #control-panel {
+      transform: translateX(calc(100% + 24px));
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .cp-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 11px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.025);
+      flex: 0 0 auto;
+    }
+    .cp-head-title {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--violet);
+    }
+    .cp-close {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--ink-dim);
+      font-size: 15px;
+      line-height: 1;
+      width: 22px;
+      height: 22px;
+      cursor: pointer;
+      padding: 0;
+    }
+    .cp-close:hover { color: var(--ink); }
+
+    .cp-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .cp-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid rgba(154, 168, 218, 0.12);
+    }
+    .cp-section:last-child { border-bottom: none; padding-bottom: 2px; }
+
+    .cp-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-dim);
+    }
+
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px;
+    }
+    .preset-grid .span-2 { grid-column: span 2; }
+
+    .view-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 4px;
+    }
+
+    .action-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px;
+    }
+    .action-grid .span-2 { grid-column: span 2; }
+
+    .cp-select {
+      width: 100%;
+      background: rgba(4, 5, 12, 0.78);
+      border: 1px solid var(--border);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      outline: none;
+    }
+    .cp-select:focus { border-color: var(--violet); }
+
+    .slider-block {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .cp-slider {
+      width: 100%;
+      height: 13px;
+      margin: 0;
+      accent-color: var(--cyan);
+      cursor: pointer;
+    }
+    .cp-slider.is-4d { accent-color: var(--violet); }
+    .cp-slider.is-gold { accent-color: var(--gold); }
+
+    .cam4d-toggles {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px;
+    }
+    .cam4d-toggles .span-2 { grid-column: span 2; }
+    .btn.gold.active {
+      background: rgba(255, 191, 82, 0.20);
+      border-color: var(--gold);
+      color: #fff2d6;
+    }
+
+    #spin-container {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px 8px;
+    }
+    .plane-row {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .plane-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 9px;
+      font-variant-numeric: tabular-nums;
+    }
+    .plane-name { color: var(--cyan); font-weight: 700; }
+    .plane-name.is-4d { color: var(--violet); }
+    .plane-val { color: var(--ink-dim); }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: rgba(154, 168, 218, 0.06);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 11px;
+      font-weight: 500;
+      padding: 5px 9px;
+      border-radius: 7px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.13s, border-color 0.13s, color 0.13s;
+    }
+    .btn:hover { background: rgba(154, 168, 218, 0.14); border-color: rgba(154, 168, 218, 0.42); }
+    .btn.active {
+      background: rgba(180, 124, 255, 0.22);
+      border-color: var(--violet);
+      color: #f3ecff;
+    }
+    .btn.cyan.active {
+      background: rgba(56, 226, 255, 0.18);
+      border-color: var(--cyan);
+      color: #dffaff;
+    }
+    .btn.danger {
+      border-color: rgba(255, 110, 160, 0.45);
+      color: #ffd0e0;
+    }
+    .btn.danger:hover {
+      background: rgba(255, 110, 160, 0.18);
+      border-color: var(--rose);
+    }
+    .btn.compact {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      padding: 4px 6px;
+      border-radius: 6px;
+    }
+    .btn.chip {
+      font-family: var(--mono);
+      font-size: 10px;
+      padding: 4px 7px;
+      border-radius: 6px;
+    }
+
+    /* Bottom HUD bar */
+    #hud-bar {
+      position: fixed;
+      left: 50%;
+      bottom: max(14px, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 7px 10px;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-radius: 12px;
+      z-index: 12;
+      max-width: calc(100vw - 24px);
+      transition: bottom 0.16s ease;
+    }
+    body.debug-open #hud-bar {
+      bottom: calc(var(--debug-h, 268px) + 10px);
+    }
+
+    .sep {
+      width: 1px;
+      height: 20px;
+      background: var(--border);
+    }
+    .speed-grp {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+    .speed-lbl {
+      font-family: var(--mono);
+      font-size: 9px;
+      letter-spacing: 0.06em;
+      color: var(--ink-dim);
+      padding: 0 3px;
+    }
+
+    /* Resizable Bottom Debug Shell */
+    #debug-shell {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: var(--debug-h, 268px);
+      min-height: 150px;
+      max-height: 76vh;
+      display: none;
+      flex-direction: column;
+      z-index: 20;
+      background: rgba(6, 7, 17, 0.97);
+      border-top: 1px solid rgba(180, 124, 255, 0.36);
+      font-family: var(--mono);
+    }
+    body.debug-open #debug-shell { display: flex; }
+    #debug-resizer {
+      height: 5px;
+      cursor: ns-resize;
+      background: transparent;
+      flex: 0 0 5px;
+    }
+    #debug-resizer:hover { background: rgba(180, 124, 255, 0.45); }
+    #debug-panel {
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    @media (max-width: 780px) {
+      #hint-pill { display: none; }
+      .brand-sub { display: none; }
+      .top-pill { display: none; }
+      #control-panel {
+        left: 10px;
+        right: 10px;
+        top: auto;
+        bottom: 62px;
+        width: auto;
+        max-height: 52dvh;
+      }
+      body.panel-collapsed #control-panel {
+        transform: translateY(calc(100% + 76px));
+      }
+      body.debug-open #control-panel {
+        bottom: calc(var(--debug-h, 268px) + 52px);
+        max-height: 40dvh;
+      }
+      #hud-bar { padding: 6px 8px; gap: 4px; }
+      .btn { padding: 5px 8px; font-size: 10.5px; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="tess-canvas"></canvas>
+
+  <header id="top-bar">
+    <div class="brand-block">
+      <a class="brand" href="/">
+        <img class="brand-logo" src="/logo.svg" alt="" width="22" height="22">
+        <span>cells</span>
+      </a>
+      <span class="brand-sub">4D Tesseract Physics</span>
+    </div>
+    <div id="top-right">
+      <div class="top-pill" aria-live="off">
+        <span>FPS <strong id="stat-fps">—</strong></span>
+        <span>PRESET <strong id="stat-preset">Hyper-Cathedral</strong></span>
+        <span>W-OBS <strong id="stat-wobs">0.00</strong></span>
+        <span>W-SLICE <strong id="stat-wslice">0.00</strong></span>
+        <span>BODIES <strong id="stat-bodies">0</strong></span>
+        <span>SLICES <strong id="stat-slices">0</strong></span>
+        <span>ENT <strong id="stat-entities">0</strong></span>
+      </div>
+      <button id="btn-audio" type="button" aria-pressed="true" title="Toggle harmonic audio (M)">
+        <svg class="ico-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+        <svg class="ico-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="hint-pill">Shift+Drag tilt 4D universe · Q/E XW · T/G YW · Z/C ZW · Drag polytope · Scroll shifts W · Drag empty orbit · Right-drag pan · P pause · R reset 3D+4D · M audio · ` debug</div>
+
+  <svg id="grab-overlay" class="hidden" aria-hidden="true">
+    <line id="grab-line" x1="0" y1="0" x2="0" y2="0" stroke="rgba(180, 124, 255, 0.92)" stroke-width="2" stroke-dasharray="6 4" stroke-linecap="round"/>
+    <circle id="grab-anchor-dot" cx="0" cy="0" r="4.5" fill="#38e2ff" stroke="#04050c" stroke-width="1.5"/>
+    <circle id="grab-target-dot" cx="0" cy="0" r="5.5" fill="rgba(180, 124, 255, 0.25)" stroke="#b47cff" stroke-width="1.8"/>
+    <text id="grab-w-label" x="0" y="0" fill="#e8dcff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" stroke="#04050c" stroke-width="3" paint-order="stroke">W = 0.00</text>
+  </svg>
+
+  <div id="inspect-reticle" class="hidden"><span class="ret-box"></span><span class="ret-lbl"></span></div>
+  <div id="status-banner" class="hidden"></div>
+
+  <aside id="control-panel" aria-label="4D Tesseract controls">
+    <div class="cp-head">
+      <span class="cp-head-title">4D Universe Controls</span>
+      <button id="btn-close-panel" class="cp-close" type="button" title="Collapse panel">×</button>
+    </div>
+    <div class="cp-scroll">
+      <section class="cp-section">
+        <div class="cp-label"><span>4D Space Camera</span><span id="cp-cam4d-badge">SO(4)</span></div>
+        <div class="slider-block">
+          <div class="cp-label"><span>Observer W</span><span id="val-observerw">0.00</span></div>
+          <input id="slider-observerw" class="cp-slider is-gold" type="range" min="-2.6" max="2.6" step="0.02" value="0">
+        </div>
+        <div class="slider-block">
+          <div class="cp-label"><span>Rot XW</span><span id="val-phixw">0.28</span></div>
+          <input id="slider-phixw" class="cp-slider is-4d" type="range" min="-3.14" max="3.14" step="0.01" value="0.28">
+        </div>
+        <div class="slider-block">
+          <div class="cp-label"><span>Rot YW</span><span id="val-phiyw">-0.14</span></div>
+          <input id="slider-phiyw" class="cp-slider is-4d" type="range" min="-3.14" max="3.14" step="0.01" value="-0.14">
+        </div>
+        <div class="slider-block">
+          <div class="cp-label"><span>Rot ZW</span><span id="val-phizw">0.12</span></div>
+          <input id="slider-phizw" class="cp-slider is-4d" type="range" min="-3.14" max="3.14" step="0.01" value="0.12">
+        </div>
+        <div class="cam4d-toggles">
+          <button id="btn-hyper-drift" class="btn compact gold active" type="button">4D Drift: ON</button>
+          <button id="btn-show-lattice" class="btn compact cyan active" type="button">Lattice: ON</button>
+          <button id="btn-show-hopf" class="btn compact active" type="button">Hopf: ON</button>
+          <button id="btn-show-echoes" class="btn compact active" type="button">Echoes: ON</button>
+          <button id="btn-reset-4d" class="btn compact span-2" type="button">Reset 4D Space</button>
+        </div>
+      </section>
+
+      <section class="cp-section">
+        <div class="cp-label"><span>Presets</span><span id="cp-sim-time">0.0s</span></div>
+        <div class="preset-grid">
+          <button class="btn compact active" type="button" data-preset="0">Hyper-Cathedral</button>
+          <button class="btn compact" type="button" data-preset="1">Phase-Through</button>
+          <button class="btn compact" type="button" data-preset="2">Clifford Cosmos</button>
+          <button class="btn compact" type="button" data-preset="3">4D Hyper-Chain</button>
+          <button class="btn compact span-2" type="button" data-preset="4">Miegakure</button>
+        </div>
+      </section>
+
+      <section class="cp-section">
+        <div class="cp-label"><span>View Mode</span></div>
+        <div class="view-grid">
+          <button class="btn compact cyan active" type="button" data-view="0">Both</button>
+          <button class="btn compact cyan" type="button" data-view="1">4D Proj</button>
+          <button class="btn compact cyan" type="button" data-view="2">3D Slice</button>
+        </div>
+      </section>
+
+      <section class="cp-section">
+        <div class="slider-block">
+          <div class="cp-label"><span>W-Slice Plane</span><span id="val-wslice">0.00</span></div>
+          <input id="slider-wslice" class="cp-slider is-4d" type="range" min="-2.4" max="2.4" step="0.02" value="0">
+        </div>
+        <button id="btn-auto-sweep" class="btn compact cyan" type="button">Auto-Sweep: OFF</button>
+        <div class="slider-block">
+          <div class="cp-label"><span>4D Camera W</span><span id="val-camw">3.80</span></div>
+          <input id="slider-camw" class="cp-slider" type="range" min="2.2" max="7.5" step="0.05" value="3.8">
+        </div>
+        <div class="slider-block">
+          <div class="cp-label"><span>W-Bound Wall</span><span id="val-wbound">±2.40</span></div>
+          <input id="slider-wbound" class="cp-slider" type="range" min="1.2" max="5.0" step="0.05" value="2.4">
+        </div>
+      </section>
+
+      <section class="cp-section">
+        <label class="cp-label" for="gravity-select"><span>4D Gravity</span></label>
+        <select id="gravity-select" class="cp-select">
+          <option value="earth" selected>Earth (-Y)</option>
+          <option value="low">Low (-Y)</option>
+          <option value="zero">Zero-G</option>
+          <option value="hyperw">Hyper-W (-W)</option>
+          <option value="diag">Diagonal (-Y -W)</option>
+        </select>
+      </section>
+
+      <section class="cp-section">
+        <div class="cp-label"><span>6-Plane Spin Drive</span><span>rad/s</span></div>
+        <div id="spin-container"></div>
+        <div class="action-grid">
+          <button id="btn-clifford" class="btn compact" type="button">Clifford Spin</button>
+          <button id="btn-stop-spin" class="btn compact" type="button">Stop Spin</button>
+        </div>
+      </section>
+
+      <section class="cp-section">
+        <div class="cp-label"><span>Spawn &amp; Lab</span></div>
+        <div class="action-grid">
+          <button class="btn compact" type="button" data-spawn="0">+ Tesseract</button>
+          <button class="btn compact" type="button" data-spawn="2">+ 16-Cell</button>
+          <button class="btn compact" type="button" data-spawn="3">+ 5-Cell</button>
+          <button class="btn compact" type="button" data-spawn="4">+ 24-Cell</button>
+          <button class="btn compact span-2" type="button" data-spawn="1">+ Hypersphere (S³)</button>
+          <button id="btn-link-spring" class="btn compact cyan" type="button">Link Spring</button>
+          <button id="btn-explode" class="btn compact danger" type="button">Explode 4D</button>
+          <button id="btn-reset-sim" class="btn compact danger span-2" type="button">Reset Lab</button>
+        </div>
+      </section>
+    </div>
+  </aside>
+
+  <div id="hud-bar">
+    <button id="btn-reset-cam" class="btn" type="button" title="Reset 3D + 4D camera view (R)">Reset Cam</button>
+    <button id="btn-pause" class="btn" type="button" title="Pause / Resume simulation (P)">Pause</button>
+    <span class="sep"></span>
+    <div class="speed-grp" role="group" aria-label="Simulation speed">
+      <span class="speed-lbl">SPD</span>
+      <button class="btn chip" type="button" data-speed="0.25">0.25x</button>
+      <button class="btn chip" type="button" data-speed="0.5">0.5x</button>
+      <button class="btn chip active" type="button" data-speed="1">1x</button>
+      <button class="btn chip" type="button" data-speed="2">2x</button>
+    </div>
+    <span class="sep"></span>
+    <button id="btn-panel" class="btn active" type="button" title="Toggle control panel">Panel</button>
+    <button id="btn-debug" class="btn" type="button" title="Toggle ECS & PlasmaScript debug panel (`)">Debug</button>
+  </div>
+
+  <div id="debug-shell">
+    <div id="debug-resizer" title="Drag to resize"></div>
+    <div id="debug-panel"></div>
+  </div>
+
+  <script type="module" src="/tesseract_app.js"></script>
+</body>
+</html>

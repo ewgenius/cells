@@ -1,0 +1,948 @@
+namespace cells.physics
+
+const MAX_LIN_SPEED_4D: f32 = 60.0f32
+const MAX_ANG_SPEED_4D: f32 = 30.0f32
+const RESTITUTION_VEL_THRESHOLD_4D: f32 = 0.5f32
+
+/// Simulation parameters for `step_physics_4d` (36 bytes).
+@derive(Copy, Show)
+pub struct Config4D {
+    pub gravity: Vec4
+    pub floor_y: f32
+    pub bound_xyz: f32
+    pub bound_w: f32
+    pub substeps: u32
+    pub pos_compliance: f32
+}
+
+pub fn Config4D.default() -> Config4D {
+    Config4D {
+        gravity: Vec4.new(0.0f32, -9.81f32, 0.0f32, 0.0f32),
+        floor_y: 0.0f32,
+        bound_xyz: 6.0f32,
+        bound_w: 2.6f32,
+        substeps: 8u32,
+        pos_compliance: 0.0f32,
+    }
+}
+
+/// Summary metrics reported by `step_physics_4d` (20 bytes).
+@derive(Copy, Show)
+pub struct StepStats4D {
+    pub active_contacts: u32
+    pub w_contacts: u32
+    pub max_impulse: f32
+    pub body_count: u32
+    pub spring_count: u32
+}
+
+priv struct BodyState4D {
+    pub entity: cells.EntityId
+    pub pos: Vec4
+    pub prev_pos: Vec4
+    pub rot: Rotor4
+    pub prev_rot: Rotor4
+    pub vel: Vec4
+    pub pre_vel: Vec4
+    pub omega: Bivec4
+    pub pre_omega: Bivec4
+    pub inv_mass: f32
+    pub inv_inertia: Bivec4
+    pub lin_damp: f32
+    pub ang_damp: f32
+    pub gravity_scale: f32
+    pub body_kind: f32
+    pub shape_kind: f32
+    pub half_extents: Vec4
+    pub friction: f32
+    pub restitution: f32
+    pub layer_bits: u32
+    pub mask_bits: u32
+    pub force: Vec4
+    pub torque: Bivec4
+    pub contact_flag: f32
+    pub normal_impulse: f32
+    pub w_contact_flag: f32
+    pub ground_y: f32
+    pub slip_speed: f32
+    pub had_contact: bool
+    pub contact_normal: Vec4
+    pub contact_r: Vec4
+    pub contact_friction: f32
+    pub contact_dlambda: f32
+    pub contact_restitution: f32
+}
+
+priv struct PairContact4D {
+    pub ia: u64
+    pub ib: u64
+    pub normal: Vec4
+    pub r_a: Vec4
+    pub r_b: Vec4
+    pub restitution: f32
+    pub friction: f32
+    pub dlambda: f32
+    pub vn_pre: f32
+}
+
+@derive(Copy)
+priv struct SpringState4D {
+    pub idx_a: u64
+    pub idx_b: u64
+    pub anchor_a: Vec4
+    pub anchor_b: Vec4
+    pub rest_len: f32
+    pub stiffness: f32
+    pub damping: f32
+}
+
+priv fn find_body_index_4d(bodies: [BodyState4D], target: cells.EntityId) -> Option<u64> {
+    let n = bodies.len()
+    for i in 0..n {
+        if (bodies[i].entity == target) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn layers_collide_4d(layer_a: u32, mask_a: u32, layer_b: u32, mask_b: u32) -> bool {
+    (layer_a & mask_b) != 0u32 || (layer_b & mask_a) != 0u32
+}
+
+priv fn bounding_radius_4d(shape_kind: f32, he: Vec4) -> f32 {
+    if (shape_kind == SHAPE4_HYPERSPHERE) {
+        max_f32(abs_f32(he.y), 1.0e-4f32)
+    } else if (shape_kind == SHAPE4_ORTHOPLEX || shape_kind == SHAPE4_SIMPLEX || shape_kind == SHAPE4_CELL24) {
+        let m_xy = max_f32(abs_f32(he.x), abs_f32(he.y))
+        let m_zw = max_f32(abs_f32(he.z), abs_f32(he.w))
+        max_f32(max_f32(m_xy, m_zw), 1.0e-4f32)
+    } else {
+        max_f32(Vec4.len(he), 1.0e-4f32)
+    }
+}
+
+priv fn record_body_contact_4d(
+    mut bodies: Vec<BodyState4D>,
+    idx: u64,
+    normal: Vec4,
+    r_arm: Vec4,
+    friction: f32,
+    restitution: f32,
+    dlambda: f32,
+    h: f32,
+    ground_y: f32,
+    is_support: bool,
+    is_w_wall: bool,
+) {
+    let imp = if (h > 1.0e-9f32) { dlambda / h } else { 0.0f32 }
+    bodies[idx].contact_flag = 1.0f32
+    bodies[idx].normal_impulse += imp
+    if (is_support) {
+        bodies[idx].ground_y = ground_y
+    }
+    if (is_w_wall) {
+        bodies[idx].w_contact_flag = 1.0f32
+    }
+    if (!bodies[idx].had_contact || dlambda >= bodies[idx].contact_dlambda) {
+        bodies[idx].had_contact = true
+        bodies[idx].contact_normal = normal
+        bodies[idx].contact_r = r_arm
+        bodies[idx].contact_friction = friction
+        bodies[idx].contact_restitution = restitution
+        bodies[idx].contact_dlambda = dlambda
+    } else {
+        bodies[idx].contact_dlambda += dlambda
+    }
+}
+
+priv fn apply_single_body_contact_4d(
+    mut bodies: Vec<BodyState4D>,
+    idx: u64,
+    r_arm: Vec4,
+    normal: Vec4,
+    pen: f32,
+    friction: f32,
+    restitution: f32,
+    ground_y: f32,
+    is_support: bool,
+    is_w_wall: bool,
+    alpha: f32,
+    h: f32,
+) -> f32 {
+    if (pen <= 0.0f32 || !std.f32.is_finite(pen)) {
+        return 0.0f32
+    }
+    let inv_m = bodies[idx].inv_mass
+    if (inv_m <= 0.0f32) {
+        return 0.0f32
+    }
+    let rot = bodies[idx].rot
+    let inv_i = bodies[idx].inv_inertia
+    let rn = Vec4.wedge(r_arm, normal)
+    let ang_term = apply_inv_inertia4_world(rot, inv_i, rn)
+    let w_eff = inv_m + Bivec4.dot(rn, ang_term)
+    if (w_eff <= 1.0e-12f32) {
+        return 0.0f32
+    }
+    let dlambda = pen / (w_eff + alpha)
+    bodies[idx].pos = Vec4.add(bodies[idx].pos, Vec4.scale(normal, inv_m * dlambda))
+    bodies[idx].rot = apply_rotor4_delta(rot, Bivec4.scale(ang_term, dlambda))
+    record_body_contact_4d(
+        mut bodies,
+        idx,
+        normal,
+        r_arm,
+        friction,
+        restitution,
+        dlambda,
+        h,
+        ground_y,
+        is_support,
+        is_w_wall,
+    )
+    if (h > 1.0e-9f32) { dlambda / h } else { 0.0f32 }
+}
+
+priv fn solve_body_vs_hyperplane(
+    mut bodies: Vec<BodyState4D>,
+    idx: u64,
+    normal: Vec4,
+    plane_d: f32,
+    is_support: bool,
+    is_w_wall: bool,
+    alpha: f32,
+    h: f32,
+) -> f32 {
+    let shape = bodies[idx].shape_kind
+    let he = bodies[idx].half_extents
+    let fric = bodies[idx].friction
+    let rest = bodies[idx].restitution
+    let best_imp = 0.0f32
+
+    if (shape == SHAPE4_HYPERSPHERE) {
+        let rad = max_f32(abs_f32(he.y), 1.0e-4f32)
+        let sd = Vec4.dot(bodies[idx].pos, normal) - plane_d
+        let pen = rad - sd
+        if (pen > 0.0f32) {
+            best_imp = apply_single_body_contact_4d(
+                mut bodies,
+                idx,
+                Vec4.scale(normal, -rad),
+                normal,
+                pen,
+                fric,
+                rest,
+                plane_d,
+                is_support,
+                is_w_wall,
+                alpha,
+                h,
+            )
+        }
+    } else {
+        let v_count = polytope_vertex_count(shape)
+        for vi in 0..v_count {
+            let local_v = polytope_local_vertex(shape, vi, he)
+            let r_v = Rotor4.rotate(bodies[idx].rot, local_v)
+            let p_v = Vec4.add(bodies[idx].pos, r_v)
+            let pen = plane_d - Vec4.dot(p_v, normal)
+            if (pen > 0.0f32) {
+                let imp = apply_single_body_contact_4d(
+                    mut bodies,
+                    idx,
+                    r_v,
+                    normal,
+                    pen,
+                    fric,
+                    rest,
+                    plane_d,
+                    is_support,
+                    is_w_wall,
+                    alpha,
+                    h,
+                )
+                if (imp > best_imp) {
+                    best_imp = imp
+                }
+            }
+        }
+    }
+    best_imp
+}
+
+priv fn solve_point_vs_static_hyperbox_4d(
+    mut bodies: Vec<BodyState4D>,
+    idx: u64,
+    box_idx: u64,
+    p_world: Vec4,
+    r_world: Vec4,
+    radius: f32,
+    alpha: f32,
+    h: f32,
+) -> (bool, f32) {
+    let box_rot = bodies[box_idx].rot
+    let inv_rot = Rotor4.conj(box_rot)
+    let local_p = Rotor4.rotate(inv_rot, Vec4.sub(p_world, bodies[box_idx].pos))
+    let he = bodies[box_idx].half_extents
+    let ex = he.x + radius
+    let ey = he.y + radius
+    let ez = he.z + radius
+    let ew = he.w + radius
+
+    let pen_x = ex - abs_f32(local_p.x)
+    let pen_y = ey - abs_f32(local_p.y)
+    let pen_z = ez - abs_f32(local_p.z)
+    let pen_w = ew - abs_f32(local_p.w)
+    if (pen_x <= 0.0f32 || pen_y <= 0.0f32 || pen_z <= 0.0f32 || pen_w <= 0.0f32) {
+        return (false, 0.0f32)
+    }
+
+    let min_pen = pen_x
+    let local_n = Vec4.new(if (local_p.x >= 0.0f32) { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32, 0.0f32)
+    if (pen_y < min_pen) {
+        min_pen = pen_y
+        local_n = Vec4.new(0.0f32, if (local_p.y >= 0.0f32) { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32)
+    }
+    if (pen_z < min_pen) {
+        min_pen = pen_z
+        local_n = Vec4.new(0.0f32, 0.0f32, if (local_p.z >= 0.0f32) { 1.0f32 } else { -1.0f32 }, 0.0f32)
+    }
+    if (pen_w < min_pen) {
+        min_pen = pen_w
+        local_n = Vec4.new(0.0f32, 0.0f32, 0.0f32, if (local_p.w >= 0.0f32) { 1.0f32 } else { -1.0f32 })
+    }
+
+    let n_world = Rotor4.rotate(box_rot, local_n)
+    let fric = 0.5f32 * (bodies[idx].friction + bodies[box_idx].friction)
+    let rest = max_f32(bodies[idx].restitution, bodies[box_idx].restitution)
+    let imp = apply_single_body_contact_4d(
+        mut bodies,
+        idx,
+        r_world,
+        n_world,
+        min_pen,
+        fric,
+        rest,
+        bodies[box_idx].pos.y + n_world.y * he.y,
+        n_world.y > 0.5f32,
+        abs_f32(n_world.w) > 0.5f32,
+        alpha,
+        h,
+    )
+    (true, imp)
+}
+
+priv fn solve_spring_4d(mut bodies: Vec<BodyState4D>, sp: SpringState4D, h: f32) {
+    let ia = sp.idx_a
+    let ib = sp.idx_b
+    let r_a = Rotor4.rotate(bodies[ia].rot, sp.anchor_a)
+    let r_b = Rotor4.rotate(bodies[ib].rot, sp.anchor_b)
+    let p_a = Vec4.add(bodies[ia].pos, r_a)
+    let p_b = Vec4.add(bodies[ib].pos, r_b)
+    let delta = Vec4.sub(p_b, p_a)
+    let dist = Vec4.len(delta)
+    if (dist <= 1.0e-6f32 || !std.f32.is_finite(dist)) {
+        return
+    }
+    let dir = Vec4.scale(delta, 1.0f32 / dist)
+    let stretch = dist - sp.rest_len
+    let v_a = Vec4.add(bodies[ia].vel, bivec_vel(bodies[ia].omega, r_a))
+    let v_b = Vec4.add(bodies[ib].vel, bivec_vel(bodies[ib].omega, r_b))
+    let rel_vn = Vec4.dot(Vec4.sub(v_b, v_a), dir)
+    let f_mag = sp.stiffness * stretch + sp.damping * rel_vn
+    if (!std.f32.is_finite(f_mag)) {
+        return
+    }
+    let imp_a = Vec4.scale(dir, f_mag * h)
+    let inv_ma = bodies[ia].inv_mass
+    let inv_mb = bodies[ib].inv_mass
+    if (inv_ma > 0.0f32) {
+        let dv_a = Vec4.scale(imp_a, inv_ma)
+        let dw_a = apply_inv_inertia4_world(bodies[ia].rot, bodies[ia].inv_inertia, Vec4.wedge(r_a, imp_a))
+        bodies[ia].vel = Vec4.add(bodies[ia].vel, dv_a)
+        bodies[ia].pre_vel = Vec4.add(bodies[ia].pre_vel, dv_a)
+        bodies[ia].pos = Vec4.add(bodies[ia].pos, Vec4.scale(dv_a, h))
+        bodies[ia].omega = Bivec4.add(bodies[ia].omega, dw_a)
+        bodies[ia].pre_omega = Bivec4.add(bodies[ia].pre_omega, dw_a)
+        bodies[ia].rot = apply_rotor4_delta(bodies[ia].rot, Bivec4.scale(dw_a, h))
+    }
+    if (inv_mb > 0.0f32) {
+        let imp_b = Vec4.neg(imp_a)
+        let dv_b = Vec4.scale(imp_b, inv_mb)
+        let dw_b = apply_inv_inertia4_world(bodies[ib].rot, bodies[ib].inv_inertia, Vec4.wedge(r_b, imp_b))
+        bodies[ib].vel = Vec4.add(bodies[ib].vel, dv_b)
+        bodies[ib].pre_vel = Vec4.add(bodies[ib].pre_vel, dv_b)
+        bodies[ib].pos = Vec4.add(bodies[ib].pos, Vec4.scale(dv_b, h))
+        bodies[ib].omega = Bivec4.add(bodies[ib].omega, dw_b)
+        bodies[ib].pre_omega = Bivec4.add(bodies[ib].pre_omega, dw_b)
+        bodies[ib].rot = apply_rotor4_delta(bodies[ib].rot, Bivec4.scale(dw_b, h))
+    }
+}
+
+priv fn solve_dynamic_pair_4d(
+    mut bodies: Vec<BodyState4D>,
+    mut pair_contacts: Vec<PairContact4D>,
+    ia: u64,
+    ib: u64,
+    alpha: f32,
+    h: f32,
+) -> (bool, f32) {
+    let ra = bounding_radius_4d(bodies[ia].shape_kind, bodies[ia].half_extents)
+    let rb = bounding_radius_4d(bodies[ib].shape_kind, bodies[ib].half_extents)
+    let delta = Vec4.sub(bodies[ib].pos, bodies[ia].pos)
+    let d_sq = Vec4.len_sq(delta)
+    let min_d = ra + rb
+    if (d_sq >= min_d * min_d) {
+        return (false, 0.0f32)
+    }
+    let n = Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    let pen = min_d
+    if (d_sq > 1.0e-10f32) {
+        let d = std.f32.sqrt(d_sq)
+        n = Vec4.scale(delta, 1.0f32 / d)
+        pen = min_d - d
+    }
+    let inv_ma = bodies[ia].inv_mass
+    let inv_mb = bodies[ib].inv_mass
+    let w_sum = inv_ma + inv_mb + alpha
+    if (w_sum <= 1.0e-12f32) {
+        return (false, 0.0f32)
+    }
+    let dlambda = pen / w_sum
+    let p_vec = Vec4.scale(n, dlambda)
+    bodies[ia].pos = Vec4.sub(bodies[ia].pos, Vec4.scale(p_vec, inv_ma))
+    bodies[ib].pos = Vec4.add(bodies[ib].pos, Vec4.scale(p_vec, inv_mb))
+
+    let fric = 0.5f32 * (bodies[ia].friction + bodies[ib].friction)
+    let rest = max_f32(bodies[ia].restitution, bodies[ib].restitution)
+    let r_a = Vec4.scale(n, ra)
+    let r_b = Vec4.scale(n, -rb)
+    let va_pre = Vec4.add(bodies[ia].pre_vel, bivec_vel(bodies[ia].pre_omega, r_a))
+    let vb_pre = Vec4.add(bodies[ib].pre_vel, bivec_vel(bodies[ib].pre_omega, r_b))
+    let vn_pre = Vec4.dot(Vec4.sub(vb_pre, va_pre), n)
+    let imp = if (h > 1.0e-9f32) { dlambda / h } else { 0.0f32 }
+    bodies[ia].contact_flag = 1.0f32
+    bodies[ia].normal_impulse += imp
+    bodies[ib].contact_flag = 1.0f32
+    bodies[ib].normal_impulse += imp
+    pair_contacts.push(PairContact4D {
+        ia,
+        ib,
+        normal: n,
+        r_a,
+        r_b,
+        restitution: rest,
+        friction: fric,
+        dlambda,
+        vn_pre,
+    })
+    (true, imp)
+}
+
+/// Steps all 4D rigid bodies and spring constraints in `w` forward by `dt` seconds
+/// using deterministic XPBD substepping in `SO(4)` / geometric algebra.
+pub fn step_physics_4d(
+    mut w: cells.World,
+    pc: Components4D,
+    config: Config4D,
+    dt: f32,
+) -> StepStats4D fails { cells.Error } {
+    if (dt <= 0.0f32 || !std.f32.is_finite(dt)) {
+        return StepStats4D {
+            active_contacts: 0u32,
+            w_contacts: 0u32,
+            max_impulse: 0.0f32,
+            body_count: 0u32,
+            spring_count: 0u32,
+        }
+    }
+
+    let entities = w.all_live_entities()
+    let bodies: Vec<BodyState4D> = []
+    let spring_entities: Vec<cells.EntityId> = []
+
+    for e in entities {
+        if (w.has_component(e, pc.c_transform4d)
+            && w.has_component(e, pc.c_velocity4d)
+            && w.has_component(e, pc.c_rigid_body4d)
+            && w.has_component(e, pc.c_collider4d)
+            && w.has_component(e, pc.c_force4d)
+            && w.has_component(e, pc.c_contact4d)) {
+            let tr = w.get_floats(e, pc.c_transform4d)?
+            let vl = w.get_floats(e, pc.c_velocity4d)?
+            let rb = w.get_floats(e, pc.c_rigid_body4d)?
+            let cl = w.get_floats(e, pc.c_collider4d)?
+            let fc = w.get_floats(e, pc.c_force4d)?
+            let pos = Vec4.finite_or(Vec4.new(tr[0], tr[1], tr[2], tr[3]), Vec4.zero())
+            let rot = Rotor4.norm(Rotor4.new(
+                Quat.new(tr[4], tr[5], tr[6], tr[7]),
+                Quat.new(tr[8], tr[9], tr[10], tr[11]),
+            ))
+            let body_kind = rb[10]
+            let inv_m = if (body_kind == BODY_DYNAMIC) { max_f32(finite_or(rb[0], 0.0f32), 0.0f32) } else { 0.0f32 }
+            let inv_i = if (body_kind == BODY_DYNAMIC) {
+                Bivec4.new(
+                    max_f32(finite_or(rb[1], 0.0f32), 0.0f32),
+                    max_f32(finite_or(rb[2], 0.0f32), 0.0f32),
+                    max_f32(finite_or(rb[3], 0.0f32), 0.0f32),
+                    max_f32(finite_or(rb[4], 0.0f32), 0.0f32),
+                    max_f32(finite_or(rb[5], 0.0f32), 0.0f32),
+                    max_f32(finite_or(rb[6], 0.0f32), 0.0f32),
+                )
+            } else {
+                Bivec4.zero()
+            }
+            let layer_u = max_f32(finite_or(cl[7], 0.0f32), 0.0f32).to_u32()
+            let mask_u = max_f32(finite_or(cl[8], 0.0f32), 0.0f32).to_u32()
+            bodies.push(BodyState4D {
+                entity: e,
+                pos,
+                prev_pos: pos,
+                rot,
+                prev_rot: rot,
+                vel: Vec4.finite_or(Vec4.new(vl[0], vl[1], vl[2], vl[3]), Vec4.zero()),
+                pre_vel: Vec4.zero(),
+                omega: Bivec4.finite_or(Bivec4.new(vl[4], vl[5], vl[6], vl[7], vl[8], vl[9]), Bivec4.zero()),
+                pre_omega: Bivec4.zero(),
+                inv_mass: inv_m,
+                inv_inertia: inv_i,
+                lin_damp: max_f32(finite_or(rb[7], 0.0f32), 0.0f32),
+                ang_damp: max_f32(finite_or(rb[8], 0.0f32), 0.0f32),
+                gravity_scale: finite_or(rb[9], 1.0f32),
+                body_kind,
+                shape_kind: finite_or(cl[0], SHAPE4_HYPERBOX),
+                half_extents: Vec4.new(
+                    max_f32(abs_f32(finite_or(cl[1], 0.5f32)), 1.0e-4f32),
+                    max_f32(abs_f32(finite_or(cl[2], 0.5f32)), 1.0e-4f32),
+                    max_f32(abs_f32(finite_or(cl[3], 0.5f32)), 1.0e-4f32),
+                    max_f32(abs_f32(finite_or(cl[4], 0.5f32)), 1.0e-4f32),
+                ),
+                friction: max_f32(finite_or(cl[5], 0.0f32), 0.0f32),
+                restitution: clamp_f32(finite_or(cl[6], 0.0f32), 0.0f32, 1.0f32),
+                layer_bits: layer_u,
+                mask_bits: mask_u,
+                force: Vec4.finite_or(Vec4.new(fc[0], fc[1], fc[2], fc[3]), Vec4.zero()),
+                torque: Bivec4.finite_or(Bivec4.new(fc[4], fc[5], fc[6], fc[7], fc[8], fc[9]), Bivec4.zero()),
+                contact_flag: 0.0f32,
+                normal_impulse: 0.0f32,
+                w_contact_flag: 0.0f32,
+                ground_y: config.floor_y,
+                slip_speed: 0.0f32,
+                had_contact: false,
+                contact_normal: Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32),
+                contact_r: Vec4.zero(),
+                contact_friction: 0.0f32,
+                contact_dlambda: 0.0f32,
+                contact_restitution: 0.0f32,
+            })
+        }
+        if (w.has_component(e, pc.c_spring4d_tag)
+            && w.has_component(e, pc.c_spring4d_anchor)
+            && w.has_component(e, pc.c_spring4d_links)) {
+            spring_entities.push(e)
+        }
+    }
+
+    let springs: Vec<SpringState4D> = []
+    for se in spring_entities {
+        let sa = w.get_floats(se, pc.c_spring4d_anchor)?
+        if (sa[11] <= 0.0f32) {
+            continue
+        }
+        let (ent_a, ent_b) = read_spring4d_links(w, pc, se)?
+        let ia_opt = find_body_index_4d(bodies.view_of(), ent_a)
+        let ib_opt = find_body_index_4d(bodies.view_of(), ent_b)
+        if (ia_opt is .Some(ia) && ib_opt is .Some(ib) && ia != ib) {
+            springs.push(SpringState4D {
+                idx_a: ia,
+                idx_b: ib,
+                anchor_a: Vec4.finite_or(Vec4.new(sa[0], sa[1], sa[2], sa[3]), Vec4.zero()),
+                anchor_b: Vec4.finite_or(Vec4.new(sa[4], sa[5], sa[6], sa[7]), Vec4.zero()),
+                rest_len: max_f32(finite_or(sa[8], 0.0f32), 0.0f32),
+                stiffness: max_f32(finite_or(sa[9], 0.0f32), 0.0f32),
+                damping: max_f32(finite_or(sa[10], 0.0f32), 0.0f32),
+            })
+        }
+    }
+
+    let raw_sub = if (config.substeps < 1u32) {
+        1u32
+    } else if (config.substeps > 16u32) {
+        16u32
+    } else {
+        config.substeps
+    }
+    let h = dt / raw_sub.to_f32()
+    let inv_h = 1.0f32 / max_f32(h, 1.0e-9f32)
+    let pos_alpha = max_f32(finite_or(config.pos_compliance, 0.0f32), 0.0f32) * inv_h * inv_h
+
+    let body_len = bodies.len()
+    let spring_len = springs.len()
+    let active_contacts: u32 = 0u32
+    let w_contacts: u32 = 0u32
+    let max_impulse: f32 = 0.0f32
+    let pair_contacts: Vec<PairContact4D> = []
+
+    let n_floor = Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    let n_px = Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let n_nx = Vec4.new(-1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let n_pz = Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    let n_nz = Vec4.new(0.0f32, 0.0f32, -1.0f32, 0.0f32)
+    let n_pw = Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let n_nw = Vec4.new(0.0f32, 0.0f32, 0.0f32, -1.0f32)
+
+    for _ in 0..raw_sub {
+        pair_contacts.clear()
+
+        // 1. Semi-implicit integration of 4D forces, torques, and gravity.
+        for i in 0..body_len {
+            bodies[i].had_contact = false
+            bodies[i].contact_dlambda = 0.0f32
+            bodies[i].prev_pos = bodies[i].pos
+            bodies[i].prev_rot = bodies[i].rot
+            let bk = bodies[i].body_kind
+            if (bk == BODY_DYNAMIC) {
+                let inv_m = bodies[i].inv_mass
+                let accel = Vec4.add(
+                    Vec4.scale(config.gravity, bodies[i].gravity_scale),
+                    Vec4.scale(bodies[i].force, inv_m),
+                )
+                let v = Vec4.add(bodies[i].vel, Vec4.scale(accel, h))
+                let dw = apply_inv_inertia4_world(
+                    bodies[i].rot,
+                    bodies[i].inv_inertia,
+                    Bivec4.scale(bodies[i].torque, h),
+                )
+                let wv = Bivec4.add(bodies[i].omega, dw)
+                bodies[i].pre_vel = v
+                bodies[i].pre_omega = wv
+                bodies[i].vel = v
+                bodies[i].omega = wv
+                bodies[i].pos = Vec4.add(bodies[i].pos, Vec4.scale(v, h))
+                bodies[i].rot = apply_rotor4_delta(bodies[i].rot, Bivec4.scale(wv, h))
+            } else if (bk == BODY_KINEMATIC) {
+                let v = bodies[i].vel
+                let wv = bodies[i].omega
+                bodies[i].pre_vel = v
+                bodies[i].pre_omega = wv
+                bodies[i].pos = Vec4.add(bodies[i].pos, Vec4.scale(v, h))
+                bodies[i].rot = apply_rotor4_delta(bodies[i].rot, Bivec4.scale(wv, h))
+            } else {
+                bodies[i].pre_vel = Vec4.zero()
+                bodies[i].pre_omega = Bivec4.zero()
+            }
+        }
+
+        // 2. Solve 4D spring/tether constraints inducing linear forces and 6-plane torques.
+        for si in 0..spring_len {
+            solve_spring_4d(mut bodies, springs[si], h)
+        }
+
+        // 3. Vertex-vs-hyperplane contacts against floor, optional XYZ walls, and W hyperwalls.
+        for i in 0..body_len {
+            if (bodies[i].body_kind != BODY_DYNAMIC) {
+                continue
+            }
+            let imp_f = solve_body_vs_hyperplane(
+                mut bodies,
+                i,
+                n_floor,
+                config.floor_y,
+                true,
+                false,
+                pos_alpha,
+                h,
+            )
+            if (imp_f > max_impulse) { max_impulse = imp_f }
+
+            if (config.bound_xyz > 0.0f32) {
+                let bx = config.bound_xyz
+                let imp_x0 = solve_body_vs_hyperplane(mut bodies, i, n_px, -bx, false, false, pos_alpha, h)
+                if (imp_x0 > max_impulse) { max_impulse = imp_x0 }
+                let imp_x1 = solve_body_vs_hyperplane(mut bodies, i, n_nx, -bx, false, false, pos_alpha, h)
+                if (imp_x1 > max_impulse) { max_impulse = imp_x1 }
+                let imp_z0 = solve_body_vs_hyperplane(mut bodies, i, n_pz, -bx, false, false, pos_alpha, h)
+                if (imp_z0 > max_impulse) { max_impulse = imp_z0 }
+                let imp_z1 = solve_body_vs_hyperplane(mut bodies, i, n_nz, -bx, false, false, pos_alpha, h)
+                if (imp_z1 > max_impulse) { max_impulse = imp_z1 }
+            }
+
+            if (config.bound_w > 0.0f32) {
+                let bw = config.bound_w
+                let imp_w0 = solve_body_vs_hyperplane(mut bodies, i, n_pw, -bw, false, true, pos_alpha, h)
+                if (imp_w0 > max_impulse) { max_impulse = imp_w0 }
+                let imp_w1 = solve_body_vs_hyperplane(mut bodies, i, n_nw, -bw, false, true, pos_alpha, h)
+                if (imp_w1 > max_impulse) { max_impulse = imp_w1 }
+            }
+        }
+
+        // 4. Static/kinematic obstacle collisions (exact 4D OBB for hyperboxes, hypersphere fallback).
+        for i in 0..body_len {
+            if (bodies[i].body_kind != BODY_DYNAMIC) {
+                continue
+            }
+            for k in 0..body_len {
+                if (i == k || bodies[k].body_kind == BODY_DYNAMIC) {
+                    continue
+                }
+                if (!layers_collide_4d(
+                    bodies[i].layer_bits,
+                    bodies[i].mask_bits,
+                    bodies[k].layer_bits,
+                    bodies[k].mask_bits,
+                )) {
+                    continue
+                }
+                if (bodies[k].shape_kind == SHAPE4_HYPERBOX) {
+                    if (bodies[i].shape_kind == SHAPE4_HYPERSPHERE) {
+                        let rad = max_f32(bodies[i].half_extents.y, 1.0e-4f32)
+                        let (hit, imp) = solve_point_vs_static_hyperbox_4d(
+                            mut bodies,
+                            i,
+                            k,
+                            bodies[i].pos,
+                            Vec4.zero(),
+                            rad,
+                            pos_alpha,
+                            h,
+                        )
+                        if (hit && imp > max_impulse) { max_impulse = imp }
+                    } else {
+                        let vcount = polytope_vertex_count(bodies[i].shape_kind)
+                        for vi in 0..vcount {
+                            let lv = polytope_local_vertex(bodies[i].shape_kind, vi, bodies[i].half_extents)
+                            let r_v = Rotor4.rotate(bodies[i].rot, lv)
+                            let p_v = Vec4.add(bodies[i].pos, r_v)
+                            let (hit, imp) = solve_point_vs_static_hyperbox_4d(
+                                mut bodies,
+                                i,
+                                k,
+                                p_v,
+                                r_v,
+                                0.0f32,
+                                pos_alpha,
+                                h,
+                            )
+                            if (hit && imp > max_impulse) { max_impulse = imp }
+                        }
+                    }
+                } else {
+                    let ri = bounding_radius_4d(bodies[i].shape_kind, bodies[i].half_extents)
+                    let rk = bounding_radius_4d(bodies[k].shape_kind, bodies[k].half_extents)
+                    let delta = Vec4.sub(bodies[i].pos, bodies[k].pos)
+                    let d_sq = Vec4.len_sq(delta)
+                    let min_d = ri + rk
+                    if (d_sq < min_d * min_d) {
+                        let n = if (d_sq > 1.0e-10f32) {
+                            Vec4.scale(delta, 1.0f32 / std.f32.sqrt(d_sq))
+                        } else {
+                            n_floor
+                        }
+                        let pen = if (d_sq > 1.0e-10f32) { min_d - std.f32.sqrt(d_sq) } else { min_d }
+                        let fric = 0.5f32 * (bodies[i].friction + bodies[k].friction)
+                        let rest = max_f32(bodies[i].restitution, bodies[k].restitution)
+                        let imp = apply_single_body_contact_4d(
+                            mut bodies,
+                            i,
+                            Vec4.scale(n, -ri),
+                            n,
+                            pen,
+                            fric,
+                            rest,
+                            bodies[k].pos.y + n.y * rk,
+                            n.y > 0.5f32,
+                            abs_f32(n.w) > 0.5f32,
+                            pos_alpha,
+                            h,
+                        )
+                        if (imp > max_impulse) { max_impulse = imp }
+                    }
+                }
+            }
+        }
+
+        // 5. Dynamic-vs-dynamic 4D bounding-hypersphere collisions.
+        for i in 0..body_len {
+            if (bodies[i].body_kind != BODY_DYNAMIC) {
+                continue
+            }
+            for k in (i + 1u64)..body_len {
+                if (bodies[k].body_kind != BODY_DYNAMIC) {
+                    continue
+                }
+                if (!layers_collide_4d(
+                    bodies[i].layer_bits,
+                    bodies[i].mask_bits,
+                    bodies[k].layer_bits,
+                    bodies[k].mask_bits,
+                )) {
+                    continue
+                }
+                let (hit, imp) = solve_dynamic_pair_4d(mut bodies, mut pair_contacts, i, k, pos_alpha, h)
+                if (hit && imp > max_impulse) { max_impulse = imp }
+            }
+        }
+
+        // 6. Derive 4D linear and 6-plane angular velocities, apply restitution, friction, damping, and clamps.
+        for i in 0..body_len {
+            if (bodies[i].body_kind != BODY_DYNAMIC) {
+                continue
+            }
+            let pos = Vec4.finite_or(bodies[i].pos, bodies[i].prev_pos)
+            let rot = Rotor4.norm(bodies[i].rot)
+            let v = Vec4.scale(Vec4.sub(pos, bodies[i].prev_pos), inv_h)
+            let wv = rotor4_to_omega(rot, bodies[i].prev_rot, h)
+
+            if (bodies[i].had_contact) {
+                let n = bodies[i].contact_normal
+                let r = bodies[i].contact_r
+                let inv_m = bodies[i].inv_mass
+                let v_c = Vec4.add(v, bivec_vel(wv, r))
+                let vn = Vec4.dot(v_c, n)
+                let v_t = Vec4.sub(v_c, Vec4.scale(n, vn))
+                let slip = Vec4.len(v_t)
+                bodies[i].slip_speed = slip
+
+                let v_pre_c = Vec4.add(bodies[i].pre_vel, bivec_vel(bodies[i].pre_omega, r))
+                let vn_pre = Vec4.dot(v_pre_c, n)
+                let rest = bodies[i].contact_restitution
+                if (rest > 0.0f32 && vn_pre < -RESTITUTION_VEL_THRESHOLD_4D) {
+                    let vn_target = -rest * vn_pre
+                    if (vn < vn_target) {
+                        v = Vec4.add(v, Vec4.scale(n, vn_target - vn))
+                    }
+                }
+
+                if (slip > 1.0e-6f32 && bodies[i].contact_friction > 0.0f32) {
+                    let t_dir = Vec4.scale(v_t, 1.0f32 / slip)
+                    let max_dv_t = bodies[i].contact_friction * (bodies[i].contact_dlambda * inv_h) * inv_m
+                    let dv_t = min_f32(slip, max_dv_t)
+                    v = Vec4.sub(v, Vec4.scale(t_dir, dv_t))
+                    let ang_damp_t = if (slip > 0.0f32) { max_f32(0.0f32, 1.0f32 - dv_t / slip) } else { 1.0f32 }
+                    wv = Bivec4.scale(wv, ang_damp_t)
+                }
+            } else {
+                bodies[i].slip_speed = 0.0f32
+            }
+
+            let lin_f = std.f32.exp(-bodies[i].lin_damp * h)
+            let ang_f = std.f32.exp(-bodies[i].ang_damp * h)
+            v = Vec4.clamp_len(Vec4.scale(Vec4.finite_or(v, Vec4.zero()), lin_f), MAX_LIN_SPEED_4D)
+            wv = Bivec4.clamp_len(Bivec4.scale(Bivec4.finite_or(wv, Bivec4.zero()), ang_f), MAX_ANG_SPEED_4D)
+
+            bodies[i].pos = pos
+            bodies[i].rot = rot
+            bodies[i].vel = v
+            bodies[i].omega = wv
+        }
+
+        // 7. Symmetric 2-body restitution & 4D Coulomb friction impulses.
+        let p_len = pair_contacts.len()
+        for pi in 0..p_len {
+            let item = pair_contacts[pi]
+            let ia = item.ia
+            let ib = item.ib
+            let n = item.normal
+            let inv_ma = bodies[ia].inv_mass
+            let inv_mb = bodies[ib].inv_mass
+            let inv_sum = inv_ma + inv_mb
+            if (inv_sum <= 1.0e-12f32) {
+                continue
+            }
+            let va_c = Vec4.add(bodies[ia].vel, bivec_vel(bodies[ia].omega, item.r_a))
+            let vb_c = Vec4.add(bodies[ib].vel, bivec_vel(bodies[ib].omega, item.r_b))
+            let rel_v = Vec4.sub(vb_c, va_c)
+            let vn = Vec4.dot(rel_v, n)
+            if (item.restitution > 0.0f32 && item.vn_pre < -RESTITUTION_VEL_THRESHOLD_4D) {
+                let vn_target = -item.restitution * item.vn_pre
+                if (vn < vn_target) {
+                    let j_n = (vn_target - vn) / inv_sum
+                    let imp_v = Vec4.scale(n, j_n)
+                    bodies[ia].vel = Vec4.sub(bodies[ia].vel, Vec4.scale(imp_v, inv_ma))
+                    bodies[ib].vel = Vec4.add(bodies[ib].vel, Vec4.scale(imp_v, inv_mb))
+                }
+            }
+            if (item.friction > 0.0f32) {
+                let v_t = Vec4.sub(rel_v, Vec4.scale(n, vn))
+                let slip = Vec4.len(v_t)
+                if (slip > 1.0e-6f32) {
+                    let t_dir = Vec4.scale(v_t, 1.0f32 / slip)
+                    let max_jt = item.friction * (item.dlambda * inv_h)
+                    let j_t = min_f32(slip / inv_sum, max_jt)
+                    let fric_v = Vec4.scale(t_dir, j_t)
+                    bodies[ia].vel = Vec4.add(bodies[ia].vel, Vec4.scale(fric_v, inv_ma))
+                    bodies[ib].vel = Vec4.sub(bodies[ib].vel, Vec4.scale(fric_v, inv_mb))
+                }
+            }
+        }
+    }
+
+    // Write final state back to ECS world and clear accumulated forces/torques.
+    for i in 0..body_len {
+        let e = bodies[i].entity
+        let p = bodies[i].pos
+        let rot = bodies[i].rot
+        let v = bodies[i].vel
+        let wv = bodies[i].omega
+        if (bodies[i].contact_flag > 0.0f32) {
+            active_contacts += 1u32
+        }
+        if (bodies[i].w_contact_flag > 0.0f32) {
+            w_contacts += 1u32
+        }
+        w.set_floats(e, pc.c_transform4d, [
+            p.x,
+            p.y,
+            p.z,
+            p.w,
+            rot.l.x,
+            rot.l.y,
+            rot.l.z,
+            rot.l.w,
+            rot.r.x,
+            rot.r.y,
+            rot.r.z,
+            rot.r.w,
+        ])?
+        w.set_floats(e, pc.c_velocity4d, [
+            v.x,
+            v.y,
+            v.z,
+            v.w,
+            wv.xy,
+            wv.xz,
+            wv.yz,
+            wv.xw,
+            wv.yw,
+            wv.zw,
+        ])?
+        w.set_floats(e, pc.c_force4d, [
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+        ])?
+        w.set_floats(e, pc.c_contact4d, [
+            bodies[i].contact_flag,
+            bodies[i].normal_impulse,
+            bodies[i].w_contact_flag,
+            bodies[i].ground_y,
+            bodies[i].slip_speed,
+        ])?
+    }
+
+    StepStats4D {
+        active_contacts,
+        w_contacts,
+        max_impulse,
+        body_count: body_len.to_u32(),
+        spring_count: spring_len.to_u32(),
+    }
+}

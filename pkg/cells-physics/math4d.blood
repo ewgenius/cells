@@ -1,0 +1,509 @@
+namespace cells.physics
+
+pub const SHAPE4_HYPERBOX: f32 = 0.0f32
+pub const SHAPE4_HYPERSPHERE: f32 = 1.0f32
+pub const SHAPE4_ORTHOPLEX: f32 = 2.0f32
+pub const SHAPE4_SIMPLEX: f32 = 3.0f32
+pub const SHAPE4_CELL24: f32 = 4.0f32
+
+const SIMPLEX_C: f32 = 0.559017f32
+const INV_SQRT2: f32 = 0.70710678f32
+
+/// 4D float vector.
+@derive(Copy, Show)
+pub struct Vec4 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+/// 4D bivector representing a directed plane area, torque, or angular velocity in `so(4)`.
+@derive(Copy, Show)
+pub struct Bivec4 {
+    pub xy: f32
+    pub xz: f32
+    pub yz: f32
+    pub xw: f32
+    pub yw: f32
+    pub zw: f32
+}
+
+/// Double-quaternion `SO(4)` rotor acting on `v ∈ R^4` via `q_L * q(v) * conj(q_R)`,
+/// where `q(v) = (v.x, v.y, v.z, v.w)` treats `w` as the scalar part (32 bytes).
+@derive(Copy, Show)
+pub struct Rotor4 {
+    pub l: Quat
+    pub r: Quat
+}
+
+pub fn Vec4.new(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
+    Vec4 { x, y, z, w }
+}
+
+pub fn Vec4.zero() -> Vec4 {
+    Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+}
+
+pub fn Vec4.add(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 {
+        x: a.x + b.x,
+        y: a.y + b.y,
+        z: a.z + b.z,
+        w: a.w + b.w,
+    }
+}
+
+pub fn Vec4.sub(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 {
+        x: a.x - b.x,
+        y: a.y - b.y,
+        z: a.z - b.z,
+        w: a.w - b.w,
+    }
+}
+
+pub fn Vec4.scale(v: Vec4, s: f32) -> Vec4 {
+    Vec4 {
+        x: v.x * s,
+        y: v.y * s,
+        z: v.z * s,
+        w: v.w * s,
+    }
+}
+
+pub fn Vec4.neg(v: Vec4) -> Vec4 {
+    Vec4 { x: -v.x, y: -v.y, z: -v.z, w: -v.w }
+}
+
+pub fn Vec4.dot(a: Vec4, b: Vec4) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+pub fn Vec4.len_sq(v: Vec4) -> f32 {
+    Vec4.dot(v, v)
+}
+
+pub fn Vec4.len(v: Vec4) -> f32 {
+    std.f32.sqrt(max_f32(0.0f32, Vec4.len_sq(v)))
+}
+
+pub fn Vec4.norm(v: Vec4) -> Vec4 {
+    let lsq = Vec4.len_sq(v)
+    if (lsq <= 1.0e-12f32 || !std.f32.is_finite(lsq)) {
+        return Vec4.zero()
+    }
+    Vec4.scale(v, 1.0f32 / std.f32.sqrt(lsq))
+}
+
+pub fn Vec4.clamp_len(v: Vec4, max_len: f32) -> Vec4 {
+    if (max_len <= 0.0f32) {
+        return Vec4.zero()
+    }
+    let lsq = Vec4.len_sq(v)
+    if (!std.f32.is_finite(lsq)) {
+        return Vec4.zero()
+    }
+    if (lsq > max_len * max_len) {
+        Vec4.scale(v, max_len / std.f32.sqrt(lsq))
+    } else {
+        v
+    }
+}
+
+pub fn Vec4.finite_or(v: Vec4, fallback: Vec4) -> Vec4 {
+    Vec4 {
+        x: finite_or(v.x, fallback.x),
+        y: finite_or(v.y, fallback.y),
+        z: finite_or(v.z, fallback.z),
+        w: finite_or(v.w, fallback.w),
+    }
+}
+
+/// Exterior (wedge) product `a ∧ b` yielding a `Bivec4`.
+pub fn Vec4.wedge(a: Vec4, b: Vec4) -> Bivec4 {
+    Bivec4 {
+        xy: a.x * b.y - a.y * b.x,
+        xz: a.x * b.z - a.z * b.x,
+        yz: a.y * b.z - a.z * b.y,
+        xw: a.x * b.w - a.w * b.x,
+        yw: a.y * b.w - a.w * b.y,
+        zw: a.z * b.w - a.w * b.z,
+    }
+}
+
+pub fn Bivec4.new(xy: f32, xz: f32, yz: f32, xw: f32, yw: f32, zw: f32) -> Bivec4 {
+    Bivec4 { xy, xz, yz, xw, yw, zw }
+}
+
+pub fn Bivec4.zero() -> Bivec4 {
+    Bivec4 {
+        xy: 0.0f32,
+        xz: 0.0f32,
+        yz: 0.0f32,
+        xw: 0.0f32,
+        yw: 0.0f32,
+        zw: 0.0f32,
+    }
+}
+
+pub fn Bivec4.add(a: Bivec4, b: Bivec4) -> Bivec4 {
+    Bivec4 {
+        xy: a.xy + b.xy,
+        xz: a.xz + b.xz,
+        yz: a.yz + b.yz,
+        xw: a.xw + b.xw,
+        yw: a.yw + b.yw,
+        zw: a.zw + b.zw,
+    }
+}
+
+pub fn Bivec4.sub(a: Bivec4, b: Bivec4) -> Bivec4 {
+    Bivec4 {
+        xy: a.xy - b.xy,
+        xz: a.xz - b.xz,
+        yz: a.yz - b.yz,
+        xw: a.xw - b.xw,
+        yw: a.yw - b.yw,
+        zw: a.zw - b.zw,
+    }
+}
+
+pub fn Bivec4.scale(b: Bivec4, s: f32) -> Bivec4 {
+    Bivec4 {
+        xy: b.xy * s,
+        xz: b.xz * s,
+        yz: b.yz * s,
+        xw: b.xw * s,
+        yw: b.yw * s,
+        zw: b.zw * s,
+    }
+}
+
+pub fn Bivec4.neg(b: Bivec4) -> Bivec4 {
+    Bivec4 {
+        xy: -b.xy,
+        xz: -b.xz,
+        yz: -b.yz,
+        xw: -b.xw,
+        yw: -b.yw,
+        zw: -b.zw,
+    }
+}
+
+pub fn Bivec4.dot(a: Bivec4, b: Bivec4) -> f32 {
+    a.xy * b.xy + a.xz * b.xz + a.yz * b.yz + a.xw * b.xw + a.yw * b.yw + a.zw * b.zw
+}
+
+pub fn Bivec4.len_sq(b: Bivec4) -> f32 {
+    Bivec4.dot(b, b)
+}
+
+pub fn Bivec4.len(b: Bivec4) -> f32 {
+    std.f32.sqrt(max_f32(0.0f32, Bivec4.len_sq(b)))
+}
+
+pub fn Bivec4.clamp_len(b: Bivec4, max_len: f32) -> Bivec4 {
+    if (max_len <= 0.0f32) {
+        return Bivec4.zero()
+    }
+    let lsq = Bivec4.len_sq(b)
+    if (!std.f32.is_finite(lsq)) {
+        return Bivec4.zero()
+    }
+    if (lsq > max_len * max_len) {
+        Bivec4.scale(b, max_len / std.f32.sqrt(lsq))
+    } else {
+        b
+    }
+}
+
+pub fn Bivec4.finite_or(b: Bivec4, fallback: Bivec4) -> Bivec4 {
+    Bivec4 {
+        xy: finite_or(b.xy, fallback.xy),
+        xz: finite_or(b.xz, fallback.xz),
+        yz: finite_or(b.yz, fallback.yz),
+        xw: finite_or(b.xw, fallback.xw),
+        yw: finite_or(b.yw, fallback.yw),
+        zw: finite_or(b.zw, fallback.zw),
+    }
+}
+
+/// Component-wise product for applying a diagonal 6-plane tensor to a bivector.
+pub fn Bivec4.mul_diag(a: Bivec4, b: Bivec4) -> Bivec4 {
+    Bivec4 {
+        xy: a.xy * b.xy,
+        xz: a.xz * b.xz,
+        yz: a.yz * b.yz,
+        xw: a.xw * b.xw,
+        yw: a.yw * b.yw,
+        zw: a.zw * b.zw,
+    }
+}
+
+/// Linear velocity at lever arm `r` induced by 4D angular velocity bivector `omega`.
+/// Satisfies the exact adjoint identity `dot(bivec_vel(omega, r), f) == dot(omega, wedge(r, f))`.
+pub fn bivec_vel(omega: Bivec4, r: Vec4) -> Vec4 {
+    Vec4 {
+        x: -omega.xy * r.y - omega.xz * r.z - omega.xw * r.w,
+        y: omega.xy * r.x - omega.yz * r.z - omega.yw * r.w,
+        z: omega.xz * r.x + omega.yz * r.y - omega.zw * r.w,
+        w: omega.xw * r.x + omega.yw * r.y + omega.zw * r.z,
+    }
+}
+
+priv fn bivec_to_lr(b: Bivec4) -> (Vec3, Vec3) {
+    let u_l = Vec3.new(b.yz - b.xw, -b.xz - b.yw, b.xy - b.zw)
+    let u_r = Vec3.new(b.yz + b.xw, -b.xz + b.yw, b.xy + b.zw)
+    (u_l, u_r)
+}
+
+priv fn lr_to_bivec(u_l: Vec3, u_r: Vec3) -> Bivec4 {
+    Bivec4 {
+        xy: 0.5f32 * (u_l.z + u_r.z),
+        xz: -0.5f32 * (u_l.y + u_r.y),
+        yz: 0.5f32 * (u_l.x + u_r.x),
+        xw: 0.5f32 * (u_r.x - u_l.x),
+        yw: 0.5f32 * (u_r.y - u_l.y),
+        zw: 0.5f32 * (u_r.z - u_l.z),
+    }
+}
+
+priv fn quat_to_rotvec(q: Quat) -> Vec3 {
+    let nq = Quat.norm(q)
+    let sign = if (nq.w < 0.0f32) { -1.0f32 } else { 1.0f32 }
+    let v = Vec3.new(nq.x * sign, nq.y * sign, nq.z * sign)
+    let w = nq.w * sign
+    let v_len = Vec3.len(v)
+    if (v_len <= 1.0e-9f32 || !std.f32.is_finite(v_len)) {
+        return Vec3.zero()
+    }
+    let angle = 2.0f32 * std.f32.atan2(v_len, w)
+    Vec3.scale(v, angle / v_len)
+}
+
+pub fn Rotor4.identity() -> Rotor4 {
+    Rotor4 { l: Quat.identity(), r: Quat.identity() }
+}
+
+pub fn Rotor4.new(l: Quat, r: Quat) -> Rotor4 {
+    Rotor4 { l, r }
+}
+
+pub fn Rotor4.mul(a: Rotor4, b: Rotor4) -> Rotor4 {
+    Rotor4 {
+        l: Quat.mul(a.l, b.l),
+        r: Quat.mul(a.r, b.r),
+    }
+}
+
+pub fn Rotor4.conj(rot: Rotor4) -> Rotor4 {
+    Rotor4 {
+        l: Quat.conj(rot.l),
+        r: Quat.conj(rot.r),
+    }
+}
+
+pub fn Rotor4.norm(rot: Rotor4) -> Rotor4 {
+    Rotor4 {
+        l: Quat.norm(rot.l),
+        r: Quat.norm(rot.r),
+    }
+}
+
+/// Rotates a 4D vector `v` by `rot` via `q_L * q(v) * conj(q_R)`.
+pub fn Rotor4.rotate(rot: Rotor4, v: Vec4) -> Vec4 {
+    let qv = Quat.new(v.x, v.y, v.z, v.w)
+    let out = Quat.mul(Quat.mul(rot.l, qv), Quat.conj(rot.r))
+    Vec4.new(out.x, out.y, out.z, out.w)
+}
+
+/// Exponential map from an `so(4)` bivector angle to a unit `Rotor4`.
+pub fn Rotor4.from_bivec(b: Bivec4) -> Rotor4 {
+    let (u_l, u_r) = bivec_to_lr(b)
+    let ang_l = Vec3.len(u_l)
+    let ang_r = Vec3.len(u_r)
+    let ql = if (ang_l <= 1.0e-9f32 || !std.f32.is_finite(ang_l)) {
+        Quat.identity()
+    } else {
+        Quat.from_axis_angle(Vec3.scale(u_l, 1.0f32 / ang_l), ang_l)
+    }
+    let qr = if (ang_r <= 1.0e-9f32 || !std.f32.is_finite(ang_r)) {
+        Quat.identity()
+    } else {
+        Quat.from_axis_angle(Vec3.scale(u_r, 1.0f32 / ang_r), ang_r)
+    }
+    Rotor4.norm(Rotor4 { l: ql, r: qr })
+}
+
+/// Logarithmic map recovering the shortest-arc `Bivec4` delta from a relative `Rotor4`.
+pub fn rotor4_to_bivec_delta(r_delta: Rotor4) -> Bivec4 {
+    let u_l = quat_to_rotvec(r_delta.l)
+    let u_r = quat_to_rotvec(r_delta.r)
+    lr_to_bivec(u_l, u_r)
+}
+
+/// Rotates a bivector by `rot` using the exact `su(2)_L ⊕ su(2)_R` decomposition.
+pub fn rotate_bivec(rot: Rotor4, b: Bivec4) -> Bivec4 {
+    let (u_l, u_r) = bivec_to_lr(b)
+    let rot_l = Quat.rotate(rot.l, u_l)
+    let rot_r = Quat.rotate(rot.r, u_r)
+    lr_to_bivec(rot_l, rot_r)
+}
+
+/// Applies a world-space bivector angle increment `dtheta` to `rot`.
+pub fn apply_rotor4_delta(rot: Rotor4, dtheta: Bivec4) -> Rotor4 {
+    let lsq = Bivec4.len_sq(dtheta)
+    if (lsq <= 1.0e-18f32 || !std.f32.is_finite(lsq)) {
+        return rot
+    }
+    Rotor4.norm(Rotor4.mul(Rotor4.from_bivec(dtheta), rot))
+}
+
+/// Extracts world-space 6-plane angular velocity rotating `prev_rot` into `cur_rot` over `dt`.
+pub fn rotor4_to_omega(cur_rot: Rotor4, prev_rot: Rotor4, dt: f32) -> Bivec4 {
+    if (dt <= 1.0e-9f32 || !std.f32.is_finite(dt)) {
+        return Bivec4.zero()
+    }
+    let dq = Rotor4.mul(cur_rot, Rotor4.conj(prev_rot))
+    Bivec4.finite_or(Bivec4.scale(rotor4_to_bivec_delta(dq), 1.0f32 / dt), Bivec4.zero())
+}
+
+/// Applies the world-space 6-plane inverse inertia tensor to a torque/impulse bivector.
+pub fn apply_inv_inertia4_world(rot: Rotor4, inv_i_local: Bivec4, b: Bivec4) -> Bivec4 {
+    let local = rotate_bivec(Rotor4.conj(rot), b)
+    let scaled = Bivec4.mul_diag(local, inv_i_local)
+    rotate_bivec(rot, scaled)
+}
+
+priv fn inv_or_zero(inertia: f32) -> f32 {
+    if (inertia > 1.0e-9f32 && std.f32.is_finite(inertia)) {
+        1.0f32 / inertia
+    } else {
+        0.0f32
+    }
+}
+
+/// Principal inverse moments of inertia for a solid 4-box (tesseract/hyperbox) with
+/// full extents `(2*hx, 2*hy, 2*hz, 2*hw)`: `I_ab = m * (ha^2 + hb^2) / 3.0`.
+pub fn hyperbox_inv_inertia(mass: f32, hx: f32, hy: f32, hz: f32, hw: f32) -> Bivec4 {
+    if (mass <= 0.0f32 || !std.f32.is_finite(mass)) {
+        return Bivec4.zero()
+    }
+    let ax = max_f32(abs_f32(hx), 1.0e-4f32)
+    let ay = max_f32(abs_f32(hy), 1.0e-4f32)
+    let az = max_f32(abs_f32(hz), 1.0e-4f32)
+    let aw = max_f32(abs_f32(hw), 1.0e-4f32)
+    let m3 = mass / 3.0f32
+    Bivec4 {
+        xy: inv_or_zero(m3 * (ax * ax + ay * ay)),
+        xz: inv_or_zero(m3 * (ax * ax + az * az)),
+        yz: inv_or_zero(m3 * (ay * ay + az * az)),
+        xw: inv_or_zero(m3 * (ax * ax + aw * aw)),
+        yw: inv_or_zero(m3 * (ay * ay + aw * aw)),
+        zw: inv_or_zero(m3 * (az * az + aw * aw)),
+    }
+}
+
+/// Exact inverse moment of inertia for a solid 4-ball in every plane: `I = m * r^2 / 3.0`.
+pub fn hypersphere_inv_inertia(mass: f32, radius: f32) -> Bivec4 {
+    if (mass <= 0.0f32 || !std.f32.is_finite(mass)) {
+        return Bivec4.zero()
+    }
+    let r = max_f32(abs_f32(radius), 1.0e-4f32)
+    let inv = inv_or_zero(mass * r * r / 3.0f32)
+    Bivec4 {
+        xy: inv,
+        xz: inv,
+        yz: inv,
+        xw: inv,
+        yw: inv,
+        zw: inv,
+    }
+}
+
+/// Perspective-projects a 4D point from camera position `(0, 0, 0, cam_w)` into 3D,
+/// returning `(projected_xyz, scale)`.
+pub fn project_4d_to_3d(p: Vec4, cam_w: f32, fov_scale: f32) -> (Vec3, f32) {
+    let dist = max_f32(finite_or(cam_w - p.w, 1.0f32), 0.1f32)
+    let s = finite_or(fov_scale / dist, 1.0f32)
+    (Vec3.new(p.x * s, p.y * s, p.z * s), s)
+}
+
+/// Returns the vertex count for a supported 4D convex polytope shape kind.
+pub fn polytope_vertex_count(shape_kind: f32) -> u32 {
+    if (shape_kind == SHAPE4_HYPERSPHERE) {
+        0u32
+    } else if (shape_kind == SHAPE4_ORTHOPLEX) {
+        8u32
+    } else if (shape_kind == SHAPE4_SIMPLEX) {
+        5u32
+    } else if (shape_kind == SHAPE4_CELL24) {
+        24u32
+    } else {
+        16u32
+    }
+}
+
+/// Returns the local-space vertex `idx` of a 4D convex polytope scaled by half-extents `he`.
+pub fn polytope_local_vertex(shape_kind: f32, idx: u32, he: Vec4) -> Vec4 {
+    if (shape_kind == SHAPE4_ORTHOPLEX) {
+        let k = idx % 8u32
+        if (k == 0u32) {
+            Vec4.new(he.x, 0.0f32, 0.0f32, 0.0f32)
+        } else if (k == 1u32) {
+            Vec4.new(-he.x, 0.0f32, 0.0f32, 0.0f32)
+        } else if (k == 2u32) {
+            Vec4.new(0.0f32, he.y, 0.0f32, 0.0f32)
+        } else if (k == 3u32) {
+            Vec4.new(0.0f32, -he.y, 0.0f32, 0.0f32)
+        } else if (k == 4u32) {
+            Vec4.new(0.0f32, 0.0f32, he.z, 0.0f32)
+        } else if (k == 5u32) {
+            Vec4.new(0.0f32, 0.0f32, -he.z, 0.0f32)
+        } else if (k == 6u32) {
+            Vec4.new(0.0f32, 0.0f32, 0.0f32, he.w)
+        } else {
+            Vec4.new(0.0f32, 0.0f32, 0.0f32, -he.w)
+        }
+    } else if (shape_kind == SHAPE4_SIMPLEX) {
+        let k = idx % 5u32
+        if (k == 0u32) {
+            Vec4.new(SIMPLEX_C * he.x, SIMPLEX_C * he.y, SIMPLEX_C * he.z, -0.25f32 * he.w)
+        } else if (k == 1u32) {
+            Vec4.new(SIMPLEX_C * he.x, -SIMPLEX_C * he.y, -SIMPLEX_C * he.z, -0.25f32 * he.w)
+        } else if (k == 2u32) {
+            Vec4.new(-SIMPLEX_C * he.x, SIMPLEX_C * he.y, -SIMPLEX_C * he.z, -0.25f32 * he.w)
+        } else if (k == 3u32) {
+            Vec4.new(-SIMPLEX_C * he.x, -SIMPLEX_C * he.y, SIMPLEX_C * he.z, -0.25f32 * he.w)
+        } else {
+            Vec4.new(0.0f32, 0.0f32, 0.0f32, he.w)
+        }
+    } else if (shape_kind == SHAPE4_CELL24) {
+        let k = idx % 24u32
+        let pair_i = k / 4u32
+        let sign_i = k % 4u32
+        let s1 = if ((sign_i & 1u32) == 0u32) { -INV_SQRT2 } else { INV_SQRT2 }
+        let s2 = if ((sign_i & 2u32) == 0u32) { -INV_SQRT2 } else { INV_SQRT2 }
+        if (pair_i == 0u32) {
+            Vec4.new(s1 * he.x, s2 * he.y, 0.0f32, 0.0f32)
+        } else if (pair_i == 1u32) {
+            Vec4.new(s1 * he.x, 0.0f32, s2 * he.z, 0.0f32)
+        } else if (pair_i == 2u32) {
+            Vec4.new(s1 * he.x, 0.0f32, 0.0f32, s2 * he.w)
+        } else if (pair_i == 3u32) {
+            Vec4.new(0.0f32, s1 * he.y, s2 * he.z, 0.0f32)
+        } else if (pair_i == 4u32) {
+            Vec4.new(0.0f32, s1 * he.y, 0.0f32, s2 * he.w)
+        } else {
+            Vec4.new(0.0f32, 0.0f32, s1 * he.z, s2 * he.w)
+        }
+    } else {
+        let k = idx % 16u32
+        let sx = if ((k & 1u32) == 0u32) { -he.x } else { he.x }
+        let sy = if ((k & 2u32) == 0u32) { -he.y } else { he.y }
+        let sz = if ((k & 4u32) == 0u32) { -he.z } else { he.z }
+        let sw = if ((k & 8u32) == 0u32) { -he.w } else { he.w }
+        Vec4.new(sx, sy, sz, sw)
+    }
+}

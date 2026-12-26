@@ -1,0 +1,365 @@
+namespace cells.physics
+
+/// Registered 4D physics component and relation handles (44 bytes).
+@derive(Copy, Show)
+pub struct Components4D {
+    pub c_transform4d: cells.ComponentId
+    pub c_velocity4d: cells.ComponentId
+    pub c_rigid_body4d: cells.ComponentId
+    pub c_collider4d: cells.ComponentId
+    pub c_force4d: cells.ComponentId
+    pub c_contact4d: cells.ComponentId
+    pub c_spring4d_anchor: cells.ComponentId
+    pub c_spring4d_links: cells.ComponentId
+    pub c_spring4d_tag: cells.ComponentId
+    pub r_spring4d_a: cells.RelationId
+    pub r_spring4d_b: cells.RelationId
+}
+
+/// Registers all 4D physics components and spring relations on `w`.
+pub fn Components4D.register(mut w: cells.World) -> Components4D fails { cells.Error } {
+    let c_transform4d = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.transform4d",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 12u32 },
+    })?
+    let c_velocity4d = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.velocity4d",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 10u32 },
+    })?
+    let c_rigid_body4d = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.rigid_body4d",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 11u32 },
+    })?
+    let c_collider4d = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.collider4d",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 9u32 },
+    })?
+    let c_force4d = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.force4d",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 10u32 },
+    })?
+    let c_contact4d = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.contact4d",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 5u32 },
+    })?
+    let c_spring4d_anchor = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.spring4d_anchor",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 12u32 },
+    })?
+    let c_spring4d_links = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.spring4d_links",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Bytes { stride: 16u32, align: 8u32 },
+    })?
+    let c_spring4d_tag = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.spring4d_tag",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+    let r_spring4d_a = w.register_relation(cells.RelationSpec {
+        key: "cells.physics.spring4d_a",
+        exclusive: true,
+    })?
+    let r_spring4d_b = w.register_relation(cells.RelationSpec {
+        key: "cells.physics.spring4d_b",
+        exclusive: true,
+    })?
+    Components4D {
+        c_transform4d,
+        c_velocity4d,
+        c_rigid_body4d,
+        c_collider4d,
+        c_force4d,
+        c_contact4d,
+        c_spring4d_anchor,
+        c_spring4d_links,
+        c_spring4d_tag,
+        r_spring4d_a,
+        r_spring4d_b,
+    }
+}
+
+/// Spawn specification for a 4D rigid body entity (non-`Copy`).
+pub struct RigidBody4DSpec {
+    pub pos: Vec4 = Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    pub rot: Rotor4 = Rotor4 {
+        l: Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 },
+        r: Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 },
+    }
+    pub mass: f32 = 1.0f32
+    pub body_kind: f32 = BODY_DYNAMIC
+    pub shape_kind: f32 = SHAPE4_HYPERBOX
+    pub half_extents: Vec4 = Vec4 { x: 0.5f32, y: 0.5f32, z: 0.5f32, w: 0.5f32 }
+    pub friction: f32 = 0.6f32
+    pub restitution: f32 = 0.1f32
+    pub lin_damp: f32 = 0.02f32
+    pub ang_damp: f32 = 0.05f32
+    pub gravity_scale: f32 = 1.0f32
+    pub layer_bits: f32 = 1.0f32
+    pub mask_bits: f32 = 1.0f32
+}
+
+/// Configuration for a 4D anchored spring/tether constraint (48 bytes).
+@derive(Copy, Show)
+pub struct Spring4DSpec {
+    pub anchor_a: Vec4 = Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    pub anchor_b: Vec4 = Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    pub rest_len: f32 = 1.0f32
+    pub stiffness: f32 = 40.0f32
+    pub damping: f32 = 4.0f32
+    pub enabled: f32 = 1.0f32
+}
+
+priv fn compute_inv_inertia_4d(spec: RigidBody4DSpec) -> Bivec4 {
+    if (spec.body_kind != BODY_DYNAMIC || spec.mass <= 0.0f32 || !std.f32.is_finite(spec.mass)) {
+        return Bivec4.zero()
+    }
+    let hx = max_f32(abs_f32(spec.half_extents.x), 1.0e-4f32)
+    let hy = max_f32(abs_f32(spec.half_extents.y), 1.0e-4f32)
+    let hz = max_f32(abs_f32(spec.half_extents.z), 1.0e-4f32)
+    let hw = max_f32(abs_f32(spec.half_extents.w), 1.0e-4f32)
+    if (spec.shape_kind == SHAPE4_HYPERSPHERE) {
+        hypersphere_inv_inertia(spec.mass, hy)
+    } else {
+        hyperbox_inv_inertia(spec.mass, hx, hy, hz, hw)
+    }
+}
+
+/// Spawns an entity with 4D transform, velocity, rigid body, collider, force, and contact components.
+pub fn spawn_rigid_body_4d(
+    mut w: cells.World,
+    pc: Components4D,
+    spec: RigidBody4DSpec,
+) -> cells.EntityId fails { cells.Error } {
+    let e = w.spawn()
+    let rot = Rotor4.norm(spec.rot)
+    let inv_mass = if (spec.body_kind == BODY_DYNAMIC && spec.mass > 0.0f32 && std.f32.is_finite(spec.mass)) {
+        1.0f32 / spec.mass
+    } else {
+        0.0f32
+    }
+    let inv_i = compute_inv_inertia_4d(spec)
+    w.set_floats(e, pc.c_transform4d, [
+        spec.pos.x,
+        spec.pos.y,
+        spec.pos.z,
+        spec.pos.w,
+        rot.l.x,
+        rot.l.y,
+        rot.l.z,
+        rot.l.w,
+        rot.r.x,
+        rot.r.y,
+        rot.r.z,
+        rot.r.w,
+    ])?
+    w.set_floats(e, pc.c_velocity4d, [
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+    ])?
+    w.set_floats(e, pc.c_rigid_body4d, [
+        inv_mass,
+        inv_i.xy,
+        inv_i.xz,
+        inv_i.yz,
+        inv_i.xw,
+        inv_i.yw,
+        inv_i.zw,
+        spec.lin_damp,
+        spec.ang_damp,
+        spec.gravity_scale,
+        spec.body_kind,
+    ])?
+    w.set_floats(e, pc.c_collider4d, [
+        spec.shape_kind,
+        spec.half_extents.x,
+        spec.half_extents.y,
+        spec.half_extents.z,
+        spec.half_extents.w,
+        spec.friction,
+        spec.restitution,
+        spec.layer_bits,
+        spec.mask_bits,
+    ])?
+    w.set_floats(e, pc.c_force4d, [
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+    ])?
+    w.set_floats(e, pc.c_contact4d, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+    e
+}
+
+/// Spawns a 4D spring/tether entity linking `entity_a` and `entity_b` and records both ECS relations.
+pub fn spawn_spring_4d(
+    mut w: cells.World,
+    pc: Components4D,
+    entity_a: cells.EntityId,
+    entity_b: cells.EntityId,
+    spec: Spring4DSpec,
+) -> cells.EntityId fails { cells.Error } {
+    let se = w.spawn()
+    w.add_tag(se, pc.c_spring4d_tag)?
+    w.set_floats(se, pc.c_spring4d_anchor, [
+        spec.anchor_a.x,
+        spec.anchor_a.y,
+        spec.anchor_a.z,
+        spec.anchor_a.w,
+        spec.anchor_b.x,
+        spec.anchor_b.y,
+        spec.anchor_b.z,
+        spec.anchor_b.w,
+        spec.rest_len,
+        spec.stiffness,
+        spec.damping,
+        spec.enabled,
+    ])?
+    let raw = std.buf.filled(16u64, 0u8)
+    std.bytes.store_u64_le(mut raw, 0u64, entity_a.raw)
+    std.bytes.store_u64_le(mut raw, 8u64, entity_b.raw)
+    w.set_bytes(se, pc.c_spring4d_links, std.buf.view_of(raw))?
+    let _ = w.link(se, pc.r_spring4d_a, entity_a)?
+    let _ = w.link(se, pc.r_spring4d_b, entity_b)?
+    se
+}
+
+/// Reads `(entity_a, entity_b)` stored little-endian inside `c_spring4d_links`.
+pub fn read_spring4d_links(
+    w: cells.World,
+    pc: Components4D,
+    se: cells.EntityId,
+) -> (cells.EntityId, cells.EntityId) fails { cells.Error } {
+    let raw = w.get_bytes(se, pc.c_spring4d_links)?
+    if (raw.len() < 16u64) {
+        fail cells.Error.InvalidPayloadSize { expected: 16u32, actual: raw.len() }
+    }
+    let a_raw = std.bytes.load_u64_le(raw, 0u64)
+    let b_raw = std.bytes.load_u64_le(raw, 8u64)
+    (cells.EntityId.from_raw(a_raw), cells.EntityId.from_raw(b_raw))
+}
+
+/// Applies an instantaneous world-space 4D linear impulse to a dynamic body.
+pub fn apply_impulse_4d(
+    mut w: cells.World,
+    pc: Components4D,
+    entity: cells.EntityId,
+    impulse: Vec4,
+) fails { cells.Error } {
+    let rb = w.get_floats(entity, pc.c_rigid_body4d)?
+    let inv_mass = rb[0]
+    if (inv_mass <= 0.0f32 || rb[10] != BODY_DYNAMIC) {
+        return
+    }
+    let vel = w.get_floats(entity, pc.c_velocity4d)?
+    w.set_floats(entity, pc.c_velocity4d, [
+        vel[0] + impulse.x * inv_mass,
+        vel[1] + impulse.y * inv_mass,
+        vel[2] + impulse.z * inv_mass,
+        vel[3] + impulse.w * inv_mass,
+        vel[4],
+        vel[5],
+        vel[6],
+        vel[7],
+        vel[8],
+        vel[9],
+    ])?
+}
+
+/// Applies an instantaneous world-space 6-plane bivector torque impulse to a dynamic body.
+pub fn apply_torque_impulse_4d(
+    mut w: cells.World,
+    pc: Components4D,
+    entity: cells.EntityId,
+    torque_imp: Bivec4,
+) fails { cells.Error } {
+    let rb = w.get_floats(entity, pc.c_rigid_body4d)?
+    if (rb[0] <= 0.0f32 || rb[10] != BODY_DYNAMIC) {
+        return
+    }
+    let tr = w.get_floats(entity, pc.c_transform4d)?
+    let rot = Rotor4.norm(Rotor4.new(
+        Quat.new(tr[4], tr[5], tr[6], tr[7]),
+        Quat.new(tr[8], tr[9], tr[10], tr[11]),
+    ))
+    let inv_i = Bivec4.new(rb[1], rb[2], rb[3], rb[4], rb[5], rb[6])
+    let dw = apply_inv_inertia4_world(rot, inv_i, torque_imp)
+    let vel = w.get_floats(entity, pc.c_velocity4d)?
+    w.set_floats(entity, pc.c_velocity4d, [
+        vel[0],
+        vel[1],
+        vel[2],
+        vel[3],
+        vel[4] + dw.xy,
+        vel[5] + dw.xz,
+        vel[6] + dw.yz,
+        vel[7] + dw.xw,
+        vel[8] + dw.yw,
+        vel[9] + dw.zw,
+    ])?
+}
+
+/// Accumulates a world-space 4D force to be integrated during the next `step_physics_4d` call.
+pub fn add_force_4d(
+    mut w: cells.World,
+    pc: Components4D,
+    entity: cells.EntityId,
+    force: Vec4,
+) fails { cells.Error } {
+    let f = w.get_floats(entity, pc.c_force4d)?
+    w.set_floats(entity, pc.c_force4d, [
+        f[0] + force.x,
+        f[1] + force.y,
+        f[2] + force.z,
+        f[3] + force.w,
+        f[4],
+        f[5],
+        f[6],
+        f[7],
+        f[8],
+        f[9],
+    ])?
+}
+
+/// Accumulates a world-space 6-plane bivector torque to be integrated during the next `step_physics_4d` call.
+pub fn add_torque_4d(
+    mut w: cells.World,
+    pc: Components4D,
+    entity: cells.EntityId,
+    torque: Bivec4,
+) fails { cells.Error } {
+    let f = w.get_floats(entity, pc.c_force4d)?
+    w.set_floats(entity, pc.c_force4d, [
+        f[0],
+        f[1],
+        f[2],
+        f[3],
+        f[4] + torque.xy,
+        f[5] + torque.xz,
+        f[6] + torque.yz,
+        f[7] + torque.xw,
+        f[8] + torque.yw,
+        f[9] + torque.zw,
+    ])?
+}

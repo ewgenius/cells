@@ -1,0 +1,33 @@
+namespace examples.tesseract
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$msg\n") catch {
+        err => {
+            std.sys.Stdio.eprintln("write_out failed: ${std.text.show(err)}")
+        },
+    }
+}
+
+priv fn run_headless() -> u8 needs { std.sys.Stdio } fails { cells.Error } {
+    let sim = TesseractSim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..120u32 {
+        sim.step(dt)?
+    }
+    let planes = TesseractPlanes.new()
+    sim.pack_planes(mut planes)?
+    let slice_tris = planes.slice_verts.len() / (SLICE_VERT_STRIDE * 3u64)
+    write_line("cells 4D Tesseract Physics (abi=$ABI_VERSION, entities=${sim.w.live_count()}, bodies=${sim.body_count()}, springs=${sim.spring_count()}, slice_tris=$slice_tris)")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_headless() catch {
+            err => {
+                std.sys.Stdio.eprintln("tesseract error: ${std.text.show(err)}")
+                1u8
+            },
+        }
+    }
+}

@@ -1,0 +1,823 @@
+namespace examples.tesseract
+
+struct WasmTesseractApp {
+    sim: TesseractSim
+    planes: TesseractPlanes
+}
+
+priv fn copy_f32_slice(src: [f32], mut dst: [f32]) -> u32 {
+    if (dst.len() == 0u64) {
+        return src.len().to_u32()
+    }
+    let n = if (src.len() < dst.len()) { src.len() } else { dst.len() }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    n.to_u32()
+}
+
+priv fn copy_str_to_slice(src: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(src)
+    let total = bytes.len()
+    if (out.len() == 0u64) {
+        return total.to_u32()
+    }
+    let n = if (total < out.len()) { total } else { out.len() }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_u32()
+}
+
+@export("tess_init")
+pub fn tess_init(seed: u64) -> u64 {
+    let sim = TesseractSim.new(seed) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let planes = TesseractPlanes.new()
+    sim.pack_planes(mut planes) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let app = WasmTesseractApp { sim: move sim, planes: move planes }
+    std.hot.box_new<WasmTesseractApp>(move app)
+}
+
+@export("tess_destroy")
+pub fn tess_destroy(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let _ = std.hot.try_box_drop<WasmTesseractApp>(handle)
+}
+
+@export("tess_reset")
+pub fn tess_reset(handle: u64, seed: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.reset(seed) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+/// Steps simulation by `dt` seconds and returns current tick (`>= 1`) or `0` on invalid handle/error.
+@export("tess_step")
+pub fn tess_step(handle: u64, dt: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.step(dt) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.tick_count()
+}
+
+@export("tess_set_preset")
+pub fn tess_set_preset(handle: u64, preset: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.set_preset(preset) catch {
+        err => {
+            let _ = err
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+        },
+    }
+}
+
+@export("tess_set_gravity")
+pub fn tess_set_gravity(handle: u64, gx: f32, gy: f32, gz: f32, gw: f32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.set_gravity(gx, gy, gz, gw)
+}
+
+@export("tess_set_w_slice")
+pub fn tess_set_w_slice(handle: u64, w: f32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.set_w_slice(w)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+        },
+    }
+}
+
+@export("tess_set_cam_4d")
+pub fn tess_set_cam_4d(
+    handle: u64,
+    observer_w: f32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    lw: f32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    rw: f32,
+) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.set_cam_4d(observer_w, lx, ly, lz, lw, rx, ry, rz, rw)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+        },
+    }
+}
+
+@export("tess_set_cam_w")
+pub fn tess_set_cam_w(handle: u64, cw: f32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.set_cam_w(cw)
+}
+
+@export("tess_set_w_bound")
+pub fn tess_set_w_bound(handle: u64, wb: f32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.set_w_bound(wb)
+}
+
+@export("tess_set_speed")
+pub fn tess_set_speed(handle: u64, mul: f32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.set_speed(mul)
+}
+
+@export("tess_set_paused")
+pub fn tess_set_paused(handle: u64, paused: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.set_paused(paused != 0u32)
+}
+
+@export("tess_set_spin_drive")
+pub fn tess_set_spin_drive(
+    handle: u64,
+    xy: f32,
+    xz: f32,
+    yz: f32,
+    xw: f32,
+    yw: f32,
+    zw: f32,
+) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.set_spin_drive(xy, xz, yz, xw, yw, zw)
+}
+
+@export("tess_impulse_6plane")
+pub fn tess_impulse_6plane(
+    handle: u64,
+    entity_idx: u32,
+    xy: f32,
+    xz: f32,
+    yz: f32,
+    xw: f32,
+    yw: f32,
+    zw: f32,
+) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.impulse_6plane(entity_idx, xy, xz, yz, xw, yw, zw) catch {
+        err => {
+            let _ = err
+        },
+    }
+}
+
+@export("tess_spawn_polytope")
+pub fn tess_spawn_polytope(handle: u64, shape_kind: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.spawn_polytope(shape_kind) catch {
+        err => {
+            let _ = err
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+        },
+    }
+}
+
+@export("tess_link_spring")
+pub fn tess_link_spring(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.link_spring() catch {
+        err => {
+            let _ = err
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+        },
+    }
+}
+
+@export("tess_explode")
+pub fn tess_explode(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.explode_4d() catch {
+        err => {
+            let _ = err
+        },
+    }
+}
+
+@export("tess_grab_start")
+pub fn tess_grab_start(
+    handle: u64,
+    entity_idx: u32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    lw: f32,
+    tx: f32,
+    ty: f32,
+    tz: f32,
+    tw: f32,
+) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.grab_start(entity_idx, lx, ly, lz, lw, tx, ty, tz, tw)
+}
+
+@export("tess_grab_move")
+pub fn tess_grab_move(handle: u64, tx: f32, ty: f32, tz: f32, tw: f32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.grab_move(tx, ty, tz, tw)
+}
+
+@export("tess_grab_end")
+pub fn tess_grab_end(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.grab_end()
+}
+
+@export("tess_set_highlight")
+pub fn tess_set_highlight(handle: u64, entity_idx: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.highlight_entity(entity_idx)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+        },
+    }
+}
+
+@export("tess_body_count")
+pub fn tess_body_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.body_count()
+}
+
+@export("tess_spring_count")
+pub fn tess_spring_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.spring_count()
+}
+
+@export("tess_slice_vert_count")
+pub fn tess_slice_vert_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    (app.planes.slice_verts.len() / SLICE_VERT_STRIDE).to_u32()
+}
+
+@export("tess_audio_cue_count")
+pub fn tess_audio_cue_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.peek_audio_cue_count()
+}
+
+@export("tess_read_bodies")
+pub fn tess_read_bodies(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    copy_f32_slice(app.planes.bodies.view_of(), mut out)
+}
+
+@export("tess_read_springs")
+pub fn tess_read_springs(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    copy_f32_slice(app.planes.springs.view_of(), mut out)
+}
+
+@export("tess_read_slice_verts")
+pub fn tess_read_slice_verts(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    copy_f32_slice(app.planes.slice_verts.view_of(), mut out)
+}
+
+@export("tess_read_telemetry")
+pub fn tess_read_telemetry(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    copy_f32_slice(app.planes.telemetry.view_of(), mut out)
+}
+
+@export("tess_read_audio_cues")
+pub fn tess_read_audio_cues(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    if (out.len() == 0u64) {
+        return app.sim.peek_audio_cue_len()
+    }
+    let cues = app.sim.drain_audio_cues()
+    copy_f32_slice(cues.view_of(), mut out)
+}
+
+@export("tess_script_count")
+pub fn tess_script_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.script_count()
+}
+
+@export("tess_script_get_enabled")
+pub fn tess_script_get_enabled(handle: u64, slot_id: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    if (app.sim.script_get_enabled(slot_id)) { 1u32 } else { 0u32 }
+}
+
+@export("tess_script_set_enabled")
+pub fn tess_script_set_enabled(handle: u64, slot_id: u32, enabled: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    if (app.sim.script_set_enabled(slot_id, enabled != 0u32)) { 1u32 } else { 0u32 }
+}
+
+@export("tess_script_get_name")
+pub fn tess_script_get_name(handle: u64, slot_id: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_read_name(slot_id), mut out)
+}
+
+@export("tess_script_get_source")
+pub fn tess_script_get_source(handle: u64, slot_id: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_read_source(slot_id), mut out)
+}
+
+@export("tess_script_set_source")
+pub fn tess_script_set_source(handle: u64, slot_id: u32, enabled: u32, src: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let text = std.text.from_utf8_slice(src) catch {
+        std.Malformed { .. } => return 0u32,
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    if (app.sim.script_upsert(slot_id, enabled != 0u32, text)) { 1u32 } else { 0u32 }
+}
+
+@export("tess_script_get_error")
+pub fn tess_script_get_error(handle: u64, slot_id: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_read_error(slot_id), mut out)
+}
+
+@export("tess_script_read_status")
+pub fn tess_script_read_status(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_status_json(), mut out)
+}
+
+@export("tess_script_runs")
+pub fn tess_script_runs(handle: u64, slot_id: u32) -> u64 {
+    if (handle == 0u64) {
+        return 0u64
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u64
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    app.sim.script_runs(slot_id)
+}
+
+@export("tess_ecs_summary")
+pub fn tess_ecs_summary(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_summary_json(), mut out)
+}
+
+@export("tess_ecs_archetype")
+pub fn tess_ecs_archetype(handle: u64, arch_id: u32, offset: u32, limit: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_archetype_entities_json(arch_id, offset.to_u64(), limit.to_u64()), mut out)
+}
+
+@export("tess_ecs_entity")
+pub fn tess_ecs_entity(handle: u64, entity_raw: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_entity_json(entity_raw), mut out)
+}
+
+@export("tess_ecs_set_floats")
+pub fn tess_ecs_set_floats(handle: u64, entity_raw: u64, comp_raw: u32, vals: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_floats(entity_raw, comp_raw, vals)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("tess_ecs_set_word")
+pub fn tess_ecs_set_word(handle: u64, entity_raw: u64, comp_raw: u32, value: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_word(entity_raw, comp_raw, value)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("tess_ecs_set_bytes")
+pub fn tess_ecs_set_bytes(handle: u64, entity_raw: u64, comp_raw: u32, bytes: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_bytes(entity_raw, comp_raw, bytes)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("tess_ecs_set_enabled")
+pub fn tess_ecs_set_enabled(handle: u64, entity_raw: u64, comp_raw: u32, enabled: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_enabled(entity_raw, comp_raw, enabled != 0u32)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("tess_ecs_toggle_component")
+pub fn tess_ecs_toggle_component(handle: u64, entity_raw: u64, comp_raw: u32, add: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    if (!app.sim.w.inspect_toggle_component(entity_raw, comp_raw, add != 0u32)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("tess_ecs_despawn")
+pub fn tess_ecs_despawn(handle: u64, entity_raw: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTesseractApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTesseractApp>(handle, move app) }
+    if (!app.sim.can_inspect_despawn(entity_raw)) {
+        return 0u32
+    }
+    if (!app.sim.w.inspect_despawn(entity_raw)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}

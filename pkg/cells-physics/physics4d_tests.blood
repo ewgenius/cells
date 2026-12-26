@@ -1,0 +1,372 @@
+namespace cells.physics
+
+priv fn assert_near_4d(actual: f32, expected: f32, tol: f32) {
+    assert std.f32.is_finite(actual)
+    assert abs_f32(actual - expected) <= tol
+}
+
+priv fn plane_bivec(plane_idx: u32, val: f32) -> Bivec4 {
+    if (plane_idx == 0u32) {
+        Bivec4.new(val, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    } else if (plane_idx == 1u32) {
+        Bivec4.new(0.0f32, val, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    } else if (plane_idx == 2u32) {
+        Bivec4.new(0.0f32, 0.0f32, val, 0.0f32, 0.0f32, 0.0f32)
+    } else if (plane_idx == 3u32) {
+        Bivec4.new(0.0f32, 0.0f32, 0.0f32, val, 0.0f32, 0.0f32)
+    } else if (plane_idx == 4u32) {
+        Bivec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32, val, 0.0f32)
+    } else {
+        Bivec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, val)
+    }
+}
+
+test "physics4d: wedge and bivec_vel satisfy adjoint identity across all 6 planes" {
+    let r = Vec4.new(1.3f32, -0.7f32, 2.1f32, -0.9f32)
+    let f = Vec4.new(-0.5f32, 1.8f32, -1.2f32, 2.4f32)
+    let tau = Vec4.wedge(r, f)
+    for pi in 0..6u32 {
+        let omega = plane_bivec(pi, 1.7f32)
+        let lhs = Vec4.dot(bivec_vel(omega, r), f)
+        let rhs = Bivec4.dot(omega, tau)
+        assert_near_4d(lhs, rhs, 1.0e-5f32)
+    }
+    let mixed = Bivec4.new(0.4f32, -1.1f32, 0.7f32, -0.8f32, 1.3f32, -0.5f32)
+    assert_near_4d(Vec4.dot(bivec_vel(mixed, r), f), Bivec4.dot(mixed, tau), 1.0e-5f32)
+}
+
+test "physics4d: Rotor4 from_bivec matches infinitesimal bivec_vel across all 6 planes" {
+    let v = Vec4.new(0.9f32, -0.6f32, 1.1f32, 0.4f32)
+    let delta = 1.0e-3f32
+    for pi in 0..6u32 {
+        let b = plane_bivec(pi, 1.0f32)
+        let rot = Rotor4.from_bivec(Bivec4.scale(b, delta))
+        let v_rot = Rotor4.rotate(rot, v)
+        let fd = Vec4.scale(Vec4.sub(v_rot, v), 1.0f32 / delta)
+        let vel = bivec_vel(b, v)
+        assert_near_4d(fd.x, vel.x, 2.0e-3f32)
+        assert_near_4d(fd.y, vel.y, 2.0e-3f32)
+        assert_near_4d(fd.z, vel.z, 2.0e-3f32)
+        assert_near_4d(fd.w, vel.w, 2.0e-3f32)
+    }
+}
+
+test "physics4d: Rotor4 rotate_bivec preserves norm and handles double rotations" {
+    let double_b = Bivec4.new(0.7f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.1f32)
+    let rot = Rotor4.from_bivec(double_b)
+
+    let probe = Vec4.new(1.0f32, 0.0f32, 1.0f32, 0.0f32)
+    let rotated_probe = Rotor4.rotate(rot, probe)
+    assert_near_4d(rotated_probe.x, std.f32.cos(0.7f32), 1.0e-5f32)
+    assert_near_4d(rotated_probe.y, std.f32.sin(0.7f32), 1.0e-5f32)
+    assert_near_4d(rotated_probe.z, std.f32.cos(1.1f32), 1.0e-5f32)
+    assert_near_4d(rotated_probe.w, std.f32.sin(1.1f32), 1.0e-5f32)
+
+    let b = Bivec4.new(0.5f32, -0.8f32, 1.2f32, -0.3f32, 0.9f32, -0.6f32)
+    let b_rot = rotate_bivec(rot, b)
+    assert_near_4d(Bivec4.len(b_rot), Bivec4.len(b), 1.0e-5f32)
+
+    let lhs = bivec_vel(b_rot, rotated_probe)
+    let rhs = Rotor4.rotate(rot, bivec_vel(b, probe))
+    assert_near_4d(lhs.x, rhs.x, 1.0e-4f32)
+    assert_near_4d(lhs.y, rhs.y, 1.0e-4f32)
+    assert_near_4d(lhs.z, rhs.z, 1.0e-4f32)
+    assert_near_4d(lhs.w, rhs.w, 1.0e-4f32)
+
+    let recovered = rotor4_to_bivec_delta(rot)
+    assert_near_4d(recovered.xy, double_b.xy, 1.0e-5f32)
+    assert_near_4d(recovered.zw, double_b.zw, 1.0e-5f32)
+}
+
+test "physics4d: free-fall along -Y and -W matches analytical trajectory" {
+    let w = cells.World.new()
+    let pc = Components4D.register(mut w)?
+    let y0 = 10.0f32
+    let w0 = 5.0f32
+    let e = spawn_rigid_body_4d(mut w, pc, RigidBody4DSpec {
+        pos: Vec4.new(0.0f32, y0, 0.0f32, w0),
+        mass: 1.0f32,
+        shape_kind: SHAPE4_HYPERSPHERE,
+        half_extents: Vec4.new(0.25f32, 0.25f32, 0.25f32, 0.25f32),
+        lin_damp: 0.0f32,
+        ang_damp: 0.0f32,
+    })?
+    let config = Config4D {
+        gravity: Vec4.new(0.0f32, -9.81f32, 0.0f32, -2.0f32),
+        floor_y: -100.0f32,
+        bound_xyz: 0.0f32,
+        bound_w: 0.0f32,
+        substeps: 8u32,
+        pos_compliance: 0.0f32,
+    }
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..60u32 {
+        let _ = step_physics_4d(mut w, pc, config, dt)?
+    }
+    let expected_y = y0 - 0.5f32 * 9.81f32
+    let expected_w = w0 - 0.5f32 * 2.0f32
+    let tr = w.get_floats(e, pc.c_transform4d)?
+    assert_near_4d(tr[1], expected_y, 0.05f32)
+    assert_near_4d(tr[3], expected_w, 0.02f32)
+}
+
+test "physics4d: tilted tesseract lands on floor hyperplane and torques across XW/YW/ZW" {
+    let w = cells.World.new()
+    let pc = Components4D.register(mut w)?
+    let tilt = Rotor4.from_bivec(Bivec4.new(0.25f32, 0.0f32, 0.0f32, 0.35f32, 0.3f32, 0.2f32))
+    let e = spawn_rigid_body_4d(mut w, pc, RigidBody4DSpec {
+        pos: Vec4.new(0.0f32, 1.35f32, 0.0f32, 0.0f32),
+        rot: tilt,
+        mass: 2.0f32,
+        shape_kind: SHAPE4_HYPERBOX,
+        half_extents: Vec4.new(0.5f32, 0.5f32, 0.5f32, 0.5f32),
+        friction: 0.5f32,
+        restitution: 0.0f32,
+    })?
+    let config = Config4D.default()
+    let dt = 1.0f32 / 60.0f32
+    let saw_w_torque = false
+    for _ in 0..90u32 {
+        let _ = step_physics_4d(mut w, pc, config, dt)?
+        let vl = w.get_floats(e, pc.c_velocity4d)?
+        if (abs_f32(vl[7]) > 0.05f32 || abs_f32(vl[8]) > 0.05f32 || abs_f32(vl[9]) > 0.05f32) {
+            saw_w_torque = true
+        }
+    }
+    let tr = w.get_floats(e, pc.c_transform4d)?
+    let ct = w.get_floats(e, pc.c_contact4d)?
+    assert saw_w_torque
+    assert ct[0] == 1.0f32
+    assert tr[1] >= 0.45f32 && tr[1] <= 1.05f32
+    assert std.f32.is_finite(tr[3]) && std.f32.is_finite(tr[7]) && std.f32.is_finite(tr[11])
+}
+
+test "physics4d: body rebounds off 4D W-hyperwall with w_contact flag" {
+    let w = cells.World.new()
+    let pc = Components4D.register(mut w)?
+    let e = spawn_rigid_body_4d(mut w, pc, RigidBody4DSpec {
+        pos: Vec4.new(0.0f32, 2.0f32, 0.0f32, 1.5f32),
+        mass: 1.0f32,
+        shape_kind: SHAPE4_HYPERSPHERE,
+        half_extents: Vec4.new(0.4f32, 0.4f32, 0.4f32, 0.4f32),
+        friction: 0.0f32,
+        restitution: 0.9f32,
+        lin_damp: 0.0f32,
+        ang_damp: 0.0f32,
+        gravity_scale: 0.0f32,
+    })?
+    apply_impulse_4d(mut w, pc, e, Vec4.new(0.0f32, 0.0f32, 0.0f32, 6.0f32))?
+    let config = Config4D {
+        gravity: Vec4.zero(),
+        floor_y: -10.0f32,
+        bound_xyz: 0.0f32,
+        bound_w: 2.5f32,
+        substeps: 8u32,
+        pos_compliance: 0.0f32,
+    }
+    let dt = 1.0f32 / 60.0f32
+    let saw_w_contact = false
+    for _ in 0..30u32 {
+        let stats = step_physics_4d(mut w, pc, config, dt)?
+        let ct = w.get_floats(e, pc.c_contact4d)?
+        if (stats.w_contacts > 0u32 && ct[2] == 1.0f32) {
+            saw_w_contact = true
+        }
+    }
+    let tr = w.get_floats(e, pc.c_transform4d)?
+    let vl = w.get_floats(e, pc.c_velocity4d)?
+    assert saw_w_contact
+    assert tr[3] <= 2.15f32
+    assert vl[3] < -2.0f32
+}
+
+test "physics4d: dynamic 4D collision transfers momentum" {
+    let w = cells.World.new()
+    let pc = Components4D.register(mut w)?
+    let a = spawn_rigid_body_4d(mut w, pc, RigidBody4DSpec {
+        pos: Vec4.new(0.0f32, 2.0f32, 0.0f32, -1.2f32),
+        mass: 1.0f32,
+        shape_kind: SHAPE4_HYPERSPHERE,
+        half_extents: Vec4.new(0.4f32, 0.4f32, 0.4f32, 0.4f32),
+        friction: 0.0f32,
+        restitution: 0.9f32,
+        lin_damp: 0.0f32,
+        ang_damp: 0.0f32,
+        gravity_scale: 0.0f32,
+    })?
+    let b = spawn_rigid_body_4d(mut w, pc, RigidBody4DSpec {
+        pos: Vec4.new(0.0f32, 2.0f32, 0.0f32, 0.0f32),
+        mass: 1.0f32,
+        shape_kind: SHAPE4_HYPERSPHERE,
+        half_extents: Vec4.new(0.4f32, 0.4f32, 0.4f32, 0.4f32),
+        friction: 0.0f32,
+        restitution: 0.9f32,
+        lin_damp: 0.0f32,
+        ang_damp: 0.0f32,
+        gravity_scale: 0.0f32,
+    })?
+    apply_impulse_4d(mut w, pc, a, Vec4.new(0.0f32, 0.0f32, 0.0f32, 5.0f32))?
+    let config = Config4D {
+        gravity: Vec4.zero(),
+        floor_y: -10.0f32,
+        bound_xyz: 0.0f32,
+        bound_w: 0.0f32,
+        substeps: 8u32,
+        pos_compliance: 0.0f32,
+    }
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..45u32 {
+        let _ = step_physics_4d(mut w, pc, config, dt)?
+    }
+    let va_w = w.get_float_lane(a, pc.c_velocity4d, 3u64)?
+    let vb_w = w.get_float_lane(b, pc.c_velocity4d, 3u64)?
+    let pb_w = w.get_float_lane(b, pc.c_transform4d, 3u64)?
+    assert vb_w > 2.5f32
+    assert pb_w > 0.5f32
+    assert_near_4d(va_w + vb_w, 5.0f32, 0.25f32)
+}
+
+test "physics4d: 4D spring tether pulls bodies together and induces rotation" {
+    let w = cells.World.new()
+    let pc = Components4D.register(mut w)?
+    let a = spawn_rigid_body_4d(mut w, pc, RigidBody4DSpec {
+        pos: Vec4.new(-1.5f32, 2.0f32, 0.0f32, 0.0f32),
+        mass: 1.0f32,
+        shape_kind: SHAPE4_HYPERBOX,
+        half_extents: Vec4.new(0.4f32, 0.4f32, 0.4f32, 0.4f32),
+        lin_damp: 0.02f32,
+        ang_damp: 0.02f32,
+        gravity_scale: 0.0f32,
+    })?
+    let b = spawn_rigid_body_4d(mut w, pc, RigidBody4DSpec {
+        pos: Vec4.new(1.5f32, 2.0f32, 0.0f32, 0.0f32),
+        mass: 1.0f32,
+        shape_kind: SHAPE4_HYPERBOX,
+        half_extents: Vec4.new(0.4f32, 0.4f32, 0.4f32, 0.4f32),
+        lin_damp: 0.02f32,
+        ang_damp: 0.02f32,
+        gravity_scale: 0.0f32,
+    })?
+    let se = spawn_spring_4d(mut w, pc, a, b, Spring4DSpec {
+        anchor_a: Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.4f32),
+        anchor_b: Vec4.new(0.0f32, 0.0f32, 0.0f32, -0.4f32),
+        rest_len: 1.0f32,
+        stiffness: 35.0f32,
+        damping: 3.0f32,
+        enabled: 1.0f32,
+    })?
+    let (linked_a, linked_b) = read_spring4d_links(w, pc, se)?
+    assert linked_a == a
+    assert linked_b == b
+
+    let config = Config4D {
+        gravity: Vec4.zero(),
+        floor_y: -10.0f32,
+        bound_xyz: 0.0f32,
+        bound_w: 0.0f32,
+        substeps: 8u32,
+        pos_compliance: 0.0f32,
+    }
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..30u32 {
+        let _ = step_physics_4d(mut w, pc, config, dt)?
+    }
+    let pa_x = w.get_float_lane(a, pc.c_transform4d, 0u64)?
+    let pb_x = w.get_float_lane(b, pc.c_transform4d, 0u64)?
+    let om_a_xw = w.get_float_lane(a, pc.c_velocity4d, 7u64)?
+    assert (pb_x - pa_x) < 2.2f32
+    assert abs_f32(om_a_xw) > 0.2f32
+}
+
+test "physics4d: identical 4D steps yield bit-identical transforms" {
+    let w1 = cells.World.new()
+    let pc1 = Components4D.register(mut w1)?
+    let b1 = spawn_rigid_body_4d(mut w1, pc1, RigidBody4DSpec {
+        pos: Vec4.new(0.2f32, 3.0f32, -0.3f32, 0.4f32),
+        rot: Rotor4.from_bivec(Bivec4.new(0.3f32, -0.1f32, 0.2f32, 0.4f32, -0.25f32, 0.15f32)),
+        mass: 1.5f32,
+        shape_kind: SHAPE4_CELL24,
+    })?
+    add_force_4d(mut w1, pc1, b1, Vec4.new(2.0f32, 0.0f32, -1.0f32, 3.0f32))?
+    add_torque_4d(mut w1, pc1, b1, Bivec4.new(0.5f32, 0.2f32, -0.3f32, 0.8f32, -0.4f32, 0.6f32))?
+
+    let w2 = cells.World.new()
+    let pc2 = Components4D.register(mut w2)?
+    let b2 = spawn_rigid_body_4d(mut w2, pc2, RigidBody4DSpec {
+        pos: Vec4.new(0.2f32, 3.0f32, -0.3f32, 0.4f32),
+        rot: Rotor4.from_bivec(Bivec4.new(0.3f32, -0.1f32, 0.2f32, 0.4f32, -0.25f32, 0.15f32)),
+        mass: 1.5f32,
+        shape_kind: SHAPE4_CELL24,
+    })?
+    add_force_4d(mut w2, pc2, b2, Vec4.new(2.0f32, 0.0f32, -1.0f32, 3.0f32))?
+    add_torque_4d(mut w2, pc2, b2, Bivec4.new(0.5f32, 0.2f32, -0.3f32, 0.8f32, -0.4f32, 0.6f32))?
+
+    let config = Config4D.default()
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..45u32 {
+        let _ = step_physics_4d(mut w1, pc1, config, dt)?
+        let _ = step_physics_4d(mut w2, pc2, config, dt)?
+    }
+    let t1 = w1.get_floats(b1, pc1.c_transform4d)?
+    let t2 = w2.get_floats(b2, pc2.c_transform4d)?
+    for i in 0..12u64 {
+        assert std.f32.to_bits(t1[i]) == std.f32.to_bits(t2[i])
+    }
+}
+
+test "physics4d: body collides with static hyperwall at w=0 but passes cleanly when shifted in W" {
+    let w = cells.World.new()
+    let pc = Components4D.register(mut w)?
+    let _wall = spawn_rigid_body_4d(mut w, pc, RigidBody4DSpec {
+        pos: Vec4.new(0.0f32, 1.5f32, 0.0f32, 0.0f32),
+        body_kind: BODY_STATIC,
+        mass: 0.0f32,
+        shape_kind: SHAPE4_HYPERBOX,
+        half_extents: Vec4.new(0.2f32, 2.0f32, 2.0f32, 0.35f32),
+        friction: 0.0f32,
+        restitution: 0.8f32,
+    })?
+    let blocked = spawn_rigid_body_4d(mut w, pc, RigidBody4DSpec {
+        pos: Vec4.new(-1.5f32, 1.5f32, 0.0f32, 0.0f32),
+        mass: 1.0f32,
+        shape_kind: SHAPE4_HYPERSPHERE,
+        half_extents: Vec4.new(0.35f32, 0.35f32, 0.35f32, 0.35f32),
+        gravity_scale: 0.0f32,
+        friction: 0.0f32,
+        restitution: 0.8f32,
+        lin_damp: 0.0f32,
+        ang_damp: 0.0f32,
+    })?
+    let shifted = spawn_rigid_body_4d(mut w, pc, RigidBody4DSpec {
+        pos: Vec4.new(-1.5f32, 1.5f32, 0.0f32, 1.6f32),
+        mass: 1.0f32,
+        shape_kind: SHAPE4_HYPERSPHERE,
+        half_extents: Vec4.new(0.35f32, 0.35f32, 0.35f32, 0.35f32),
+        gravity_scale: 0.0f32,
+        friction: 0.0f32,
+        restitution: 0.8f32,
+        lin_damp: 0.0f32,
+        ang_damp: 0.0f32,
+    })?
+    apply_impulse_4d(mut w, pc, blocked, Vec4.new(4.0f32, 0.0f32, 0.0f32, 0.0f32))?
+    apply_impulse_4d(mut w, pc, shifted, Vec4.new(4.0f32, 0.0f32, 0.0f32, 0.0f32))?
+
+    let config = Config4D {
+        gravity: Vec4.zero(),
+        floor_y: -10.0f32,
+        bound_xyz: 0.0f32,
+        bound_w: 0.0f32,
+        substeps: 8u32,
+        pos_compliance: 0.0f32,
+    }
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..45u32 {
+        let _ = step_physics_4d(mut w, pc, config, dt)?
+    }
+    let blocked_x = w.get_float_lane(blocked, pc.c_transform4d, 0u64)?
+    let blocked_vx = w.get_float_lane(blocked, pc.c_velocity4d, 0u64)?
+    let shifted_x = w.get_float_lane(shifted, pc.c_transform4d, 0u64)?
+    assert blocked_x < -0.2f32
+    assert blocked_vx < -0.5f32
+    assert shifted_x > 0.5f32
+}

@@ -17,6 +17,7 @@ export default defineConfig({
 						flock: resolve(rootDir, "flock/index.html"),
 						neoncity: resolve(rootDir, "neoncity/index.html"),
 						robot: resolve(rootDir, "robot/index.html"),
+						tesseract: resolve(rootDir, "tesseract/index.html"),
 					},
 				},
 			},

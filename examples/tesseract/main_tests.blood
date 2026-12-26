@@ -1,0 +1,240 @@
+namespace examples.tesseract
+
+priv fn assert_all_finite(vals: [f32]) {
+    for v in vals {
+        assert std.f32.is_finite(v)
+    }
+}
+
+test "tesseract: all 5 presets initialize and step 120 ticks with finite state" {
+    let sim = TesseractSim.new(DEFAULT_SEED)?
+    let planes = TesseractPlanes.new()
+    let dt = 1.0f32 / 60.0f32
+    for preset in 0..5u32 {
+        sim.set_preset(preset)?
+        for _ in 0..120u32 {
+            sim.step(dt)?
+        }
+        sim.pack_planes(mut planes)?
+        assert sim.body_count() >= 3u32
+        assert planes.bodies.len() == sim.body_count().to_u64() * BODY4_STRIDE
+        assert planes.springs.len() == sim.spring_count().to_u64() * SPRING4_STRIDE
+        assert planes.telemetry.len() == TELEMETRY_LEN
+        assert_all_finite(planes.bodies.view_of())
+        assert_all_finite(planes.springs.view_of())
+        assert_all_finite(planes.slice_verts.view_of())
+        assert_all_finite(planes.telemetry.view_of())
+    }
+}
+
+test "tesseract: live 3D cross-section slicing emits finite triangles across w_slice" {
+    let sim = TesseractSim.new(DEFAULT_SEED)?
+    sim.set_preset(PRESET_SLICER)?
+    let planes = TesseractPlanes.new()
+    sim.pack_planes(mut planes)?
+    assert planes.slice_verts.len() > 0u64
+    assert planes.slice_verts.len() % (SLICE_VERT_STRIDE * 3u64) == 0u64
+    assert planes.telemetry[14] > 0.0f32
+    assert_all_finite(planes.slice_verts.view_of())
+    sim.set_w_slice(3.4f32)
+    sim.pack_planes(mut planes)?
+    assert planes.slice_verts.len() == 0u64
+}
+
+test "tesseract: set_spin_drive rotates hero tesseract across XW YW ZW planes" {
+    let sim = TesseractSim.new(DEFAULT_SEED)?
+    sim.set_preset(PRESET_CLIFFORD)?
+    let planes = TesseractPlanes.new()
+    sim.pack_planes(mut planes)?
+    let r0_lx = planes.bodies[4]
+    let r0_rx = planes.bodies[8]
+    sim.set_spin_drive(0.0f32, 0.0f32, 0.0f32, 2.8f32, 2.2f32, 1.8f32)
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..45u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    assert_all_finite(planes.bodies.view_of())
+    let moved = abs_f32(planes.bodies[4] - r0_lx) + abs_f32(planes.bodies[8] - r0_rx)
+    assert moved > 0.05f32
+    assert planes.telemetry[21] > 0.2f32
+}
+
+test "tesseract: spawn_polytope adds all 5 polytope shapes cleanly" {
+    let sim = TesseractSim.new(DEFAULT_SEED)?
+    let start_count = sim.body_count()
+    for sk in 0..5u32 {
+        sim.spawn_polytope(sk)?
+    }
+    let planes = TesseractPlanes.new()
+    sim.pack_planes(mut planes)?
+    assert sim.body_count() == start_count + 5u32
+    assert_all_finite(planes.bodies.view_of())
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..30u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    assert_all_finite(planes.bodies.view_of())
+}
+
+test "tesseract: link_spring creates a 4D spring entity visible in springs plane" {
+    let sim = TesseractSim.new(DEFAULT_SEED)?
+    let before = sim.spring_count()
+    sim.link_spring()?
+    let planes = TesseractPlanes.new()
+    sim.pack_planes(mut planes)?
+    assert sim.spring_count() == before + 1u32
+    assert planes.springs.len() == sim.spring_count().to_u64() * SPRING4_STRIDE
+    assert_all_finite(planes.springs.view_of())
+}
+
+test "tesseract: 4D mouse grab lifts body along +Y and shifts it along +W" {
+    let sim = TesseractSim.new(DEFAULT_SEED)?
+    let planes = TesseractPlanes.new()
+    sim.pack_planes(mut planes)?
+    let hero_x = planes.bodies[0]
+    let hero_y0 = planes.bodies[1]
+    let hero_z = planes.bodies[2]
+    let hero_w0 = planes.bodies[3]
+    let hero_ent = planes.bodies[23].to_u32()
+
+    sim.grab_start(hero_ent, 0.0f32, 0.0f32, 0.0f32, 0.0f32, hero_x, hero_y0, hero_z, hero_w0)
+    sim.grab_move(hero_x, hero_y0 + 1.4f32, hero_z, hero_w0 + 1.1f32)
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..90u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    assert_all_finite(planes.bodies.view_of())
+    assert planes.bodies[1] > hero_y0 + 0.6f32
+    assert planes.bodies[3] > hero_w0 + 0.5f32
+    sim.grab_end()
+}
+
+test "tesseract: plasmascript slots execute cleanly without error" {
+    let sim = TesseractSim.new(DEFAULT_SEED)?
+    assert sim.script_count() == 3u32
+    for i in 0..sim.script_count() {
+        assert sim.script_set_enabled(i, true)
+    }
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..120u32 {
+        sim.step(dt)?
+    }
+    for i in 0..sim.script_count() {
+        assert sim.script_read_error(i).is_empty()
+        assert sim.script_runs(i) >= 1u64
+    }
+}
+
+test "tesseract: tess_ecs inspect round-trip and despawn protection" {
+    let h = tess_init(DEFAULT_SEED)
+    assert h != 0u64
+    assert tess_body_count(h) == 7u32
+    assert tess_spring_count(h) == 0u32
+    assert tess_slice_vert_count(h) > 0u32
+    assert tess_step(h, 1.0f32 / 60.0f32) >= 1u32
+
+    let empty_u8: [u8; 0] = []
+    assert tess_ecs_summary(h, mut empty_u8) > 0u32
+    assert tess_ecs_archetype(h, 1u32, 0u32, 16u32, mut empty_u8) > 0u32
+    assert tess_ecs_entity(h, 0u64, mut empty_u8) > 0u32
+    assert tess_script_count(h) == 3u32
+    assert tess_script_get_name(h, 0u32, mut empty_u8) > 0u32
+    assert tess_script_get_source(h, 0u32, mut empty_u8) > 0u32
+    assert tess_script_read_status(h, mut empty_u8) > 0u32
+
+    // Protect controller entity and static monoliths; allow dynamic polytope despawn.
+    let sim = TesseractSim.new(DEFAULT_SEED)?
+    let planes = TesseractPlanes.new()
+    sim.pack_planes(mut planes)?
+    let ctrl_raw = sim.ctrl_entity.raw
+    let body_raw = planes.bodies[23].to_u64()
+    let mono_raw = planes.bodies[3u64 * BODY4_STRIDE + 23u64].to_u64()
+    assert !sim.can_inspect_despawn(ctrl_raw)
+    assert !sim.can_inspect_despawn(mono_raw)
+    assert sim.can_inspect_despawn(body_raw)
+    assert tess_ecs_despawn(h, ctrl_raw) == 0u32
+    assert tess_ecs_despawn(h, mono_raw) == 0u32
+    assert tess_ecs_despawn(h, body_raw) == 1u32
+    assert tess_body_count(h) == 6u32
+
+    let tel: [f32; 24] = [0.0f32; 24]
+    assert tess_read_telemetry(h, mut tel) == 24u32
+    assert_all_finite(tel)
+
+    tess_destroy(h)
+}
+
+test "tesseract: oriented set_cam_4d changes cross-section slicing without NaNs" {
+    let h = tess_init(DEFAULT_SEED)
+    assert h != 0u64
+    let before_count = tess_slice_vert_count(h)
+    assert before_count > 0u32
+    let before_verts: [f32; 64] = [0.0f32; 64]
+    let read_before = tess_read_slice_verts(h, mut before_verts)
+    assert read_before == 64u32
+    assert_all_finite(before_verts)
+
+    let rot = cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.0f32, 0.0f32, 0.0f32, 0.65f32, 0.25f32, 0.45f32))
+    tess_set_cam_4d(
+        h,
+        -0.55f32,
+        rot.l.x,
+        rot.l.y,
+        rot.l.z,
+        rot.l.w,
+        rot.r.x,
+        rot.r.y,
+        rot.r.z,
+        rot.r.w,
+    )
+    let after_count = tess_slice_vert_count(h)
+    assert after_count > 0u32
+    assert after_count % 3u32 == 0u32
+    let after_verts: [f32; 64] = [0.0f32; 64]
+    let read_after = tess_read_slice_verts(h, mut after_verts)
+    assert read_after == 64u32
+    assert_all_finite(after_verts)
+
+    let diff_sum = 0.0f32
+    for i in 0..64u64 {
+        diff_sum += abs_f32(after_verts[i] - before_verts[i])
+    }
+    assert after_count != before_count || diff_sum > 1.0e-3f32
+
+    // Non-finite camera rotor falls back cleanly to identity with finite slices.
+    let nan_val = 0.0f32 / 0.0f32
+    tess_set_cam_4d(h, nan_val, nan_val, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let fallback_verts: [f32; 64] = [0.0f32; 64]
+    assert tess_read_slice_verts(h, mut fallback_verts) == 64u32
+    assert_all_finite(fallback_verts)
+
+    tess_destroy(h)
+}
+
+test "tesseract: phase-through preset blocks w=0 body while w!=0 passes past wall" {
+    let sim = TesseractSim.new(DEFAULT_SEED)?
+    sim.set_preset(PRESET_RAIN)?
+    let planes = TesseractPlanes.new()
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..90u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    assert_all_finite(planes.bodies.view_of())
+    assert sim.body_count() == 5u32
+
+    // e0 (w=0 tesseract) and e1 (w=0 hypersphere) bounce off the x=0, w=0 barrier.
+    let x_box_w0 = planes.bodies[0u64 * BODY4_STRIDE]
+    let x_sph_w0 = planes.bodies[1u64 * BODY4_STRIDE]
+    // e2 (w=1.40 tesseract) and e3 (w=-1.40 hypersphere) pass straight through.
+    let x_box_wpos = planes.bodies[2u64 * BODY4_STRIDE]
+    let x_sph_wneg = planes.bodies[3u64 * BODY4_STRIDE]
+
+    assert x_box_w0 < -0.18f32
+    assert x_sph_w0 < -0.18f32
+    assert x_box_wpos > 0.5f32
+    assert x_sph_wneg > 0.5f32
+}

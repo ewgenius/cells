@@ -1,0 +1,2111 @@
+namespace examples.tesseract
+
+pub const ABI_VERSION: u32 = 1u32
+pub const BODY4_STRIDE: u64 = 24u64
+pub const SPRING4_STRIDE: u64 = 12u64
+pub const SLICE_VERT_STRIDE: u64 = 8u64
+pub const MAX_SLICE_FLOATS: u64 = 24576u64
+pub const TELEMETRY_LEN: u64 = 24u64
+pub const AUDIO_CUE_STRIDE: u64 = 12u64
+pub const DEFAULT_SEED: u64 = 0x7E55_4D00_2026u64
+
+pub const AUDIO_CUE_FLOOR_IMPACT: f32 = 1.0f32
+pub const AUDIO_CUE_W_WALL: f32 = 2.0f32
+pub const AUDIO_CUE_COLLIDE: f32 = 3.0f32
+pub const AUDIO_CUE_SPAWN: f32 = 4.0f32
+pub const AUDIO_CUE_SLICE_CHIME: f32 = 5.0f32
+
+pub const ROLE_HERO: f32 = 0.0f32
+pub const ROLE_PROP: f32 = 1.0f32
+pub const ROLE_MONOLITH: f32 = 2.0f32
+
+pub const PRESET_LAB: u32 = 0u32
+pub const PRESET_RAIN: u32 = 1u32
+pub const PRESET_CLIFFORD: u32 = 2u32
+pub const PRESET_SPRING_CHAIN: u32 = 3u32
+pub const PRESET_SLICER: u32 = 4u32
+
+priv const DT_DEFAULT: f32 = 1.0f32 / 60.0f32
+priv const MAX_DT: f32 = 1.0f32 / 20.0f32
+priv const MAX_BODIES: u64 = 24u64
+priv const MAX_SPRINGS: u64 = 32u64
+priv const MAX_AUDIO_CUES: u64 = 32u64
+priv const PI: f32 = 3.1415927f32
+priv const TWO_PI: f32 = 6.2831853f32
+priv const INV_SQRT2: f32 = 0.70710678f32
+priv const SPHERE_STACKS: u32 = 5u32
+priv const SPHERE_SLICES: u32 = 10u32
+priv const OBS_PIVOT_Y: f32 = 1.2f32
+
+priv const SCRIPT_CLIFFORD_SRC: str = """
+export const interval = 6
+
+export function onEvery(ctx) {
+  let phase = ctx.tick * 0.04
+  let s = Math.sin(phase)
+  let c = Math.cos(phase * 0.7)
+  ctx.call("clifford", ctx.self, s + c * 0.5)
+}
+"""
+
+priv const SCRIPT_WSLICE_SWEEP_SRC: str = """
+export const interval = 2
+
+export function onEvery(ctx) {
+  let phase = ctx.tick * 0.025
+  let w = Math.sin(phase) * 1.45
+  ctx.set("tess.w_slice", w)
+}
+"""
+
+priv const SCRIPT_GRAVW_PULSE_SRC: str = """
+export const interval = 4
+
+export function onEvery(ctx) {
+  let phase = ctx.tick * 0.035
+  let gw = Math.sin(phase) * 4.5
+  ctx.set("tess.grav_w", gw)
+}
+"""
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    cells.physics.clamp_f32(v, lo, hi)
+}
+
+priv fn abs_f32(v: f32) -> f32 {
+    cells.physics.abs_f32(v)
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    cells.physics.max_f32(a, b)
+}
+
+priv fn finite_or(v: f32, fallback: f32) -> f32 {
+    cells.physics.finite_or(v, fallback)
+}
+
+@overflow(wrap)
+priv fn rng_next_u64(mut s: TesseractSim) -> u64 {
+    let x = s.rng
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s.rng = x
+    x
+}
+
+priv fn rng_range(mut s: TesseractSim, lo: f32, hi: f32) -> f32 {
+    let v = rng_next_u64(mut s) & 0x00FF_FFFFu64
+    let u = v.to_f32() / 16777216.0f32
+    lo + (hi - lo) * u
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34u8)
+    let bytes = std.bytes.of_str(s)
+    for ch in bytes {
+        if (ch == 34u8) {
+            b.push_str("\\\"")
+        } else if (ch == 92u8) {
+            b.push_str("\\\\")
+        } else if (ch == 10u8) {
+            b.push_str("\\n")
+        } else if (ch == 13u8) {
+            b.push_str("\\r")
+        } else if (ch == 9u8) {
+            b.push_str("\\t")
+        } else if (ch < 32u8) {
+            b.push_byte(32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(34u8)
+}
+
+priv fn push_json_f32(mut b: std.bytes.Bytes, v: f32) {
+    let fv = finite_or(v, 0.0f32)
+    let neg = fv < 0.0f32
+    let av = if (neg) { -fv } else { fv }
+    let scaled = (av.to_f64() * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    if (neg && scaled > 0u64) {
+        b.push_byte(45u8)
+    }
+    b.push_u64(whole)
+    b.push_byte(46u8)
+    if (frac < 100u64) { b.push_byte(48u8) }
+    if (frac < 10u64) { b.push_byte(48u8) }
+    b.push_u64(frac)
+}
+
+/// Flat packed render, cross-section slice, and telemetry buffers transferred across WASM.
+pub struct TesseractPlanes {
+    pub bodies: Vec<f32>
+    pub springs: Vec<f32>
+    pub slice_verts: Vec<f32>
+    pub telemetry: Vec<f32>
+}
+
+pub fn TesseractPlanes.new() -> TesseractPlanes {
+    TesseractPlanes {
+        bodies: [],
+        springs: [],
+        slice_verts: [],
+        telemetry: [],
+    }
+}
+
+/// Pure-Blood ECS 4D polytope physics and live hyperplane cross-section simulation.
+pub struct TesseractSim {
+    pub w: cells.World
+    pub pc: cells.physics.Components4D
+    pub c_tess_ctrl: cells.ComponentId
+    pub c_tess_meta: cells.ComponentId
+    pub c_tess_spring_meta: cells.ComponentId
+    pub c_tess_body_tag: cells.ComponentId
+    pub ctrl_entity: cells.EntityId
+    priv body_entities: Vec<cells.EntityId>
+    priv spring_entities: Vec<cells.EntityId>
+    priv scripts: plasmascript.ScriptEngine
+    priv script_actions: Vec<plasmascript.PendingHostCall>
+    priv audio_cues: Vec<f32>
+    priv seed: u64
+    priv rng: u64
+    priv sim_time: f32
+    priv preset: u32
+    priv grav: cells.physics.Vec4
+    priv w_slice: f32
+    priv observer_w: f32
+    priv cam_rot: cells.physics.Rotor4
+    priv cam_w: f32
+    priv w_bound: f32
+    priv speed_mul: f32
+    priv paused: bool
+    priv spin_drive: cells.physics.Bivec4
+    priv active_contacts: u32
+    priv w_contacts: u32
+    priv max_impulse: f32
+    priv hero_w: f32
+    priv hero_omega_norm: f32
+    priv highlight_idx: u32
+    priv has_highlight: bool
+    priv grab_active: bool
+    priv grab_entity_idx: u32
+    priv grab_local: cells.physics.Vec4
+    priv grab_target: cells.physics.Vec4
+    priv next_hue: f32
+}
+
+priv fn push_audio_cue(
+    mut s: TesseractSim,
+    kind: f32,
+    pos: cells.physics.Vec4,
+    intensity: f32,
+    pitch: f32,
+    duration: f32,
+    entity_idx: f32,
+) {
+    if (s.audio_cues.len() >= MAX_AUDIO_CUES * AUDIO_CUE_STRIDE) {
+        return
+    }
+    s.audio_cues.push(kind)
+    s.audio_cues.push(pos.x)
+    s.audio_cues.push(pos.y)
+    s.audio_cues.push(pos.z)
+    s.audio_cues.push(pos.w)
+    s.audio_cues.push(clamp_f32(intensity, 0.0f32, 1.5f32))
+    s.audio_cues.push(clamp_f32(pitch, 0.2f32, 3.0f32))
+    s.audio_cues.push(max_f32(duration, 0.02f32))
+    s.audio_cues.push(entity_idx)
+    s.audio_cues.push(0.0f32)
+    s.audio_cues.push(0.0f32)
+    s.audio_cues.push(0.0f32)
+}
+
+priv fn spawn_poly_body(
+    mut w: cells.World,
+    pc: cells.physics.Components4D,
+    c_tess_meta: cells.ComponentId,
+    c_tess_body_tag: cells.ComponentId,
+    pos: cells.physics.Vec4,
+    rot: cells.physics.Rotor4,
+    omega: cells.physics.Bivec4,
+    vel: cells.physics.Vec4,
+    half_extents: cells.physics.Vec4,
+    mass: f32,
+    body_kind: f32,
+    shape_kind: f32,
+    restitution: f32,
+    gravity_scale: f32,
+    lin_damp: f32,
+    ang_damp: f32,
+    role: f32,
+    hue_id: f32,
+) -> cells.EntityId fails { cells.Error } {
+    let e = cells.physics.spawn_rigid_body_4d(mut w, pc, cells.physics.RigidBody4DSpec {
+        pos,
+        rot,
+        mass,
+        body_kind,
+        shape_kind,
+        half_extents,
+        friction: 0.45f32,
+        restitution,
+        lin_damp,
+        ang_damp,
+        gravity_scale,
+        layer_bits: 1.0f32,
+        mask_bits: 1.0f32,
+    })?
+    w.set_floats(e, pc.c_velocity4d, [
+        vel.x, vel.y, vel.z, vel.w,
+        omega.xy, omega.xz, omega.yz, omega.xw, omega.yw, omega.zw,
+    ])?
+    w.add_tag(e, c_tess_body_tag)?
+    w.set_floats(e, c_tess_meta, [role, hue_id, 1.0f32, 0.0f32])?
+    e
+}
+
+priv fn sync_ctrl_entity_from_sim(mut s: TesseractSim) fails { cells.Error } {
+    if (!s.w.is_alive(s.ctrl_entity)) {
+        return
+    }
+    s.w.set_floats(s.ctrl_entity, s.c_tess_ctrl, [
+        s.preset.to_f32(),
+        s.grav.y,
+        s.grav.w,
+        s.w_slice,
+        s.cam_w,
+        s.w_bound,
+        s.speed_mul,
+        if (s.paused) { 1.0f32 } else { 0.0f32 },
+    ])?
+}
+
+priv fn sync_sim_from_ctrl_entity(mut s: TesseractSim) fails { cells.Error } {
+    if (!s.w.is_alive(s.ctrl_entity)) {
+        return
+    }
+    let ctrl = s.w.get_floats(s.ctrl_entity, s.c_tess_ctrl)?
+    if (ctrl.len() < 8u64) {
+        return
+    }
+    let p_f = clamp_f32(finite_or(ctrl[0], s.preset.to_f32()), 0.0f32, 4.0f32)
+    s.preset = (p_f + 0.5f32).to_u32()
+    s.grav = cells.physics.Vec4.new(
+        s.grav.x,
+        clamp_f32(finite_or(ctrl[1], s.grav.y), -25.0f32, 10.0f32),
+        s.grav.z,
+        clamp_f32(finite_or(ctrl[2], s.grav.w), -15.0f32, 15.0f32),
+    )
+    s.w_slice = clamp_f32(finite_or(ctrl[3], s.w_slice), -3.5f32, 3.5f32)
+    s.cam_w = clamp_f32(finite_or(ctrl[4], s.cam_w), 2.2f32, 12.0f32)
+    s.w_bound = clamp_f32(finite_or(ctrl[5], s.w_bound), 1.2f32, 6.0f32)
+    s.speed_mul = clamp_f32(finite_or(ctrl[6], s.speed_mul), 0.1f32, 3.0f32)
+    s.paused = ctrl[7] > 0.5f32
+}
+
+priv fn clear_scene_entities(mut s: TesseractSim) fails { cells.Error } {
+    for se in s.spring_entities.view_of() {
+        if (s.w.is_alive(se)) {
+            s.w.despawn(se)?
+        }
+    }
+    s.spring_entities.clear()
+    for be in s.body_entities.view_of() {
+        if (s.w.is_alive(be)) {
+            s.w.despawn(be)?
+        }
+    }
+    s.body_entities.clear()
+    s.grab_active = false
+    s.has_highlight = false
+    s.active_contacts = 0u32
+    s.w_contacts = 0u32
+    s.max_impulse = 0.0f32
+    s.hero_w = 0.0f32
+    s.hero_omega_norm = 0.0f32
+}
+
+priv fn add_spring_between(
+    mut s: TesseractSim,
+    ea: cells.EntityId,
+    eb: cells.EntityId,
+    rest_len: f32,
+    stiffness: f32,
+    damping: f32,
+) -> cells.EntityId fails { cells.Error } {
+    let se = cells.physics.spawn_spring_4d(
+        mut s.w,
+        s.pc,
+        ea,
+        eb,
+        cells.physics.Spring4DSpec {
+            anchor_a: cells.physics.Vec4.zero(),
+            anchor_b: cells.physics.Vec4.zero(),
+            rest_len,
+            stiffness,
+            damping,
+            enabled: 1.0f32,
+        },
+    )?
+    s.w.set_floats(se, s.c_tess_spring_meta, [rest_len, 1.0f32, 0.0f32, 0.0f32])?
+    s.spring_entities.push(se)
+    se
+}
+
+priv fn populate_preset(mut s: TesseractSim, preset_raw: u32) fails { cells.Error } {
+    clear_scene_entities(mut s)?
+    let p = if (preset_raw > PRESET_SLICER) { PRESET_LAB } else { preset_raw }
+    s.preset = p
+    s.w_slice = 0.0f32
+    s.cam_w = 4.2f32
+    s.w_bound = 2.6f32
+    s.spin_drive = cells.physics.Bivec4.zero()
+    s.next_hue = 5.0f32
+
+    if (p == PRESET_RAIN) {
+        // Preset 1: Phase-Through Walls
+        s.grav = cells.physics.Vec4.new(0.0f32, -0.35f32, 0.0f32, 0.0f32)
+        s.w_bound = 2.8f32
+        s.next_hue = 10.0f32
+        let e0 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-2.2f32, 1.4f32, -0.65f32, 0.0f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.new(3.4f32, 0.0f32, 0.0f32, 0.0f32),
+            cells.physics.Vec4.new(0.28f32, 0.28f32, 0.28f32, 0.28f32),
+            2.0f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_HYPERBOX,
+            0.85f32, 1.0f32, 0.0f32, 0.0f32, ROLE_HERO, 0.0f32,
+        )?
+        let e1 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-2.2f32, 1.2f32, 0.65f32, 0.0f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.new(3.6f32, 0.0f32, 0.0f32, 0.0f32),
+            cells.physics.Vec4.new(0.36f32, 0.36f32, 0.36f32, 0.36f32),
+            1.8f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_HYPERSPHERE,
+            0.85f32, 1.0f32, 0.0f32, 0.0f32, ROLE_PROP, 1.0f32,
+        )?
+        let e2 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-2.2f32, 1.4f32, -0.65f32, 1.40f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.new(3.4f32, 0.0f32, 0.0f32, 0.0f32),
+            cells.physics.Vec4.new(0.28f32, 0.28f32, 0.28f32, 0.28f32),
+            2.0f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_HYPERBOX,
+            0.85f32, 1.0f32, 0.0f32, 0.0f32, ROLE_PROP, 3.0f32,
+        )?
+        let e3 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-2.2f32, 1.2f32, 0.65f32, -1.40f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.new(3.6f32, 0.0f32, 0.0f32, 0.0f32),
+            cells.physics.Vec4.new(0.36f32, 0.36f32, 0.36f32, 0.36f32),
+            1.8f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_HYPERSPHERE,
+            0.85f32, 1.0f32, 0.0f32, 0.0f32, ROLE_PROP, 2.0f32,
+        )?
+        let wall = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(0.0f32, 1.75f32, 0.0f32, 0.0f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.18f32, 1.75f32, 2.2f32, 0.38f32),
+            0.0f32, cells.physics.BODY_STATIC, cells.physics.SHAPE4_HYPERBOX,
+            0.88f32, 0.0f32, 0.0f32, 0.0f32, ROLE_MONOLITH, 6.0f32,
+        )?
+        s.body_entities.push(e0)
+        s.body_entities.push(e1)
+        s.body_entities.push(e2)
+        s.body_entities.push(e3)
+        s.body_entities.push(wall)
+    } else if (p == PRESET_CLIFFORD) {
+        // Preset 2: Clifford Cosmos
+        s.grav = cells.physics.Vec4.zero()
+        s.next_hue = 10.0f32
+        let e0 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(0.0f32, 1.85f32, 0.0f32, 0.0f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.20f32, 0.15f32, 0.10f32, 0.28f32, 0.12f32, 0.22f32)),
+            cells.physics.Bivec4.new(0.55f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.55f32),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.82f32, 0.82f32, 0.82f32, 0.82f32),
+            3.0f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_HYPERBOX,
+            0.75f32, 0.0f32, 0.0f32, 0.0f32, ROLE_HERO, 0.0f32,
+        )?
+        let e1 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(2.45f32, 2.05f32, 0.40f32, 0.25f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.10f32, 0.22f32, 0.15f32, 0.18f32, 0.30f32, 0.08f32)),
+            cells.physics.Bivec4.new(0.0f32, 0.52f32, 0.0f32, 0.0f32, 0.52f32, 0.0f32),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.64f32, 0.64f32, 0.64f32, 0.64f32),
+            2.2f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_CELL24,
+            0.75f32, 0.0f32, 0.0f32, 0.0f32, ROLE_PROP, 4.0f32,
+        )?
+        let e2 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-2.45f32, 1.85f32, -0.35f32, -0.25f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.12f32, 0.08f32, 0.25f32, 0.24f32, 0.14f32, 0.16f32)),
+            cells.physics.Bivec4.new(0.0f32, 0.0f32, 0.58f32, 0.58f32, 0.0f32, 0.0f32),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.66f32, 0.66f32, 0.66f32, 0.66f32),
+            1.8f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_ORTHOPLEX,
+            0.75f32, 0.0f32, 0.0f32, 0.0f32, ROLE_PROP, 2.0f32,
+        )?
+        let e3 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-1.10f32, 3.25f32, -1.65f32, 0.55f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.32f32, 0.12f32, 0.18f32, 0.22f32, 0.36f32, 0.14f32)),
+            cells.physics.Bivec4.new(0.45f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -0.45f32),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.62f32, 0.62f32, 0.62f32, 0.62f32),
+            1.4f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_SIMPLEX,
+            0.75f32, 0.0f32, 0.0f32, 0.0f32, ROLE_PROP, 3.0f32,
+        )?
+        let e4 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(1.35f32, 0.90f32, 1.55f32, -0.55f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.new(0.0f32, 0.35f32, 0.0f32, 0.0f32, -0.35f32, 0.0f32),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.50f32, 0.50f32, 0.50f32, 0.50f32),
+            2.0f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_HYPERSPHERE,
+            0.75f32, 0.0f32, 0.0f32, 0.0f32, ROLE_PROP, 1.0f32,
+        )?
+        s.body_entities.push(e0)
+        s.body_entities.push(e1)
+        s.body_entities.push(e2)
+        s.body_entities.push(e3)
+        s.body_entities.push(e4)
+    } else if (p == PRESET_SPRING_CHAIN) {
+        // Preset 3: 4D Hyper-Chain
+        s.grav = cells.physics.Vec4.new(0.0f32, -5.8f32, 0.0f32, 0.30f32)
+        s.next_hue = 10.0f32
+        let e0 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(0.35f32, 2.85f32, 0.15f32, 0.35f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.20f32, 0.10f32, 0.15f32, 0.30f32, 0.15f32, 0.20f32)),
+            cells.physics.Bivec4.new(0.15f32, 0.10f32, 0.12f32, 0.35f32, 0.10f32, 0.25f32),
+            cells.physics.Vec4.new(0.25f32, 0.0f32, 0.10f32, 0.35f32),
+            cells.physics.Vec4.new(0.42f32, 0.42f32, 0.42f32, 0.42f32),
+            1.6f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_HYPERBOX,
+            0.35f32, 1.0f32, 0.04f32, 0.05f32, ROLE_HERO, 0.0f32,
+        )?
+        let e1 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-0.40f32, 2.10f32, -0.15f32, -0.45f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.15f32, 0.25f32, 0.10f32, 0.25f32, 0.20f32, 0.10f32)),
+            cells.physics.Bivec4.new(0.2f32, 0.1f32, 0.15f32, 0.3f32, 0.15f32, 0.2f32),
+            cells.physics.Vec4.new(-0.30f32, 0.0f32, -0.12f32, -0.35f32),
+            cells.physics.Vec4.new(0.42f32, 0.42f32, 0.42f32, 0.42f32),
+            1.4f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_ORTHOPLEX,
+            0.35f32, 1.0f32, 0.04f32, 0.05f32, ROLE_PROP, 2.0f32,
+        )?
+        let e2 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(0.30f32, 1.35f32, 0.25f32, 0.65f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.1f32, 0.2f32, 0.25f32, 0.35f32, 0.15f32, 0.25f32)),
+            cells.physics.Bivec4.new(-0.2f32, 0.25f32, 0.1f32, 0.2f32, -0.3f32, 0.2f32),
+            cells.physics.Vec4.new(0.25f32, 0.0f32, 0.15f32, 0.28f32),
+            cells.physics.Vec4.new(0.44f32, 0.44f32, 0.44f32, 0.44f32),
+            1.7f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_CELL24,
+            0.35f32, 1.0f32, 0.04f32, 0.05f32, ROLE_PROP, 4.0f32,
+        )?
+        let e3 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-0.25f32, 0.72f32, -0.20f32, -0.75f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.new(0.1f32, 0.1f32, 0.1f32, 0.25f32, 0.15f32, 0.2f32),
+            cells.physics.Vec4.new(-0.20f32, 0.0f32, -0.15f32, -0.25f32),
+            cells.physics.Vec4.new(0.38f32, 0.38f32, 0.38f32, 0.38f32),
+            1.2f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_HYPERSPHERE,
+            0.55f32, 1.0f32, 0.03f32, 0.04f32, ROLE_PROP, 1.0f32,
+        )?
+        let anchor = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(0.0f32, 3.60f32, 0.0f32, 0.0f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.35f32, 0.25f32, 0.35f32, 0.35f32),
+            0.0f32, cells.physics.BODY_STATIC, cells.physics.SHAPE4_HYPERBOX,
+            0.40f32, 0.0f32, 0.0f32, 0.0f32, ROLE_MONOLITH, 6.0f32,
+        )?
+        s.body_entities.push(e0)
+        s.body_entities.push(e1)
+        s.body_entities.push(e2)
+        s.body_entities.push(e3)
+        s.body_entities.push(anchor)
+        let _ = add_spring_between(mut s, anchor, e0, 0.85f32, 75.0f32, 3.5f32)?
+        let _ = add_spring_between(mut s, e0, e1, 0.90f32, 65.0f32, 3.2f32)?
+        let _ = add_spring_between(mut s, e1, e2, 0.90f32, 60.0f32, 3.0f32)?
+        let _ = add_spring_between(mut s, e2, e3, 0.82f32, 55.0f32, 2.8f32)?
+    } else if (p == PRESET_SLICER) {
+        // Preset 4: Miegakure Slicer
+        s.grav = cells.physics.Vec4.new(0.0f32, -0.25f32, 0.0f32, 0.0f32)
+        s.next_hue = 12.0f32
+        let e0 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(0.0f32, 1.75f32, 0.0f32, 0.0f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.32f32, 0.22f32, 0.18f32, 0.46f32, 0.28f32, 0.34f32)),
+            cells.physics.Bivec4.new(0.12f32, 0.08f32, 0.06f32, 0.24f32, 0.18f32, 0.14f32),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.76f32, 0.76f32, 0.76f32, 0.76f32),
+            3.2f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_HYPERBOX,
+            0.35f32, 0.15f32, 0.01f32, 0.0f32, ROLE_HERO, 0.0f32,
+        )?
+        let e1 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-1.65f32, 2.05f32, 0.45f32, 0.25f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.20f32, 0.30f32, 0.16f32, 0.40f32, 0.24f32, 0.36f32)),
+            cells.physics.Bivec4.new(0.14f32, -0.10f32, 0.18f32, 0.22f32, -0.14f32, 0.16f32),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.58f32, 0.58f32, 0.58f32, 0.58f32),
+            2.4f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_CELL24,
+            0.35f32, 0.15f32, 0.01f32, 0.0f32, ROLE_PROP, 4.0f32,
+        )?
+        let m0 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-2.90f32, 1.70f32, -1.80f32, -1.35f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.15f32, 0.05f32, 0.0f32, 0.55f32, 0.22f32, 0.18f32)),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.34f32, 1.55f32, 0.42f32, 0.48f32),
+            0.0f32, cells.physics.BODY_STATIC, cells.physics.SHAPE4_HYPERBOX,
+            0.45f32, 0.0f32, 0.0f32, 0.0f32, ROLE_MONOLITH, 6.0f32,
+        )?
+        let m1 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(2.80f32, 1.85f32, -1.60f32, -0.65f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(-0.12f32, 0.18f32, 0.08f32, -0.42f32, 0.48f32, 0.25f32)),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.38f32, 1.45f32, 0.36f32, 0.52f32),
+            0.0f32, cells.physics.BODY_STATIC, cells.physics.SHAPE4_HYPERBOX,
+            0.45f32, 0.0f32, 0.0f32, 0.0f32, ROLE_MONOLITH, 7.0f32,
+        )?
+        let m2 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(0.0f32, 2.65f32, -2.50f32, 0.05f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.08f32, 0.10f32, 0.0f32, 0.32f32, -0.28f32, 0.52f32)),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(2.15f32, 0.34f32, 0.36f32, 0.46f32),
+            0.0f32, cells.physics.BODY_STATIC, cells.physics.SHAPE4_HYPERBOX,
+            0.45f32, 0.0f32, 0.0f32, 0.0f32, ROLE_MONOLITH, 8.0f32,
+        )?
+        let m3 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-2.20f32, 1.55f32, 1.60f32, 0.72f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.20f32, -0.14f32, 0.12f32, 0.48f32, 0.35f32, -0.30f32)),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.36f32, 1.35f32, 0.40f32, 0.46f32),
+            0.0f32, cells.physics.BODY_STATIC, cells.physics.SHAPE4_HYPERBOX,
+            0.45f32, 0.0f32, 0.0f32, 0.0f32, ROLE_MONOLITH, 9.0f32,
+        )?
+        let m4 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(2.20f32, 1.65f32, 1.50f32, 1.38f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(-0.18f32, 0.12f32, -0.10f32, -0.52f32, 0.28f32, 0.46f32)),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.36f32, 1.50f32, 0.38f32, 0.50f32),
+            0.0f32, cells.physics.BODY_STATIC, cells.physics.SHAPE4_HYPERBOX,
+            0.45f32, 0.0f32, 0.0f32, 0.0f32, ROLE_MONOLITH, 10.0f32,
+        )?
+        s.body_entities.push(e0)
+        s.body_entities.push(e1)
+        s.body_entities.push(m0)
+        s.body_entities.push(m1)
+        s.body_entities.push(m2)
+        s.body_entities.push(m3)
+        s.body_entities.push(m4)
+    } else {
+        // Preset 0: Hyper-Cathedral
+        s.grav = cells.physics.Vec4.new(0.0f32, -2.4f32, 0.0f32, 0.0f32)
+        s.w_bound = 2.6f32
+        s.next_hue = 10.0f32
+        let e0 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(0.0f32, 1.85f32, 0.0f32, 0.0f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.28f32, 0.18f32, 0.22f32, 0.45f32, 0.20f32, 0.30f32)),
+            cells.physics.Bivec4.new(0.18f32, 0.08f32, 0.14f32, 0.42f32, 0.28f32, 0.16f32),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.72f32, 0.72f32, 0.72f32, 0.72f32),
+            3.0f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_HYPERBOX,
+            0.35f32, 0.25f32, 0.02f32, 0.01f32, ROLE_HERO, 0.0f32,
+        )?
+        let e1 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-1.35f32, 2.15f32, 0.40f32, 0.35f32),
+            cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(0.18f32, 0.26f32, 0.14f32, 0.32f32, 0.16f32, 0.20f32)),
+            cells.physics.Bivec4.new(0.22f32, -0.18f32, 0.16f32, 0.28f32, -0.20f32, 0.14f32),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.56f32, 0.56f32, 0.56f32, 0.56f32),
+            1.8f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_CELL24,
+            0.45f32, 0.25f32, 0.02f32, 0.02f32, ROLE_PROP, 4.0f32,
+        )?
+        let e2 = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(1.30f32, 1.35f32, -0.35f32, -0.45f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.new(0.08f32, 0.12f32, 0.06f32, 0.22f32, 0.14f32, 0.10f32),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.45f32, 0.45f32, 0.45f32, 0.45f32),
+            1.8f32, cells.physics.BODY_DYNAMIC, cells.physics.SHAPE4_HYPERSPHERE,
+            0.60f32, 0.30f32, 0.01f32, 0.01f32, ROLE_PROP, 1.0f32,
+        )?
+        let p_left = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-2.85f32, 1.80f32, -1.60f32, -1.20f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.32f32, 1.80f32, 0.32f32, 0.48f32),
+            0.0f32, cells.physics.BODY_STATIC, cells.physics.SHAPE4_HYPERBOX,
+            0.45f32, 0.0f32, 0.0f32, 0.0f32, ROLE_MONOLITH, 6.0f32,
+        )?
+        let p_right = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(2.85f32, 1.80f32, -1.60f32, 1.20f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.32f32, 1.80f32, 0.32f32, 0.48f32),
+            0.0f32, cells.physics.BODY_STATIC, cells.physics.SHAPE4_HYPERBOX,
+            0.45f32, 0.0f32, 0.0f32, 0.0f32, ROLE_MONOLITH, 7.0f32,
+        )?
+        let p_far = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(-2.50f32, 1.60f32, -2.80f32, 0.45f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(0.30f32, 1.60f32, 0.30f32, 0.45f32),
+            0.0f32, cells.physics.BODY_STATIC, cells.physics.SHAPE4_HYPERBOX,
+            0.45f32, 0.0f32, 0.0f32, 0.0f32, ROLE_MONOLITH, 8.0f32,
+        )?
+        let arch = spawn_poly_body(
+            mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+            cells.physics.Vec4.new(0.0f32, 3.65f32, -1.60f32, 0.0f32),
+            cells.physics.Rotor4.identity(),
+            cells.physics.Bivec4.zero(),
+            cells.physics.Vec4.zero(),
+            cells.physics.Vec4.new(2.60f32, 0.28f32, 0.32f32, 0.42f32),
+            0.0f32, cells.physics.BODY_STATIC, cells.physics.SHAPE4_HYPERBOX,
+            0.45f32, 0.0f32, 0.0f32, 0.0f32, ROLE_MONOLITH, 9.0f32,
+        )?
+        s.body_entities.push(e0)
+        s.body_entities.push(e1)
+        s.body_entities.push(e2)
+        s.body_entities.push(p_left)
+        s.body_entities.push(p_right)
+        s.body_entities.push(p_far)
+        s.body_entities.push(arch)
+    }
+    sync_ctrl_entity_from_sim(mut s)?
+}
+
+/// Builds a fresh pure-Blood ECS 4D Tesseract Physics simulation.
+pub fn TesseractSim.new(seed: u64) -> TesseractSim fails { cells.Error } {
+    let w = cells.World.new()
+    let pc = cells.physics.Components4D.register(mut w)?
+    let c_tess_ctrl = w.register_component(cells.ComponentSpec {
+        key: "tess.ctrl",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 8u32 },
+    })?
+    let c_tess_meta = w.register_component(cells.ComponentSpec {
+        key: "tess.meta",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 4u32 },
+    })?
+    let c_tess_spring_meta = w.register_component(cells.ComponentSpec {
+        key: "tess.spring_meta",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 4u32 },
+    })?
+    let c_tess_body_tag = w.register_component(cells.ComponentSpec {
+        key: "tess.body",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+
+    let ctrl_entity = w.spawn_with([c_tess_ctrl])?
+    w.set_floats(ctrl_entity, c_tess_ctrl, [
+        0.0f32, -2.6f32, 0.0f32, 0.0f32, 4.2f32, 2.6f32, 1.0f32, 0.0f32,
+    ])?
+
+    let scripts = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
+    scripts.register_comp_name("tess_body", c_tess_body_tag)
+    scripts.bind_float_lane("tess.preset", c_tess_ctrl, 0u64)
+    scripts.bind_float_lane("tess.grav_y", c_tess_ctrl, 1u64)
+    scripts.bind_float_lane("tess.grav_w", c_tess_ctrl, 2u64)
+    scripts.bind_float_lane("tess.w_slice", c_tess_ctrl, 3u64)
+    scripts.bind_float_lane("tess.cam_w", c_tess_ctrl, 4u64)
+    scripts.bind_float_lane("tess.w_bound", c_tess_ctrl, 5u64)
+    scripts.bind_float_lane("tess.speed", c_tess_ctrl, 6u64)
+    scripts.bind_float_lane("tess.paused", c_tess_ctrl, 7u64)
+
+    let sid0 = scripts.register_script("Clifford Harmonic", SCRIPT_CLIFFORD_SRC) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+    let _ = scripts.set_script_enabled(sid0, false)
+    let _ = scripts.attach(mut w, ctrl_entity, sid0) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+
+    let sid1 = scripts.register_script("W-Slice Sweep", SCRIPT_WSLICE_SWEEP_SRC) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+    let _ = scripts.set_script_enabled(sid1, false)
+    let _ = scripts.attach(mut w, ctrl_entity, sid1) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+
+    let sid2 = scripts.register_script("4D Gravity Pulse", SCRIPT_GRAVW_PULSE_SRC) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+    let _ = scripts.set_script_enabled(sid2, false)
+    let _ = scripts.attach(mut w, ctrl_entity, sid2) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+
+    let init_seed = if (seed == 0u64) { DEFAULT_SEED } else { seed }
+    let sim = TesseractSim {
+        w,
+        pc,
+        c_tess_ctrl,
+        c_tess_meta,
+        c_tess_spring_meta,
+        c_tess_body_tag,
+        ctrl_entity,
+        body_entities: [],
+        spring_entities: [],
+        scripts,
+        script_actions: [],
+        audio_cues: [],
+        seed: init_seed,
+        rng: init_seed ^ 0x9E37_79B9_7F4A_7C15u64,
+        sim_time: 0.0f32,
+        preset: PRESET_LAB,
+        grav: cells.physics.Vec4.new(0.0f32, -2.4f32, 0.0f32, 0.0f32),
+        w_slice: 0.0f32,
+        observer_w: 0.0f32,
+        cam_rot: cells.physics.Rotor4.identity(),
+        cam_w: 4.2f32,
+        w_bound: 2.6f32,
+        speed_mul: 1.0f32,
+        paused: false,
+        spin_drive: cells.physics.Bivec4.zero(),
+        active_contacts: 0u32,
+        w_contacts: 0u32,
+        max_impulse: 0.0f32,
+        hero_w: 0.0f32,
+        hero_omega_norm: 0.0f32,
+        highlight_idx: 0u32,
+        has_highlight: false,
+        grab_active: false,
+        grab_entity_idx: 0u32,
+        grab_local: cells.physics.Vec4.zero(),
+        grab_target: cells.physics.Vec4.zero(),
+        next_hue: 5.0f32,
+    }
+    populate_preset(mut sim, PRESET_LAB)?
+    sim
+}
+
+/// Resets simulation while preserving PlasmaScript source and enabled toggles.
+pub fn TesseractSim.reset(mut s: TesseractSim, seed: u64) fails { cells.Error } {
+    let saved_preset = s.preset
+    let saved_sources: Vec<str> = []
+    let saved_enabled: Vec<bool> = []
+    let sc = s.scripts.script_count()
+    for i in 0..sc {
+        saved_sources.push(s.scripts.script_source(i))
+        saved_enabled.push(s.scripts.is_script_enabled(i))
+    }
+    let next = TesseractSim.new(if (seed == 0u64) { s.seed } else { seed })?
+    let nsc = next.scripts.script_count()
+    for i in 0..nsc {
+        if (i.to_u64() < saved_sources.len()) {
+            let name = next.scripts.script_name(i)
+            let _ = next.scripts.upsert_script(i, name, saved_sources[i.to_u64()])
+            let _ = next.scripts.set_script_enabled(i, saved_enabled[i.to_u64()])
+        }
+    }
+    if (saved_preset != PRESET_LAB) {
+        populate_preset(mut next, saved_preset)?
+    }
+    s = move next
+}
+
+priv fn find_live_body_by_index(s: TesseractSim, idx: u32) -> cells.EntityId {
+    for e in s.body_entities.view_of() {
+        if (e.index() == idx && s.w.is_alive(e)) {
+            return e
+        }
+    }
+    cells.EntityId.null()
+}
+
+priv fn apply_spin_drive(mut s: TesseractSim) fails { cells.Error } {
+    if (cells.physics.Bivec4.len_sq(s.spin_drive) <= 1.0e-10f32) {
+        return
+    }
+    let target = if (s.has_highlight) {
+        let e = find_live_body_by_index(s, s.highlight_idx)
+        if (!e.is_null()) { e } else { cells.EntityId.null() }
+    } else {
+        cells.EntityId.null()
+    }
+    if (!target.is_null()) {
+        cells.physics.add_torque_4d(mut s.w, s.pc, target, s.spin_drive)?
+    } else if (s.body_entities.len() > 0u64 && s.w.is_alive(s.body_entities[0])) {
+        cells.physics.add_torque_4d(mut s.w, s.pc, s.body_entities[0], s.spin_drive)?
+    }
+}
+
+priv fn apply_mouse_grab_4d(mut s: TesseractSim) fails { cells.Error } {
+    if (!s.grab_active) {
+        return
+    }
+    let target = find_live_body_by_index(s, s.grab_entity_idx)
+    if (target.is_null()) {
+        s.grab_active = false
+        return
+    }
+    let tr = s.w.get_floats(target, s.pc.c_transform4d)?
+    let vl = s.w.get_floats(target, s.pc.c_velocity4d)?
+    let rb = s.w.get_floats(target, s.pc.c_rigid_body4d)?
+    if (rb[0] <= 1.0e-6f32 || rb[10] != cells.physics.BODY_DYNAMIC) {
+        return
+    }
+    let pos = cells.physics.Vec4.new(tr[0], tr[1], tr[2], tr[3])
+    let rot = cells.physics.Rotor4.norm(cells.physics.Rotor4.new(
+        cells.physics.Quat.new(tr[4], tr[5], tr[6], tr[7]),
+        cells.physics.Quat.new(tr[8], tr[9], tr[10], tr[11]),
+    ))
+    let vel = cells.physics.Vec4.new(vl[0], vl[1], vl[2], vl[3])
+    let omega = cells.physics.Bivec4.new(vl[4], vl[5], vl[6], vl[7], vl[8], vl[9])
+
+    let r_w = cells.physics.Rotor4.rotate(rot, s.grab_local)
+    let p_grab = cells.physics.Vec4.add(pos, r_w)
+    let v_grab = cells.physics.Vec4.add(vel, cells.physics.bivec_vel(omega, r_w))
+    let err = cells.physics.Vec4.sub(s.grab_target, p_grab)
+
+    let mass = 1.0f32 / rb[0]
+    let g_comp = cells.physics.Vec4.scale(s.grav, -mass * rb[9])
+    let f_raw = cells.physics.Vec4.add(
+        cells.physics.Vec4.scale(err, mass * 95.0f32),
+        cells.physics.Vec4.add(cells.physics.Vec4.scale(v_grab, -mass * 16.0f32), g_comp),
+    )
+    let f_clamped = cells.physics.Vec4.clamp_len(f_raw, mass * 260.0f32)
+    let t_raw = cells.physics.Bivec4.sub(
+        cells.physics.Bivec4.scale(cells.physics.Vec4.wedge(r_w, f_clamped), 0.35f32),
+        cells.physics.Bivec4.scale(omega, mass * 0.6f32),
+    )
+    let t_clamped = cells.physics.Bivec4.clamp_len(t_raw, mass * 55.0f32)
+    cells.physics.add_force_4d(mut s.w, s.pc, target, f_clamped)?
+    cells.physics.add_torque_4d(mut s.w, s.pc, target, t_clamped)?
+}
+
+priv fn any_script_enabled(s: TesseractSim) -> bool {
+    let sc = s.scripts.script_count()
+    for i in 0..sc {
+        if (s.scripts.is_script_enabled(i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_scripts_step(mut s: TesseractSim, dt: f32) fails { cells.Error } {
+    if (!any_script_enabled(s) && s.scripts.stats().active_fibers == 0u64) {
+        return
+    }
+    sync_ctrl_entity_from_sim(mut s)?
+    s.script_actions.clear()
+    let _ = s.scripts.step(mut s.w, dt.to_f64(), mut s.script_actions)
+    sync_sim_from_ctrl_entity(mut s)?
+    if (s.script_actions.is_empty()) {
+        return
+    }
+    let actions = std.mem.replace(mut s.script_actions, [])
+    for action in actions {
+        match action.action {
+            "clifford" => {
+                if (s.body_entities.len() > 0u64 && s.w.is_alive(s.body_entities[0])) {
+                    let amp = finite_or(action.arg0.to_f32(), 0.0f32) * 0.45f32
+                    cells.physics.add_torque_4d(
+                        mut s.w,
+                        s.pc,
+                        s.body_entities[0],
+                        cells.physics.Bivec4.new(amp * 0.4f32, 0.0f32, 0.0f32, amp, -amp * 0.5f32, amp * 0.6f32),
+                    )?
+                }
+            },
+            "chime" => {
+                if (s.body_entities.len() > 0u64 && s.w.is_alive(s.body_entities[0])) {
+                    let tr = s.w.get_floats(s.body_entities[0], s.pc.c_transform4d)?
+                    push_audio_cue(
+                        mut s,
+                        AUDIO_CUE_SLICE_CHIME,
+                        cells.physics.Vec4.new(tr[0], tr[1], tr[2], tr[3]),
+                        0.4f32,
+                        clamp_f32(1.0f32 + action.arg0.to_f32() * 0.2f32, 0.5f32, 2.0f32),
+                        0.15f32,
+                        s.body_entities[0].index().to_f32(),
+                    )
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Advances the 4D physics solver, drives, mouse grab, and PlasmaScript fibers by `raw_dt` seconds.
+pub fn TesseractSim.step(mut s: TesseractSim, raw_dt: f32) fails { cells.Error } {
+    if (s.paused) {
+        return
+    }
+    let base_dt = if (raw_dt <= 0.0f32 || !std.f32.is_finite(raw_dt)) {
+        DT_DEFAULT
+    } else {
+        clamp_f32(raw_dt, 0.001f32, MAX_DT)
+    }
+    let dt = clamp_f32(base_dt * s.speed_mul, 0.001f32, MAX_DT * 2.0f32)
+
+    apply_spin_drive(mut s)?
+    apply_mouse_grab_4d(mut s)?
+    run_scripts_step(mut s, dt)?
+
+    let config = cells.physics.Config4D {
+        gravity: s.grav,
+        floor_y: 0.0f32,
+        bound_xyz: 6.0f32,
+        bound_w: s.w_bound,
+        substeps: 8u32,
+        pos_compliance: 0.0f32,
+    }
+    let stats = cells.physics.step_physics_4d(mut s.w, s.pc, config, dt)?
+    s.active_contacts = stats.active_contacts
+    s.w_contacts = stats.w_contacts
+    s.max_impulse = stats.max_impulse
+
+    if (s.body_entities.len() > 0u64 && s.w.is_alive(s.body_entities[0])) {
+        let h_tr = s.w.get_floats(s.body_entities[0], s.pc.c_transform4d)?
+        let h_vl = s.w.get_floats(s.body_entities[0], s.pc.c_velocity4d)?
+        s.hero_w = h_tr[3]
+        s.hero_omega_norm = cells.physics.Bivec4.len(
+            cells.physics.Bivec4.new(h_vl[4], h_vl[5], h_vl[6], h_vl[7], h_vl[8], h_vl[9]),
+        )
+        if (stats.w_contacts > 0u32 && stats.max_impulse > 4.0f32) {
+            push_audio_cue(
+                mut s,
+                AUDIO_CUE_W_WALL,
+                cells.physics.Vec4.new(h_tr[0], h_tr[1], h_tr[2], h_tr[3]),
+                clamp_f32(stats.max_impulse / 35.0f32, 0.2f32, 1.0f32),
+                1.25f32,
+                0.12f32,
+                s.body_entities[0].index().to_f32(),
+            )
+        } else if (stats.active_contacts > 0u32 && stats.max_impulse > 12.0f32) {
+            push_audio_cue(
+                mut s,
+                AUDIO_CUE_FLOOR_IMPACT,
+                cells.physics.Vec4.new(h_tr[0], h_tr[1], h_tr[2], h_tr[3]),
+                clamp_f32(stats.max_impulse / 60.0f32, 0.2f32, 1.0f32),
+                0.85f32,
+                0.11f32,
+                s.body_entities[0].index().to_f32(),
+            )
+        }
+    }
+
+    s.sim_time += dt
+    let _ = s.w.advance_tick()
+}
+
+pub fn TesseractSim.set_preset(mut s: TesseractSim, preset: u32) fails { cells.Error } {
+    populate_preset(mut s, preset)?
+}
+
+pub fn TesseractSim.set_gravity(mut s: TesseractSim, gx: f32, gy: f32, gz: f32, gw: f32) {
+    s.grav = cells.physics.Vec4.new(
+        clamp_f32(finite_or(gx, 0.0f32), -25.0f32, 25.0f32),
+        clamp_f32(finite_or(gy, -2.6f32), -25.0f32, 25.0f32),
+        clamp_f32(finite_or(gz, 0.0f32), -25.0f32, 25.0f32),
+        clamp_f32(finite_or(gw, 0.0f32), -15.0f32, 15.0f32),
+    )
+    try { sync_ctrl_entity_from_sim(mut s)? } catch { err => { let _ = err } }
+}
+
+pub fn TesseractSim.set_w_slice(mut s: TesseractSim, w_val: f32) {
+    s.w_slice = clamp_f32(finite_or(w_val, 0.0f32), -3.5f32, 3.5f32)
+    try { sync_ctrl_entity_from_sim(mut s)? } catch { err => { let _ = err } }
+}
+
+pub fn TesseractSim.set_cam_4d(
+    mut s: TesseractSim,
+    observer_w: f32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    lw: f32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    rw: f32,
+) {
+    s.observer_w = clamp_f32(finite_or(observer_w, 0.0f32), -4.0f32, 4.0f32)
+    let ok_fin = std.f32.is_finite(lx)
+        && std.f32.is_finite(ly)
+        && std.f32.is_finite(lz)
+        && std.f32.is_finite(lw)
+        && std.f32.is_finite(rx)
+        && std.f32.is_finite(ry)
+        && std.f32.is_finite(rz)
+        && std.f32.is_finite(rw)
+    if (!ok_fin) {
+        s.cam_rot = cells.physics.Rotor4.identity()
+        return
+    }
+    let l_sq = lx * lx + ly * ly + lz * lz + lw * lw
+    let r_sq = rx * rx + ry * ry + rz * rz + rw * rw
+    if (l_sq <= 1.0e-10f32 || r_sq <= 1.0e-10f32) {
+        s.cam_rot = cells.physics.Rotor4.identity()
+        return
+    }
+    let normed = cells.physics.Rotor4.norm(cells.physics.Rotor4.new(
+        cells.physics.Quat.new(lx, ly, lz, lw),
+        cells.physics.Quat.new(rx, ry, rz, rw),
+    ))
+    let normed_fin = std.f32.is_finite(normed.l.x)
+        && std.f32.is_finite(normed.l.y)
+        && std.f32.is_finite(normed.l.z)
+        && std.f32.is_finite(normed.l.w)
+        && std.f32.is_finite(normed.r.x)
+        && std.f32.is_finite(normed.r.y)
+        && std.f32.is_finite(normed.r.z)
+        && std.f32.is_finite(normed.r.w)
+    s.cam_rot = if (normed_fin) { normed } else { cells.physics.Rotor4.identity() }
+}
+
+pub fn TesseractSim.set_cam_w(mut s: TesseractSim, cw: f32) {
+    s.cam_w = clamp_f32(finite_or(cw, 4.2f32), 2.2f32, 12.0f32)
+    try { sync_ctrl_entity_from_sim(mut s)? } catch { err => { let _ = err } }
+}
+
+pub fn TesseractSim.set_w_bound(mut s: TesseractSim, wb: f32) {
+    s.w_bound = clamp_f32(finite_or(wb, 2.6f32), 1.2f32, 6.0f32)
+    try { sync_ctrl_entity_from_sim(mut s)? } catch { err => { let _ = err } }
+}
+
+pub fn TesseractSim.set_speed(mut s: TesseractSim, mul: f32) {
+    s.speed_mul = clamp_f32(finite_or(mul, 1.0f32), 0.1f32, 3.0f32)
+    try { sync_ctrl_entity_from_sim(mut s)? } catch { err => { let _ = err } }
+}
+
+pub fn TesseractSim.set_paused(mut s: TesseractSim, paused: bool) {
+    s.paused = paused
+    try { sync_ctrl_entity_from_sim(mut s)? } catch { err => { let _ = err } }
+}
+
+pub fn TesseractSim.set_spin_drive(
+    mut s: TesseractSim,
+    xy: f32,
+    xz: f32,
+    yz: f32,
+    xw: f32,
+    yw: f32,
+    zw: f32,
+) {
+    s.spin_drive = cells.physics.Bivec4.clamp_len(
+        cells.physics.Bivec4.new(
+            finite_or(xy, 0.0f32),
+            finite_or(xz, 0.0f32),
+            finite_or(yz, 0.0f32),
+            finite_or(xw, 0.0f32),
+            finite_or(yw, 0.0f32),
+            finite_or(zw, 0.0f32),
+        ),
+        25.0f32,
+    )
+}
+
+pub fn TesseractSim.impulse_6plane(
+    mut s: TesseractSim,
+    entity_idx: u32,
+    xy: f32,
+    xz: f32,
+    yz: f32,
+    xw: f32,
+    yw: f32,
+    zw: f32,
+) fails { cells.Error } {
+    let target = find_live_body_by_index(s, entity_idx)
+    if (target.is_null()) {
+        if (s.body_entities.len() == 0u64 || !s.w.is_alive(s.body_entities[0])) {
+            return
+        }
+        target = s.body_entities[0]
+    }
+    let imp = cells.physics.Bivec4.clamp_len(
+        cells.physics.Bivec4.new(
+            finite_or(xy, 0.0f32),
+            finite_or(xz, 0.0f32),
+            finite_or(yz, 0.0f32),
+            finite_or(xw, 0.0f32),
+            finite_or(yw, 0.0f32),
+            finite_or(zw, 0.0f32),
+        ),
+        30.0f32,
+    )
+    cells.physics.apply_torque_impulse_4d(mut s.w, s.pc, target, imp)?
+}
+
+priv fn evict_oldest_prop_if_full(mut s: TesseractSim) fails { cells.Error } {
+    if (s.body_entities.len() < MAX_BODIES) {
+        return
+    }
+    let evict_opt: Option<u64> = for i in 0..s.body_entities.len() {
+        let e = s.body_entities[i]
+        if (!s.w.is_alive(e)) {
+            continue
+        }
+        let meta = s.w.get_floats(e, s.c_tess_meta)?
+        if (abs_f32(meta[0] - ROLE_PROP) < 0.25f32) {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(evict_i) = evict_opt else {
+        return
+    }
+    let old = s.body_entities[evict_i]
+    let next_bodies: Vec<cells.EntityId> = []
+    for i in 0..s.body_entities.len() {
+        if (i != evict_i) {
+            next_bodies.push(s.body_entities[i])
+        }
+    }
+    s.body_entities = move next_bodies
+    let next_springs: Vec<cells.EntityId> = []
+    for se in s.spring_entities.view_of() {
+        if (!s.w.is_alive(se)) {
+            continue
+        }
+        let (ea, eb) = cells.physics.read_spring4d_links(s.w, s.pc, se)?
+        if (ea == old || eb == old) {
+            s.w.despawn(se)?
+        } else {
+            next_springs.push(se)
+        }
+    }
+    s.spring_entities = move next_springs
+    if (s.w.is_alive(old)) {
+        s.w.despawn(old)?
+    }
+}
+
+pub fn TesseractSim.spawn_polytope(mut s: TesseractSim, shape_kind: u32) fails { cells.Error } {
+    evict_oldest_prop_if_full(mut s)?
+    let sk = if (shape_kind > 4u32) { 0u32 } else { shape_kind }
+    let sk_f = sk.to_f32()
+    let px = rng_range(mut s, -2.2f32, 2.2f32)
+    let py = rng_range(mut s, 2.6f32, 4.4f32)
+    let pz = rng_range(mut s, -1.6f32, 1.6f32)
+    let pw = rng_range(mut s, -0.9f32, 0.9f32)
+    let sz = rng_range(mut s, 0.48f32, 0.68f32)
+    let rot = cells.physics.Rotor4.from_bivec(cells.physics.Bivec4.new(
+        rng_range(mut s, -0.5f32, 0.5f32),
+        rng_range(mut s, -0.5f32, 0.5f32),
+        rng_range(mut s, -0.5f32, 0.5f32),
+        rng_range(mut s, -0.5f32, 0.5f32),
+        rng_range(mut s, -0.5f32, 0.5f32),
+        rng_range(mut s, -0.5f32, 0.5f32),
+    ))
+    let omega = cells.physics.Bivec4.new(
+        rng_range(mut s, -0.4f32, 0.4f32),
+        rng_range(mut s, -0.4f32, 0.4f32),
+        rng_range(mut s, -0.4f32, 0.4f32),
+        rng_range(mut s, -0.6f32, 0.6f32),
+        rng_range(mut s, -0.6f32, 0.6f32),
+        rng_range(mut s, -0.4f32, 0.4f32),
+    )
+    let hue = s.next_hue
+    s.next_hue += 1.0f32
+    let e = spawn_poly_body(
+        mut s.w, s.pc, s.c_tess_meta, s.c_tess_body_tag,
+        cells.physics.Vec4.new(px, py, pz, pw),
+        rot,
+        omega,
+        cells.physics.Vec4.zero(),
+        cells.physics.Vec4.new(sz, sz, sz, sz),
+        1.7f32,
+        cells.physics.BODY_DYNAMIC,
+        sk_f,
+        0.48f32,
+        1.0f32,
+        0.02f32,
+        0.03f32,
+        ROLE_PROP,
+        hue,
+    )?
+    s.body_entities.push(e)
+    push_audio_cue(
+        mut s,
+        AUDIO_CUE_SPAWN,
+        cells.physics.Vec4.new(px, py, pz, pw),
+        0.55f32,
+        0.9f32 + sk_f * 0.14f32,
+        0.11f32,
+        e.index().to_f32(),
+    )
+}
+
+pub fn TesseractSim.link_spring(mut s: TesseractSim) fails { cells.Error } {
+    if (s.body_entities.len() < 2u64 || s.spring_entities.len() >= MAX_SPRINGS) {
+        return
+    }
+    let last_i = s.body_entities.len() - 1u64
+    let ea = s.body_entities[last_i - 1u64]
+    let eb = s.body_entities[last_i]
+    if (!s.w.is_alive(ea) || !s.w.is_alive(eb) || ea == eb) {
+        return
+    }
+    let ta = s.w.get_floats(ea, s.pc.c_transform4d)?
+    let tb = s.w.get_floats(eb, s.pc.c_transform4d)?
+    let pa = cells.physics.Vec4.new(ta[0], ta[1], ta[2], ta[3])
+    let pb = cells.physics.Vec4.new(tb[0], tb[1], tb[2], tb[3])
+    let dist = cells.physics.Vec4.len(cells.physics.Vec4.sub(pb, pa))
+    let rest_len = clamp_f32(dist, 0.85f32, 2.8f32)
+    let se = add_spring_between(mut s, ea, eb, rest_len, 45.0f32, 3.0f32)?
+    push_audio_cue(
+        mut s,
+        AUDIO_CUE_SLICE_CHIME,
+        cells.physics.Vec4.scale(cells.physics.Vec4.add(pa, pb), 0.5f32),
+        0.45f32,
+        1.45f32,
+        0.12f32,
+        se.index().to_f32(),
+    )
+}
+
+pub fn TesseractSim.explode_4d(mut s: TesseractSim) fails { cells.Error } {
+    let center = cells.physics.Vec4.new(0.0f32, 1.5f32, 0.0f32, 0.0f32)
+    for e in s.body_entities.view_of() {
+        if (!s.w.is_alive(e)) {
+            continue
+        }
+        let rb = s.w.get_floats(e, s.pc.c_rigid_body4d)?
+        if (rb[10] != cells.physics.BODY_DYNAMIC || rb[0] <= 0.0f32) {
+            continue
+        }
+        let tr = s.w.get_floats(e, s.pc.c_transform4d)?
+        let p = cells.physics.Vec4.new(tr[0], tr[1], tr[2], tr[3])
+        let delta = cells.physics.Vec4.sub(p, center)
+        let dir = if (cells.physics.Vec4.len_sq(delta) > 1.0e-5f32) {
+            cells.physics.Vec4.norm(delta)
+        } else {
+            cells.physics.Vec4.norm(cells.physics.Vec4.new(
+                rng_range(mut s, -1.0f32, 1.0f32),
+                rng_range(mut s, 0.3f32, 1.0f32),
+                rng_range(mut s, -1.0f32, 1.0f32),
+                rng_range(mut s, -1.0f32, 1.0f32),
+            ))
+        }
+        let mass = 1.0f32 / rb[0]
+        let imp = cells.physics.Vec4.add(
+            cells.physics.Vec4.scale(dir, mass * 7.5f32),
+            cells.physics.Vec4.new(0.0f32, mass * 3.0f32, 0.0f32, rng_range(mut s, -mass * 3.5f32, mass * 3.5f32)),
+        )
+        cells.physics.apply_impulse_4d(mut s.w, s.pc, e, imp)?
+        let torq = cells.physics.Bivec4.new(
+            rng_range(mut s, -2.5f32, 2.5f32),
+            rng_range(mut s, -2.5f32, 2.5f32),
+            rng_range(mut s, -2.5f32, 2.5f32),
+            rng_range(mut s, -3.5f32, 3.5f32),
+            rng_range(mut s, -3.5f32, 3.5f32),
+            rng_range(mut s, -3.5f32, 3.5f32),
+        )
+        cells.physics.apply_torque_impulse_4d(mut s.w, s.pc, e, torq)?
+    }
+    push_audio_cue(mut s, AUDIO_CUE_COLLIDE, center, 1.0f32, 0.65f32, 0.22f32, 0.0f32)
+}
+
+pub fn TesseractSim.grab_start(
+    mut s: TesseractSim,
+    entity_idx: u32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    lw: f32,
+    tx: f32,
+    ty: f32,
+    tz: f32,
+    tw: f32,
+) {
+    s.grab_active = true
+    s.grab_entity_idx = entity_idx
+    s.grab_local = cells.physics.Vec4.finite_or(
+        cells.physics.Vec4.new(lx, ly, lz, lw),
+        cells.physics.Vec4.zero(),
+    )
+    s.grab_target = cells.physics.Vec4.new(
+        clamp_f32(finite_or(tx, 0.0f32), -8.0f32, 8.0f32),
+        clamp_f32(finite_or(ty, 1.5f32), 0.1f32, 8.0f32),
+        clamp_f32(finite_or(tz, 0.0f32), -8.0f32, 8.0f32),
+        clamp_f32(finite_or(tw, 0.0f32), -s.w_bound, s.w_bound),
+    )
+}
+
+pub fn TesseractSim.grab_move(mut s: TesseractSim, tx: f32, ty: f32, tz: f32, tw: f32) {
+    if (!s.grab_active) {
+        return
+    }
+    s.grab_target = cells.physics.Vec4.new(
+        clamp_f32(finite_or(tx, s.grab_target.x), -8.0f32, 8.0f32),
+        clamp_f32(finite_or(ty, s.grab_target.y), 0.1f32, 8.0f32),
+        clamp_f32(finite_or(tz, s.grab_target.z), -8.0f32, 8.0f32),
+        clamp_f32(finite_or(tw, s.grab_target.w), -s.w_bound, s.w_bound),
+    )
+}
+
+pub fn TesseractSim.grab_end(mut s: TesseractSim) {
+    s.grab_active = false
+}
+
+pub fn TesseractSim.highlight_entity(mut s: TesseractSim, entity_idx: u32) {
+    s.highlight_idx = entity_idx
+    s.has_highlight = entity_idx != 0xFFFF_FFFFu32
+}
+
+// ---------- Live 3D Hyperplane Cross-Section Slicing (oriented observer hyperplane) ----------
+
+priv fn world_to_obs(
+    p4: cells.physics.Vec4,
+    observer_w: f32,
+    w_slice: f32,
+    inv_cam_rot: cells.physics.Rotor4,
+) -> cells.physics.Vec4 {
+    let shift = cells.physics.Vec4.new(
+        p4.x,
+        p4.y - OBS_PIVOT_Y,
+        p4.z,
+        p4.w - (observer_w + w_slice),
+    )
+    let r = cells.physics.Rotor4.rotate(inv_cam_rot, shift)
+    cells.physics.Vec4.new(r.x, r.y + OBS_PIVOT_Y, r.z, r.w)
+}
+
+priv fn push_slice_vert(
+    mut out: Vec<f32>,
+    p: cells.physics.Vec3,
+    n: cells.physics.Vec3,
+    hue_id: f32,
+    body_idx: f32,
+) {
+    out.push(finite_or(p.x, 0.0f32))
+    out.push(finite_or(p.y, 0.0f32))
+    out.push(finite_or(p.z, 0.0f32))
+    out.push(finite_or(n.x, 0.0f32))
+    out.push(finite_or(n.y, 1.0f32))
+    out.push(finite_or(n.z, 0.0f32))
+    out.push(hue_id)
+    out.push(body_idx)
+}
+
+priv fn push_unique_pt3(mut pts: Vec<cells.physics.Vec3>, p: cells.physics.Vec3) {
+    let n = pts.len()
+    for i in 0..n {
+        if (cells.physics.Vec3.len_sq(cells.physics.Vec3.sub(pts[i], p)) < 1.0e-7f32) {
+            return
+        }
+    }
+    pts.push(p)
+}
+
+priv fn add_edge_crossing(
+    mut pts: Vec<cells.physics.Vec3>,
+    pa: cells.physics.Vec4,
+    pb: cells.physics.Vec4,
+    w_slice: f32,
+) {
+    let da = pa.w - w_slice
+    let db = pb.w - w_slice
+    let eps = 1.0e-4f32
+    if (abs_f32(da) <= eps) {
+        push_unique_pt3(mut pts, cells.physics.Vec3.new(pa.x, pa.y, pa.z))
+    }
+    if (abs_f32(db) <= eps) {
+        push_unique_pt3(mut pts, cells.physics.Vec3.new(pb.x, pb.y, pb.z))
+    } else if ((da < -eps && db > eps) || (da > eps && db < -eps)) {
+        let t = da / (da - db)
+        let p = cells.physics.Vec3.new(
+            pa.x + t * (pb.x - pa.x),
+            pa.y + t * (pb.y - pa.y),
+            pa.z + t * (pb.z - pa.z),
+        )
+        push_unique_pt3(mut pts, p)
+    }
+}
+
+priv fn emit_polygon_fan(
+    mut out: Vec<f32>,
+    mut pts: Vec<cells.physics.Vec3>,
+    outward_hint: cells.physics.Vec3,
+    hue_id: f32,
+    body_idx: f32,
+) {
+    let count = pts.len()
+    if (count < 3u64) {
+        return
+    }
+    let tris = count - 2u64
+    if (out.len() + tris * 3u64 * SLICE_VERT_STRIDE > MAX_SLICE_FLOATS) {
+        return
+    }
+    let c = cells.physics.Vec3.zero()
+    for i in 0..count {
+        c = cells.physics.Vec3.add(c, pts[i])
+    }
+    c = cells.physics.Vec3.scale(c, 1.0f32 / count.to_f32())
+
+    // Pick best-conditioned polygon plane normal from cross products around centroid.
+    let best_n = cells.physics.Vec3.zero()
+    let best_lsq = 0.0f32
+    for i in 0..count {
+        let a = cells.physics.Vec3.sub(pts[i], c)
+        for j in (i + 1u64)..count {
+            let b = cells.physics.Vec3.sub(pts[j], c)
+            let cr = cells.physics.Vec3.cross(a, b)
+            let lsq = cells.physics.Vec3.len_sq(cr)
+            if (lsq > best_lsq) {
+                best_lsq = lsq
+                best_n = cr
+            }
+        }
+    }
+    if (best_lsq <= 1.0e-10f32) {
+        return
+    }
+    let n = cells.physics.Vec3.norm(best_n)
+    if (cells.physics.Vec3.dot(n, outward_hint) < 0.0f32) {
+        n = cells.physics.Vec3.neg(n)
+    }
+
+    let u = cells.physics.Vec3.norm(cells.physics.Vec3.sub(pts[0], c))
+    let v = cells.physics.Vec3.norm(cells.physics.Vec3.cross(n, u))
+    let angles: Vec<f32> = []
+    for i in 0..count {
+        let rel = cells.physics.Vec3.sub(pts[i], c)
+        let ang = std.f32.atan2(
+            cells.physics.Vec3.dot(rel, v),
+            cells.physics.Vec3.dot(rel, u),
+        )
+        angles.push(ang)
+    }
+
+    // Insertion sort ascending by polar angle around outward normal n.
+    for i in 1..count {
+        let key_p = pts[i]
+        let key_a = angles[i]
+        let j = i
+        while (j > 0u64 && angles[j - 1u64] > key_a) {
+            pts[j] = pts[j - 1u64]
+            angles[j] = angles[j - 1u64]
+            j -= 1u64
+        }
+        pts[j] = key_p
+        angles[j] = key_a
+    }
+
+    let p0 = pts[0]
+    for k in 1..(count - 1u64) {
+        push_slice_vert(mut out, p0, n, hue_id, body_idx)
+        push_slice_vert(mut out, pts[k], n, hue_id, body_idx)
+        push_slice_vert(mut out, pts[k + 1u64], n, hue_id, body_idx)
+    }
+}
+
+priv fn unit_cell24_vert(k: u32) -> cells.physics.Vec4 {
+    let pair_i = k / 4u32
+    let sign_i = k % 4u32
+    let s1 = if ((sign_i & 1u32) == 0u32) { -INV_SQRT2 } else { INV_SQRT2 }
+    let s2 = if ((sign_i & 2u32) == 0u32) { -INV_SQRT2 } else { INV_SQRT2 }
+    if (pair_i == 0u32) {
+        cells.physics.Vec4.new(s1, s2, 0.0f32, 0.0f32)
+    } else if (pair_i == 1u32) {
+        cells.physics.Vec4.new(s1, 0.0f32, s2, 0.0f32)
+    } else if (pair_i == 2u32) {
+        cells.physics.Vec4.new(s1, 0.0f32, 0.0f32, s2)
+    } else if (pair_i == 3u32) {
+        cells.physics.Vec4.new(0.0f32, s1, s2, 0.0f32)
+    } else if (pair_i == 4u32) {
+        cells.physics.Vec4.new(0.0f32, s1, 0.0f32, s2)
+    } else {
+        cells.physics.Vec4.new(0.0f32, 0.0f32, s1, s2)
+    }
+}
+
+priv fn cell24_outward_normal(ci: u32) -> cells.physics.Vec4 {
+    if (ci < 8u32) {
+        let axis = ci / 2u32
+        let s = if ((ci & 1u32) == 0u32) { -1.0f32 } else { 1.0f32 }
+        if (axis == 0u32) {
+            cells.physics.Vec4.new(s, 0.0f32, 0.0f32, 0.0f32)
+        } else if (axis == 1u32) {
+            cells.physics.Vec4.new(0.0f32, s, 0.0f32, 0.0f32)
+        } else if (axis == 2u32) {
+            cells.physics.Vec4.new(0.0f32, 0.0f32, s, 0.0f32)
+        } else {
+            cells.physics.Vec4.new(0.0f32, 0.0f32, 0.0f32, s)
+        }
+    } else {
+        let m = ci - 8u32
+        let sx = if ((m & 1u32) == 0u32) { -0.5f32 } else { 0.5f32 }
+        let sy = if ((m & 2u32) == 0u32) { -0.5f32 } else { 0.5f32 }
+        let sz = if ((m & 4u32) == 0u32) { -0.5f32 } else { 0.5f32 }
+        let sw = if ((m & 8u32) == 0u32) { -0.5f32 } else { 0.5f32 }
+        cells.physics.Vec4.new(sx, sy, sz, sw)
+    }
+}
+
+priv fn emit_hypersphere_slice(
+    mut out: Vec<f32>,
+    pos: cells.physics.Vec4,
+    radius: f32,
+    w_slice: f32,
+    hue_id: f32,
+    body_idx: f32,
+) {
+    let dw = pos.w - w_slice
+    if (abs_f32(dw) >= radius) {
+        return
+    }
+    let rs = std.f32.sqrt(max_f32(0.0f32, radius * radius - dw * dw))
+    if (rs <= 1.0e-3f32) {
+        return
+    }
+    let c = cells.physics.Vec3.new(pos.x, pos.y, pos.z)
+    for st in 0..SPHERE_STACKS {
+        let t0 = PI * st.to_f32() / SPHERE_STACKS.to_f32()
+        let t1 = PI * (st + 1u32).to_f32() / SPHERE_STACKS.to_f32()
+        let st0 = std.f32.sin(t0)
+        let ct0 = std.f32.cos(t0)
+        let st1 = std.f32.sin(t1)
+        let ct1 = std.f32.cos(t1)
+        for sl in 0..SPHERE_SLICES {
+            let p0 = TWO_PI * sl.to_f32() / SPHERE_SLICES.to_f32()
+            let p1 = TWO_PI * (sl + 1u32).to_f32() / SPHERE_SLICES.to_f32()
+            let cp0 = std.f32.cos(p0)
+            let sp0 = std.f32.sin(p0)
+            let cp1 = std.f32.cos(p1)
+            let sp1 = std.f32.sin(p1)
+            let na = cells.physics.Vec3.new(st0 * cp0, ct0, st0 * sp0)
+            let nb = cells.physics.Vec3.new(st1 * cp0, ct1, st1 * sp0)
+            let nc = cells.physics.Vec3.new(st1 * cp1, ct1, st1 * sp1)
+            let nd = cells.physics.Vec3.new(st0 * cp1, ct0, st0 * sp1)
+            let pa = cells.physics.Vec3.add(c, cells.physics.Vec3.scale(na, rs))
+            let pb = cells.physics.Vec3.add(c, cells.physics.Vec3.scale(nb, rs))
+            let pc = cells.physics.Vec3.add(c, cells.physics.Vec3.scale(nc, rs))
+            let pd = cells.physics.Vec3.add(c, cells.physics.Vec3.scale(nd, rs))
+            if (st > 0u32 && out.len() + 3u64 * SLICE_VERT_STRIDE <= MAX_SLICE_FLOATS) {
+                push_slice_vert(mut out, pa, na, hue_id, body_idx)
+                push_slice_vert(mut out, pc, nc, hue_id, body_idx)
+                push_slice_vert(mut out, pb, nb, hue_id, body_idx)
+            }
+            if (st + 1u32 < SPHERE_STACKS && out.len() + 3u64 * SLICE_VERT_STRIDE <= MAX_SLICE_FLOATS) {
+                push_slice_vert(mut out, pa, na, hue_id, body_idx)
+                push_slice_vert(mut out, pd, nd, hue_id, body_idx)
+                push_slice_vert(mut out, pc, nc, hue_id, body_idx)
+            }
+        }
+    }
+}
+
+priv fn emit_body_slice(
+    mut out: Vec<f32>,
+    pos: cells.physics.Vec4,
+    rot: cells.physics.Rotor4,
+    he: cells.physics.Vec4,
+    shape_kind: f32,
+    observer_w: f32,
+    w_slice: f32,
+    inv_cam_rot: cells.physics.Rotor4,
+    hue_id: f32,
+    body_idx: f32,
+) {
+    if (out.len() + 3u64 * SLICE_VERT_STRIDE > MAX_SLICE_FLOATS) {
+        return
+    }
+    let obs_pos = world_to_obs(pos, observer_w, w_slice, inv_cam_rot)
+    if (shape_kind == cells.physics.SHAPE4_HYPERSPHERE) {
+        emit_hypersphere_slice(mut out, obs_pos, max_f32(abs_f32(he.y), 1.0e-4f32), 0.0f32, hue_id, body_idx)
+        return
+    }
+
+    let v_count = cells.physics.polytope_vertex_count(shape_kind)
+    let obs_verts: Vec<cells.physics.Vec4> = []
+    let min_w = obs_pos.w
+    let max_w = obs_pos.w
+    for vi in 0..v_count {
+        let lv = cells.physics.polytope_local_vertex(shape_kind, vi, he)
+        let wv = cells.physics.Vec4.add(pos, cells.physics.Rotor4.rotate(rot, lv))
+        let ov = world_to_obs(wv, observer_w, w_slice, inv_cam_rot)
+        if (vi == 0u32 || ov.w < min_w) { min_w = ov.w }
+        if (vi == 0u32 || ov.w > max_w) { max_w = ov.w }
+        obs_verts.push(ov)
+    }
+    if (0.0f32 < min_w || 0.0f32 > max_w) {
+        return
+    }
+
+    let pts: Vec<cells.physics.Vec3> = []
+    if (shape_kind == cells.physics.SHAPE4_ORTHOPLEX) {
+        for mask in 0..16u32 {
+            let v0 = if ((mask & 1u32) != 0u32) { 0u32 } else { 1u32 }
+            let v1 = if ((mask & 2u32) != 0u32) { 2u32 } else { 3u32 }
+            let v2 = if ((mask & 4u32) != 0u32) { 4u32 } else { 5u32 }
+            let v3 = if ((mask & 8u32) != 0u32) { 6u32 } else { 7u32 }
+            let cv = [v0, v1, v2, v3]
+            pts.clear()
+            for a in 0..4u64 {
+                for b in (a + 1u64)..4u64 {
+                    add_edge_crossing(mut pts, obs_verts[cv[a].to_u64()], obs_verts[cv[b].to_u64()], 0.0f32)
+                }
+            }
+            if (pts.len() >= 3u64) {
+                let sx = if ((mask & 1u32) != 0u32) { 1.0f32 } else { -1.0f32 }
+                let sy = if ((mask & 2u32) != 0u32) { 1.0f32 } else { -1.0f32 }
+                let sz = if ((mask & 4u32) != 0u32) { 1.0f32 } else { -1.0f32 }
+                let sw = if ((mask & 8u32) != 0u32) { 1.0f32 } else { -1.0f32 }
+                let nw = cells.physics.Rotor4.rotate(inv_cam_rot, cells.physics.Rotor4.rotate(rot, cells.physics.Vec4.new(sx, sy, sz, sw)))
+                emit_polygon_fan(mut out, mut pts, cells.physics.Vec3.new(nw.x, nw.y, nw.z), hue_id, body_idx)
+            }
+        }
+    } else if (shape_kind == cells.physics.SHAPE4_SIMPLEX) {
+        let unit_he = cells.physics.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        for omit in 0..5u32 {
+            let cv: Vec<u32> = []
+            for k in 0..5u32 {
+                if (k != omit) {
+                    cv.push(k)
+                }
+            }
+            pts.clear()
+            for a in 0..4u64 {
+                for b in (a + 1u64)..4u64 {
+                    add_edge_crossing(mut pts, obs_verts[cv[a].to_u64()], obs_verts[cv[b].to_u64()], 0.0f32)
+                }
+            }
+            if (pts.len() >= 3u64) {
+                let opp = cells.physics.polytope_local_vertex(cells.physics.SHAPE4_SIMPLEX, omit, unit_he)
+                let nw = cells.physics.Rotor4.rotate(inv_cam_rot, cells.physics.Rotor4.rotate(rot, cells.physics.Vec4.neg(opp)))
+                emit_polygon_fan(mut out, mut pts, cells.physics.Vec3.new(nw.x, nw.y, nw.z), hue_id, body_idx)
+            }
+        }
+    } else if (shape_kind == cells.physics.SHAPE4_CELL24) {
+        let cell_vs: Vec<u32> = []
+        for ci in 0..24u32 {
+            let cn = cell24_outward_normal(ci)
+            cell_vs.clear()
+            for vi in 0..24u32 {
+                let uv = unit_cell24_vert(vi)
+                if (cells.physics.Vec4.dot(uv, cn) > 0.65f32) {
+                    cell_vs.push(vi)
+                }
+            }
+            let c_len = cell_vs.len()
+            if (c_len < 4u64) {
+                continue
+            }
+            pts.clear()
+            for a in 0..c_len {
+                let va = cell_vs[a]
+                let ua = unit_cell24_vert(va)
+                for b in (a + 1u64)..c_len {
+                    let vb = cell_vs[b]
+                    let ub = unit_cell24_vert(vb)
+                    if (cells.physics.Vec4.len_sq(cells.physics.Vec4.sub(ua, ub)) < 1.5f32) {
+                        add_edge_crossing(mut pts, obs_verts[va.to_u64()], obs_verts[vb.to_u64()], 0.0f32)
+                    }
+                }
+            }
+            if (pts.len() >= 3u64) {
+                let nw = cells.physics.Rotor4.rotate(inv_cam_rot, cells.physics.Rotor4.rotate(rot, cn))
+                emit_polygon_fan(mut out, mut pts, cells.physics.Vec3.new(nw.x, nw.y, nw.z), hue_id, body_idx)
+            }
+        }
+    } else {
+        // SHAPE4_HYPERBOX (Tesseract / 8-cell): 8 cubic cells, 12 edges each.
+        for axis in 0..4u32 {
+            let bit = 1u32 << axis
+            for sign in 0..2u32 {
+                let cv: Vec<u32> = []
+                for vi in 0..16u32 {
+                    let is_set = if ((vi & bit) != 0u32) { 1u32 } else { 0u32 }
+                    if (is_set == sign) {
+                        cv.push(vi)
+                    }
+                }
+                pts.clear()
+                let c_len = cv.len()
+                for a in 0..c_len {
+                    let va = cv[a]
+                    for b in (a + 1u64)..c_len {
+                        let vb = cv[b]
+                        let diff = va ^ vb
+                        if (diff == 1u32 || diff == 2u32 || diff == 4u32 || diff == 8u32) {
+                            add_edge_crossing(mut pts, obs_verts[va.to_u64()], obs_verts[vb.to_u64()], 0.0f32)
+                        }
+                    }
+                }
+                if (pts.len() >= 3u64) {
+                    let s_f = if (sign == 0u32) { -1.0f32 } else { 1.0f32 }
+                    let local_n = if (axis == 0u32) {
+                        cells.physics.Vec4.new(s_f, 0.0f32, 0.0f32, 0.0f32)
+                    } else if (axis == 1u32) {
+                        cells.physics.Vec4.new(0.0f32, s_f, 0.0f32, 0.0f32)
+                    } else if (axis == 2u32) {
+                        cells.physics.Vec4.new(0.0f32, 0.0f32, s_f, 0.0f32)
+                    } else {
+                        cells.physics.Vec4.new(0.0f32, 0.0f32, 0.0f32, s_f)
+                    }
+                    let nw = cells.physics.Rotor4.rotate(inv_cam_rot, cells.physics.Rotor4.rotate(rot, local_n))
+                    emit_polygon_fan(mut out, mut pts, cells.physics.Vec3.new(nw.x, nw.y, nw.z), hue_id, body_idx)
+                }
+            }
+        }
+    }
+}
+
+/// Packs all 4D bodies, spring tethers, live 3D cross-section triangles, and telemetry into `planes`.
+pub fn TesseractSim.pack_planes(s: TesseractSim, mut planes: TesseractPlanes) fails { cells.Error } {
+    planes.bodies.clear()
+    planes.slice_verts.clear()
+    let inv_cam_rot = cells.physics.Rotor4.conj(s.cam_rot)
+
+    let b_idx: u64 = 0u64
+    for e in s.body_entities.view_of() {
+        if (!s.w.is_alive(e)) {
+            continue
+        }
+        let tr = s.w.get_floats(e, s.pc.c_transform4d)?
+        let rb = s.w.get_floats(e, s.pc.c_rigid_body4d)?
+        let cl = s.w.get_floats(e, s.pc.c_collider4d)?
+        let ct = s.w.get_floats(e, s.pc.c_contact4d)?
+        let meta = s.w.get_floats(e, s.c_tess_meta)?
+        let hl = if (s.has_highlight && e.index() == s.highlight_idx) { 1.0f32 } else { 0.0f32 }
+        let scale = if (meta[2] > 0.0f32) { meta[2] } else { 1.0f32 }
+
+        planes.bodies.push(tr[0])
+        planes.bodies.push(tr[1])
+        planes.bodies.push(tr[2])
+        planes.bodies.push(tr[3])
+        planes.bodies.push(tr[4])
+        planes.bodies.push(tr[5])
+        planes.bodies.push(tr[6])
+        planes.bodies.push(tr[7])
+        planes.bodies.push(tr[8])
+        planes.bodies.push(tr[9])
+        planes.bodies.push(tr[10])
+        planes.bodies.push(tr[11])
+        planes.bodies.push(cl[1])
+        planes.bodies.push(cl[2])
+        planes.bodies.push(cl[3])
+        planes.bodies.push(cl[4])
+        planes.bodies.push(cl[0])
+        planes.bodies.push(meta[0])
+        planes.bodies.push(ct[0])
+        planes.bodies.push(ct[2])
+        planes.bodies.push(hl)
+        planes.bodies.push(meta[1])
+        planes.bodies.push(scale)
+        planes.bodies.push(e.index().to_f32())
+
+        if (rb[10] != cells.physics.BODY_STATIC || meta[0] == ROLE_MONOLITH) {
+            let pos = cells.physics.Vec4.new(tr[0], tr[1], tr[2], tr[3])
+            let rot = cells.physics.Rotor4.norm(cells.physics.Rotor4.new(
+                cells.physics.Quat.new(tr[4], tr[5], tr[6], tr[7]),
+                cells.physics.Quat.new(tr[8], tr[9], tr[10], tr[11]),
+            ))
+            let he = cells.physics.Vec4.new(cl[1], cl[2], cl[3], cl[4])
+            emit_body_slice(mut planes.slice_verts, pos, rot, he, cl[0], s.observer_w, s.w_slice, inv_cam_rot, meta[1], b_idx.to_f32())
+        }
+        b_idx += 1u64
+    }
+
+    planes.springs.clear()
+    for se in s.spring_entities.view_of() {
+        if (!s.w.is_alive(se)) {
+            continue
+        }
+        let sa = s.w.get_floats(se, s.pc.c_spring4d_anchor)?
+        let (ea, eb) = cells.physics.read_spring4d_links(s.w, s.pc, se)?
+        if (!s.w.is_alive(ea) || !s.w.is_alive(eb)) {
+            continue
+        }
+        let ta = s.w.get_floats(ea, s.pc.c_transform4d)?
+        let tb = s.w.get_floats(eb, s.pc.c_transform4d)?
+        let ra = cells.physics.Rotor4.norm(cells.physics.Rotor4.new(
+            cells.physics.Quat.new(ta[4], ta[5], ta[6], ta[7]),
+            cells.physics.Quat.new(ta[8], ta[9], ta[10], ta[11]),
+        ))
+        let rb = cells.physics.Rotor4.norm(cells.physics.Rotor4.new(
+            cells.physics.Quat.new(tb[4], tb[5], tb[6], tb[7]),
+            cells.physics.Quat.new(tb[8], tb[9], tb[10], tb[11]),
+        ))
+        let pa = cells.physics.Vec4.add(
+            cells.physics.Vec4.new(ta[0], ta[1], ta[2], ta[3]),
+            cells.physics.Rotor4.rotate(ra, cells.physics.Vec4.new(sa[0], sa[1], sa[2], sa[3])),
+        )
+        let pb = cells.physics.Vec4.add(
+            cells.physics.Vec4.new(tb[0], tb[1], tb[2], tb[3]),
+            cells.physics.Rotor4.rotate(rb, cells.physics.Vec4.new(sa[4], sa[5], sa[6], sa[7])),
+        )
+        let dist = cells.physics.Vec4.len(cells.physics.Vec4.sub(pb, pa))
+        let denom = max_f32(sa[8], 0.1f32)
+        let strain = clamp_f32((dist - sa[8]) / denom, -1.0f32, 2.0f32)
+        planes.springs.push(pa.x)
+        planes.springs.push(pa.y)
+        planes.springs.push(pa.z)
+        planes.springs.push(pa.w)
+        planes.springs.push(pb.x)
+        planes.springs.push(pb.y)
+        planes.springs.push(pb.z)
+        planes.springs.push(pb.w)
+        planes.springs.push(strain)
+        planes.springs.push(sa[11])
+        planes.springs.push(se.index().to_f32())
+        planes.springs.push(0.0f32)
+    }
+
+    let body_count_f = (planes.bodies.len() / BODY4_STRIDE).to_f32()
+    let spring_count_f = (planes.springs.len() / SPRING4_STRIDE).to_f32()
+    let slice_tri_count_f = (planes.slice_verts.len() / (SLICE_VERT_STRIDE * 3u64)).to_f32()
+
+    planes.telemetry.clear()
+    planes.telemetry.push(s.w.tick.to_f32())
+    planes.telemetry.push(s.sim_time)
+    planes.telemetry.push(s.preset.to_f32())
+    planes.telemetry.push(s.grav.x)
+    planes.telemetry.push(s.grav.y)
+    planes.telemetry.push(s.grav.z)
+    planes.telemetry.push(s.grav.w)
+    planes.telemetry.push(s.w_slice)
+    planes.telemetry.push(s.cam_w)
+    planes.telemetry.push(s.w_bound)
+    planes.telemetry.push(s.active_contacts.to_f32())
+    planes.telemetry.push(s.w_contacts.to_f32())
+    planes.telemetry.push(body_count_f)
+    planes.telemetry.push(spring_count_f)
+    planes.telemetry.push(slice_tri_count_f)
+    planes.telemetry.push(s.speed_mul)
+    planes.telemetry.push(s.w.live_count().to_f32())
+    planes.telemetry.push(s.w.archetype_count().to_f32())
+    planes.telemetry.push(s.w.edge_count().to_f32())
+    planes.telemetry.push(s.max_impulse)
+    planes.telemetry.push(s.hero_w)
+    planes.telemetry.push(s.hero_omega_norm)
+    planes.telemetry.push(if (s.paused) { 1.0f32 } else { 0.0f32 })
+    planes.telemetry.push(0.0f32)
+}
+
+/// Synchronizes cached sim state immediately after a live World Tree edit or despawn.
+pub fn TesseractSim.sync_after_world_edit(mut s: TesseractSim) fails { cells.Error } {
+    sync_sim_from_ctrl_entity(mut s)?
+    let kept_bodies: Vec<cells.EntityId> = []
+    for e in s.body_entities.view_of() {
+        if (s.w.is_alive(e)) {
+            kept_bodies.push(e)
+        }
+    }
+    s.body_entities = move kept_bodies
+    let kept_springs: Vec<cells.EntityId> = []
+    for se in s.spring_entities.view_of() {
+        if (s.w.is_alive(se)) {
+            kept_springs.push(se)
+        }
+    }
+    s.spring_entities = move kept_springs
+}
+
+/// Protects the singleton controller entity and static monoliths from inspector despawn.
+pub fn TesseractSim.can_inspect_despawn(s: TesseractSim, entity_raw: u64) -> bool {
+    let target_idx = (entity_raw & cells.INDEX_MASK).to_u32()
+    let is_gen_zero = (entity_raw >> cells.GEN_SHIFT) == 0u64
+    let is_ctrl = (is_gen_zero && s.ctrl_entity.index() == target_idx) || (!is_gen_zero && s.ctrl_entity.raw == entity_raw)
+    if (is_ctrl) {
+        return false
+    }
+    for e in s.body_entities.view_of() {
+        if (!s.w.is_alive(e)) {
+            continue
+        }
+        if ((is_gen_zero && e.index() == target_idx) || (!is_gen_zero && e.raw == entity_raw)) {
+            let meta = s.w.get_floats(e, s.c_tess_meta) catch {
+                err => {
+                    let _ = err
+                    return false
+                },
+            }
+            if (meta.len() > 0u64 && meta[0] == ROLE_MONOLITH) {
+                return false
+            }
+            return true
+        }
+    }
+    for se in s.spring_entities.view_of() {
+        if (!s.w.is_alive(se)) {
+            continue
+        }
+        if ((is_gen_zero && se.index() == target_idx) || (!is_gen_zero && se.raw == entity_raw)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn TesseractSim.body_count(s: TesseractSim) -> u32 {
+    let n: u32 = 0u32
+    for e in s.body_entities.view_of() {
+        if (s.w.is_alive(e)) { n += 1u32 }
+    }
+    n
+}
+
+pub fn TesseractSim.spring_count(s: TesseractSim) -> u32 {
+    let n: u32 = 0u32
+    for se in s.spring_entities.view_of() {
+        if (s.w.is_alive(se)) { n += 1u32 }
+    }
+    n
+}
+
+pub fn TesseractSim.tick_count(s: TesseractSim) -> u32 {
+    s.w.tick.to_u32()
+}
+
+pub fn TesseractSim.peek_audio_cue_count(s: TesseractSim) -> u32 {
+    (s.audio_cues.len() / AUDIO_CUE_STRIDE).to_u32()
+}
+
+pub fn TesseractSim.peek_audio_cue_len(s: TesseractSim) -> u32 {
+    s.audio_cues.len().to_u32()
+}
+
+pub fn TesseractSim.drain_audio_cues(mut s: TesseractSim) -> Vec<f32> {
+    std.mem.replace(mut s.audio_cues, [])
+}
+
+pub fn TesseractSim.script_count(s: TesseractSim) -> u32 {
+    s.scripts.script_count()
+}
+
+pub fn TesseractSim.script_get_enabled(s: TesseractSim, slot_id: u32) -> bool {
+    s.scripts.is_script_enabled(slot_id)
+}
+
+pub fn TesseractSim.script_set_enabled(mut s: TesseractSim, slot_id: u32, enabled: bool) -> bool {
+    s.scripts.set_script_enabled(slot_id, enabled)
+}
+
+pub fn TesseractSim.script_upsert(mut s: TesseractSim, slot_id: u32, enabled: bool, src: str) -> bool {
+    if (slot_id >= s.scripts.script_count()) {
+        return false
+    }
+    let name = s.scripts.script_name(slot_id)
+    let ok = s.scripts.upsert_script(slot_id, name, src)
+    if (ok) {
+        let _ = s.scripts.set_script_enabled(slot_id, enabled)
+    }
+    ok
+}
+
+pub fn TesseractSim.script_read_name(s: TesseractSim, slot_id: u32) -> str {
+    s.scripts.script_name(slot_id)
+}
+
+pub fn TesseractSim.script_read_source(s: TesseractSim, slot_id: u32) -> str {
+    s.scripts.script_source(slot_id)
+}
+
+pub fn TesseractSim.script_read_error(s: TesseractSim, slot_id: u32) -> str {
+    s.scripts.script_last_error(slot_id)
+}
+
+pub fn TesseractSim.script_runs(s: TesseractSim, slot_id: u32) -> u64 {
+    if (s.scripts.script_info(slot_id) is .Some(info)) {
+        info.invocations
+    } else {
+        0u64
+    }
+}
+
+pub fn TesseractSim.script_status_json(s: TesseractSim) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"slots\":[")
+    let sc = s.scripts.script_count()
+    for i in 0..sc {
+        if (i > 0u32) {
+            b.push_byte(44u8)
+        }
+        if (s.scripts.script_info(i) is .Some(info)) {
+            b.push_str("{\"id\":")
+            b.push_u64(info.id.to_u64())
+            b.push_str(",\"name\":")
+            push_json_str(mut b, info.name)
+            b.push_str(",\"enabled\":")
+            b.push_str(if (info.enabled) { "true" } else { "false" })
+            b.push_str(",\"error\":")
+            push_json_str(mut b, info.last_error)
+            b.push_str(",\"invocations\":")
+            b.push_u64(info.invocations)
+            b.push_str(",\"activeFibers\":")
+            b.push_u64(info.active_fibers)
+            b.push_byte(125u8)
+        }
+    }
+    let stats = s.scripts.stats()
+    b.push_str("],\"steps\":")
+    b.push_u64(stats.steps_total)
+    b.push_str(",\"activeFibers\":")
+    b.push_u64(stats.active_fibers)
+    b.push_str(",\"logs\":[")
+    let logs = s.scripts.recent_logs()
+    for li in 0..logs.len() {
+        if (li > 0u64) {
+            b.push_byte(44u8)
+        }
+        push_json_str(mut b, logs[li])
+    }
+    b.push_str("],\"ecs\":{\"tick\":")
+    b.push_u64(s.w.tick)
+    b.push_str(",\"entities\":")
+    b.push_u64(s.w.live_count())
+    b.push_str(",\"archetypes\":")
+    b.push_u64(s.w.archetype_count())
+    b.push_str(",\"edges\":")
+    b.push_u64(s.w.edge_count())
+    b.push_str(",\"preset\":")
+    b.push_u64(s.preset.to_u64())
+    b.push_str(",\"wSlice\":")
+    push_json_f32(mut b, s.w_slice)
+    b.push_str("}}")
+    b.to_str() catch {
+        std.Malformed { .. } => "{}",
+    }
+}
