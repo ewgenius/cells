@@ -1,0 +1,406 @@
+namespace cells
+
+pub const MAX_HOOK_DEPTH: u32 = 16u32
+
+/// Dense handle referencing an observer registered on a `World`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ObserverId {
+    pub raw: u32
+}
+
+pub fn ObserverId.new(raw: u32) -> ObserverId {
+    ObserverId { raw }
+}
+
+pub fn ObserverId.index(id: ObserverId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Lifecycle transition kind emitted by `World` mutations.
+@derive(Copy, Eq, Hash, Show)
+pub enum HookKind {
+    OnAdd,
+    OnChange,
+    OnRemove,
+    OnEnable,
+    OnDisable,
+}
+
+/// Payload describing a lifecycle transition emitted by `World`.
+@derive(Copy, Eq, Hash, Show)
+pub struct HookEvent {
+    pub kind: HookKind
+    pub entity: EntityId
+    pub component: ComponentId
+    pub tick: u64
+}
+
+/// Pure-data specification for registering a deterministic lifecycle observer on a `World`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ObserverSpec {
+    pub kind: HookKind
+    pub component: Option<ComponentId> = .None
+    pub entity: Option<EntityId> = .None
+    pub tag: u64 = 0u64
+}
+
+/// Queued trigger emitted when an active observer matches a lifecycle transition.
+/// For `HookKind.OnRemove`, `removed` carries the component's value captured immediately prior to removal.
+pub struct HookTrigger {
+    pub observer: ObserverId
+    pub tag: u64
+    pub event: HookEvent
+    pub removed: Option<SnapshotPayload>
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ObserverEntry {
+    pub id: ObserverId
+    pub alive: bool
+    pub kind: HookKind
+    pub component: Option<ComponentId>
+    pub entity: Option<EntityId>
+    pub tag: u64
+}
+
+/// Internal pure-data lifecycle hook & observer registry attached to `World`.
+/// When `active_count == 0`, mutations pay a single branch check and zero allocations.
+pub struct HookStore {
+    priv observers: Vec<ObserverEntry>
+    priv live_observers: u64
+    priv comp_mask_dense: Vec<u8>
+    priv wildcard_mask: u8
+    priv logging: bool
+    priv log: Vec<HookEvent>
+    priv pending: Vec<HookTrigger>
+    pub active_count: u64
+}
+
+priv fn new_hook_store() -> HookStore {
+    HookStore {
+        observers: [],
+        live_observers: 0u64,
+        comp_mask_dense: [],
+        wildcard_mask: 0u8,
+        logging: false,
+        log: [],
+        pending: [],
+        active_count: 0u64,
+    }
+}
+
+priv fn hook_kind_bit(kind: HookKind) -> u8 {
+    match kind {
+        HookKind.OnAdd => 1u8,
+        HookKind.OnChange => 2u8,
+        HookKind.OnRemove => 4u8,
+        HookKind.OnEnable => 8u8,
+        HookKind.OnDisable => 16u8,
+    }
+}
+
+priv fn rebuild_hook_masks(mut hs: HookStore) {
+    hs.wildcard_mask = 0u8
+    let mlen = hs.comp_mask_dense.len()
+    for i in 0..mlen {
+        hs.comp_mask_dense[i] = 0u8
+    }
+    let no = hs.observers.len()
+    for oi in 0..no {
+        let entry = hs.observers[oi]
+        if (!entry.alive) {
+            continue
+        }
+        let bit = hook_kind_bit(entry.kind)
+        match entry.component {
+            .None => {
+                hs.wildcard_mask = hs.wildcard_mask | bit
+            },
+            .Some(cid) => {
+                if (cid.raw < BUILTIN_ID_LIMIT) {
+                    hs.wildcard_mask = hs.wildcard_mask | bit
+                } else {
+                    let idx = (cid.raw - BUILTIN_ID_LIMIT).to_u64()
+                    if (idx < DENSE_COMP_LIMIT) {
+                        if (idx >= hs.comp_mask_dense.len()) {
+                            let extra = idx + 1u64 - hs.comp_mask_dense.len()
+                            hs.comp_mask_dense.reserve(extra)
+                            for _ in 0..extra {
+                                hs.comp_mask_dense.push(0u8)
+                            }
+                        }
+                        hs.comp_mask_dense[idx] = hs.comp_mask_dense[idx] | bit
+                    } else {
+                        hs.wildcard_mask = hs.wildcard_mask | bit
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn hook_has_observer(hs: HookStore, comp: ComponentId, kind: HookKind) -> bool {
+    let bit = hook_kind_bit(kind)
+    if ((hs.wildcard_mask & bit) != 0u8) {
+        return true
+    }
+    if (comp.raw < BUILTIN_ID_LIMIT) {
+        return false
+    }
+    let idx = (comp.raw - BUILTIN_ID_LIMIT).to_u64()
+    if (idx >= hs.comp_mask_dense.len()) {
+        return false
+    }
+    (hs.comp_mask_dense[idx] & bit) != 0u8
+}
+
+priv fn clone_slice_f32(src: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(src.len())
+    for v in src {
+        out.push(v)
+    }
+    out
+}
+
+priv fn clone_snapshot_payload(p: SnapshotPayload) -> SnapshotPayload {
+    match p {
+        SnapshotPayload.Tag => SnapshotPayload.Tag,
+        SnapshotPayload.Word { value } => SnapshotPayload.Word { value },
+        SnapshotPayload.Bytes { data } => SnapshotPayload.Bytes { data: clone_slice_u8(data.view_of()) },
+        SnapshotPayload.Blob { data } => SnapshotPayload.Blob { data: clone_slice_u8(data.view_of()) },
+        SnapshotPayload.Floats { data } => SnapshotPayload.Floats { data: clone_slice_f32(data.view_of()) },
+    }
+}
+
+priv fn clone_opt_payload(opt: Option<SnapshotPayload>) -> Option<SnapshotPayload> {
+    match opt {
+        .Some(p) => .Some(clone_snapshot_payload(p)),
+        .None => .None,
+    }
+}
+
+priv fn capture_component_payload(w: World, entity: EntityId, comp: ComponentId) -> Option<SnapshotPayload> fails { Error } {
+    if (!w.is_alive(entity)) {
+        return .None
+    }
+    let (storage, layout, _, _) = require_component_meta(w, comp)?
+    if (is_sparse_storage(storage)) {
+        match lookup_sparse_slot(w, comp) {
+            .Some(slot) => {
+                let e_idx = entity.index()
+                if (!w.sparse_stores[slot].contains(e_idx)) {
+                    return .None
+                }
+                match layout {
+                    ColumnKind.Tag => .Some(SnapshotPayload.Tag),
+                    ColumnKind.Words => .Some(SnapshotPayload.Word {
+                        value: w.sparse_stores[slot].get_word(e_idx)? ?? 0u64,
+                    }),
+                    ColumnKind.Bytes { .. } => match w.sparse_stores[slot].get_bytes(e_idx)? {
+                        .Some(bs) => .Some(SnapshotPayload.Bytes { data: clone_slice_u8(bs) }),
+                        .None => .None,
+                    },
+                    ColumnKind.Blobs => match w.sparse_stores[slot].get_blob(e_idx)? {
+                        .Some(bs) => .Some(SnapshotPayload.Blob { data: clone_slice_u8(bs) }),
+                        .None => .None,
+                    },
+                    ColumnKind.Floats { .. } => match w.sparse_stores[slot].get_floats(e_idx)? {
+                        .Some(fs) => .Some(SnapshotPayload.Floats { data: fs }),
+                        .None => .None,
+                    },
+                }
+            },
+            .None => .None,
+        }
+    } else {
+        let meta = w.entities[entity.index().to_u64()]
+        let a_idx = meta.archetype_id.to_u64()
+        let row_u64 = meta.row.to_u64()
+        match w.archetypes[a_idx].col_index(comp) {
+            .Some(ci) => match layout {
+                ColumnKind.Tag => .Some(SnapshotPayload.Tag),
+                ColumnKind.Words => .Some(SnapshotPayload.Word {
+                    value: w.archetypes[a_idx].columns[ci].get_word(row_u64)?,
+                }),
+                ColumnKind.Bytes { .. } => .Some(SnapshotPayload.Bytes {
+                    data: clone_slice_u8(w.archetypes[a_idx].columns[ci].get_bytes(row_u64)?),
+                }),
+                ColumnKind.Blobs => .Some(SnapshotPayload.Blob {
+                    data: clone_slice_u8(w.archetypes[a_idx].columns[ci].get_blob(row_u64)?),
+                }),
+                ColumnKind.Floats { .. } => .Some(SnapshotPayload.Floats {
+                    data: w.archetypes[a_idx].columns[ci].get_floats(row_u64)?,
+                }),
+            },
+            .None => .None,
+        }
+    }
+}
+
+@cold
+priv fn emit_hook(mut w: World, kind: HookKind, entity: EntityId, comp: ComponentId) fails { Error } {
+    if (w.hooks.active_count == 0u64) {
+        return
+    }
+    let ev = HookEvent { kind, entity, component: comp, tick: w.tick }
+    if (w.hooks.logging) {
+        w.hooks.log.push(ev)
+    }
+    if (!hook_has_observer(w.hooks, comp, kind)) {
+        return
+    }
+    let matched: Vec<u64> = []
+    let no = w.hooks.observers.len()
+    for oi in 0..no {
+        let entry = w.hooks.observers[oi]
+        if (!entry.alive || entry.kind != kind) {
+            continue
+        }
+        let comp_ok = match entry.component {
+            .None => true,
+            .Some(cid) => cid == comp,
+        }
+        if (!comp_ok) {
+            continue
+        }
+        let ent_ok = match entry.entity {
+            .None => true,
+            .Some(eid) => eid == entity,
+        }
+        if (ent_ok) {
+            matched.push(oi)
+        }
+    }
+    if (matched.is_empty()) {
+        return
+    }
+    let removed_payload: Option<SnapshotPayload> = if (kind == HookKind.OnRemove) {
+        capture_component_payload(w, entity, comp)?
+    } else {
+        .None
+    }
+    for oi in matched {
+        let entry = w.hooks.observers[oi]
+        w.hooks.pending.push(HookTrigger {
+            observer: entry.id,
+            tag: entry.tag,
+            event: ev,
+            removed: clone_opt_payload(removed_payload),
+        })
+    }
+}
+
+/// Registers a deterministic pure-data lifecycle observer on `w`.
+/// Returns an `ObserverId` that can later be passed to `World.remove_observer`.
+pub fn World.observe(mut w: World, spec: ObserverSpec) -> ObserverId fails { Error } {
+    if (spec.component is .Some(cid)) {
+        if (w.registry.component(cid) is .None) {
+            fail Error.ComponentNotFound { id: cid }
+        }
+    }
+    let id = ObserverId.new(w.hooks.observers.len().to_u32())
+    w.hooks.observers.push(ObserverEntry {
+        id,
+        alive: true,
+        kind: spec.kind,
+        component: spec.component,
+        entity: spec.entity,
+        tag: spec.tag,
+    })
+    w.hooks.live_observers += 1u64
+    let log_active: u64 = if (w.hooks.logging) { 1u64 } else { 0u64 }
+    w.hooks.active_count = w.hooks.live_observers + log_active
+    rebuild_hook_masks(mut w.hooks)
+    id
+}
+
+/// Removes a registered observer. Returns `true` if the observer was active.
+pub fn World.remove_observer(mut w: World, id: ObserverId) -> bool {
+    let idx = id.index()
+    if (idx >= w.hooks.observers.len()) {
+        return false
+    }
+    if (!w.hooks.observers[idx].alive) {
+        return false
+    }
+    w.hooks.observers[idx].alive = false
+    w.hooks.live_observers -= 1u64
+    let log_active: u64 = if (w.hooks.logging) { 1u64 } else { 0u64 }
+    w.hooks.active_count = w.hooks.live_observers + log_active
+    rebuild_hook_masks(mut w.hooks)
+    true
+}
+
+pub fn World.observer_count(w: World) -> u64 {
+    w.hooks.live_observers
+}
+
+pub fn World.pending_observer_count(w: World) -> u64 {
+    w.hooks.pending.len()
+}
+
+/// Drains all queued `HookTrigger`s in deterministic emission order.
+pub fn World.drain_observer_triggers(mut w: World) -> Vec<HookTrigger> {
+    let out = std.mem.replace(mut w.hooks.pending, [])
+    out
+}
+
+/// Dispatches all queued observer triggers wave-by-wave until quiescence or `MAX_HOOK_DEPTH`.
+/// Deferred commands recorded into the provided `CommandBuffer` flush at each wave barrier.
+pub fn World.flush_observers(
+    mut w: World,
+    handler: (mut World, HookTrigger, mut CommandBuffer) -> Option<Error>,
+) -> u64 fails { Error } {
+    let dispatched: u64 = 0u64
+    let wave: u32 = 0u32
+    while (!w.hooks.pending.is_empty()) {
+        if (wave >= MAX_HOOK_DEPTH) {
+            fail Error.InvalidCommand { reason: "hook recursion depth exceeded" }
+        }
+        let batch = w.drain_observer_triggers()
+        let cb = CommandBuffer.new(0u32)
+        for trig in batch {
+            let trig_copy = HookTrigger {
+                observer: trig.observer,
+                tag: trig.tag,
+                event: trig.event,
+                removed: clone_opt_payload(trig.removed),
+            }
+            let h_err = handler(mut w, trig_copy, mut cb)
+            if (h_err is .Some(err)) {
+                let cloned = err.clone()
+                fail cloned
+            }
+            dispatched += 1u64
+        }
+        if (!cb.is_empty()) {
+            let _ = w.flush_commands(cb)?
+        }
+        wave += 1u32
+    }
+    dispatched
+}
+
+/// Enables or disables recording all `HookEvent`s into the world's lifecycle log.
+pub fn World.set_lifecycle_logging(mut w: World, enabled: bool) {
+    w.hooks.logging = enabled
+    let log_active: u64 = if (enabled) { 1u64 } else { 0u64 }
+    w.hooks.active_count = w.hooks.live_observers + log_active
+}
+
+pub fn World.lifecycle_events(w: World) -> [HookEvent] from { w } {
+    w.hooks.log.view_of()
+}
+
+pub fn World.clear_lifecycle_events(mut w: World) {
+    w.hooks.log.clear()
+}
+
+pub fn World.drain_lifecycle_events(mut w: World) -> Vec<HookEvent> {
+    let out: Vec<HookEvent> = Vec.with_capacity(w.hooks.log.len())
+    for ev in w.hooks.log {
+        out.push(ev)
+    }
+    w.hooks.log.clear()
+    out
+}

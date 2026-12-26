@@ -2,41 +2,41 @@ namespace cells
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn archetype_churn_zero_alloc(mut a: Archetype, eid: u32, tick: u64) -> Option<u32> fails { Error } {
-    let (bi, row) = a.push_zeroed_row(eid, tick)
-    a.swap_remove(bi, row)?
+    let row = a.push_zeroed_row(eid, tick)
+    a.swap_remove(row)?
 }
 
-test "archetype: multi-block push, cross-block swap_remove, and free_blocks reuse" {
+test "archetype: flat contiguous push, cross-64 swap_remove, and zero-alloc churn" {
     let c0 = ComponentId.new(256u32)
     let arch = Archetype.new(ArchetypeId.new(1u32), [c0], [ColumnKind.Words])
     assert arch.col_index(c0) == .Some(0u64)
     assert arch.col_index(ComponentId.new(999u32)) == .None
 
     for i in 0..70 {
-        let (bi, row) = arch.push_zeroed_row(i.to_u32(), 1u64)
-        arch.blocks[bi.to_u64()].columns[0].set_word(row.to_u64(), i * 10)?
+        let row = arch.push_zeroed_row(i.to_u32(), 1u64)
+        arch.columns[0].set_word(row.to_u64(), i * 10)?
     }
     assert arch.len == 70u64
-    assert arch.blocks.len() == 2u64
-    assert arch.blocks[0].count == BLOCK_SIZE
-    assert arch.blocks[1].count == 6u8
+    assert arch.block_count() == 2u64
+    assert arch.block_len(0u64) == BLOCK_SIZE
+    assert arch.block_len(1u64) == 6u8
 
-    // Cross-block swap_remove: entity 69 moves into block 0, row 5.
-    let moved = arch.swap_remove(0u32, 5u8)?
+    // Cross-64-row boundary swap_remove: entity 69 moves into row 5.
+    let moved = arch.swap_remove(5u32)?
     assert moved == .Some(69u32)
     assert arch.len == 69u64
-    assert arch.blocks[0].entities_view()[5] == 69u32
-    assert arch.blocks[0].columns[0].get_word(5u64)? == 690u64
-    assert arch.blocks[1].count == 5u8
+    assert arch.entities_view()[5] == 69u32
+    assert arch.columns[0].get_word(5u64)? == 690u64
+    assert arch.block_len(1u64) == 5u8
 
-    // Remove remaining 5 rows from block 1 so it recycles into free_blocks.
+    // Remove remaining 5 rows past 64 so block count drops to 1.
     for _ in 0..5 {
-        let _ = arch.swap_remove(1u32, 0u8)?
+        let _ = arch.swap_remove(64u32)?
     }
-    assert arch.blocks.len() == 1u64
+    assert arch.block_count() == 1u64
     assert arch.len == 64u64
 
-    // Pushing and removing a 65th entity reuses the recycled block with zero allocs.
+    // Pushing and removing a 65th entity reuses backing storage with zero allocs.
     let churned = archetype_churn_zero_alloc(mut arch, 500u32, 2u64)?
     assert churned is .None
     assert arch.len == 64u64

@@ -92,3 +92,31 @@ test "column: blobs set and swap_remove across size transitions" {
     assert col.len() == 1u64
     assert std.text.from_utf8_slice(col.get_blob(0u64)?)? == "alpha"
 }
+
+test "column: planar floats lanes, push/set/get, swap_remove, and f32x8 SIMD" {
+    let col = ColumnData.from_kind(ColumnKind.Floats { lanes: 3u32 }, 16u64)
+    col.push_floats([1.0f32, 2.0f32, 3.0f32])?
+    col.push_floats([4.0f32, 5.0f32, 6.0f32])?
+    col.push_zeroed(6u64)
+    assert col.len() == 8u64
+    assert col.float_lane_count()? == 3u64
+    col.set_floats(2u64, [7.0f32, 8.0f32, 9.0f32])?
+    assert col.get_float_lane(1u64, 2u64)? == 8.0f32
+    let r2 = col.get_floats(2u64)?
+    assert r2[0] == 7.0f32 && r2[1] == 8.0f32 && r2[2] == 9.0f32
+
+    let two = std.simd.f32x8.splat(2.0f32)
+    col.with_floats_lanes_counted_mut() { _, n, mut lane =>
+        if (n >= 8u64) {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(lane, 0u64), two), mut lane, 0u64)
+        }
+    }?
+    assert col.get_float_lane(0u64, 0u64)? == 2.0f32
+    assert col.get_float_lane(2u64, 2u64)? == 18.0f32
+
+    let dst = ColumnData.from_kind(ColumnKind.Floats { lanes: 3u32 }, 4u64)
+    copy_row_into(col, 2u64, mut dst)?
+    assert dst.get_float_lane(0u64, 0u64)? == 14.0f32
+    col.swap_remove(0u64)?
+    assert col.len() == 7u64
+}

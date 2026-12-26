@@ -3,29 +3,175 @@ namespace cells
 /// Concrete, zero-`dyn` column storage backing archetype blocks and sparse sets.
 pub enum ColumnData {
     Tag { count: u64 },
-    Words { data: buf<u64> },
-    Bytes { data: buf<u8>, stride: u32, align: u32 },
+    Words { data: buf<u64>, len: u64 },
+    Bytes { data: buf<u8>, len: u64, stride: u32, align: u32 },
     Blobs { data: buf<u8>, offsets: Vec<u64> },
+    Floats { lanes: Vec<buf<f32>>, len: u64 },
+}
+
+@cold
+priv fn grow_words_buf(move data: buf<u64>, used: u64, need: u64) -> buf<u64> {
+    let cap = std.buf.len(data)
+    if (need <= cap) {
+        return data
+    }
+    let doubled = if (cap == 0u64) { 16u64 } else { cap * 2u64 }
+    let new_cap = if (doubled < need) { need } else { doubled }
+    let next: buf<u64> = std.buf.filled(new_cap, 0u64)
+    if (used > 0u64) {
+        std.buf.copy_from_slice(mut next, 0u64, std.buf.view_of(data), 0u64, used)
+    }
+    next
+}
+
+@cold
+priv fn grow_bytes_buf(move data: buf<u8>, used_bytes: u64, need_bytes: u64) -> buf<u8> {
+    let cap = std.buf.len(data)
+    if (need_bytes <= cap) {
+        return data
+    }
+    let doubled = if (cap == 0u64) { 64u64 } else { cap * 2u64 }
+    let new_cap = if (doubled < need_bytes) { need_bytes } else { doubled }
+    let next: buf<u8> = std.buf.filled(new_cap, 0u8)
+    if (used_bytes > 0u64) {
+        std.buf.copy_from_slice(mut next, 0u64, std.buf.view_of(data), 0u64, used_bytes)
+    }
+    next
+}
+
+@cold
+priv fn grow_f32_buf(move data: buf<f32>, used: u64, need: u64) -> buf<f32> {
+    let cap = std.buf.len(data)
+    if (need <= cap) {
+        return data
+    }
+    let doubled = if (cap == 0u64) { 16u64 } else { cap * 2u64 }
+    let new_cap = if (doubled < need) { need } else { doubled }
+    let next: buf<f32> = std.buf.filled(new_cap, 0.0f32)
+    if (used > 0u64) {
+        std.buf.copy_from_slice(mut next, 0u64, std.buf.view_of(data), 0u64, used)
+    }
+    next
+}
+
+@cold
+priv fn zero_bytes_range(mut data: buf<u8>, start: u64, total: u64) {
+    let zeros: [u8; 256] = [0u8; 256]
+    let pos: u64 = 0u64
+    while (pos < total) {
+        let rem = total - pos
+        let chunk = if (rem < 256u64) { rem } else { 256u64 }
+        std.buf.copy_from_slice(mut data, start + pos, zeros, 0u64, chunk)
+        pos += chunk
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_bytes_in(mut dst: buf<u8>, dst_at: u64, src: [u8], s: u64) {
+    if (s == 4u64) {
+        std.bytes.store_u32_le(mut dst, dst_at, std.bytes.load_u32_le(src, 0u64))
+    } else if (s == 8u64) {
+        std.bytes.store_u64_le(mut dst, dst_at, std.bytes.load_u64_le(src, 0u64))
+    } else if (s == 12u64) {
+        let lo = std.bytes.load_u64_le(src, 0u64)
+        let hi = std.bytes.load_u32_le(src, 8u64)
+        std.bytes.store_u64_le(mut dst, dst_at, lo)
+        std.bytes.store_u32_le(mut dst, dst_at + 8u64, hi)
+    } else if (s == 16u64) {
+        let lo = std.bytes.load_u64_le(src, 0u64)
+        let hi = std.bytes.load_u64_le(src, 8u64)
+        std.bytes.store_u64_le(mut dst, dst_at, lo)
+        std.bytes.store_u64_le(mut dst, dst_at + 8u64, hi)
+    } else {
+        std.buf.copy_from_slice(mut dst, dst_at, src, 0u64, s)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn swap_move_bytes(mut data: buf<u8>, dst_at: u64, src_at: u64, s: u64) {
+    if (s == 4u64) {
+        let v = std.buf.view_of(data)
+        let w0 = std.bytes.load_u32_le(v, src_at)
+        std.bytes.store_u32_le(mut data, dst_at, w0)
+    } else if (s == 8u64) {
+        let v = std.buf.view_of(data)
+        let w0 = std.bytes.load_u64_le(v, src_at)
+        std.bytes.store_u64_le(mut data, dst_at, w0)
+    } else if (s == 12u64) {
+        let v = std.buf.view_of(data)
+        let lo = std.bytes.load_u64_le(v, src_at)
+        let hi = std.bytes.load_u32_le(v, src_at + 8u64)
+        std.bytes.store_u64_le(mut data, dst_at, lo)
+        std.bytes.store_u32_le(mut data, dst_at + 8u64, hi)
+    } else if (s == 16u64) {
+        let v = std.buf.view_of(data)
+        let lo = std.bytes.load_u64_le(v, src_at)
+        let hi = std.bytes.load_u64_le(v, src_at + 8u64)
+        std.bytes.store_u64_le(mut data, dst_at, lo)
+        std.bytes.store_u64_le(mut data, dst_at + 8u64, hi)
+    } else {
+        std.buf.copy_within(mut data, dst_at, src_at, s)
+    }
 }
 
 pub fn ColumnData.from_kind(kind: ColumnKind, cap_rows: u64) -> ColumnData {
     match kind {
         ColumnKind.Tag => ColumnData.Tag { count: 0u64 },
-        ColumnKind.Words => {
-            let data: buf<u64> = std.buf.new()
-            std.buf.reserve(mut data, cap_rows)
-            ColumnData.Words { data }
+        ColumnKind.Words => ColumnData.Words {
+            data: std.buf.filled(cap_rows, 0u64),
+            len: 0u64,
         },
-        ColumnKind.Bytes { stride, align } => {
-            let data: buf<u8> = std.buf.new()
-            std.buf.reserve(mut data, cap_rows * stride.to_u64())
-            ColumnData.Bytes { data, stride, align }
+        ColumnKind.Bytes { stride, align } => ColumnData.Bytes {
+            data: std.buf.filled(cap_rows * stride.to_u64(), 0u8),
+            len: 0u64,
+            stride,
+            align,
         },
         ColumnKind.Blobs => {
             let data: buf<u8> = std.buf.new()
             let offsets: Vec<u64> = Vec.with_capacity(cap_rows + 1u64)
             offsets.push(0u64)
             ColumnData.Blobs { data, offsets }
+        },
+        ColumnKind.Floats { lanes: n_lanes } => {
+            let ln = n_lanes.to_u64()
+            let lanes: Vec<buf<f32>> = Vec.with_capacity(ln)
+            for _ in 0..ln {
+                lanes.push(std.buf.filled(cap_rows, 0.0f32))
+            }
+            ColumnData.Floats { lanes, len: 0u64 }
+        },
+    }
+}
+
+/// Allocates a column pre-sized to `cap_rows` with `active_rows` zero-initialized rows (`active_rows <= cap_rows`).
+pub fn ColumnData.from_kind_filled(kind: ColumnKind, cap_rows: u64, active_rows: u64) -> ColumnData {
+    match kind {
+        ColumnKind.Tag => ColumnData.Tag { count: active_rows },
+        ColumnKind.Words => ColumnData.Words {
+            data: std.buf.filled(cap_rows, 0u64),
+            len: active_rows,
+        },
+        ColumnKind.Bytes { stride, align } => ColumnData.Bytes {
+            data: std.buf.filled(cap_rows * stride.to_u64(), 0u8),
+            len: active_rows,
+            stride,
+            align,
+        },
+        ColumnKind.Blobs => {
+            let col = ColumnData.from_kind(kind, cap_rows)
+            col.push_zeroed(active_rows)
+            col
+        },
+        ColumnKind.Floats { lanes: n_lanes } => {
+            let ln = n_lanes.to_u64()
+            let lanes: Vec<buf<f32>> = Vec.with_capacity(ln)
+            for _ in 0..ln {
+                lanes.push(std.buf.filled(cap_rows, 0.0f32))
+            }
+            ColumnData.Floats { lanes, len: active_rows }
         },
     }
 }
@@ -36,15 +182,17 @@ pub fn ColumnData.kind(c: ColumnData) -> ColumnKind {
         ColumnData.Words { .. } => ColumnKind.Words,
         ColumnData.Bytes { stride, align, .. } => ColumnKind.Bytes { stride, align },
         ColumnData.Blobs { .. } => ColumnKind.Blobs,
+        ColumnData.Floats { lanes, .. } => ColumnKind.Floats { lanes: lanes.len().to_u32() },
     }
 }
 
 pub fn ColumnData.len(c: ColumnData) -> u64 {
     match c {
         ColumnData.Tag { count } => count,
-        ColumnData.Words { data } => std.buf.len(data),
-        ColumnData.Bytes { data, stride, .. } => std.buf.len(data) / stride.to_u64(),
+        ColumnData.Words { len, .. } => len,
+        ColumnData.Bytes { len, .. } => len,
         ColumnData.Blobs { offsets, .. } => offsets.len() - 1u64,
+        ColumnData.Floats { len, .. } => len,
     }
 }
 
@@ -56,20 +204,15 @@ pub fn ColumnData.clear(mut c: ColumnData) {
     let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
     c = match owned {
         ColumnData.Tag { .. } => ColumnData.Tag { count: 0u64 },
-        ColumnData.Words { data } => {
-            std.buf.clear(mut data)
-            ColumnData.Words { data }
-        },
-        ColumnData.Bytes { data, stride, align } => {
-            std.buf.clear(mut data)
-            ColumnData.Bytes { data, stride, align }
-        },
+        ColumnData.Words { data, .. } => ColumnData.Words { data, len: 0u64 },
+        ColumnData.Bytes { data, stride, align, .. } => ColumnData.Bytes { data, len: 0u64, stride, align },
         ColumnData.Blobs { data, offsets } => {
             std.buf.clear(mut data)
             offsets.clear()
             offsets.push(0u64)
             ColumnData.Blobs { data, offsets }
         },
+        ColumnData.Floats { lanes, .. } => ColumnData.Floats { lanes, len: 0u64 },
     }
 }
 
@@ -86,12 +229,18 @@ pub fn ColumnData.push_tag(mut c: ColumnData) fails { Error } {
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn ColumnData.push_word(mut c: ColumnData, value: u64) fails { Error } {
     let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
     match owned {
-        ColumnData.Words { data } => {
-            std.buf.push(mut data, value)
-            c = ColumnData.Words { data }
+        ColumnData.Words { data, len } => {
+            let next_len = len + 1u64
+            if (next_len > std.buf.len(data)) {
+                data = grow_words_buf(move data, len, next_len)
+            }
+            std.buf.set(mut data, len, value)
+            c = ColumnData.Words { data, len: next_len }
         },
         other => {
             c = other
@@ -100,24 +249,24 @@ pub fn ColumnData.push_word(mut c: ColumnData, value: u64) fails { Error } {
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn ColumnData.push_bytes(mut c: ColumnData, bytes: [u8]) fails { Error } {
     let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
     match owned {
-        ColumnData.Bytes { data, stride, align } => {
+        ColumnData.Bytes { data, len, stride, align } => {
             let s = stride.to_u64()
             if (bytes.len() != s) {
-                c = ColumnData.Bytes { data, stride, align }
+                c = ColumnData.Bytes { data, len, stride, align }
                 fail Error.InvalidPayloadSize { expected: stride, actual: bytes.len() }
             }
-            let at = std.buf.len(data)
-            let new_len = at + s
-            std.buf.reserve(mut data, s)
-            for _ in 0..s {
-                std.buf.push(mut data, 0u8)
+            let at = len * s
+            let need = at + s
+            if (need > std.buf.len(data)) {
+                data = grow_bytes_buf(move data, at, need)
             }
-            std.buf.copy_from_slice(mut data, at, bytes, 0u64, s)
-            let _ = new_len
-            c = ColumnData.Bytes { data, stride, align }
+            copy_bytes_in(mut data, at, bytes, s)
+            c = ColumnData.Bytes { data, len: len + 1u64, stride, align }
         },
         other => {
             c = other
@@ -126,25 +275,68 @@ pub fn ColumnData.push_bytes(mut c: ColumnData, bytes: [u8]) fails { Error } {
     }
 }
 
-/// Appends `count` zero-initialized rows (`Tag`, `Words`, `Bytes`, or empty `Blobs`).
+@inline
+@overflow(wrap)
+pub fn ColumnData.push_floats(mut c: ColumnData, vals: [f32]) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Floats { lanes, len } => {
+            let n_lanes = lanes.len()
+            if (vals.len() != n_lanes) {
+                c = ColumnData.Floats { lanes, len }
+                fail Error.InvalidPayloadSize { expected: n_lanes.to_u32(), actual: vals.len() }
+            }
+            let next_len = len + 1u64
+            for li in 0..n_lanes {
+                if (next_len > std.buf.len(lanes[li])) {
+                    let old = lanes.replace(li, std.buf.new<f32>()) catch {
+                        std.NotFound => std.buf.new<f32>(),
+                    }
+                    let grown = grow_f32_buf(move old, len, next_len)
+                    let _ = lanes.replace(li, move grown) catch {
+                        std.NotFound => std.buf.new<f32>(),
+                    }
+                }
+                std.buf.set(mut lanes[li], len, vals[li])
+            }
+            c = ColumnData.Floats { lanes, len: next_len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "push_floats requires ColumnData.Floats" }
+        },
+    }
+}
+
+/// Appends `count` zero-initialized rows (`Tag`, `Words`, `Bytes`, empty `Blobs`, or `Floats`).
 pub fn ColumnData.push_zeroed(mut c: ColumnData, count: u64) {
     let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
     c = match owned {
         ColumnData.Tag { count: cur } => ColumnData.Tag { count: cur + count },
-        ColumnData.Words { data } => {
-            std.buf.reserve(mut data, count)
-            for _ in 0..count {
-                std.buf.push(mut data, 0u64)
+        ColumnData.Words { data, len } => {
+            let old_cap = std.buf.len(data)
+            let next_len = len + count
+            if (next_len > old_cap) {
+                data = grow_words_buf(move data, len, next_len)
+            } else {
+                for i in 0..count {
+                    std.buf.set(mut data, len + i, 0u64)
+                }
             }
-            ColumnData.Words { data }
+            ColumnData.Words { data, len: next_len }
         },
-        ColumnData.Bytes { data, stride, align } => {
-            let total = count * stride.to_u64()
-            std.buf.reserve(mut data, total)
-            for _ in 0..total {
-                std.buf.push(mut data, 0u8)
+        ColumnData.Bytes { data, len, stride, align } => {
+            let old_cap = std.buf.len(data)
+            let s = stride.to_u64()
+            let start = len * s
+            let total = count * s
+            let need = start + total
+            if (need > old_cap) {
+                data = grow_bytes_buf(move data, start, need)
+            } else if (total > 0u64) {
+                zero_bytes_range(mut data, start, total)
             }
-            ColumnData.Bytes { data, stride, align }
+            ColumnData.Bytes { data, len: len + count, stride, align }
         },
         ColumnData.Blobs { data, offsets } => {
             let tail = offsets[offsets.len() - 1u64]
@@ -153,6 +345,27 @@ pub fn ColumnData.push_zeroed(mut c: ColumnData, count: u64) {
                 offsets.push(tail)
             }
             ColumnData.Blobs { data, offsets }
+        },
+        ColumnData.Floats { lanes, len } => {
+            let next_len = len + count
+            let n_lanes = lanes.len()
+            for li in 0..n_lanes {
+                let old_cap = std.buf.len(lanes[li])
+                if (next_len > old_cap) {
+                    let old = lanes.replace(li, std.buf.new<f32>()) catch {
+                        std.NotFound => std.buf.new<f32>(),
+                    }
+                    let grown = grow_f32_buf(move old, len, next_len)
+                    let _ = lanes.replace(li, move grown) catch {
+                        std.NotFound => std.buf.new<f32>(),
+                    }
+                } else {
+                    for i in 0..count {
+                        std.buf.set(mut lanes[li], len + i, 0.0f32)
+                    }
+                }
+            }
+            ColumnData.Floats { lanes, len: next_len }
         },
     }
 }
@@ -180,12 +393,13 @@ pub fn ColumnData.push_blob(mut c: ColumnData, bytes: [u8]) fails { Error } {
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn ColumnData.get_word(c: ColumnData, row: u64) -> u64 fails { Error } {
     match c {
-        ColumnData.Words { data } => {
-            let n = std.buf.len(data)
-            if (row >= n) {
-                fail Error.OutOfBounds { index: row, len: n }
+        ColumnData.Words { data, len } => {
+            if (row >= len) {
+                fail Error.OutOfBounds { index: row, len }
             }
             std.buf.get(data, row)
         },
@@ -193,17 +407,18 @@ pub fn ColumnData.get_word(c: ColumnData, row: u64) -> u64 fails { Error } {
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn ColumnData.set_word(mut c: ColumnData, row: u64, value: u64) fails { Error } {
     let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
     match owned {
-        ColumnData.Words { data } => {
-            let n = std.buf.len(data)
-            if (row >= n) {
-                c = ColumnData.Words { data }
-                fail Error.OutOfBounds { index: row, len: n }
+        ColumnData.Words { data, len } => {
+            if (row >= len) {
+                c = ColumnData.Words { data, len }
+                fail Error.OutOfBounds { index: row, len }
             }
             std.buf.set(mut data, row, value)
-            c = ColumnData.Words { data }
+            c = ColumnData.Words { data, len }
         },
         other => {
             c = other
@@ -212,14 +427,15 @@ pub fn ColumnData.set_word(mut c: ColumnData, row: u64, value: u64) fails { Erro
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn ColumnData.get_bytes(c: ColumnData, row: u64) -> [u8] from { c } fails { Error } {
     match c {
-        ColumnData.Bytes { data, stride, .. } => {
-            let s = stride.to_u64()
-            let n = std.buf.len(data) / s
-            if (row >= n) {
-                fail Error.OutOfBounds { index: row, len: n }
+        ColumnData.Bytes { data, len, stride, .. } => {
+            if (row >= len) {
+                fail Error.OutOfBounds { index: row, len }
             }
+            let s = stride.to_u64()
             let start = row * s
             std.buf.slice_u8(data, start, start + s)
         },
@@ -227,27 +443,111 @@ pub fn ColumnData.get_bytes(c: ColumnData, row: u64) -> [u8] from { c } fails { 
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn ColumnData.set_bytes(mut c: ColumnData, row: u64, bytes: [u8]) fails { Error } {
     let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
     match owned {
-        ColumnData.Bytes { data, stride, align } => {
-            let s = stride.to_u64()
-            let n = std.buf.len(data) / s
-            if (row >= n) {
-                c = ColumnData.Bytes { data, stride, align }
-                fail Error.OutOfBounds { index: row, len: n }
+        ColumnData.Bytes { data, len, stride, align } => {
+            if (row >= len) {
+                c = ColumnData.Bytes { data, len, stride, align }
+                fail Error.OutOfBounds { index: row, len }
             }
+            let s = stride.to_u64()
             if (bytes.len() != s) {
-                c = ColumnData.Bytes { data, stride, align }
+                c = ColumnData.Bytes { data, len, stride, align }
                 fail Error.InvalidPayloadSize { expected: stride, actual: bytes.len() }
             }
-            std.buf.copy_from_slice(mut data, row * s, bytes, 0u64, s)
-            c = ColumnData.Bytes { data, stride, align }
+            copy_bytes_in(mut data, row * s, bytes, s)
+            c = ColumnData.Bytes { data, len, stride, align }
         },
         other => {
             c = other
             fail Error.InvalidLayout { message: "set_bytes requires ColumnData.Bytes" }
         },
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn ColumnData.set_floats(mut c: ColumnData, row: u64, vals: [f32]) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Floats { lanes, len } => {
+            if (row >= len) {
+                c = ColumnData.Floats { lanes, len }
+                fail Error.OutOfBounds { index: row, len }
+            }
+            let n_lanes = lanes.len()
+            if (vals.len() != n_lanes) {
+                c = ColumnData.Floats { lanes, len }
+                fail Error.InvalidPayloadSize { expected: n_lanes.to_u32(), actual: vals.len() }
+            }
+            for li in 0..n_lanes {
+                std.buf.set(mut lanes[li], row, vals[li])
+            }
+            c = ColumnData.Floats { lanes, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "set_floats requires ColumnData.Floats" }
+        },
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn ColumnData.get_float_lane(c: ColumnData, lane: u64, row: u64) -> f32 fails { Error } {
+    match c {
+        ColumnData.Floats { lanes, len } => {
+            if (lane >= lanes.len()) {
+                fail Error.OutOfBounds { index: lane, len: lanes.len() }
+            }
+            if (row >= len) {
+                fail Error.OutOfBounds { index: row, len }
+            }
+            std.buf.get(lanes[lane], row)
+        },
+        _ => fail Error.InvalidLayout { message: "get_float_lane requires ColumnData.Floats" },
+    }
+}
+
+pub fn ColumnData.get_floats(c: ColumnData, row: u64) -> Vec<f32> fails { Error } {
+    match c {
+        ColumnData.Floats { lanes, len } => {
+            if (row >= len) {
+                fail Error.OutOfBounds { index: row, len }
+            }
+            let n_lanes = lanes.len()
+            let out: Vec<f32> = Vec.with_capacity(n_lanes)
+            for li in 0..n_lanes {
+                out.push(std.buf.get(lanes[li], row))
+            }
+            out
+        },
+        _ => fail Error.InvalidLayout { message: "get_floats requires ColumnData.Floats" },
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn ColumnData.float_lane_view(c: ColumnData, lane: u64) -> [f32] from { c } fails { Error } {
+    match c {
+        ColumnData.Floats { lanes, len } => {
+            if (lane >= lanes.len()) {
+                fail Error.OutOfBounds { index: lane, len: lanes.len() }
+            }
+            std.buf.slice(lanes[lane], 0u64, len)
+        },
+        _ => fail Error.InvalidLayout { message: "float_lane_view requires ColumnData.Floats" },
+    }
+}
+
+@inline
+pub fn ColumnData.float_lane_count(c: ColumnData) -> u64 fails { Error } {
+    match c {
+        ColumnData.Floats { lanes, .. } => lanes.len(),
+        _ => fail Error.InvalidLayout { message: "float_lane_count requires ColumnData.Floats" },
     }
 }
 
@@ -321,20 +621,102 @@ pub fn ColumnData.set_blob(mut c: ColumnData, row: u64, bytes: [u8]) fails { Err
 
 pub fn ColumnData.words_view(c: ColumnData) -> [u64] from { c } fails { Error } {
     match c {
-        ColumnData.Words { data } => std.buf.view_of(data),
+        ColumnData.Words { data, len } => std.buf.slice(data, 0u64, len),
         _ => fail Error.InvalidLayout { message: "words_view requires ColumnData.Words" },
     }
 }
 
 pub fn ColumnData.bytes_view(c: ColumnData) -> [u8] from { c } fails { Error } {
     match c {
-        ColumnData.Bytes { data, .. } => std.buf.view_of(data),
+        ColumnData.Bytes { data, len, stride, .. } => std.buf.slice_u8(data, 0u64, len * stride.to_u64()),
         _ => fail Error.InvalidLayout { message: "bytes_view requires ColumnData.Bytes" },
     }
 }
 
-/// Removes `row` in O(1) for `Tag`/`Words`/`Bytes` by moving the last row into its place.
+pub fn ColumnData.words_slice(c: ColumnData, start: u64, end: u64) -> [u64] from { c } fails { Error } {
+    match c {
+        ColumnData.Words { data, len } => {
+            if (start > end || end > len) {
+                fail Error.OutOfBounds { index: end, len }
+            }
+            std.buf.slice(data, start, end)
+        },
+        _ => fail Error.InvalidLayout { message: "words_slice requires ColumnData.Words" },
+    }
+}
+
+pub fn ColumnData.bytes_slice(c: ColumnData, start: u64, end: u64) -> [u8] from { c } fails { Error } {
+    match c {
+        ColumnData.Bytes { data, len, stride, .. } => {
+            if (start > end || end > len) {
+                fail Error.OutOfBounds { index: end, len }
+            }
+            let s = stride.to_u64()
+            std.buf.slice_u8(data, start * s, end * s)
+        },
+        _ => fail Error.InvalidLayout { message: "bytes_slice requires ColumnData.Bytes" },
+    }
+}
+
+@cold
+priv fn swap_remove_blobs(mut data: buf<u8>, mut offsets: Vec<u64>, row: u64) fails { Error } {
+    let n = offsets.len() - 1u64
+    if (row >= n) {
+        fail Error.OutOfBounds { index: row, len: n }
+    }
+    let last = n - 1u64
+    if (row == last) {
+        let last_start = offsets[last]
+        std.buf.truncate(mut data, last_start)
+        let _ = offsets.pop() catch { std.NotFound => 0u64 }
+    } else {
+        let r_start = offsets[row]
+        let r_end = offsets[row + 1u64]
+        let r_len = r_end - r_start
+        let l_start = offsets[last]
+        let l_end = offsets[last + 1u64]
+        let l_len = l_end - l_start
+        let mid_len = l_start - r_end
+        if (l_len == r_len) {
+            if (l_len > 0u64) {
+                std.buf.copy_within(mut data, r_start, l_start, l_len)
+            }
+            std.buf.truncate(mut data, l_start)
+        } else {
+            let saved: buf<u8> = std.buf.new()
+            if (l_len > 0u64) {
+                std.buf.reserve(mut saved, l_len)
+                for _ in 0..l_len {
+                    std.buf.push(mut saved, 0u8)
+                }
+                std.buf.copy_from_slice(mut saved, 0u64, std.buf.view_of(data), l_start, l_len)
+            }
+            if (l_len > r_len) {
+                let grow = l_len - r_len
+                std.buf.reserve(mut data, grow)
+                for _ in 0..grow {
+                    std.buf.push(mut data, 0u8)
+                }
+            }
+            if (mid_len > 0u64) {
+                std.buf.copy_within(mut data, r_start + l_len, r_end, mid_len)
+            }
+            if (l_len > 0u64) {
+                std.buf.copy_from_slice(mut data, r_start, std.buf.view_of(saved), 0u64, l_len)
+            }
+            std.buf.truncate(mut data, r_start + l_len + mid_len)
+        }
+        for k in (row + 1u64)..=last {
+            offsets[k] = offsets[k] - r_len + l_len
+        }
+        let _ = offsets.pop() catch { std.NotFound => 0u64 }
+    }
+}
+
+/// Removes `row` in O(1) for `Tag`/`Words`/`Bytes`/`Floats` by moving the last row into its place.
 /// For `Blobs`, replaces `row`'s payload with the last row's payload and updates offsets.
+@inline
+@overflow(wrap)
 pub fn ColumnData.swap_remove(mut c: ColumnData, row: u64) fails { Error } {
     let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
     match owned {
@@ -345,92 +727,61 @@ pub fn ColumnData.swap_remove(mut c: ColumnData, row: u64) fails { Error } {
             }
             c = ColumnData.Tag { count: count - 1u64 }
         },
-        ColumnData.Words { data } => {
-            let n = std.buf.len(data)
-            if (row >= n) {
-                c = ColumnData.Words { data }
-                fail Error.OutOfBounds { index: row, len: n }
+        ColumnData.Words { data, len } => {
+            if (row >= len) {
+                c = ColumnData.Words { data, len }
+                fail Error.OutOfBounds { index: row, len }
             }
-            let last = n - 1u64
+            let last = len - 1u64
             if (row < last) {
-                std.buf.swap(mut data, row, last)
+                std.buf.set(mut data, row, std.buf.get(data, last))
             }
-            let _ = std.buf.pop(mut data)
-            c = ColumnData.Words { data }
+            c = ColumnData.Words { data, len: last }
         },
-        ColumnData.Bytes { data, stride, align } => {
+        ColumnData.Bytes { data, len, stride, align } => {
+            if (row >= len) {
+                c = ColumnData.Bytes { data, len, stride, align }
+                fail Error.OutOfBounds { index: row, len }
+            }
             let s = stride.to_u64()
-            let n = std.buf.len(data) / s
-            if (row >= n) {
-                c = ColumnData.Bytes { data, stride, align }
-                fail Error.OutOfBounds { index: row, len: n }
-            }
-            let last = n - 1u64
+            let last = len - 1u64
             if (row < last) {
-                std.buf.copy_within(mut data, row * s, last * s, s)
+                swap_move_bytes(mut data, row * s, last * s, s)
             }
-            std.buf.truncate(mut data, last * s)
-            c = ColumnData.Bytes { data, stride, align }
+            c = ColumnData.Bytes { data, len: last, stride, align }
         },
         ColumnData.Blobs { data, offsets } => {
-            let n = offsets.len() - 1u64
-            if (row >= n) {
-                c = ColumnData.Blobs { data, offsets }
-                fail Error.OutOfBounds { index: row, len: n }
+            let res = try {
+                swap_remove_blobs(mut data, mut offsets, row)?
+            } catch {
+                err => {
+                    c = ColumnData.Blobs { data, offsets }
+                    fail err
+                },
             }
-            let last = n - 1u64
-            if (row == last) {
-                let last_start = offsets[last]
-                std.buf.truncate(mut data, last_start)
-                let _ = offsets.pop() catch { std.NotFound => 0u64 }
-            } else {
-                let r_start = offsets[row]
-                let r_end = offsets[row + 1u64]
-                let r_len = r_end - r_start
-                let l_start = offsets[last]
-                let l_end = offsets[last + 1u64]
-                let l_len = l_end - l_start
-                let mid_len = l_start - r_end
-                if (l_len == r_len) {
-                    if (l_len > 0u64) {
-                        std.buf.copy_within(mut data, r_start, l_start, l_len)
-                    }
-                    std.buf.truncate(mut data, l_start)
-                } else {
-                    let saved: buf<u8> = std.buf.new()
-                    if (l_len > 0u64) {
-                        std.buf.reserve(mut saved, l_len)
-                        for _ in 0..l_len {
-                            std.buf.push(mut saved, 0u8)
-                        }
-                        std.buf.copy_from_slice(mut saved, 0u64, std.buf.view_of(data), l_start, l_len)
-                    }
-                    if (l_len > r_len) {
-                        let grow = l_len - r_len
-                        std.buf.reserve(mut data, grow)
-                        for _ in 0..grow {
-                            std.buf.push(mut data, 0u8)
-                        }
-                    }
-                    if (mid_len > 0u64) {
-                        std.buf.copy_within(mut data, r_start + l_len, r_end, mid_len)
-                    }
-                    if (l_len > 0u64) {
-                        std.buf.copy_from_slice(mut data, r_start, std.buf.view_of(saved), 0u64, l_len)
-                    }
-                    std.buf.truncate(mut data, r_start + l_len + mid_len)
-                }
-                for k in (row + 1u64)..=last {
-                    offsets[k] = offsets[k] - r_len + l_len
-                }
-                let _ = offsets.pop() catch { std.NotFound => 0u64 }
-            }
+            let _ = res
             c = ColumnData.Blobs { data, offsets }
+        },
+        ColumnData.Floats { lanes, len } => {
+            if (row >= len) {
+                c = ColumnData.Floats { lanes, len }
+                fail Error.OutOfBounds { index: row, len }
+            }
+            let last = len - 1u64
+            if (row < last) {
+                let n_lanes = lanes.len()
+                for li in 0..n_lanes {
+                    std.buf.set(mut lanes[li], row, std.buf.get(lanes[li], last))
+                }
+            }
+            c = ColumnData.Floats { lanes, len: last }
         },
     }
 }
 
 /// Appends row `src_row` from `src` onto `dst` (must have matching kind and stride).
+@inline
+@overflow(wrap)
 pub fn copy_row_into(src: ColumnData, src_row: u64, mut dst: ColumnData) fails { Error } {
     match src {
         ColumnData.Tag { count } => {
@@ -439,19 +790,17 @@ pub fn copy_row_into(src: ColumnData, src_row: u64, mut dst: ColumnData) fails {
             }
             dst.push_tag()?
         },
-        ColumnData.Words { data } => {
-            let n = std.buf.len(data)
-            if (src_row >= n) {
-                fail Error.OutOfBounds { index: src_row, len: n }
+        ColumnData.Words { data, len } => {
+            if (src_row >= len) {
+                fail Error.OutOfBounds { index: src_row, len }
             }
             dst.push_word(std.buf.get(data, src_row))?
         },
-        ColumnData.Bytes { data, stride, .. } => {
-            let s = stride.to_u64()
-            let n = std.buf.len(data) / s
-            if (src_row >= n) {
-                fail Error.OutOfBounds { index: src_row, len: n }
+        ColumnData.Bytes { data, len, stride, .. } => {
+            if (src_row >= len) {
+                fail Error.OutOfBounds { index: src_row, len }
             }
+            let s = stride.to_u64()
             let start = src_row * s
             dst.push_bytes(std.buf.slice_u8(data, start, start + s))?
         },
@@ -461,6 +810,17 @@ pub fn copy_row_into(src: ColumnData, src_row: u64, mut dst: ColumnData) fails {
                 fail Error.OutOfBounds { index: src_row, len: n }
             }
             dst.push_blob(std.buf.slice_u8(data, offsets[src_row], offsets[src_row + 1u64]))?
+        },
+        ColumnData.Floats { lanes, len } => {
+            if (src_row >= len) {
+                fail Error.OutOfBounds { index: src_row, len }
+            }
+            let n_lanes = lanes.len()
+            let tmp: Vec<f32> = Vec.with_capacity(n_lanes)
+            for li in 0..n_lanes {
+                tmp.push(std.buf.get(lanes[li], src_row))
+            }
+            dst.push_floats(tmp.view_of())?
         },
     }
 }
@@ -476,19 +836,17 @@ pub fn overwrite_row_from(mut dst: ColumnData, dst_row: u64, src: ColumnData, sr
                 fail Error.OutOfBounds { index: dst_row, len: dst.len() }
             }
         },
-        ColumnData.Words { data } => {
-            let n = std.buf.len(data)
-            if (src_row >= n) {
-                fail Error.OutOfBounds { index: src_row, len: n }
+        ColumnData.Words { data, len } => {
+            if (src_row >= len) {
+                fail Error.OutOfBounds { index: src_row, len }
             }
             dst.set_word(dst_row, std.buf.get(data, src_row))?
         },
-        ColumnData.Bytes { data, stride, .. } => {
-            let s = stride.to_u64()
-            let n = std.buf.len(data) / s
-            if (src_row >= n) {
-                fail Error.OutOfBounds { index: src_row, len: n }
+        ColumnData.Bytes { data, len, stride, .. } => {
+            if (src_row >= len) {
+                fail Error.OutOfBounds { index: src_row, len }
             }
+            let s = stride.to_u64()
             let start = src_row * s
             dst.set_bytes(dst_row, std.buf.slice_u8(data, start, start + s))?
         },
@@ -499,6 +857,17 @@ pub fn overwrite_row_from(mut dst: ColumnData, dst_row: u64, src: ColumnData, sr
             }
             dst.set_blob(dst_row, std.buf.slice_u8(data, offsets[src_row], offsets[src_row + 1u64]))?
         },
+        ColumnData.Floats { lanes, len } => {
+            if (src_row >= len) {
+                fail Error.OutOfBounds { index: src_row, len }
+            }
+            let n_lanes = lanes.len()
+            let tmp: Vec<f32> = Vec.with_capacity(n_lanes)
+            for li in 0..n_lanes {
+                tmp.push(std.buf.get(lanes[li], src_row))
+            }
+            dst.set_floats(dst_row, tmp.view_of())?
+        },
     }
 }
 
@@ -506,10 +875,10 @@ pub fn overwrite_row_from(mut dst: ColumnData, dst_row: u64, src: ColumnData, sr
 pub fn ColumnData.with_bytes_mut(mut c: ColumnData, f: (mut [u8]) -> ()) fails { Error } {
     let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
     match owned {
-        ColumnData.Bytes { data, stride, align } => {
-            let slice = std.buf.view_of_mut(mut data)
+        ColumnData.Bytes { data, len, stride, align } => {
+            let slice = std.buf.slice_u8_mut(mut data, 0u64, len * stride.to_u64())
             f(mut slice)
-            c = ColumnData.Bytes { data, stride, align }
+            c = ColumnData.Bytes { data, len, stride, align }
         },
         other => {
             c = other
@@ -519,17 +888,591 @@ pub fn ColumnData.with_bytes_mut(mut c: ColumnData, f: (mut [u8]) -> ()) fails {
 }
 
 /// Mutates raw `Words` column storage in place with zero heap allocation or copy.
+@inline
 pub fn ColumnData.with_words_mut(mut c: ColumnData, f: (mut [u64]) -> ()) fails { Error } {
     let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
     match owned {
-        ColumnData.Words { data } => {
-            let slice = std.buf.view_of_mut(mut data)
+        ColumnData.Words { data, len } => {
+            let slice = std.buf.slice_mut(mut data, 0u64, len)
             f(mut slice)
-            c = ColumnData.Words { data }
+            c = ColumnData.Words { data, len }
         },
         other => {
             c = other
             fail Error.InvalidLayout { message: "with_words_mut requires ColumnData.Words" }
+        },
+    }
+}
+
+/// Mutates raw `Bytes` column storage in place, passing `(row_count, mut bytes)`.
+@inline
+pub fn ColumnData.with_bytes_counted_mut(mut c: ColumnData, f: (u64, mut [u8]) -> ()) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Bytes { data, len, stride, align } => {
+            let slice = std.buf.slice_u8_mut(mut data, 0u64, len * stride.to_u64())
+            f(len, mut slice)
+            c = ColumnData.Bytes { data, len, stride, align }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_bytes_counted_mut requires ColumnData.Bytes" }
+        },
+    }
+}
+
+/// Mutates a row range `[start..end)` of raw `Bytes` column storage in place.
+pub fn ColumnData.with_bytes_slice_mut(
+    mut c: ColumnData,
+    start: u64,
+    end: u64,
+    f: (mut [u8]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Bytes { data, len, stride, align } => {
+            if (start > end || end > len) {
+                c = ColumnData.Bytes { data, len, stride, align }
+                fail Error.OutOfBounds { index: end, len }
+            }
+            let s = stride.to_u64()
+            let slice = std.buf.slice_u8_mut(mut data, start * s, end * s)
+            f(mut slice)
+            c = ColumnData.Bytes { data, len, stride, align }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_bytes_slice_mut requires ColumnData.Bytes" }
+        },
+    }
+}
+
+/// Mutates a row range `[start..end)` of raw `Words` column storage in place.
+pub fn ColumnData.with_words_slice_mut(
+    mut c: ColumnData,
+    start: u64,
+    end: u64,
+    f: (mut [u64]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Words { data, len } => {
+            if (start > end || end > len) {
+                c = ColumnData.Words { data, len }
+                fail Error.OutOfBounds { index: end, len }
+            }
+            let slice = std.buf.slice_mut(mut data, start, end)
+            f(mut slice)
+            c = ColumnData.Words { data, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_words_slice_mut requires ColumnData.Words" }
+        },
+    }
+}
+
+/// Mutates a row range `[start..end)` of raw `Bytes` column storage alongside a read-only slice.
+pub fn ColumnData.with_bytes_slice_rw(
+    mut c: ColumnData,
+    start: u64,
+    end: u64,
+    read_bytes: [u8],
+    f: ([u8], mut [u8]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Bytes { data, len, stride, align } => {
+            if (start > end || end > len) {
+                c = ColumnData.Bytes { data, len, stride, align }
+                fail Error.OutOfBounds { index: end, len }
+            }
+            let s = stride.to_u64()
+            let slice = std.buf.slice_u8_mut(mut data, start * s, end * s)
+            f(read_bytes, mut slice)
+            c = ColumnData.Bytes { data, len, stride, align }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_bytes_slice_rw requires ColumnData.Bytes" }
+        },
+    }
+}
+
+/// Mutates a row range `[start..end)` of raw `Words` column storage alongside a read-only slice.
+pub fn ColumnData.with_words_slice_rw(
+    mut c: ColumnData,
+    start: u64,
+    end: u64,
+    read_words: [u64],
+    f: ([u64], mut [u64]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Words { data, len } => {
+            if (start > end || end > len) {
+                c = ColumnData.Words { data, len }
+                fail Error.OutOfBounds { index: end, len }
+            }
+            let slice = std.buf.slice_mut(mut data, start, end)
+            f(read_words, mut slice)
+            c = ColumnData.Words { data, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_words_slice_rw requires ColumnData.Words" }
+        },
+    }
+}
+
+/// Mutates a row range `[start..end)` of raw `Words` column storage, passing `(count, mut words)`.
+pub fn ColumnData.with_words_slice_counted_mut(
+    mut c: ColumnData,
+    start: u64,
+    end: u64,
+    f: (u64, mut [u64]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Words { data, len } => {
+            if (start > end || end > len) {
+                c = ColumnData.Words { data, len }
+                fail Error.OutOfBounds { index: end, len }
+            }
+            let slice = std.buf.slice_mut(mut data, start, end)
+            f(end - start, mut slice)
+            c = ColumnData.Words { data, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_words_slice_counted_mut requires ColumnData.Words" }
+        },
+    }
+}
+
+/// Mutates a row range `[start..end)` of raw `Bytes` column storage, passing `(count, mut bytes)`.
+pub fn ColumnData.with_bytes_slice_counted_mut(
+    mut c: ColumnData,
+    start: u64,
+    end: u64,
+    f: (u64, mut [u8]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Bytes { data, len, stride, align } => {
+            if (start > end || end > len) {
+                c = ColumnData.Bytes { data, len, stride, align }
+                fail Error.OutOfBounds { index: end, len }
+            }
+            let s = stride.to_u64()
+            let slice = std.buf.slice_u8_mut(mut data, start * s, end * s)
+            f(end - start, mut slice)
+            c = ColumnData.Bytes { data, len, stride, align }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_bytes_slice_counted_mut requires ColumnData.Bytes" }
+        },
+    }
+}
+
+/// Mutates a row range `[start..end)` of raw `Bytes` column storage with count and a read-only slice.
+pub fn ColumnData.with_bytes_slice_rw_counted(
+    mut c: ColumnData,
+    start: u64,
+    end: u64,
+    read_bytes: [u8],
+    f: (u64, [u8], mut [u8]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Bytes { data, len, stride, align } => {
+            if (start > end || end > len) {
+                c = ColumnData.Bytes { data, len, stride, align }
+                fail Error.OutOfBounds { index: end, len }
+            }
+            let s = stride.to_u64()
+            let slice = std.buf.slice_u8_mut(mut data, start * s, end * s)
+            f(end - start, read_bytes, mut slice)
+            c = ColumnData.Bytes { data, len, stride, align }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_bytes_slice_rw_counted requires ColumnData.Bytes" }
+        },
+    }
+}
+
+/// Mutates a row range `[start..end)` of raw `Words` column storage with count and a read-only slice.
+pub fn ColumnData.with_words_slice_rw_counted(
+    mut c: ColumnData,
+    start: u64,
+    end: u64,
+    read_words: [u64],
+    f: (u64, [u64], mut [u64]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Words { data, len } => {
+            if (start > end || end > len) {
+                c = ColumnData.Words { data, len }
+                fail Error.OutOfBounds { index: end, len }
+            }
+            let slice = std.buf.slice_mut(mut data, start, end)
+            f(end - start, read_words, mut slice)
+            c = ColumnData.Words { data, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_words_slice_rw_counted requires ColumnData.Words" }
+        },
+    }
+}
+
+/// Mutates raw `Bytes` column storage alongside a borrowed read-only byte slice.
+pub fn ColumnData.with_bytes_rw_slice(
+    mut c: ColumnData,
+    read_bytes: [u8],
+    f: ([u8], mut [u8]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Bytes { data, len, stride, align } => {
+            let slice = std.buf.slice_u8_mut(mut data, 0u64, len * stride.to_u64())
+            f(read_bytes, mut slice)
+            c = ColumnData.Bytes { data, len, stride, align }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_bytes_rw_slice requires ColumnData.Bytes" }
+        },
+    }
+}
+
+/// Mutates raw `Bytes` column storage alongside a borrowed read-only byte slice and entity count.
+@inline
+pub fn ColumnData.with_bytes_rw_counted(
+    mut c: ColumnData,
+    count: u64,
+    read_bytes: [u8],
+    f: (u64, [u8], mut [u8]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Bytes { data, len, stride, align } => {
+            let slice = std.buf.slice_u8_mut(mut data, 0u64, len * stride.to_u64())
+            f(count, read_bytes, mut slice)
+            c = ColumnData.Bytes { data, len, stride, align }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_bytes_rw_counted requires ColumnData.Bytes" }
+        },
+    }
+}
+
+/// Mutates raw `Words` column storage alongside a borrowed read-only word slice.
+pub fn ColumnData.with_words_rw_slice(
+    mut c: ColumnData,
+    read_words: [u64],
+    f: ([u64], mut [u64]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Words { data, len } => {
+            let slice = std.buf.slice_mut(mut data, 0u64, len)
+            f(read_words, mut slice)
+            c = ColumnData.Words { data, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_words_rw_slice requires ColumnData.Words" }
+        },
+    }
+}
+
+/// Mutates raw `Words` column storage alongside a borrowed read-only word slice and entity count.
+@inline
+pub fn ColumnData.with_words_rw_counted(
+    mut c: ColumnData,
+    count: u64,
+    read_words: [u64],
+    f: (u64, [u64], mut [u64]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Words { data, len } => {
+            let slice = std.buf.slice_mut(mut data, 0u64, len)
+            f(count, read_words, mut slice)
+            c = ColumnData.Words { data, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_words_rw_counted requires ColumnData.Words" }
+        },
+    }
+}
+
+/// Mutates raw `Bytes` column storage alongside two borrowed read-only byte slices and entity count.
+pub fn ColumnData.with_bytes_rw2_counted(
+    mut c: ColumnData,
+    count: u64,
+    read_a: [u8],
+    read_b: [u8],
+    f: (u64, [u8], [u8], mut [u8]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Bytes { data, len, stride, align } => {
+            let slice = std.buf.slice_u8_mut(mut data, 0u64, len * stride.to_u64())
+            f(count, read_a, read_b, mut slice)
+            c = ColumnData.Bytes { data, len, stride, align }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_bytes_rw2_counted requires ColumnData.Bytes" }
+        },
+    }
+}
+
+/// Mutates raw `Words` column storage alongside two borrowed read-only word slices and entity count.
+pub fn ColumnData.with_words_rw2_counted(
+    mut c: ColumnData,
+    count: u64,
+    read_a: [u64],
+    read_b: [u64],
+    f: (u64, [u64], [u64], mut [u64]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Words { data, len } => {
+            let slice = std.buf.slice_mut(mut data, 0u64, len)
+            f(count, read_a, read_b, mut slice)
+            c = ColumnData.Words { data, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_words_rw2_counted requires ColumnData.Words" }
+        },
+    }
+}
+
+/// Mutates two disjoint raw `Bytes` columns alongside a borrowed read-only byte slice and entity count.
+pub fn with_bytes_rww_counted(
+    mut col_b: ColumnData,
+    mut col_c: ColumnData,
+    count: u64,
+    read_a: [u8],
+    f: (u64, [u8], mut [u8], mut [u8]) -> (),
+) fails { Error } {
+    let owned_b = std.mem.replace(mut col_b, ColumnData.Tag { count: 0u64 })
+    match owned_b {
+        ColumnData.Bytes { data: data_b, len: len_b, stride: stride_b, align: align_b } => {
+            let owned_c = std.mem.replace(mut col_c, ColumnData.Tag { count: 0u64 })
+            match owned_c {
+                ColumnData.Bytes { data: data_c, len: len_c, stride: stride_c, align: align_c } => {
+                    let slice_b = std.buf.slice_u8_mut(mut data_b, 0u64, len_b * stride_b.to_u64())
+                    let slice_c = std.buf.slice_u8_mut(mut data_c, 0u64, len_c * stride_c.to_u64())
+                    f(count, read_a, mut slice_b, mut slice_c)
+                    col_b = ColumnData.Bytes { data: data_b, len: len_b, stride: stride_b, align: align_b }
+                    col_c = ColumnData.Bytes { data: data_c, len: len_c, stride: stride_c, align: align_c }
+                },
+                other_c => {
+                    col_b = ColumnData.Bytes { data: data_b, len: len_b, stride: stride_b, align: align_b }
+                    col_c = other_c
+                    fail Error.InvalidLayout { message: "with_bytes_rww_counted requires ColumnData.Bytes" }
+                },
+            }
+        },
+        other_b => {
+            col_b = other_b
+            fail Error.InvalidLayout { message: "with_bytes_rww_counted requires ColumnData.Bytes" }
+        },
+    }
+}
+
+/// Mutates raw `Bytes` column storage alongside an optional read-only byte slice and entity count.
+pub fn ColumnData.with_bytes_opt_rw_counted(
+    mut c: ColumnData,
+    count: u64,
+    opt_read: Option<[u8]>,
+    f: (u64, Option<[u8]>, mut [u8]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Bytes { data, len, stride, align } => {
+            let slice = std.buf.slice_u8_mut(mut data, 0u64, len * stride.to_u64())
+            f(count, opt_read, mut slice)
+            c = ColumnData.Bytes { data, len, stride, align }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_bytes_opt_rw_counted requires ColumnData.Bytes" }
+        },
+    }
+}
+
+/// Mutates raw `Words` column storage alongside an optional read-only word slice and entity count.
+pub fn ColumnData.with_words_opt_rw_counted(
+    mut c: ColumnData,
+    count: u64,
+    opt_read: Option<[u64]>,
+    f: (u64, Option<[u64]>, mut [u64]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Words { data, len } => {
+            let slice = std.buf.slice_mut(mut data, 0u64, len)
+            f(count, opt_read, mut slice)
+            c = ColumnData.Words { data, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_words_opt_rw_counted requires ColumnData.Words" }
+        },
+    }
+}
+
+/// Mutates one planar `f32` lane in place, passing `(row_count, mut lane)`.
+@inline
+pub fn ColumnData.with_float_lane_counted_mut(
+    mut c: ColumnData,
+    lane: u64,
+    f: (u64, mut [f32]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Floats { lanes, len } => {
+            if (lane >= lanes.len()) {
+                let n_lanes = lanes.len()
+                c = ColumnData.Floats { lanes, len }
+                fail Error.OutOfBounds { index: lane, len: n_lanes }
+            }
+            let slice = std.buf.slice_mut(mut lanes[lane], 0u64, len)
+            f(len, mut slice)
+            c = ColumnData.Floats { lanes, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_float_lane_counted_mut requires ColumnData.Floats" }
+        },
+    }
+}
+
+/// Mutates every planar `f32` lane in place, calling `f(lane_idx, row_count, mut lane)`.
+@inline
+pub fn ColumnData.with_floats_lanes_counted_mut(
+    mut c: ColumnData,
+    f: (u64, u64, mut [f32]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Floats { lanes, len } => {
+            let n_lanes = lanes.len()
+            for li in 0..n_lanes {
+                let slice = std.buf.slice_mut(mut lanes[li], 0u64, len)
+                f(li, len, mut slice)
+            }
+            c = ColumnData.Floats { lanes, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_floats_lanes_counted_mut requires ColumnData.Floats" }
+        },
+    }
+}
+
+/// Mutates one planar `f32` lane alongside a borrowed read-only lane slice.
+@inline
+pub fn ColumnData.with_floats_lane_rw_counted(
+    mut c: ColumnData,
+    lane: u64,
+    count: u64,
+    read_lane: [f32],
+    f: (u64, u64, [f32], mut [f32]) -> (),
+) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Floats { lanes, len } => {
+            if (lane >= lanes.len()) {
+                let n_lanes = lanes.len()
+                c = ColumnData.Floats { lanes, len }
+                fail Error.OutOfBounds { index: lane, len: n_lanes }
+            }
+            let slice = std.buf.slice_mut(mut lanes[lane], 0u64, len)
+            f(lane, count, read_lane, mut slice)
+            c = ColumnData.Floats { lanes, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "with_floats_lane_rw_counted requires ColumnData.Floats" }
+        },
+    }
+}
+
+/// Extracts the backing `buf<u64>` and active length from a `Words` column with zero copy.
+pub fn ColumnData.take_words_buf(mut c: ColumnData) -> (buf<u64>, u64) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Words { data, len } => {
+            c = ColumnData.Words { data: std.buf.new(), len: 0u64 }
+            (data, len)
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "take_words_buf requires ColumnData.Words" }
+        },
+    }
+}
+
+/// Restores a previously extracted `buf<u64>` and active length into a `Words` column.
+pub fn ColumnData.restore_words_buf(mut c: ColumnData, move data: buf<u64>, len: u64) fails { Error } {
+    if (len > std.buf.len(data)) {
+        fail Error.OutOfBounds { index: len, len: std.buf.len(data) }
+    }
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Words { .. } => {
+            c = ColumnData.Words { data, len }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "restore_words_buf requires ColumnData.Words" }
+        },
+    }
+}
+
+/// Extracts the backing `buf<u8>`, active row count, and stride from a `Bytes` column with zero copy.
+pub fn ColumnData.take_bytes_buf(mut c: ColumnData) -> (buf<u8>, u64, u32) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Bytes { data, len, stride, align } => {
+            c = ColumnData.Bytes { data: std.buf.new(), len: 0u64, stride, align }
+            (data, len, stride)
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "take_bytes_buf requires ColumnData.Bytes" }
+        },
+    }
+}
+
+/// Restores a previously extracted `buf<u8>` and active row count into a `Bytes` column.
+pub fn ColumnData.restore_bytes_buf(mut c: ColumnData, move data: buf<u8>, len: u64) fails { Error } {
+    let owned = std.mem.replace(mut c, ColumnData.Tag { count: 0u64 })
+    match owned {
+        ColumnData.Bytes { stride, align, .. } => {
+            let need = len * stride.to_u64()
+            let cap = std.buf.len(data)
+            if (need > cap) {
+                c = ColumnData.Bytes { data, len: 0u64, stride, align }
+                fail Error.OutOfBounds { index: need, len: cap }
+            }
+            c = ColumnData.Bytes { data, len, stride, align }
+        },
+        other => {
+            c = other
+            fail Error.InvalidLayout { message: "restore_bytes_buf requires ColumnData.Bytes" }
         },
     }
 }
@@ -543,6 +1486,8 @@ pub struct BlockMeta {
     pub enabled_mask: u64
 }
 
+@inline
+@overflow(wrap)
 pub fn BlockMeta.new(tick: u64) -> BlockMeta {
     BlockMeta {
         added_tick: tick,
@@ -552,6 +1497,8 @@ pub fn BlockMeta.new(tick: u64) -> BlockMeta {
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn BlockMeta.mark_added(mut m: BlockMeta, row: u8, tick: u64) {
     let bit = mask64_bit(row)
     m.added_tick = tick
@@ -560,11 +1507,15 @@ pub fn BlockMeta.mark_added(mut m: BlockMeta, row: u8, tick: u64) {
     m.enabled_mask = m.enabled_mask | bit
 }
 
+@inline
+@overflow(wrap)
 pub fn BlockMeta.mark_changed(mut m: BlockMeta, row: u8, tick: u64) {
     m.changed_tick = tick
     m.dirty_mask = m.dirty_mask | mask64_bit(row)
 }
 
+@inline
+@overflow(wrap)
 pub fn BlockMeta.set_enabled(mut m: BlockMeta, row: u8, enabled: bool) {
     let bit = mask64_bit(row)
     if (enabled) {
@@ -574,18 +1525,25 @@ pub fn BlockMeta.set_enabled(mut m: BlockMeta, row: u8, enabled: bool) {
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn BlockMeta.is_enabled(m: BlockMeta, row: u8) -> bool {
     (m.enabled_mask & mask64_bit(row)) != 0u64
 }
 
+@inline
+@overflow(wrap)
 pub fn BlockMeta.is_dirty(m: BlockMeta, row: u8) -> bool {
     (m.dirty_mask & mask64_bit(row)) != 0u64
 }
 
+@inline
 pub fn BlockMeta.clear_dirty(mut m: BlockMeta) {
     m.dirty_mask = 0u64
 }
 
+@inline
+@overflow(wrap)
 pub fn BlockMeta.swap_remove(mut m: BlockMeta, row: u8, last: u8) {
     m.dirty_mask = mask64_swap_remove(m.dirty_mask, row, last)
     m.enabled_mask = mask64_swap_remove(m.enabled_mask, row, last) | mask64_bit(last)

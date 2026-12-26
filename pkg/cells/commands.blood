@@ -335,7 +335,7 @@ priv fn validate_command_batch(
                     fail Error.EntityNotFound { id: h.entity }
                 }
                 let _ = require_alive(w, h.entity)?
-                let (_, layout, _) = require_component_meta(w, h.component)?
+                let (_, layout, _, _) = require_component_meta(w, h.component)?
                 if (!(layout is ColumnKind.Tag)) {
                     fail Error.InvalidLayout { message: "AddTag requires ColumnKind.Tag" }
                 }
@@ -345,7 +345,7 @@ priv fn validate_command_batch(
                     fail Error.EntityNotFound { id: h.entity }
                 }
                 let _ = require_alive(w, h.entity)?
-                let (_, layout, _) = require_component_meta(w, h.component)?
+                let (_, layout, _, _) = require_component_meta(w, h.component)?
                 if (!(layout is ColumnKind.Words)) {
                     fail Error.InvalidLayout { message: "SetWord requires ColumnKind.Words" }
                 }
@@ -355,7 +355,7 @@ priv fn validate_command_batch(
                     fail Error.EntityNotFound { id: h.entity }
                 }
                 let _ = require_alive(w, h.entity)?
-                let (_, layout, _) = require_component_meta(w, h.component)?
+                let (_, layout, _, _) = require_component_meta(w, h.component)?
                 match layout {
                     ColumnKind.Bytes { stride, .. } => {
                         if (h.payload_len != stride.to_u64()) {
@@ -370,7 +370,7 @@ priv fn validate_command_batch(
                     fail Error.EntityNotFound { id: h.entity }
                 }
                 let _ = require_alive(w, h.entity)?
-                let (_, layout, _) = require_component_meta(w, h.component)?
+                let (_, layout, _, _) = require_component_meta(w, h.component)?
                 if (!(layout is ColumnKind.Blobs)) {
                     fail Error.InvalidLayout { message: "SetBlob requires ColumnKind.Blobs" }
                 }
@@ -387,7 +387,7 @@ priv fn validate_command_batch(
                     fail Error.EntityNotFound { id: h.entity }
                 }
                 let _ = require_alive(w, h.entity)?
-                let (_, _, flags) = require_component_meta(w, h.component)?
+                let (_, _, flags, _) = require_component_meta(w, h.component)?
                 if (!flags.is_enableable()) {
                     fail Error.NotEnableable { component: h.component }
                 }

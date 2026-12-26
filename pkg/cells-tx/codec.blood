@@ -103,6 +103,13 @@ priv fn encode_payload(mut out: buf<u8>, p: cells.SnapshotPayload) {
             push_u8(mut out, 3u8)
             push_bytes_lp(mut out, data.view_of())
         },
+        cells.SnapshotPayload.Floats { data } => {
+            push_u8(mut out, 4u8)
+            push_u64(mut out, data.len())
+            for v in data {
+                push_u32(mut out, std.f32.to_bits(v))
+            }
+        },
     }
 }
 
@@ -113,6 +120,14 @@ priv fn decode_payload(bytes: [u8], mut at: u64) -> cells.SnapshotPayload fails 
         1u8 => cells.SnapshotPayload.Word { value: read_u64(bytes, mut at)? },
         2u8 => cells.SnapshotPayload.Bytes { data: read_bytes_lp(bytes, mut at)? },
         3u8 => cells.SnapshotPayload.Blob { data: read_bytes_lp(bytes, mut at)? },
+        4u8 => {
+            let n = read_u64(bytes, mut at)?
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for _ in 0..n {
+                out.push(std.f32.from_bits(read_u32(bytes, mut at)?))
+            }
+            cells.SnapshotPayload.Floats { data: out }
+        },
         _ => fail Error.MalformedCodec { at: tag_at },
     }
 }

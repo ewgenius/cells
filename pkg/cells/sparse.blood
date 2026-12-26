@@ -46,6 +46,8 @@ pub fn SparseStore.page_count(s: SparseStore) -> u64 {
     total
 }
 
+@inline
+@overflow(wrap)
 priv fn sparse_lookup(pages: Vec<buf<u32>>, entity_index: u32) -> Option<u32> {
     let idx = entity_index.to_u64()
     let page_idx = idx >> SPARSE_PAGE_SHIFT
@@ -60,29 +62,41 @@ priv fn sparse_lookup(pages: Vec<buf<u32>>, entity_index: u32) -> Option<u32> {
     if (slot == SPARSE_ABSENT) { .None } else { .Some(slot) }
 }
 
-priv fn sparse_set_slot(mut pages: Vec<buf<u32>>, entity_index: u32, dense_idx: u32) fails { Error } {
-    let idx = entity_index.to_u64()
-    let page_idx = idx >> SPARSE_PAGE_SHIFT
-    let offset = idx & SPARSE_PAGE_MASK
-    while (pages.len() <= page_idx) {
-        pages.push(std.buf.new())
+@cold
+priv fn alloc_sparse_page(mut pages: Vec<buf<u32>>, page_idx: u64, offset: u64, dense_idx: u32) fails { Error } {
+    if (page_idx >= pages.len()) {
+        let extra = page_idx + 1u64 - pages.len()
+        pages.reserve(extra)
+        for _ in 0..extra {
+            pages.push(std.buf.new())
+        }
     }
-    let page = pages.replace(page_idx, std.buf.new()) catch {
-        std.NotFound => fail Error.OutOfBounds { index: page_idx, len: pages.len() },
-    }
-    if (std.buf.len(page) == 0u64) {
-        page = std.buf.filled(SPARSE_PAGE_SIZE, SPARSE_ABSENT)
-    }
+    let page: buf<u32> = std.buf.filled(SPARSE_PAGE_SIZE, SPARSE_ABSENT)
     std.buf.set(mut page, offset, dense_idx)
     let _ = pages.replace(page_idx, move page) catch {
         std.NotFound => fail Error.OutOfBounds { index: page_idx, len: pages.len() },
     }
 }
 
+@inline
+@overflow(wrap)
+priv fn sparse_set_slot(mut pages: Vec<buf<u32>>, entity_index: u32, dense_idx: u32) fails { Error } {
+    let idx = entity_index.to_u64()
+    let page_idx = idx >> SPARSE_PAGE_SHIFT
+    let offset = idx & SPARSE_PAGE_MASK
+    if (page_idx < pages.len() && std.buf.len(pages[page_idx]) > 0u64) {
+        std.buf.set(mut pages[page_idx], offset, dense_idx)
+        return
+    }
+    alloc_sparse_page(mut pages, page_idx, offset, dense_idx)?
+}
+
 pub fn SparseStore.dense_index(s: SparseStore, entity_index: u32) -> Option<u32> {
     sparse_lookup(s.pages, entity_index)
 }
 
+@inline
+@overflow(wrap)
 pub fn SparseStore.contains(s: SparseStore, entity_index: u32) -> bool {
     sparse_lookup(s.pages, entity_index) is .Some(_)
 }
@@ -105,6 +119,8 @@ pub fn SparseStore.insert_tag(mut s: SparseStore, entity_index: u32, tick: u64) 
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn SparseStore.insert_word(mut s: SparseStore, entity_index: u32, value: u64, tick: u64) -> bool fails { Error } {
     match sparse_lookup(s.pages, entity_index) {
         .Some(di) => {
@@ -125,6 +141,8 @@ pub fn SparseStore.insert_word(mut s: SparseStore, entity_index: u32, value: u64
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn SparseStore.insert_bytes(mut s: SparseStore, entity_index: u32, bytes: [u8], tick: u64) -> bool fails { Error } {
     match sparse_lookup(s.pages, entity_index) {
         .Some(di) => {
@@ -186,6 +204,44 @@ pub fn SparseStore.get_blob(s: SparseStore, entity_index: u32) -> Option<[u8]> f
     }
 }
 
+@inline
+@overflow(wrap)
+pub fn SparseStore.insert_floats(mut s: SparseStore, entity_index: u32, vals: [f32], tick: u64) -> bool fails { Error } {
+    match sparse_lookup(s.pages, entity_index) {
+        .Some(di) => {
+            let row = di.to_u64()
+            s.dense_data.set_floats(row, vals)?
+            s.changed_ticks[row] = tick
+            false
+        },
+        .None => {
+            let di = s.dense_entities.len().to_u32()
+            s.dense_data.push_floats(vals)?
+            s.dense_entities.push(entity_index)
+            s.added_ticks.push(tick)
+            s.changed_ticks.push(tick)
+            sparse_set_slot(mut s.pages, entity_index, di)?
+            true
+        },
+    }
+}
+
+pub fn SparseStore.get_float_lane(s: SparseStore, entity_index: u32, lane: u64) -> Option<f32> fails { Error } {
+    match sparse_lookup(s.pages, entity_index) {
+        .Some(di) => .Some(s.dense_data.get_float_lane(lane, di.to_u64())?),
+        .None => .None,
+    }
+}
+
+pub fn SparseStore.get_floats(s: SparseStore, entity_index: u32) -> Option<Vec<f32>> fails { Error } {
+    match sparse_lookup(s.pages, entity_index) {
+        .Some(di) => .Some(s.dense_data.get_floats(di.to_u64())?),
+        .None => .None,
+    }
+}
+
+@inline
+@overflow(wrap)
 pub fn SparseStore.remove(mut s: SparseStore, entity_index: u32) -> bool fails { Error } {
     let di = match sparse_lookup(s.pages, entity_index) {
         .Some(d) => d,
@@ -208,7 +264,9 @@ pub fn SparseStore.remove(mut s: SparseStore, entity_index: u32) -> bool fails {
     if (row < last) {
         sparse_set_slot(mut s.pages, moved_entity, di)?
     }
-    let _ = s.disabled.clear(entity_index.to_u64())
+    if (!s.disabled.is_empty()) {
+        let _ = s.disabled.clear(entity_index.to_u64())
+    }
     true
 }
 

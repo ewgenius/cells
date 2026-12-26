@@ -1,13 +1,45 @@
 namespace cells.benches
 
-test "benches: pos_vel and frag setup helpers match expected counts" {
-    let (w1, c_pos, c_vel, q1) = build_pos_vel_world(128u64)?
-    assert w1.live_count() == 128u64
-    assert step_pos_vel_blocks(mut w1, c_pos, c_vel, q1)? == 128u64
+test "benches: pos_vel scalar/simd and frag setup helpers match expected values" {
+    let (w1, c_pos, c_vel, q1, last1) = build_pos_vel_world(100u64)?
+    assert w1.live_count() == 100u64
+    let live = w1.all_live_entities()
 
-    let (w2, c_data, q2) = build_frag_world(5u64)?
+    assert step_pos_vel_scalar(mut w1, c_pos, c_vel, q1)? == 100u64
+    let p0 = w1.get_bytes(live[0], c_pos)?
+    let p99 = w1.get_bytes(last1, c_pos)?
+    assert std.f32.from_bits(std.bytes.load_u32_le(p0, 0u64)) == 1.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(p0, 4u64)) == 2.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(p0, 8u64)) == 3.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(p99, 0u64)) == 1.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(p99, 4u64)) == 2.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(p99, 8u64)) == 3.0f32
+
+    assert step_pos_vel_simd(mut w1, c_pos, c_vel, q1)? == 100u64
+    let s0 = w1.get_bytes(live[0], c_pos)?
+    let s99 = w1.get_bytes(last1, c_pos)?
+    assert std.f32.from_bits(std.bytes.load_u32_le(s0, 0u64)) == 2.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(s0, 4u64)) == 4.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(s0, 8u64)) == 6.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(s99, 0u64)) == 2.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(s99, 4u64)) == 4.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(s99, 8u64)) == 6.0f32
+
+    let (w2, c_data, q2, last2) = build_frag_world(5u64)?
     assert w2.live_count() == 130u64
     assert run_frag_iter(mut w2, c_data, q2)? == 130u64
+    let d_last = w2.get_bytes(last2, c_data)?
+    assert std.f32.from_bits(std.bytes.load_u32_le(d_last, 0u64)) == 2.0f32
+
+    let (w3, c_pos3, c_vel3, q3, last3) = build_pos_vel_soa_world(100u64)?
+    assert step_pos_vel_ecs_soa(mut w3, c_pos3, c_vel3, q3)? == 300u64
+    assert w3.get_float_lane(last3, c_pos3, 0u64)? == 1.0f32
+    assert w3.get_float_lane(last3, c_pos3, 1u64)? == 2.0f32
+    assert w3.get_float_lane(last3, c_pos3, 2u64)? == 3.0f32
+
+    let (w4, c_data4, q4, last4) = build_frag_soa_world(16u64)?
+    assert run_frag_iter_soa(mut w4, c_data4, q4)? == 416u64
+    assert w4.get_float_lane(last4, c_data4, 0u64)? == 2.0f32
 }
 
 test "benches: PoolTasks parallel chunk compute and command merge" {

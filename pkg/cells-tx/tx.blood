@@ -161,6 +161,7 @@ priv fn capture_component_inverse(w: cells.World, entity: cells.EntityId, comp: 
             cells.ColumnKind.Words => cells.SnapshotPayload.Word { value: w.get_word(entity, comp)? },
             cells.ColumnKind.Bytes { .. } => cells.SnapshotPayload.Bytes { data: clone_u8_slice(w.get_bytes(entity, comp)?) },
             cells.ColumnKind.Blobs => cells.SnapshotPayload.Blob { data: clone_u8_slice(w.get_blob(entity, comp)?) },
+            cells.ColumnKind.Floats { .. } => cells.SnapshotPayload.Floats { data: w.get_floats(entity, comp)? },
         },
         .None => fail cells.Error.ComponentNotFound { id: comp },
     }
@@ -186,6 +187,7 @@ priv fn apply_snapshot_payload(
         cells.SnapshotPayload.Word { value } => w.set_word(entity, comp, value)?,
         cells.SnapshotPayload.Bytes { data } => w.set_bytes(entity, comp, data.view_of())?,
         cells.SnapshotPayload.Blob { data } => w.set_blob(entity, comp, data.view_of())?,
+        cells.SnapshotPayload.Floats { data } => w.set_floats(entity, comp, data.view_of())?,
     }
     if (w.registry.component(comp) is .Some(desc)) {
         if (desc.flags.is_enableable()) {

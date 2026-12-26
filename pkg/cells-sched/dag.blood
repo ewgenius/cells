@@ -1,0 +1,758 @@
+namespace cells.sched
+
+/// Dense identifier referencing a system registered inside a `Schedule`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SystemId {
+    pub raw: u32
+}
+
+pub fn SystemId.new(raw: u32) -> SystemId {
+    SystemId { raw }
+}
+
+pub fn SystemId.index(id: SystemId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Errors produced when building, compiling, or executing a `Schedule`.
+pub enum Error {
+    UnknownSystem { id: SystemId },
+    DuplicateSystemName { name: str },
+    InvalidStageOrder { before: SystemId, after: SystemId },
+    CycleDetected { remaining: Vec<SystemId> },
+    Core { err: cells.Error },
+}
+
+/// Declared component and resource access set used for automatic conflict detection.
+pub struct Access {
+    pub read_comps: Vec<cells.ComponentId> = []
+    pub write_comps: Vec<cells.ComponentId> = []
+    pub read_resources: Vec<str> = []
+    pub write_resources: Vec<str> = []
+    pub exclusive: bool = false
+}
+
+priv fn contains_comp(list: Vec<cells.ComponentId>, target: cells.ComponentId) -> bool {
+    for c in list {
+        if (c == target) {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+priv fn contains_str(list: Vec<str>, target: str) -> bool {
+    for s in list {
+        if (s == target) {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when two access sets cannot execute concurrently.
+pub fn Access.conflicts(a: Access, b: Access) -> bool {
+    if (a.exclusive || b.exclusive) {
+        return true
+    }
+    for wc in a.write_comps {
+        if (contains_comp(b.read_comps, wc) || contains_comp(b.write_comps, wc)) {
+            return true
+        }
+    }
+    for wc in b.write_comps {
+        if (contains_comp(a.read_comps, wc) || contains_comp(a.write_comps, wc)) {
+            return true
+        }
+    }
+    for wr in a.write_resources {
+        if (contains_str(b.read_resources, wr) || contains_str(b.write_resources, wr)) {
+            return true
+        }
+    }
+    for wr in b.write_resources {
+        if (contains_str(a.read_resources, wr) || contains_str(a.write_resources, wr)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure-data task descriptor dispatched across worker threads via `std.tasks.par_map`.
+@derive(Copy, Eq, Show)
+pub struct ParallelTask {
+    pub system_id: u32
+    pub tag: u64
+    pub tick: u64
+}
+
+/// Pure-data extracted archetype column job dispatched zero-copy via `std.tasks.par_for_chunks_mut`.
+pub struct ColumnJob {
+    pub arch: cells.ArchetypeId
+    pub comp: cells.ComponentId
+    pub tag: u64
+    pub is_words: bool
+    pub words: buf<u64>
+    pub bytes: buf<u8>
+    pub len: u64
+    pub stride: u32
+}
+
+pub fn ColumnJob.words_mut(mut j: ColumnJob) -> [u64] from { j } {
+    std.buf.slice_mut(mut j.words, 0u64, j.len)
+}
+
+pub fn ColumnJob.bytes_mut(mut j: ColumnJob) -> [u8] from { j } {
+    std.buf.slice_u8_mut(mut j.bytes, 0u64, j.len * j.stride.to_u64())
+}
+
+/// Default no-op task dispatcher for schedules without `SystemBody.Task` entries.
+pub fn noop_task_dispatch(task: ParallelTask) -> cells.CommandBuffer {
+    cells.CommandBuffer.new(task.system_id)
+}
+
+/// Default no-op column dispatcher for schedules without `ColumnWords`/`ColumnBytes` entries.
+pub fn noop_column_dispatch(job_idx: u64, mut jobs: [ColumnJob]) {
+    let _ = job_idx
+    let _ = jobs
+}
+
+/// Executable body of a scheduled system.
+@derive(Copy)
+pub enum SystemBody {
+    WorldFn { run: fn(mut cells.World, mut cells.CommandBuffer) -> Option<cells.Error> },
+    Task { tag: u64 },
+    ColumnWords { query: cells.QueryHandle, comp: cells.ComponentId, tag: u64 },
+    ColumnBytes { query: cells.QueryHandle, comp: cells.ComponentId, tag: u64 },
+}
+
+/// Registration descriptor for a system in a `Schedule`.
+pub struct SystemSpec {
+    pub name: str = ""
+    pub stage: u32 = 0u32
+    pub access: Access = Access {}
+    pub after: Vec<SystemId> = []
+    pub before: Vec<SystemId> = []
+    pub run_if: Option<fn(cells.World) -> bool> = .None
+    pub body: SystemBody
+}
+
+/// A conflict-free wave of systems within one stage that may execute concurrently.
+pub struct Wave {
+    pub stage: u32
+    pub systems: Vec<SystemId>
+}
+
+/// Compiled deterministic execution plan grouped by ascending stage and wave.
+pub struct ExecutionPlan {
+    pub waves: Vec<Wave>
+    pub total_systems: u64
+}
+
+/// Execution telemetry returned by `Schedule.run*`.
+@derive(Copy, Eq, Show)
+pub struct RunStats {
+    pub waves_executed: u64
+    pub systems_executed: u64
+    pub systems_skipped: u64
+    pub commands_flushed: u64
+    pub spawned: u64
+}
+
+priv struct SystemEntry {
+    pub id: SystemId
+    pub name: str
+    pub stage: u32
+    pub access: Access
+    pub run_if: Option<fn(cells.World) -> bool>
+    pub body: SystemBody
+}
+
+@derive(Copy, Eq, Show)
+priv struct ExplicitEdge {
+    pub before: SystemId
+    pub after: SystemId
+}
+
+/// Deterministic system DAG scheduler with automatic conflict analysis,
+/// multi-stage wave compilation, and zero-copy parallel wave execution via `std.tasks`.
+pub struct Schedule {
+    priv systems: Vec<SystemEntry>
+    priv names: Map<str, SystemId>
+    priv explicit_edges: Vec<ExplicitEdge>
+    priv cached_plan: Option<ExecutionPlan>
+    priv dirty: bool
+}
+
+pub fn Schedule.new() -> Schedule {
+    Schedule {
+        systems: [],
+        names: Map.new(),
+        explicit_edges: [],
+        cached_plan: .None,
+        dirty: true,
+    }
+}
+
+pub fn Schedule.system_count(s: Schedule) -> u64 {
+    s.systems.len()
+}
+
+priv fn validate_system_id(s: Schedule, id: SystemId) fails { Error } {
+    if (id.index() >= s.systems.len()) {
+        fail Error.UnknownSystem { id }
+    }
+}
+
+pub fn Schedule.add_system(mut s: Schedule, move spec: SystemSpec) -> SystemId fails { Error } {
+    if (spec.name != "" && s.names.contains(spec.name)) {
+        fail Error.DuplicateSystemName { name: spec.name }
+    }
+    for dep in spec.after {
+        validate_system_id(s, dep)?
+    }
+    for dep in spec.before {
+        validate_system_id(s, dep)?
+    }
+    let id = SystemId.new(s.systems.len().to_u32())
+    if (spec.name != "") {
+        s.names.insert(spec.name.clone(), id)
+    }
+    for dep in spec.after {
+        s.explicit_edges.push(ExplicitEdge { before: dep, after: id })
+    }
+    for dep in spec.before {
+        s.explicit_edges.push(ExplicitEdge { before: id, after: dep })
+    }
+    // Guarantee column systems targeting the same component never land in the same wave.
+    match spec.body {
+        SystemBody.ColumnWords { comp, .. } => {
+            if (!contains_comp(spec.access.write_comps, comp)) {
+                spec.access.write_comps.push(comp)
+            }
+        },
+        SystemBody.ColumnBytes { comp, .. } => {
+            if (!contains_comp(spec.access.write_comps, comp)) {
+                spec.access.write_comps.push(comp)
+            }
+        },
+        _ => {},
+    }
+    s.systems.push(SystemEntry {
+        id,
+        name: spec.name,
+        stage: spec.stage,
+        access: spec.access,
+        run_if: spec.run_if,
+        body: spec.body,
+    })
+    s.dirty = true
+    id
+}
+
+pub fn Schedule.add_dependency(mut s: Schedule, before: SystemId, after: SystemId) fails { Error } {
+    validate_system_id(s, before)?
+    validate_system_id(s, after)?
+    s.explicit_edges.push(ExplicitEdge { before, after })
+    s.dirty = true
+}
+
+pub fn Schedule.check_conflicts(s: Schedule, a: SystemId, b: SystemId) -> bool fails { Error } {
+    validate_system_id(s, a)?
+    validate_system_id(s, b)?
+    Access.conflicts(s.systems[a.index()].access, s.systems[b.index()].access)
+}
+
+priv fn sorted_insert_u32_unique(mut list: Vec<u32>, value: u32) {
+    let n = list.len()
+    for i in 0..n {
+        let cur = list[i]
+        if (cur == value) {
+            return
+        }
+        if (value < cur) {
+            list.push(value)
+            let j = list.len() - 1u64
+            while (j > i) {
+                list.swap(j, j - 1u64)
+                j -= 1u64
+            }
+            return
+        }
+    }
+    list.push(value)
+}
+
+priv fn add_edge_unique(mut adj: Vec<Vec<u64>>, from: u64, to: u64) {
+    for cur in adj[from] {
+        if (cur == to) {
+            return
+        }
+    }
+    adj[from].push(to)
+}
+
+priv fn can_reach(adj: Vec<Vec<u64>>, start: u64, target: u64, node_count: u64) -> bool {
+    if (start == target) {
+        return true
+    }
+    let visited: Vec<bool> = Vec.filled(node_count, false)
+    let stack: Vec<u64> = Vec.with_capacity(node_count)
+    visited[start] = true
+    stack.push(start)
+    while (!stack.is_empty()) {
+        let cur = stack.pop() catch {
+            std.NotFound => break,
+        }
+        for nxt in adj[cur] {
+            if (nxt == target) {
+                return true
+            }
+            if (!visited[nxt]) {
+                visited[nxt] = true
+                stack.push(nxt)
+            }
+        }
+    }
+    false
+}
+
+priv fn clone_plan(plan: ExecutionPlan) -> ExecutionPlan {
+    let waves: Vec<Wave> = Vec.with_capacity(plan.waves.len())
+    for w in plan.waves {
+        let syss: Vec<SystemId> = Vec.with_capacity(w.systems.len())
+        for sid in w.systems {
+            syss.push(sid)
+        }
+        waves.push(Wave { stage: w.stage, systems: syss })
+    }
+    ExecutionPlan { waves, total_systems: plan.total_systems }
+}
+
+/// Compiles registered systems into deterministic conflict-free waves ordered by stage and dependencies.
+pub fn Schedule.compile(mut s: Schedule) -> ExecutionPlan fails { Error } {
+    let total = s.systems.len()
+    for e in s.explicit_edges {
+        let b_stage = s.systems[e.before.index()].stage
+        let a_stage = s.systems[e.after.index()].stage
+        if (b_stage > a_stage) {
+            fail Error.InvalidStageOrder { before: e.before, after: e.after }
+        }
+    }
+
+    let stages: Vec<u32> = []
+    for i in 0..total {
+        sorted_insert_u32_unique(mut stages, s.systems[i].stage)
+    }
+
+    let all_waves: Vec<Wave> = []
+    for stage in stages {
+        let members: Vec<u64> = []
+        for i in 0..total {
+            if (s.systems[i].stage == stage) {
+                members.push(i)
+            }
+        }
+        let m = members.len()
+        if (m == 0u64) {
+            continue
+        }
+        let local_of: Vec<u64> = Vec.filled(total, std.u64.MAX)
+        for li in 0..m {
+            local_of[members[li]] = li
+        }
+
+        let explicit_adj: Vec<Vec<u64>> = Vec.with_capacity(m)
+        let adj: Vec<Vec<u64>> = Vec.with_capacity(m)
+        for _ in 0..m {
+            explicit_adj.push([])
+            adj.push([])
+        }
+
+        for e in s.explicit_edges {
+            let bl = local_of[e.before.index()]
+            let al = local_of[e.after.index()]
+            if (bl != std.u64.MAX && al != std.u64.MAX) {
+                add_edge_unique(mut explicit_adj, bl, al)
+                add_edge_unique(mut adj, bl, al)
+            }
+        }
+
+        for i in 0..m {
+            let gi = members[i]
+            for j in (i + 1u64)..m {
+                let gj = members[j]
+                if (Access.conflicts(s.systems[gi].access, s.systems[gj].access)) {
+                    let i_to_j = can_reach(explicit_adj, i, j, m)
+                    let j_to_i = if (i_to_j) { false } else { can_reach(explicit_adj, j, i, m) }
+                    if (!i_to_j && !j_to_i) {
+                        add_edge_unique(mut adj, i, j)
+                    }
+                }
+            }
+        }
+
+        let in_deg: Vec<u64> = Vec.filled(m, 0u64)
+        for u in 0..m {
+            for v in adj[u] {
+                in_deg[v] += 1u64
+            }
+        }
+        let done: Vec<bool> = Vec.filled(m, false)
+        let completed: u64 = 0u64
+        while (completed < m) {
+            let ready: Vec<u64> = []
+            for u in 0..m {
+                if (!done[u] && in_deg[u] == 0u64) {
+                    ready.push(u)
+                }
+            }
+            if (ready.is_empty()) {
+                let remaining: Vec<SystemId> = []
+                for u in 0..m {
+                    if (!done[u]) {
+                        remaining.push(s.systems[members[u]].id)
+                    }
+                }
+                fail Error.CycleDetected { remaining }
+            }
+            let wave_sys: Vec<SystemId> = Vec.with_capacity(ready.len())
+            for u in ready {
+                done[u] = true
+                completed += 1u64
+                wave_sys.push(s.systems[members[u]].id)
+            }
+            for u in ready {
+                for v in adj[u] {
+                    in_deg[v] -= 1u64
+                }
+            }
+            all_waves.push(Wave { stage, systems: wave_sys })
+        }
+    }
+
+    let plan = ExecutionPlan { waves: all_waves, total_systems: total }
+    let ret = clone_plan(plan)
+    s.cached_plan = .Some(move plan)
+    s.dirty = false
+    ret
+}
+
+priv fn ensure_plan(mut s: Schedule) -> ExecutionPlan fails { Error } {
+    if (!s.dirty) {
+        if (s.cached_plan is .Some(p)) {
+            return clone_plan(p)
+        }
+    }
+    s.compile()?
+}
+
+priv fn extract_column_jobs(
+    s: Schedule,
+    mut w: cells.World,
+    col_sys_ids: Vec<SystemId>,
+    mut col_jobs: Vec<ColumnJob>,
+) fails { Error } {
+    for sid in col_sys_ids {
+        let entry = s.systems[sid.index()]
+        match entry.body {
+            SystemBody.ColumnWords { query, comp, tag } => {
+                let archs: Vec<cells.ArchetypeId> = []
+                let matched = w.query_matched_archetypes(query) catch {
+                    err => fail Error.Core { err },
+                }
+                for aid in matched {
+                    archs.push(aid)
+                }
+                for aid in archs {
+                    let (data, len) = w.take_archetype_words_buf(aid, comp) catch {
+                        err => fail Error.Core { err },
+                    }
+                    col_jobs.push(ColumnJob {
+                        arch: aid,
+                        comp,
+                        tag,
+                        is_words: true,
+                        words: data,
+                        bytes: std.buf.new(),
+                        len,
+                        stride: 0u32,
+                    })
+                }
+            },
+            SystemBody.ColumnBytes { query, comp, tag } => {
+                let archs: Vec<cells.ArchetypeId> = []
+                let matched = w.query_matched_archetypes(query) catch {
+                    err => fail Error.Core { err },
+                }
+                for aid in matched {
+                    archs.push(aid)
+                }
+                for aid in archs {
+                    let (data, len, stride) = w.take_archetype_bytes_buf(aid, comp) catch {
+                        err => fail Error.Core { err },
+                    }
+                    col_jobs.push(ColumnJob {
+                        arch: aid,
+                        comp,
+                        tag,
+                        is_words: false,
+                        words: std.buf.new(),
+                        bytes: data,
+                        len,
+                        stride,
+                    })
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn restore_column_jobs(mut w: cells.World, mut jobs: Vec<ColumnJob>) fails { Error } {
+    let nj = jobs.len()
+    for ji in 0..nj {
+        let arch = jobs[ji].arch
+        let comp = jobs[ji].comp
+        let len = jobs[ji].len
+        if (jobs[ji].is_words) {
+            let buf_owned = std.mem.replace(mut jobs[ji].words, std.buf.new())
+            w.restore_archetype_words_buf(arch, comp, move buf_owned, len) catch {
+                err => fail Error.Core { err },
+            }
+        } else {
+            let buf_owned = std.mem.replace(mut jobs[ji].bytes, std.buf.new())
+            w.restore_archetype_bytes_buf(arch, comp, move buf_owned, len) catch {
+                err => fail Error.Core { err },
+            }
+        }
+    }
+}
+
+priv fn flush_wave_buffers(
+    mut w: cells.World,
+    bufs: Vec<cells.CommandBuffer>,
+    validator: fn(cells.World, cells.CmdHeader, [u8]) -> Option<cells.Error>,
+    mut stats: RunStats,
+) fails { Error } {
+    if (bufs.is_empty()) {
+        return
+    }
+    let total_cmds: u64 = 0u64
+    for cb in bufs {
+        total_cmds += cb.len()
+    }
+    if (total_cmds == 0u64) {
+        return
+    }
+    let spawned = merge_and_flush_guarded(mut w, bufs.view_of(), validator) catch {
+        err => fail Error.Core { err },
+    }
+    stats.commands_flushed += total_cmds
+    stats.spawned += spawned.len()
+}
+
+priv fn partition_wave(
+    s: Schedule,
+    w: cells.World,
+    wave: Wave,
+    mut task_items: Vec<ParallelTask>,
+    mut col_sys_ids: Vec<SystemId>,
+    mut world_sys_ids: Vec<SystemId>,
+    mut stats: RunStats,
+) {
+    let tick = w.tick
+    for sid in wave.systems {
+        let entry = s.systems[sid.index()]
+        if (entry.run_if is .Some(pred)) {
+            if (!pred(w)) {
+                stats.systems_skipped += 1u64
+                continue
+            }
+        }
+        match entry.body {
+            SystemBody.Task { tag } => {
+                task_items.push(ParallelTask { system_id: sid.raw, tag, tick })
+            },
+            SystemBody.ColumnWords { .. } => {
+                col_sys_ids.push(sid)
+            },
+            SystemBody.ColumnBytes { .. } => {
+                col_sys_ids.push(sid)
+            },
+            SystemBody.WorldFn { .. } => {
+                world_sys_ids.push(sid)
+            },
+        }
+        stats.systems_executed += 1u64
+    }
+}
+
+/// Executes compiled waves sequentially and deterministically without requiring `std.tasks.Tasks`.
+pub fn Schedule.run_with(
+    mut s: Schedule,
+    mut w: cells.World,
+    dispatch_task: ParallelTask -> cells.CommandBuffer from {},
+    dispatch_col: (u64, mut [ColumnJob]) -> () from {},
+    validator: fn(cells.World, cells.CmdHeader, [u8]) -> Option<cells.Error>,
+) -> RunStats fails { Error } {
+    let plan = ensure_plan(mut s)?
+    let stats = RunStats {
+        waves_executed: 0u64,
+        systems_executed: 0u64,
+        systems_skipped: 0u64,
+        commands_flushed: 0u64,
+        spawned: 0u64,
+    }
+    for wave in plan.waves {
+        let wave_bufs: Vec<cells.CommandBuffer> = []
+        let task_items: Vec<ParallelTask> = []
+        let col_sys_ids: Vec<SystemId> = []
+        let world_sys_ids: Vec<SystemId> = []
+        partition_wave(s, w, wave, mut task_items, mut col_sys_ids, mut world_sys_ids, mut stats)
+
+        if (!col_sys_ids.is_empty()) {
+            let col_jobs: Vec<ColumnJob> = []
+            let extract_res = try {
+                extract_column_jobs(s, mut w, col_sys_ids, mut col_jobs)?
+            } catch {
+                err => {
+                    let _ = restore_column_jobs(mut w, mut col_jobs) catch {
+                        rerr => fail rerr,
+                    }
+                    fail err
+                },
+            }
+            let _ = extract_res
+            if (!col_jobs.is_empty()) {
+                dispatch_col(0u64, mut col_jobs.view_of_mut())
+                restore_column_jobs(mut w, mut col_jobs)?
+            }
+        }
+
+        for task in task_items {
+            let cb = dispatch_task(task)
+            if (!cb.is_empty()) {
+                wave_bufs.push(move cb)
+            }
+        }
+
+        for sid in world_sys_ids {
+            let entry = s.systems[sid.index()]
+            match entry.body {
+                SystemBody.WorldFn { run } => {
+                    let cb = cells.CommandBuffer.new(sid.raw)
+                    let sys_err = run(mut w, mut cb)
+                    if (sys_err is .Some(err)) {
+                        let cloned = err.clone()
+                        fail Error.Core { err: cloned }
+                    }
+                    if (!cb.is_empty()) {
+                        wave_bufs.push(move cb)
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        flush_wave_buffers(mut w, wave_bufs, validator, mut stats)?
+        stats.waves_executed += 1u64
+    }
+    stats
+}
+
+/// Convenience sequential runner for `WorldFn`-only schedules.
+pub fn Schedule.run(mut s: Schedule, mut w: cells.World) -> RunStats fails { Error } {
+    s.run_with(mut w, noop_task_dispatch, noop_column_dispatch, cells.noop_validator)?
+}
+
+/// Executes compiled waves in parallel via `std.tasks` with zero-copy column extraction
+/// and deterministic `(worker_id, seq)` command-buffer flush at every wave barrier.
+pub fn Schedule.run_parallel_guarded(
+    mut s: Schedule,
+    mut w: cells.World,
+    dispatch_task: ParallelTask -> cells.CommandBuffer from {},
+    dispatch_col: (u64, mut [ColumnJob]) -> () from {},
+    validator: fn(cells.World, cells.CmdHeader, [u8]) -> Option<cells.Error>,
+) -> RunStats needs { std.tasks.Tasks } fails { Error } {
+    let plan = ensure_plan(mut s)?
+    let stats = RunStats {
+        waves_executed: 0u64,
+        systems_executed: 0u64,
+        systems_skipped: 0u64,
+        commands_flushed: 0u64,
+        spawned: 0u64,
+    }
+    for wave in plan.waves {
+        let wave_bufs: Vec<cells.CommandBuffer> = []
+        let task_items: Vec<ParallelTask> = []
+        let col_sys_ids: Vec<SystemId> = []
+        let world_sys_ids: Vec<SystemId> = []
+        partition_wave(s, w, wave, mut task_items, mut col_sys_ids, mut world_sys_ids, mut stats)
+
+        if (!col_sys_ids.is_empty()) {
+            let col_jobs: Vec<ColumnJob> = []
+            let extract_res = try {
+                extract_column_jobs(s, mut w, col_sys_ids, mut col_jobs)?
+            } catch {
+                err => {
+                    let _ = restore_column_jobs(mut w, mut col_jobs) catch {
+                        rerr => fail rerr,
+                    }
+                    fail err
+                },
+            }
+            let _ = extract_res
+            if (!col_jobs.is_empty()) {
+                std.tasks.par_for_chunks_mut(mut col_jobs.view_of_mut(), 1u64, dispatch_col)
+                restore_column_jobs(mut w, mut col_jobs)?
+            }
+        }
+
+        if (!task_items.is_empty()) {
+            let task_bufs = std.tasks.par_map(task_items.view_of(), dispatch_task)
+            wave_bufs.reserve(task_bufs.len())
+            while (!task_bufs.is_empty()) {
+                let cb = task_bufs.pop() catch {
+                    std.NotFound => break,
+                }
+                if (!cb.is_empty()) {
+                    wave_bufs.push(move cb)
+                }
+            }
+        }
+
+        for sid in world_sys_ids {
+            let entry = s.systems[sid.index()]
+            match entry.body {
+                SystemBody.WorldFn { run } => {
+                    let cb = cells.CommandBuffer.new(sid.raw)
+                    let sys_err = run(mut w, mut cb)
+                    if (sys_err is .Some(err)) {
+                        let cloned = err.clone()
+                        fail Error.Core { err: cloned }
+                    }
+                    if (!cb.is_empty()) {
+                        wave_bufs.push(move cb)
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        flush_wave_buffers(mut w, wave_bufs, validator, mut stats)?
+        stats.waves_executed += 1u64
+    }
+    stats
+}
+
+pub fn Schedule.run_parallel(
+    mut s: Schedule,
+    mut w: cells.World,
+    dispatch_task: ParallelTask -> cells.CommandBuffer from {},
+    dispatch_col: (u64, mut [ColumnJob]) -> () from {},
+) -> RunStats needs { std.tasks.Tasks } fails { Error } {
+    s.run_parallel_guarded(mut w, dispatch_task, dispatch_col, cells.noop_validator)?
+}

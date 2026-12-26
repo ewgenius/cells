@@ -2,60 +2,38 @@ namespace cells
 
 pub const BLOCK_SIZE: u8 = 64u8
 pub const BLOCK_SIZE_U64: u64 = 64u64
+pub const DENSE_COMP_LIMIT: u64 = 1024u64
+pub const DENSE_NONE: u32 = std.u32.MAX
 
-/// Fixed-capacity (64-entity) SoA block inside an `Archetype` table.
-pub struct ArchetypeBlock {
-    pub count: u8
-    pub entities: buf<u32>
-    pub columns: Vec<ColumnData>
-    pub meta: Vec<BlockMeta>
-}
-
-pub fn ArchetypeBlock.new(kinds: Vec<ColumnKind>, tick: u64) -> ArchetypeBlock {
-    let n = kinds.len()
-    let columns: Vec<ColumnData> = Vec.with_capacity(n)
-    let meta: Vec<BlockMeta> = Vec.with_capacity(n)
-    for k in kinds {
-        columns.push(ColumnData.from_kind(k, BLOCK_SIZE_U64))
-        meta.push(BlockMeta.new(tick))
+@cold
+priv fn grow_entities_buf(move data: buf<u32>, used: u64, need: u64) -> buf<u32> {
+    let cap = std.buf.len(data)
+    if (need <= cap) {
+        return data
     }
-    ArchetypeBlock {
-        count: 0u8,
-        entities: std.buf.filled(BLOCK_SIZE_U64, 0u32),
-        columns,
-        meta,
+    let doubled = if (cap == 0u64) { BLOCK_SIZE_U64 } else { cap * 2u64 }
+    let new_cap = if (doubled < need) { need } else { doubled }
+    let next: buf<u32> = std.buf.filled(new_cap, 0u32)
+    if (used > 0u64) {
+        std.buf.copy_from_slice(mut next, 0u64, std.buf.view_of(data), 0u64, used)
     }
+    next
 }
 
-pub fn ArchetypeBlock.empty_placeholder() -> ArchetypeBlock {
-    ArchetypeBlock {
-        count: 0u8,
-        entities: std.buf.new(),
-        columns: [],
-        meta: [],
-    }
-}
-
-pub fn ArchetypeBlock.is_full(b: ArchetypeBlock) -> bool {
-    b.count >= BLOCK_SIZE
-}
-
-pub fn ArchetypeBlock.is_empty(b: ArchetypeBlock) -> bool {
-    b.count == 0u8
-}
-
-pub fn ArchetypeBlock.entities_view(b: ArchetypeBlock) -> [u32] from { b } {
-    std.buf.slice(b.entities, 0u64, b.count.to_u64())
-}
-
-/// Archetype table storing entities that share an identical sorted fragmenting component signature.
+/// Archetype table storing entities with an identical sorted fragmenting component signature
+/// in flat contiguous SoA columns with 64-row chunked metadata.
 pub struct Archetype {
     pub id: ArchetypeId
     pub components: Vec<ComponentId>
     pub col_kinds: Vec<ColumnKind>
-    pub blocks: Vec<ArchetypeBlock>
-    priv free_blocks: Vec<ArchetypeBlock>
+    pub entities: buf<u32>
+    pub columns: Vec<ColumnData>
+    pub col_meta: Vec<Vec<BlockMeta>>
     pub len: u64
+    priv col_map_dense: Vec<u32>
+    priv has_high_comp: bool
+    priv add_edges_dense: Vec<u32>
+    priv remove_edges_dense: Vec<u32>
     pub add_edges: Map<ComponentId, ArchetypeId>
     pub remove_edges: Map<ComponentId, ArchetypeId>
 }
@@ -65,13 +43,63 @@ pub fn Archetype.new(
     move components: Vec<ComponentId>,
     move col_kinds: Vec<ColumnKind>,
 ) -> Archetype {
+    let max_dense: u64 = 0u64
+    let has_dense = false
+    let has_high_comp = false
+    let nc = components.len()
+    for ci in 0..nc {
+        let raw = components[ci].raw
+        if (raw >= BUILTIN_ID_LIMIT) {
+            let idx = (raw - BUILTIN_ID_LIMIT).to_u64()
+            if (idx < DENSE_COMP_LIMIT) {
+                if (!has_dense || idx > max_dense) {
+                    max_dense = idx
+                    has_dense = true
+                }
+            } else {
+                has_high_comp = true
+            }
+        } else {
+            has_high_comp = true
+        }
+    }
+    let col_map_dense: Vec<u32> = if (has_dense) {
+        let need = max_dense + 1u64
+        let v: Vec<u32> = Vec.with_capacity(need)
+        for _ in 0..need {
+            v.push(DENSE_NONE)
+        }
+        for ci in 0..nc {
+            let raw = components[ci].raw
+            if (raw >= BUILTIN_ID_LIMIT) {
+                let idx = (raw - BUILTIN_ID_LIMIT).to_u64()
+                if (idx < DENSE_COMP_LIMIT) {
+                    v[idx] = ci.to_u32()
+                }
+            }
+        }
+        v
+    } else {
+        []
+    }
+    let columns: Vec<ColumnData> = Vec.with_capacity(col_kinds.len())
+    let col_meta: Vec<Vec<BlockMeta>> = Vec.with_capacity(col_kinds.len())
+    for k in col_kinds {
+        columns.push(ColumnData.from_kind(k, 0u64))
+        col_meta.push([])
+    }
     Archetype {
         id,
         components,
         col_kinds,
-        blocks: [],
-        free_blocks: [],
+        entities: std.buf.new(),
+        columns,
+        col_meta,
         len: 0u64,
+        col_map_dense,
+        has_high_comp,
+        add_edges_dense: [],
+        remove_edges_dense: [],
         add_edges: Map.new(),
         remove_edges: Map.new(),
     }
@@ -82,20 +110,26 @@ pub fn Archetype.empty_placeholder() -> Archetype {
         id: ArchetypeId.new(0u32),
         components: [],
         col_kinds: [],
-        blocks: [],
-        free_blocks: [],
+        entities: std.buf.new(),
+        columns: [],
+        col_meta: [],
         len: 0u64,
+        col_map_dense: [],
+        has_high_comp: false,
+        add_edges_dense: [],
+        remove_edges_dense: [],
         add_edges: Map.new(),
         remove_edges: Map.new(),
     }
 }
 
-pub fn Archetype.col_index(a: Archetype, comp: ComponentId) -> Option<u64> {
+@cold
+priv fn archetype_col_bsearch(components: Vec<ComponentId>, comp: ComponentId) -> Option<u64> {
     let lo: u64 = 0u64
-    let hi: u64 = a.components.len()
+    let hi: u64 = components.len()
     while (lo < hi) {
         let mid = lo + ((hi - lo) >> 1u64)
-        let cur = a.components[mid]
+        let cur = components[mid]
         if (cur == comp) {
             return .Some(mid)
         }
@@ -108,137 +142,283 @@ pub fn Archetype.col_index(a: Archetype, comp: ComponentId) -> Option<u64> {
     .None
 }
 
+@inline
+@overflow(wrap)
+pub fn Archetype.col_index(a: Archetype, comp: ComponentId) -> Option<u64> {
+    if (comp.raw >= BUILTIN_ID_LIMIT) {
+        let idx = (comp.raw - BUILTIN_ID_LIMIT).to_u64()
+        if (idx < a.col_map_dense.len()) {
+            let ci = a.col_map_dense[idx]
+            return if (ci == DENSE_NONE) { .None } else { .Some(ci.to_u64()) }
+        }
+        if (!a.has_high_comp) {
+            return .None
+        }
+    }
+    archetype_col_bsearch(a.components, comp)
+}
+
+@inline
+@overflow(wrap)
 pub fn Archetype.has_component(a: Archetype, comp: ComponentId) -> bool {
     a.col_index(comp) is .Some(_)
 }
 
-/// Appends one zero-initialized row for `entity_index`, reusing a recycled block when possible.
-/// Returns `(block_idx, row_in_block)`.
-pub fn Archetype.push_zeroed_row(mut a: Archetype, entity_index: u32, tick: u64) -> (u32, u8) {
-    let need_block = a.blocks.is_empty() || a.blocks[a.blocks.len() - 1u64].is_full()
-    if (need_block) {
-        let recycled = a.free_blocks.pop() catch {
-            std.NotFound => ArchetypeBlock.new(a.col_kinds, tick),
-        }
-        a.blocks.push(move recycled)
+@inline
+@overflow(wrap)
+pub fn Archetype.block_count(a: Archetype) -> u64 {
+    if (a.len == 0u64) {
+        0u64
+    } else {
+        ((a.len - 1u64) >> 6u64) + 1u64
     }
-    let block_idx_u64 = a.blocks.len() - 1u64
-    let blk = a.blocks.replace(block_idx_u64, ArchetypeBlock.empty_placeholder()) catch {
-        std.NotFound => ArchetypeBlock.empty_placeholder(),
-    }
-    let row = blk.count
-    let row_u64 = row.to_u64()
-    std.buf.set(mut blk.entities, row_u64, entity_index)
-    let nc = blk.columns.len()
-    for ci in 0..nc {
-        blk.columns[ci].push_zeroed(1u64)
-        blk.meta[ci].mark_added(row, tick)
-    }
-    blk.count = row + 1u8
-    let _ = a.blocks.replace(block_idx_u64, move blk) catch {
-        std.NotFound => ArchetypeBlock.empty_placeholder(),
-    }
-    a.len += 1u64
-    (block_idx_u64.to_u32(), row)
 }
 
-/// Removes `(block_idx, row_in_block)` by moving the archetype's last entity into its slot.
-/// Returns `.Some(moved_entity_index)` when another entity was relocated to fill the hole.
-pub fn Archetype.swap_remove(mut a: Archetype, block_idx: u32, row_in_block: u8) -> Option<u32> fails { Error } {
-    let b_idx = block_idx.to_u64()
-    if (b_idx >= a.blocks.len()) {
-        fail Error.OutOfBounds { index: b_idx, len: a.blocks.len() }
+@inline
+@overflow(wrap)
+pub fn Archetype.block_len(a: Archetype, block_idx: u64) -> u8 {
+    let start = block_idx << 6u64
+    if (start >= a.len) {
+        return 0u8
     }
-    let last_b_idx = a.blocks.len() - 1u64
-    if (b_idx == last_b_idx) {
-        let blk = a.blocks.pop() catch {
-            std.NotFound => fail Error.OutOfBounds { index: last_b_idx, len: 0u64 },
-        }
-        let n = blk.count
-        if (row_in_block >= n) {
-            let len_u64 = n.to_u64()
-            a.blocks.push(move blk)
-            fail Error.OutOfBounds { index: row_in_block.to_u64(), len: len_u64 }
-        }
-        let last_row = n - 1u8
-        let moved: Option<u32> = if (row_in_block < last_row) {
-            let moved_ent = std.buf.get(blk.entities, last_row.to_u64())
-            std.buf.set(mut blk.entities, row_in_block.to_u64(), moved_ent)
-            .Some(moved_ent)
-        } else {
-            .None
-        }
-        let nc = blk.columns.len()
-        for ci in 0..nc {
-            blk.columns[ci].swap_remove(row_in_block.to_u64())?
-            blk.meta[ci].swap_remove(row_in_block, last_row)
-        }
-        blk.count = last_row
-        if (blk.count == 0u8) {
-            a.free_blocks.push(move blk)
-        } else {
-            a.blocks.push(move blk)
-        }
-        a.len -= 1u64
-        return moved
-    }
+    let rem = a.len - start
+    if (rem < BLOCK_SIZE_U64) { rem.to_u8() } else { BLOCK_SIZE }
+}
 
-    let last_blk = a.blocks.pop() catch {
-        std.NotFound => fail Error.OutOfBounds { index: last_b_idx, len: 0u64 },
-    }
-    let target_blk = a.blocks.replace(b_idx, ArchetypeBlock.empty_placeholder()) catch {
-        std.NotFound => {
-            a.blocks.push(move last_blk)
-            fail Error.OutOfBounds { index: b_idx, len: a.blocks.len() }
-        },
-    }
-    let target_len = target_blk.count
-    let last_len = last_blk.count
-    if (row_in_block >= target_len) {
-        let len_u64 = target_len.to_u64()
-        let _ = a.blocks.replace(b_idx, move target_blk) catch {
-            std.NotFound => ArchetypeBlock.empty_placeholder(),
-        }
-        a.blocks.push(move last_blk)
-        fail Error.OutOfBounds { index: row_in_block.to_u64(), len: len_u64 }
-    }
-    let last_row = last_len - 1u8
-    let row_u64 = row_in_block.to_u64()
-    let last_u64 = last_row.to_u64()
-    let moved_ent = std.buf.get(last_blk.entities, last_u64)
-    std.buf.set(mut target_blk.entities, row_u64, moved_ent)
+pub fn Archetype.entities_view(a: Archetype) -> [u32] from { a } {
+    std.buf.slice(a.entities, 0u64, a.len)
+}
 
-    let nc = target_blk.columns.len()
+pub fn Archetype.block_entities_view(a: Archetype, block_idx: u64) -> [u32] from { a } {
+    let start = block_idx << 6u64
+    if (start >= a.len) {
+        return std.buf.slice(a.entities, 0u64, 0u64)
+    }
+    let rem = a.len - start
+    let take = if (rem < BLOCK_SIZE_U64) { rem } else { BLOCK_SIZE_U64 }
+    std.buf.slice(a.entities, start, start + take)
+}
+
+@cold
+priv fn lookup_add_edge_cold(a: Archetype, comp: ComponentId) -> Option<ArchetypeId> {
+    a.add_edges.lookup(comp)
+}
+
+@inline
+@overflow(wrap)
+pub fn Archetype.lookup_add_edge(a: Archetype, comp: ComponentId) -> Option<ArchetypeId> {
+    if (comp.raw >= BUILTIN_ID_LIMIT) {
+        let idx = (comp.raw - BUILTIN_ID_LIMIT).to_u64()
+        if (idx < DENSE_COMP_LIMIT) {
+            if (idx >= a.add_edges_dense.len()) {
+                return .None
+            }
+            let raw = a.add_edges_dense[idx]
+            return if (raw == DENSE_NONE) { .None } else { .Some(ArchetypeId.new(raw)) }
+        }
+    }
+    lookup_add_edge_cold(a, comp)
+}
+
+pub fn Archetype.set_add_edge(mut a: Archetype, comp: ComponentId, dst: ArchetypeId) {
+    if (comp.raw >= BUILTIN_ID_LIMIT) {
+        let idx = (comp.raw - BUILTIN_ID_LIMIT).to_u64()
+        if (idx < DENSE_COMP_LIMIT) {
+            if (idx >= a.add_edges_dense.len()) {
+                let extra = idx + 1u64 - a.add_edges_dense.len()
+                a.add_edges_dense.reserve(extra)
+                for _ in 0..extra {
+                    a.add_edges_dense.push(DENSE_NONE)
+                }
+            }
+            a.add_edges_dense[idx] = dst.raw
+            return
+        }
+    }
+    a.add_edges.insert(comp, dst)
+}
+
+@cold
+priv fn lookup_remove_edge_cold(a: Archetype, comp: ComponentId) -> Option<ArchetypeId> {
+    a.remove_edges.lookup(comp)
+}
+
+@inline
+@overflow(wrap)
+pub fn Archetype.lookup_remove_edge(a: Archetype, comp: ComponentId) -> Option<ArchetypeId> {
+    if (comp.raw >= BUILTIN_ID_LIMIT) {
+        let idx = (comp.raw - BUILTIN_ID_LIMIT).to_u64()
+        if (idx < DENSE_COMP_LIMIT) {
+            if (idx >= a.remove_edges_dense.len()) {
+                return .None
+            }
+            let raw = a.remove_edges_dense[idx]
+            return if (raw == DENSE_NONE) { .None } else { .Some(ArchetypeId.new(raw)) }
+        }
+    }
+    lookup_remove_edge_cold(a, comp)
+}
+
+pub fn Archetype.set_remove_edge(mut a: Archetype, comp: ComponentId, dst: ArchetypeId) {
+    if (comp.raw >= BUILTIN_ID_LIMIT) {
+        let idx = (comp.raw - BUILTIN_ID_LIMIT).to_u64()
+        if (idx < DENSE_COMP_LIMIT) {
+            if (idx >= a.remove_edges_dense.len()) {
+                let extra = idx + 1u64 - a.remove_edges_dense.len()
+                a.remove_edges_dense.reserve(extra)
+                for _ in 0..extra {
+                    a.remove_edges_dense.push(DENSE_NONE)
+                }
+            }
+            a.remove_edges_dense[idx] = dst.raw
+            return
+        }
+    }
+    a.remove_edges.insert(comp, dst)
+}
+
+@cold
+priv fn grow_meta_slot(mut a: Archetype, ci: u64, b_idx: u64, tick: u64) {
+    let cur_len = a.col_meta[ci].len()
+    let extra = b_idx + 1u64 - cur_len
+    a.col_meta[ci].reserve(extra)
+    for _ in 0..extra {
+        a.col_meta[ci].push(BlockMeta.new(tick))
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Archetype.ensure_meta_slot(mut a: Archetype, ci: u64, b_idx: u64, bit_row: u8, tick: u64) {
+    if (b_idx >= a.col_meta[ci].len()) {
+        grow_meta_slot(mut a, ci, b_idx, tick)
+    } else if (bit_row == 0u8) {
+        a.col_meta[ci][b_idx] = BlockMeta.new(tick)
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Archetype.push_entity_slot(mut a: Archetype, entity_index: u32) -> u64 {
+    let row = a.len
+    let next_len = row + 1u64
+    if (next_len > std.buf.len(a.entities)) {
+        let owned = std.mem.replace(mut a.entities, std.buf.new())
+        a.entities = grow_entities_buf(move owned, row, next_len)
+    }
+    std.buf.set(mut a.entities, row, entity_index)
+    row
+}
+
+/// Appends one zero-initialized row for `entity_index`. Returns the new flat row index.
+pub fn Archetype.push_zeroed_row(mut a: Archetype, entity_index: u32, tick: u64) -> u32 {
+    let row = a.push_entity_slot(entity_index)
+    let b_idx = row >> 6u64
+    let bit_row = (row & 63u64).to_u8()
+    let nc = a.columns.len()
     for ci in 0..nc {
-        overwrite_row_from(mut target_blk.columns[ci], row_u64, last_blk.columns[ci], last_u64)?
-        last_blk.columns[ci].swap_remove(last_u64)?
-        let src_meta = last_blk.meta[ci]
-        let dst_meta = target_blk.meta[ci]
-        if (src_meta.added_tick > dst_meta.added_tick) {
-            dst_meta.added_tick = src_meta.added_tick
-        }
-        if (src_meta.changed_tick > dst_meta.changed_tick) {
-            dst_meta.changed_tick = src_meta.changed_tick
-        }
-        let dst_bit = mask64_bit(row_in_block)
-        if (src_meta.is_dirty(last_row)) {
-            dst_meta.dirty_mask = dst_meta.dirty_mask | dst_bit
-        } else {
-            dst_meta.dirty_mask = dst_meta.dirty_mask & ~dst_bit
-        }
-        dst_meta.set_enabled(row_in_block, src_meta.is_enabled(last_row))
-        target_blk.meta[ci] = dst_meta
-        last_blk.meta[ci].swap_remove(last_row, last_row)
+        a.columns[ci].push_zeroed(1u64)
+        a.ensure_meta_slot(ci, b_idx, bit_row, tick)
+        a.col_meta[ci][b_idx].mark_added(bit_row, tick)
     }
-    last_blk.count = last_row
-    let _ = a.blocks.replace(b_idx, move target_blk) catch {
-        std.NotFound => ArchetypeBlock.empty_placeholder(),
+    a.len = row + 1u64
+    row.to_u32()
+}
+
+/// Appends `entities.len()` zero-initialized rows in a single contiguous batch.
+/// Returns the starting flat row index.
+@overflow(wrap)
+pub fn Archetype.push_batch_zeroed(mut a: Archetype, entities: [u32], tick: u64) -> u32 {
+    let n = entities.len()
+    if (n == 0u64) {
+        return a.len.to_u32()
     }
-    if (last_blk.count == 0u8) {
-        a.free_blocks.push(move last_blk)
+    let start_row = a.len
+    let next_len = start_row + n
+    if (next_len > std.buf.len(a.entities)) {
+        let owned = std.mem.replace(mut a.entities, std.buf.new())
+        a.entities = grow_entities_buf(move owned, start_row, next_len)
+    }
+    std.buf.copy_from_slice(mut a.entities, start_row, entities, 0u64, n)
+
+    let first_blk = start_row >> 6u64
+    let last_blk = (next_len - 1u64) >> 6u64
+    let need_blocks = last_blk + 1u64
+    let nc = a.columns.len()
+    for ci in 0..nc {
+        a.columns[ci].push_zeroed(n)
+        let cur_blocks = a.col_meta[ci].len()
+        if (need_blocks > cur_blocks) {
+            let extra = need_blocks - cur_blocks
+            a.col_meta[ci].reserve(extra)
+            for _ in 0..extra {
+                a.col_meta[ci].push(BlockMeta.new(tick))
+            }
+        }
+        for bi in first_blk..=last_blk {
+            let lo = if (bi == first_blk) { start_row & 63u64 } else { 0u64 }
+            let hi = if (bi == last_blk) { ((next_len - 1u64) & 63u64) + 1u64 } else { BLOCK_SIZE_U64 }
+            if (lo == 0u64) {
+                a.col_meta[ci][bi] = BlockMeta.new(tick)
+            }
+            let mask = mask64_all((hi - lo).to_u8()) << lo
+            let m = a.col_meta[ci][bi]
+            m.added_tick = tick
+            m.changed_tick = tick
+            m.dirty_mask = m.dirty_mask | mask
+            m.enabled_mask = m.enabled_mask | mask
+            a.col_meta[ci][bi] = m
+        }
+    }
+    a.len = next_len
+    start_row.to_u32()
+}
+
+/// Removes `row` in O(1) by moving the archetype's last entity into its slot.
+/// Returns `.Some(moved_entity_index)` when another entity was relocated to fill the hole.
+@overflow(wrap)
+pub fn Archetype.swap_remove(mut a: Archetype, row: u32) -> Option<u32> fails { Error } {
+    let r = row.to_u64()
+    if (r >= a.len) {
+        fail Error.OutOfBounds { index: r, len: a.len }
+    }
+    let last = a.len - 1u64
+    let moved: Option<u32> = if (r < last) {
+        let moved_ent = std.buf.get(a.entities, last)
+        std.buf.set(mut a.entities, r, moved_ent)
+        .Some(moved_ent)
     } else {
-        a.blocks.push(move last_blk)
+        .None
     }
-    a.len -= 1u64
-    .Some(moved_ent)
+    let r_blk = r >> 6u64
+    let r_bit = (r & 63u64).to_u8()
+    let l_blk = last >> 6u64
+    let l_bit = (last & 63u64).to_u8()
+    let nc = a.columns.len()
+    for ci in 0..nc {
+        a.columns[ci].swap_remove(r)?
+        if (r_blk == l_blk) {
+            a.col_meta[ci][r_blk].swap_remove(r_bit, l_bit)
+        } else {
+            let src_meta = a.col_meta[ci][l_blk]
+            let dst_meta = a.col_meta[ci][r_blk]
+            if (src_meta.added_tick > dst_meta.added_tick) {
+                dst_meta.added_tick = src_meta.added_tick
+            }
+            if (src_meta.changed_tick > dst_meta.changed_tick) {
+                dst_meta.changed_tick = src_meta.changed_tick
+            }
+            let dst_bit = mask64_bit(r_bit)
+            if (src_meta.is_dirty(l_bit)) {
+                dst_meta.dirty_mask = dst_meta.dirty_mask | dst_bit
+            } else {
+                dst_meta.dirty_mask = dst_meta.dirty_mask & ~dst_bit
+            }
+            dst_meta.set_enabled(r_bit, src_meta.is_enabled(l_bit))
+            a.col_meta[ci][r_blk] = dst_meta
+            a.col_meta[ci][l_blk].swap_remove(l_bit, l_bit)
+        }
+    }
+    a.len = last
+    moved
 }

@@ -24,6 +24,14 @@ priv fn mix_payload(state: u64, payload: cells.SnapshotPayload) -> u64 {
         cells.SnapshotPayload.Word { value } => mix_u64(mix_u64(state, 1u64), value),
         cells.SnapshotPayload.Bytes { data } => mix_bytes(mix_u64(state, 2u64), data.view_of()),
         cells.SnapshotPayload.Blob { data } => mix_bytes(mix_u64(state, 3u64), data.view_of()),
+        cells.SnapshotPayload.Floats { data } => {
+            let h = mix_u64(state, 4u64)
+            h = mix_u64(h, data.len())
+            for v in data {
+                h = mix_u64(h, std.f32.to_bits(v).to_u64())
+            }
+            h
+        },
     }
 }
 
@@ -82,20 +90,25 @@ pub fn rollback_checksum(w: cells.World) -> u64 fails { cells.Error } {
                                 // Fall back via live entity lookup below for blob columns.
                             }
                         },
+                        cells.ColumnKind.Floats { .. } => {
+                            // Fall back via live entity lookup below for planar float columns.
+                        },
                     }
                 }
             }
         }
     }
 
-    // Mix sparse and blob ROLLBACK components in deterministic entity slot order.
+    // Mix sparse, blob, and planar float ROLLBACK components in deterministic entity slot order.
     let live = w.all_live_entities()
     for eid in live {
         let comps = w.entity_components(eid)?
         for sc in comps {
             if (w.registry.component(sc.id) is .Some(desc)) {
-                let is_sparse_or_blob = desc.storage is cells.StorageMode.Sparse || desc.layout is cells.ColumnKind.Blobs
-                if (desc.flags.is_rollback() && is_sparse_or_blob) {
+                let is_sparse_or_var = desc.storage is cells.StorageMode.Sparse
+                    || desc.layout is cells.ColumnKind.Blobs
+                    || desc.layout is cells.ColumnKind.Floats { .. }
+                if (desc.flags.is_rollback() && is_sparse_or_var) {
                     h = mix_u64(h, eid.raw)
                     h = mix_u64(h, sc.id.raw.to_u64())
                     h = mix_u64(h, if (sc.enabled) { 1u64 } else { 0u64 })

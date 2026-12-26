@@ -59,3 +59,50 @@ pub fn par_record_and_flush(
 ) -> Vec<cells.EntityId> needs { std.tasks.Tasks } fails { cells.Error } {
     par_record_and_flush_guarded(mut w, workers, record_worker, cells.noop_validator)?
 }
+
+/// Mutates a `Words` column across all matched non-empty archetypes in parallel with zero copy.
+pub fn par_mutate_query_words(
+    mut w: cells.World,
+    q: cells.QueryHandle,
+    comp: cells.ComponentId,
+    chunk_len: u64,
+    f: (u64, mut [u64]) -> () from {},
+) needs { std.tasks.Tasks } fails { cells.Error } {
+    let archs: Vec<cells.ArchetypeId> = []
+    let matched = w.query_matched_archetypes(q)?
+    for aid in matched {
+        archs.push(aid)
+    }
+    for aid in archs {
+        let (data, len) = w.take_archetype_words_buf(aid, comp)?
+        if (len > 0u64) {
+            let slice = std.buf.slice_mut(mut data, 0u64, len)
+            par_mutate_chunks(mut slice, chunk_len, f)
+        }
+        w.restore_archetype_words_buf(aid, comp, move data, len)?
+    }
+}
+
+/// Mutates a `Bytes` column across all matched non-empty archetypes in parallel with zero copy.
+pub fn par_mutate_query_bytes(
+    mut w: cells.World,
+    q: cells.QueryHandle,
+    comp: cells.ComponentId,
+    chunk_len: u64,
+    f: (u64, mut [u8]) -> () from {},
+) needs { std.tasks.Tasks } fails { cells.Error } {
+    let archs: Vec<cells.ArchetypeId> = []
+    let matched = w.query_matched_archetypes(q)?
+    for aid in matched {
+        archs.push(aid)
+    }
+    for aid in archs {
+        let (data, len, stride) = w.take_archetype_bytes_buf(aid, comp)?
+        let byte_len = len * stride.to_u64()
+        if (byte_len > 0u64) {
+            let slice = std.buf.slice_u8_mut(mut data, 0u64, byte_len)
+            par_mutate_chunks(mut slice, chunk_len, f)
+        }
+        w.restore_archetype_bytes_buf(aid, comp, move data, len)?
+    }
+}

@@ -15,6 +15,16 @@ pub enum ColumnKind {
     Words,
     Bytes { stride: u32, align: u32 },
     Blobs,
+    Floats { lanes: u32 },
+}
+
+/// Compact copyable component metadata cached densely by `ComponentId`.
+@derive(Copy, Eq, Show)
+pub struct ComponentMeta {
+    pub storage: StorageMode
+    pub layout: ColumnKind
+    pub flags: ComponentFlags
+    pub has_required: bool
 }
 
 /// Cleanup policy when an entity participating in a relation is deleted.
@@ -124,6 +134,7 @@ pub struct RelationDesc {
 /// User-registered IDs start at `BUILTIN_ID_LIMIT` (`256`).
 pub struct Registry {
     priv components: Vec<ComponentDesc>
+    priv component_metas: Vec<ComponentMeta>
     priv component_keys: Map<str, ComponentId>
     priv builtin_relations: Vec<RelationDesc>
     priv relations: Vec<RelationDesc>
@@ -169,6 +180,7 @@ pub fn Registry.new() -> Registry {
     rel_keys.insert("cells.DependsOn", RelationId.new(REL_DEPENDS_ON))
     Registry {
         components: [],
+        component_metas: [],
         component_keys: Map.new(),
         builtin_relations: builtins,
         relations: [],
@@ -191,6 +203,11 @@ priv fn validate_component_layout(storage: StorageMode, layout: ColumnKind) fail
             fail Error.InvalidLayout { message: "Bytes column align must be a non-zero power of two" }
         }
     }
+    if (layout is ColumnKind.Floats { lanes }) {
+        if (lanes == 0u32) {
+            fail Error.InvalidLayout { message: "Floats column lanes must be greater than zero" }
+        }
+    }
 }
 
 pub fn Registry.component_count(r: Registry) -> u64 {
@@ -201,12 +218,27 @@ pub fn Registry.relation_count(r: Registry) -> u64 {
     r.relations.len()
 }
 
+@inline
+@overflow(wrap)
 pub fn Registry.component(r: Registry, id: ComponentId) -> Option<view ComponentDesc> {
     if (id.raw < BUILTIN_ID_LIMIT) {
         return .None
     }
     let idx = (id.raw - BUILTIN_ID_LIMIT).to_u64()
     r.components.get_view(idx)
+}
+
+@inline
+@overflow(wrap)
+pub fn Registry.component_meta(r: Registry, id: ComponentId) -> Option<ComponentMeta> {
+    if (id.raw < BUILTIN_ID_LIMIT) {
+        return .None
+    }
+    let idx = (id.raw - BUILTIN_ID_LIMIT).to_u64()
+    if (idx >= r.component_metas.len()) {
+        return .None
+    }
+    .Some(r.component_metas[idx])
 }
 
 pub fn Registry.component_by_key(r: Registry, key: str) -> Option<ComponentId> {
@@ -245,6 +277,13 @@ pub fn Registry.register_component(mut r: Registry, move spec: ComponentSpec) ->
     if (spec.key != "") {
         r.component_keys.insert(spec.key.clone(), id)
     }
+    let has_required = !spec.required.is_empty()
+    r.component_metas.push(ComponentMeta {
+        storage: spec.storage,
+        layout: spec.layout,
+        flags: spec.flags,
+        has_required,
+    })
     r.components.push(ComponentDesc {
         id,
         key: spec.key,

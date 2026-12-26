@@ -133,3 +133,425 @@ test "world: from_snapshot preserves ids, generations, gaps, and components" {
     assert fresh.index() < 4u32
     assert fresh.index() != 1u32
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn for_each_block_bytes_rw_zero_alloc(
+    mut w: World,
+    q: QueryHandle,
+    c_vel: ComponentId,
+    c_pos: ComponentId,
+) -> u64 fails { Error } {
+    let total: u64 = 0u64
+    w.for_each_block_bytes_rw(q, c_vel, c_pos) { count, vel, mut pos =>
+        let total_bytes = count * 12u64
+        let off: u64 = 0u64
+        while (off + 32u64 <= total_bytes) {
+            let sum = std.simd.f32x8.add(
+                std.simd.f32x8.load(pos, off),
+                std.simd.f32x8.load(vel, off),
+            )
+            std.simd.f32x8.store(sum, mut pos, off)
+            off += 32u64
+        }
+        while (off + 4u64 <= total_bytes) {
+            let p = std.f32.from_bits(std.bytes.load_u32_le(pos, off))
+            let v = std.f32.from_bits(std.bytes.load_u32_le(vel, off))
+            std.bytes.store_u32_le_slice(mut pos, off, std.f32.to_bits(p + v))
+            off += 4u64
+        }
+        total += count
+    }?
+    total
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn for_each_archetype_bytes_rw_zero_alloc(
+    mut w: World,
+    q: QueryHandle,
+    c_vel: ComponentId,
+    c_pos: ComponentId,
+) -> u64 fails { Error } {
+    let total: u64 = 0u64
+    w.for_each_archetype_bytes_rw(q, c_vel, c_pos) { count, vel, mut pos =>
+        let total_bytes = count * 12u64
+        let off: u64 = 0u64
+        while (off + 32u64 <= total_bytes) {
+            let sum = std.simd.f32x8.add(
+                std.simd.f32x8.load(pos, off),
+                std.simd.f32x8.load(vel, off),
+            )
+            std.simd.f32x8.store(sum, mut pos, off)
+            off += 32u64
+        }
+        while (off + 4u64 <= total_bytes) {
+            let p = std.f32.from_bits(std.bytes.load_u32_le(pos, off))
+            let v = std.f32.from_bits(std.bytes.load_u32_le(vel, off))
+            std.bytes.store_u32_le_slice(mut pos, off, std.f32.to_bits(p + v))
+            off += 4u64
+        }
+        total += count
+    }?
+    total
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn table_migrate_roundtrip_zero_alloc(
+    mut w: World,
+    e: EntityId,
+    c_tog: ComponentId,
+    value: u64,
+) -> bool fails { Error } {
+    w.set_word(e, c_tog, value)?
+    w.remove_component(e, c_tog)?
+}
+
+test "world: spawn_batch_with handles empty, multi-block, dedup, required, sparse, and free-list" {
+    let w = World.new()
+    let c_pos = w.register_component(ComponentSpec {
+        key: "pos",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 12u32, align: 4u32 },
+    })?
+    let c_vel = w.register_component(ComponentSpec {
+        key: "vel",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 12u32, align: 4u32 },
+        required: [c_pos],
+    })?
+    let c_sparse = w.register_component(ComponentSpec {
+        key: "sp",
+        storage: StorageMode.Sparse,
+        layout: ColumnKind.Words,
+    })?
+
+    let empty = w.spawn_batch_with([c_vel], 0u64)?
+    assert empty.is_empty()
+    assert w.live_count() == 0u64
+
+    // Duplicate + unsorted + transitive required + sparse
+    let es = w.spawn_batch_with([c_sparse, c_vel, c_vel, c_pos], 150u64)?
+    assert es.len() == 150u64
+    assert w.live_count() == 150u64
+    let arch0 = w.entity_archetype(es[0])?
+    assert w.archetype_block_count(arch0)? == 3u64
+    assert w.block_len(arch0, 0u64)? == 64u8
+    assert w.block_len(arch0, 1u64)? == 64u8
+    assert w.block_len(arch0, 2u64)? == 22u8
+    assert w.entity_archetype(es[149])? == arch0
+    assert w.has_component(es[0], c_pos)
+    assert w.has_component(es[0], c_vel)
+    assert w.has_component(es[0], c_sparse)
+    assert w.get_word(es[149], c_sparse)? == 0u64
+
+    // Despawn some and verify free-list reuse + partial tail block top-off
+    w.despawn(es[0])?
+    w.despawn(es[1])?
+    let extra = w.spawn_batch_with([c_vel], 50u64)?
+    assert extra.len() == 50u64
+    assert w.live_count() == 198u64
+    assert extra[0].index() == 1u32 || extra[0].index() == 0u32
+    assert w.entity_archetype(extra[49])? == arch0
+}
+
+test "world: rw block accessors, query block iterators, and zero-alloc hot loops" {
+    let w = World.new()
+    let c_pos = w.register_component(ComponentSpec {
+        key: "pos",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 12u32, align: 4u32 },
+    })?
+    let c_vel = w.register_component(ComponentSpec {
+        key: "vel",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 12u32, align: 4u32 },
+    })?
+    let c_a = w.register_component(ComponentSpec {
+        key: "a",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+    })?
+    let c_b = w.register_component(ComponentSpec {
+        key: "b",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+    })?
+
+    let q_pv = w.register_query(QueryFilter { with_comps: [c_pos, c_vel] })?
+    let es = w.spawn_batch_with([c_pos, c_vel], 100u64)?
+    let arch = w.entity_archetype(es[0])?
+    w.for_each_block_bytes_mut(q_pv, c_vel) { count, mut vel =>
+        for i in 0..count {
+            let off = i * 12u64
+            std.bytes.store_u32_le_slice(mut vel, off, std.f32.to_bits(1.0f32))
+            std.bytes.store_u32_le_slice(mut vel, off + 4u64, std.f32.to_bits(2.0f32))
+            std.bytes.store_u32_le_slice(mut vel, off + 8u64, std.f32.to_bits(3.0f32))
+        }
+    }?
+
+    // Same-component RW must fail InvalidLayout
+    let same_err = try {
+        w.with_block_bytes_rw(arch, 0u64, c_pos, c_pos) { _, _ => {} }?
+        false
+    } catch {
+        Error.InvalidLayout { .. } => true,
+        other => fail other,
+    }
+    assert same_err
+
+    let stepped = for_each_block_bytes_rw_zero_alloc(mut w, q_pv, c_vel, c_pos)?
+    assert stepped == 100u64
+    let stepped2 = for_each_archetype_bytes_rw_zero_alloc(mut w, q_pv, c_vel, c_pos)?
+    assert stepped2 == 100u64
+    let p0 = w.get_bytes(es[0], c_pos)?
+    let p99 = w.get_bytes(es[99], c_pos)?
+    assert std.f32.from_bits(std.bytes.load_u32_le(p0, 0u64)) == 2.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(p0, 4u64)) == 4.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(p0, 8u64)) == 6.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(p99, 8u64)) == 6.0f32
+
+    // Words RW + for_each_archetype_words_mut
+    let q_ab = w.register_query(QueryFilter { with_comps: [c_a, c_b] })?
+    let wes = w.spawn_batch_with([c_a, c_b], 10u64)?
+    let warch = w.entity_archetype(wes[0])?
+    w.for_each_archetype_words_mut(q_ab, c_a) { mut ws =>
+        for i in 0..ws.len() {
+            ws[i] = i + 1u64
+        }
+    }?
+    w.with_block_words_rw(warch, 0u64, c_a, c_b) { rs, mut ws =>
+        for i in 0..rs.len() {
+            ws[i] = rs[i] * 10u64
+        }
+    }?
+    assert w.get_word(wes[9], c_b)? == 100u64
+
+    // Steady-state table migrate round-trip (warmup allocates destination archetype, edge, and block)
+    let mig_es = w.spawn_batch_with([c_a], 64u64)?
+    w.set_word(mig_es[0], c_b, 42u64)?
+    let _ = w.remove_component(mig_es[0], c_b)?
+    let moved = table_migrate_roundtrip_zero_alloc(mut w, mig_es[1], c_b, 99u64)?
+    assert moved
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn table_migrate_bytes_roundtrip_zero_alloc(
+    mut w: World,
+    e: EntityId,
+    comp: ComponentId,
+    bytes: [u8],
+) -> bool fails { Error } {
+    w.set_bytes(e, comp, bytes)?
+    w.remove_component(e, comp)?
+}
+
+test "world: spawn_with, batch structural ops, hooks, and migrate_add_bytes budget" {
+    let w = World.new()
+    let c_req = w.register_component(ComponentSpec {
+        key: "req_pos",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 4u32, align: 4u32 },
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let c_val = w.register_component(ComponentSpec {
+        key: "val",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+        required: [c_req],
+    })?
+    let c_tag = w.register_component(ComponentSpec {
+        key: "tag_x",
+        storage: StorageMode.Tag,
+        layout: ColumnKind.Tag,
+    })?
+    let c_sparse = w.register_component(ComponentSpec {
+        key: "sp_flag",
+        storage: StorageMode.Sparse,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let r_child = w.register_relation(RelationSpec {
+        key: "child_of_batch",
+        exclusive: true,
+        acyclic: true,
+        on_delete_target: CleanupPolicy.Cascade,
+    })?
+
+    let _ = w.observe(ObserverSpec { kind: HookKind.OnAdd, component: .Some(c_val), tag: 1u64 })?
+    let _ = w.observe(ObserverSpec { kind: HookKind.OnDisable, component: .Some(c_req), tag: 2u64 })?
+
+    // spawn_with resolves required + sparse and fires OnAdd hooks
+    let s1 = w.spawn_with([c_val, c_sparse])?
+    assert w.has_component(s1, c_req)
+    assert w.has_component(s1, c_val)
+    assert w.has_component(s1, c_sparse)
+    assert w.pending_observer_count() == 1u64
+    let _ = w.drain_observer_triggers()
+
+    // Batch ops
+    let es = w.spawn_batch(8u64)
+    let fbytes: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    std.bytes.store_u32_le_slice(mut fbytes, 0u64, std.f32.to_bits(4.25f32))
+    w.set_bytes_batch(es.view_of(), c_req, fbytes)?
+    w.set_word_batch(es.view_of(), c_val, 77u64)?
+    w.add_tag_batch(es.view_of(), c_tag)?
+    w.set_word_batch(es.view_of(), c_sparse, 55u64)?
+    w.set_enabled_batch(es.view_of(), c_req, false)?
+    w.set_enabled_batch(es.view_of(), c_sparse, false)?
+
+    assert !w.is_enabled(es[0], c_req)?
+    assert !w.is_enabled(es[7], c_sparse)?
+    assert std.f32.from_bits(std.bytes.load_u32_le(w.get_bytes(es[3], c_req)?, 0u64)) == 4.25f32
+    assert w.get_word(es[5], c_val)? == 77u64
+    assert w.has_component(es[2], c_tag)
+
+    // Wrong payload size rejected up front
+    let bad_bytes: [u8; 2] = [1u8, 2u8]
+    let bad_size = try {
+        w.set_bytes_batch(es.view_of(), c_req, bad_bytes)?
+        false
+    } catch {
+        Error.InvalidPayloadSize { .. } => true,
+        other => fail other,
+    }
+    assert bad_size
+
+    // remove_component_batch returns exact removed count (including skipping entities without comp)
+    let rem_list: [EntityId; 3] = [es[0], es[1], s1]
+    assert w.remove_component_batch(rem_list, c_tag)? == 2u64
+    assert !w.has_component(es[0], c_tag)
+    assert !w.has_component(es[1], c_tag)
+    assert w.has_component(es[2], c_tag)
+
+    // despawn_batch skips cascaded/already-dead entities and returns total despawned
+    let _ = w.link(es[3], r_child, es[2])?
+    let dead_one = es[4]
+    w.despawn(dead_one)?
+    let despawn_list: [EntityId; 4] = [es[2], es[3], dead_one, s1]
+    assert w.despawn_batch(despawn_list)? == 3u64
+    assert !w.is_alive(es[2])
+    assert !w.is_alive(es[3])
+    assert !w.is_alive(s1)
+
+    // Steady-state migrate_add_bytes zero-alloc round-trip
+    let _ = w.drain_observer_triggers()
+    let mig = w.spawn_batch_with([c_val], 64u64)?
+    let _ = w.remove_component(mig[0], c_req)?
+    let _ = w.remove_component(mig[1], c_req)?
+    let b_warm: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    w.set_bytes(mig[0], c_req, b_warm)?
+    let _ = w.remove_component(mig[0], c_req)?
+    let _ = w.drain_observer_triggers()
+    let did_move = table_migrate_bytes_roundtrip_zero_alloc(mut w, mig[1], c_req, b_warm)?
+    assert did_move
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn floats_rw_simd_zero_alloc(
+    mut w: World,
+    q: QueryHandle,
+    vel: ComponentId,
+    pos: ComponentId,
+) -> u64 fails { Error } {
+    let total: u64 = 0u64
+    w.for_each_archetype_floats_rw(q, vel, pos) { _, n, rv, mut wp =>
+        let i: u64 = 0u64
+        while (i + 8u64 <= n) {
+            std.simd.f32x8.store_slice(
+                std.simd.f32x8.add(std.simd.f32x8.load_slice(wp, i), std.simd.f32x8.load_slice(rv, i)),
+                mut wp,
+                i,
+            )
+            i += 8u64
+        }
+        while (i < n) {
+            wp[i] = wp[i] + rv[i]
+            i += 1u64
+        }
+        total += n
+    }?
+    total
+}
+
+test "world: planar Floats SoA columns, SIMD iteration, sparse, hooks, and snapshot" {
+    let w = World.new()
+    let c_pos = w.register_component(ComponentSpec {
+        key: "pos_soa",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Floats { lanes: 3u32 },
+    })?
+    let c_vel = w.register_component(ComponentSpec {
+        key: "vel_soa",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Floats { lanes: 3u32 },
+    })?
+    let c_sp_f = w.register_component(ComponentSpec {
+        key: "sp_f",
+        storage: StorageMode.Sparse,
+        layout: ColumnKind.Floats { lanes: 2u32 },
+    })?
+    let _ = w.observe(ObserverSpec { kind: HookKind.OnRemove, component: .Some(c_pos), tag: 77u64 })?
+
+    let q = w.register_query(QueryFilter { with_comps: [c_pos, c_vel] })?
+    let es = w.spawn_batch_with([c_pos, c_vel], 16u64)?
+    let arch = w.entity_archetype(es[0])?
+    w.with_archetype_float_lane_mut(arch, c_vel, 0u64) { n, mut xs =>
+        for i in 0..n { xs[i] = 1.0f32 }
+    }?
+    w.with_archetype_float_lane_mut(arch, c_vel, 1u64) { n, mut ys =>
+        for i in 0..n { ys[i] = 2.0f32 }
+    }?
+    w.with_archetype_float_lane_mut(arch, c_vel, 2u64) { n, mut zs =>
+        for i in 0..n { zs[i] = 3.0f32 }
+    }?
+    w.set_floats(es[0], c_pos, [10.0f32, 20.0f32, 30.0f32])?
+    w.set_floats_batch(es[1..4], c_pos, [5.0f32, 6.0f32, 7.0f32])?
+    w.set_floats(es[0], c_sp_f, [9.0f32, 11.0f32])?
+
+    assert floats_rw_simd_zero_alloc(mut w, q, c_vel, c_pos)? == 48u64
+    assert w.get_float_lane(es[0], c_pos, 0u64)? == 11.0f32
+    assert w.get_float_lane(es[0], c_pos, 1u64)? == 22.0f32
+    assert w.get_float_lane(es[0], c_pos, 2u64)? == 33.0f32
+    assert w.get_float_lane(es[1], c_pos, 0u64)? == 6.0f32
+    assert w.get_float_lane(es[15], c_pos, 2u64)? == 3.0f32
+    assert w.get_float_lane(es[0], c_sp_f, 1u64)? == 11.0f32
+    let spv = w.get_floats(es[0], c_sp_f)?
+    assert spv[0] == 9.0f32 && spv[1] == 11.0f32
+
+    // Snapshot round-trip
+    let comps0 = w.entity_components(es[0])?
+    let reg2 = Registry.new()
+    let c2_pos = reg2.register_component(ComponentSpec {
+        key: "pos_soa",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Floats { lanes: 3u32 },
+    })?
+    let _ = reg2.register_component(ComponentSpec {
+        key: "vel_soa",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Floats { lanes: 3u32 },
+    })?
+    let c2_spf = reg2.register_component(ComponentSpec {
+        key: "sp_f",
+        storage: StorageMode.Sparse,
+        layout: ColumnKind.Floats { lanes: 2u32 },
+    })?
+    let w2 = World.from_snapshot(move reg2, w.tick, [SnapshotEntity { id: es[0], components: comps0 }])?
+    assert w2.get_float_lane(es[0], c2_pos, 2u64)? == 33.0f32
+    assert w2.get_float_lane(es[0], c2_spf, 0u64)? == 9.0f32
+
+    // Hook OnRemove captures Floats payload
+    let _ = w.remove_component(es[0], c_pos)?
+    let trigs = w.drain_observer_triggers()
+    assert trigs.len() == 1u64
+    let captured_ok = match trigs[0].removed {
+        .Some(SnapshotPayload.Floats { data }) => data.len() == 3u64 && data[0] == 11.0f32,
+        _ => false,
+    }
+    assert captured_ok
+
+    // Scale with for_each_archetype_floats_mut
+    w.for_each_archetype_floats_mut(q, c_pos) { _, n, mut lane =>
+        for i in 0..n { lane[i] = lane[i] * 2.0f32 }
+    }?
+    assert w.get_float_lane(es[1], c_pos, 0u64)? == 12.0f32
+}

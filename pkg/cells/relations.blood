@@ -293,6 +293,23 @@ priv fn edge_exists(rs: RelationStore, src: EntityId, rel: RelationId, dst: Enti
     false
 }
 
+priv fn has_outgoing_relation(rs: RelationStore, src: EntityId, rel: RelationId, target: Option<EntityId>) -> bool {
+    match target {
+        .Some(dst) => edge_exists(rs, src, rel, dst),
+        .None => {
+            if (rs.outgoing.get_view(src) is .Some(list)) {
+                let n = list.len()
+                for i in 0..n {
+                    if (list[i].0 == rel) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
 /// Iterative DFS checking whether `src` is reachable from `dst` along outgoing `rel` edges.
 priv fn would_create_cycle(rs: RelationStore, src: EntityId, rel: RelationId, dst: EntityId) -> bool {
     if (src == dst) {
@@ -694,6 +711,10 @@ pub fn World.instantiate_prefab(mut w: World, prefab: EntityId) -> EntityId fail
                     owned.push(b)
                 }
                 w.set_blob(inst, cid, owned.view_of())?
+            },
+            ColumnKind.Floats { .. } => {
+                let vals = w.get_floats(prefab, cid)?
+                w.set_floats(inst, cid, vals.view_of())?
             },
         }
     }

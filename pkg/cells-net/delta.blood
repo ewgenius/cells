@@ -50,6 +50,7 @@ priv fn read_table_payload(
         cells.ColumnKind.Words => cells.SnapshotPayload.Word { value: w.get_word(eid, comp)? },
         cells.ColumnKind.Bytes { .. } => cells.SnapshotPayload.Bytes { data: clone_bytes(w.get_bytes(eid, comp)?) },
         cells.ColumnKind.Blobs => cells.SnapshotPayload.Blob { data: clone_bytes(w.get_blob(eid, comp)?) },
+        cells.ColumnKind.Floats { .. } => cells.SnapshotPayload.Floats { data: w.get_floats(eid, comp)? },
     }
 }
 
@@ -139,6 +140,7 @@ pub fn apply_delta(mut w: cells.World, packet: DeltaPacket) fails { cells.Error 
             cells.SnapshotPayload.Word { value } => w.set_word(ch.entity, ch.comp, value)?,
             cells.SnapshotPayload.Bytes { data } => w.set_bytes(ch.entity, ch.comp, data.view_of())?,
             cells.SnapshotPayload.Blob { data } => w.set_blob(ch.entity, ch.comp, data.view_of())?,
+            cells.SnapshotPayload.Floats { data } => w.set_floats(ch.entity, ch.comp, data.view_of())?,
         }
     }
     w.tick = packet.to_tick

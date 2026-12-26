@@ -14,10 +14,23 @@ priv struct Vel3SoA {
     pub z: f32
 }
 
-priv fn build_pos_vel_world(count: u64) -> (cells.World, cells.ComponentId, cells.ComponentId, cells.QueryHandle) fails { cells.Error } {
+/// Builds a `Transform(64B) + Position(12B) + Rotation(12B) + Velocity(12B)` world matching `ecs_bench_suite`.
+priv fn build_pos_vel_world(
+    count: u64,
+) -> (cells.World, cells.ComponentId, cells.ComponentId, cells.QueryHandle, cells.EntityId) fails { cells.Error } {
     let w = cells.World.new()
+    let c_tf = w.register_component(cells.ComponentSpec {
+        key: "tf",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Bytes { stride: 64u32, align: 4u32 },
+    })?
     let c_pos = w.register_component(cells.ComponentSpec {
         key: "pos",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 },
+    })?
+    let c_rot = w.register_component(cells.ComponentSpec {
+        key: "rot",
         storage: cells.StorageMode.Table,
         layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 },
     })?
@@ -27,59 +40,75 @@ priv fn build_pos_vel_world(count: u64) -> (cells.World, cells.ComponentId, cell
         layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 },
     })?
     let q = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel] })?
-    let p_zero: [u8; 12] = [0u8; 12]
-    let v_init: [u8; 12] = [0u8; 12]
-    let v_buf: buf<u8> = std.buf.filled(12u64, 0u8)
-    std.bytes.store_u32_le(mut v_buf, 0u64, std.f32.to_bits(1.0f32))
-    std.bytes.store_u32_le(mut v_buf, 4u64, std.f32.to_bits(2.0f32))
-    std.bytes.store_u32_le(mut v_buf, 8u64, std.f32.to_bits(3.0f32))
-    let _ = v_init
-    let entities = w.spawn_batch(count)
-    for e in entities {
-        w.set_bytes(e, c_pos, p_zero)?
-        w.set_bytes(e, c_vel, std.buf.view_of(v_buf))?
-    }
-    (w, c_pos, c_vel, q)
+    let es = w.spawn_batch_with([c_tf, c_pos, c_rot, c_vel], count)?
+    w.for_each_archetype_bytes_mut(q, c_vel) { n, mut vel =>
+        let vx = std.f32.to_bits(1.0f32)
+        let vy = std.f32.to_bits(2.0f32)
+        let vz = std.f32.to_bits(3.0f32)
+        for i in 0..n {
+            let off = i * 12u64
+            std.bytes.store_u32_le_slice(mut vel, off, vx)
+            std.bytes.store_u32_le_slice(mut vel, off + 4u64, vy)
+            std.bytes.store_u32_le_slice(mut vel, off + 8u64, vz)
+        }
+    }?
+    let last_e = if (es.is_empty()) { cells.EntityId.null() } else { es[es.len() - 1u64] }
+    (w, c_pos, c_vel, q, last_e)
 }
 
 @overflow(wrap)
-priv fn step_pos_vel_blocks(
+priv fn step_pos_vel_scalar(
     mut w: cells.World,
     c_pos: cells.ComponentId,
     c_vel: cells.ComponentId,
     q: cells.QueryHandle,
 ) -> u64 fails { cells.Error } {
-    let archs_buf: Vec<cells.ArchetypeId> = []
-    let arch_slice = w.query_matched_archetypes(q)?
-    for a in arch_slice {
-        archs_buf.push(a)
-    }
     let checksum: u64 = 0u64
-    for aid in archs_buf {
-        let nb = w.archetype_block_count(aid)?
-        for bi in 0..nb {
-            let count = w.block_len(aid, bi)?.to_u64()
-            let vel_bytes = w.block_bytes_view(aid, bi, c_vel)?
-            let local_vel: buf<u8> = std.buf.filled(count * 12u64, 0u8)
-            std.buf.copy_from_slice(mut local_vel, 0u64, vel_bytes, 0u64, count * 12u64)
-            let lv = std.buf.view_of(local_vel)
-            w.with_block_bytes_mut(aid, bi, c_pos) { mut pos =>
-                for i in 0..count {
-                    let off = i * 12u64
-                    let px = std.f32.from_bits(std.bytes.load_u32_le(pos, off))
-                    let py = std.f32.from_bits(std.bytes.load_u32_le(pos, off + 4u64))
-                    let pz = std.f32.from_bits(std.bytes.load_u32_le(pos, off + 8u64))
-                    let vx = std.f32.from_bits(std.bytes.load_u32_le(lv, off))
-                    let vy = std.f32.from_bits(std.bytes.load_u32_le(lv, off + 4u64))
-                    let vz = std.f32.from_bits(std.bytes.load_u32_le(lv, off + 8u64))
-                    std.bytes.store_u32_le_slice(mut pos, off, std.f32.to_bits(px + vx))
-                    std.bytes.store_u32_le_slice(mut pos, off + 4u64, std.f32.to_bits(py + vy))
-                    std.bytes.store_u32_le_slice(mut pos, off + 8u64, std.f32.to_bits(pz + vz))
-                }
-            }?
-            checksum = checksum + count
+    w.for_each_archetype_bytes_rw(q, c_vel, c_pos) { count, vel, mut pos =>
+        for i in 0..count {
+            let off = i * 12u64
+            let px = std.f32.from_bits(std.bytes.load_u32_le(pos, off))
+            let py = std.f32.from_bits(std.bytes.load_u32_le(pos, off + 4u64))
+            let pz = std.f32.from_bits(std.bytes.load_u32_le(pos, off + 8u64))
+            let vx = std.f32.from_bits(std.bytes.load_u32_le(vel, off))
+            let vy = std.f32.from_bits(std.bytes.load_u32_le(vel, off + 4u64))
+            let vz = std.f32.from_bits(std.bytes.load_u32_le(vel, off + 8u64))
+            std.bytes.store_u32_le_slice(mut pos, off, std.f32.to_bits(px + vx))
+            std.bytes.store_u32_le_slice(mut pos, off + 4u64, std.f32.to_bits(py + vy))
+            std.bytes.store_u32_le_slice(mut pos, off + 8u64, std.f32.to_bits(pz + vz))
         }
-    }
+        checksum = checksum + count
+    }?
+    checksum
+}
+
+@overflow(wrap)
+priv fn step_pos_vel_simd(
+    mut w: cells.World,
+    c_pos: cells.ComponentId,
+    c_vel: cells.ComponentId,
+    q: cells.QueryHandle,
+) -> u64 fails { cells.Error } {
+    let checksum: u64 = 0u64
+    w.for_each_archetype_bytes_rw(q, c_vel, c_pos) { count, vel, mut pos =>
+        let total_bytes = count * 12u64
+        let off: u64 = 0u64
+        while (off + 32u64 <= total_bytes) {
+            let sum = std.simd.f32x8.add(
+                std.simd.f32x8.load(pos, off),
+                std.simd.f32x8.load(vel, off),
+            )
+            std.simd.f32x8.store(sum, mut pos, off)
+            off += 32u64
+        }
+        while (off + 4u64 <= total_bytes) {
+            let px = std.f32.from_bits(std.bytes.load_u32_le(pos, off))
+            let vx = std.f32.from_bits(std.bytes.load_u32_le(vel, off))
+            std.bytes.store_u32_le_slice(mut pos, off, std.f32.to_bits(px + vx))
+            off += 4u64
+        }
+        checksum = checksum + count
+    }?
     checksum
 }
 
@@ -109,58 +138,70 @@ priv fn step_pos_vel_soa_simd(mut pos: Pos3SoA.SoA, vel: Vel3SoA.SoA) -> u64 {
     n
 }
 
-priv fn build_frag_world(per_arch: u64) -> (cells.World, cells.ComponentId, cells.QueryHandle) fails { cells.Error } {
+priv fn read_pos_checksum(w: cells.World, e: cells.EntityId, c_pos: cells.ComponentId) -> u64 {
+    let p = w.get_bytes(e, c_pos) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    std.bytes.load_u32_le(p, 0u64).to_u64()
+        ^ std.bytes.load_u32_le(p, 4u64).to_u64()
+        ^ std.bytes.load_u32_le(p, 8u64).to_u64()
+}
+
+/// Builds 26 archetypes each holding `Data(f32)` + one distinct 4B fragmenting component `A..Z`.
+priv fn build_frag_world(
+    per_arch: u64,
+) -> (cells.World, cells.ComponentId, cells.QueryHandle, cells.EntityId) fails { cells.Error } {
     let w = cells.World.new()
     let c_data = w.register_component(cells.ComponentSpec {
         key: "data",
         storage: cells.StorageMode.Table,
-        layout: cells.ColumnKind.Words,
+        layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 },
     })?
-    let tags: Vec<cells.ComponentId> = []
-    for i in 0..26 {
-        tags.push(w.register_component(cells.ComponentSpec {
-            storage: cells.StorageMode.Tag,
-            layout: cells.ColumnKind.Tag,
+    let frag_comps: Vec<cells.ComponentId> = []
+    for _ in 0..26 {
+        frag_comps.push(w.register_component(cells.ComponentSpec {
+            storage: cells.StorageMode.Table,
+            layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 },
         })?)
     }
     let q = w.register_query(cells.QueryFilter { with_comps: [c_data] })?
+    let last_e = cells.EntityId.null()
     for ti in 0..26 {
-        let es = w.spawn_batch(per_arch)
-        for e in es {
-            w.set_word(e, c_data, (ti + 1u64))?
-            w.add_tag(e, tags[ti])?
+        let es = w.spawn_batch_with([c_data, frag_comps[ti]], per_arch)?
+        if (!es.is_empty()) {
+            last_e = es[es.len() - 1u64]
         }
     }
-    (w, c_data, q)
+    let one_bits = std.f32.to_bits(1.0f32)
+    w.for_each_archetype_bytes_mut(q, c_data) { n, mut ds =>
+        for i in 0..n {
+            std.bytes.store_u32_le_slice(mut ds, i * 4u64, one_bits)
+        }
+    }?
+    (w, c_data, q, last_e)
 }
 
 @overflow(wrap)
 priv fn run_frag_iter(mut w: cells.World, c_data: cells.ComponentId, q: cells.QueryHandle) -> u64 fails { cells.Error } {
-    let archs: Vec<cells.ArchetypeId> = []
-    for aid in w.query_matched_archetypes(q)? {
-        archs.push(aid)
-    }
     let total: u64 = 0u64
-    for aid in archs {
-        let nb = w.archetype_block_count(aid)?
-        for bi in 0..nb {
-            w.with_block_words_mut(aid, bi, c_data) { mut ws =>
-                let n = ws.len()
-                for i in 0..n {
-                    ws[i] = ws[i] + 1u64
-                }
-                total += n
-            }?
+    w.for_each_archetype_bytes_mut(q, c_data) { n, mut ds =>
+        for i in 0..n {
+            let off = i * 4u64
+            let x = std.f32.from_bits(std.bytes.load_u32_le(ds, off))
+            std.bytes.store_u32_le_slice(mut ds, off, std.f32.to_bits(x * 2.0f32))
         }
-    }
+        total += n
+    }?
     total
 }
 
-/// Conventional `ecs_bench_suite`: spawn 10,000 entities with 4 POD components (64B + 12B + 12B + 12B).
+/// Bulk column-major insert: spawn 10,000 entities with 4 POD components (`64B + 12B + 12B + 12B`).
 pub fn bench_simple_insert_10k(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
-    let t64: [u8; 64] = [0u8; 64]
-    let v12: [u8; 12] = [0u8; 12]
+    let tf8 = std.simd.u32x8.splat(0x3F80_0000u32)
     while (b.step()) {
         let res = try {
             let w = cells.World.new()
@@ -168,14 +209,44 @@ pub fn bench_simple_insert_10k(mut b: std.perf.Bencher) -> u64 {
             let c_p = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 } })?
             let c_r = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 } })?
             let c_v = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 } })?
-            let es = w.spawn_batch(10_000u64)
-            for e in es {
-                w.set_bytes(e, c_tf, t64)?
-                w.set_bytes(e, c_p, v12)?
-                w.set_bytes(e, c_r, v12)?
-                w.set_bytes(e, c_v, v12)?
-            }
-            w.live_count()
+            let es = w.spawn_batch_with([c_tf, c_p, c_r, c_v], 10_000u64)?
+            let arch = w.entity_archetype(es[0])?
+            w.with_archetype_bytes_mut(arch, c_tf) { mut dst =>
+                let n = dst.len() / 64u64
+                for r in 0..n {
+                    let base = r * 64u64
+                    std.simd.u32x8.store(tf8, mut dst, base)
+                    std.simd.u32x8.store(tf8, mut dst, base + 32u64)
+                }
+            }?
+            w.with_archetype_bytes_mut(arch, c_p) { mut dst =>
+                let n = dst.len() / 12u64
+                for r in 0..n {
+                    let base = r * 12u64
+                    std.bytes.store_u32_le_slice(mut dst, base, 1u32)
+                    std.bytes.store_u32_le_slice(mut dst, base + 4u64, 2u32)
+                    std.bytes.store_u32_le_slice(mut dst, base + 8u64, 3u32)
+                }
+            }?
+            w.with_archetype_bytes_mut(arch, c_r) { mut dst =>
+                let n = dst.len() / 12u64
+                for r in 0..n {
+                    let base = r * 12u64
+                    std.bytes.store_u32_le_slice(mut dst, base, 1u32)
+                    std.bytes.store_u32_le_slice(mut dst, base + 4u64, 2u32)
+                    std.bytes.store_u32_le_slice(mut dst, base + 8u64, 3u32)
+                }
+            }?
+            w.with_archetype_bytes_mut(arch, c_v) { mut dst =>
+                let n = dst.len() / 12u64
+                for r in 0..n {
+                    let base = r * 12u64
+                    std.bytes.store_u32_le_slice(mut dst, base, 1u32)
+                    std.bytes.store_u32_le_slice(mut dst, base + 4u64, 2u32)
+                    std.bytes.store_u32_le_slice(mut dst, base + 8u64, 3u32)
+                }
+            }?
+            w.live_count() + std.bytes.load_u32_le(w.get_bytes(es[9999], c_tf)?, 0u64).to_u64() + std.bytes.load_u32_le(w.get_bytes(es[9999], c_v)?, 8u64).to_u64()
         } catch {
             err => {
                 let _ = err
@@ -187,9 +258,45 @@ pub fn bench_simple_insert_10k(mut b: std.perf.Bencher) -> u64 {
     acc.black_box()
 }
 
-/// Conventional `ecs_bench_suite`: iterate 10,000 `(Position, Velocity)` entities via block bytes.
+/// Per-entity scatter insert (`ecs_bench_suite` style): pre-create archetype batch, then `set_bytes` all 4 components per entity.
+pub fn bench_simple_insert_scatter_10k(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let t64: buf<u8> = std.buf.filled(64u64, 0x3Fu8)
+    let v12: buf<u8> = std.buf.filled(12u64, 0u8)
+    std.bytes.store_u32_le(mut v12, 0u64, 1u32)
+    std.bytes.store_u32_le(mut v12, 4u64, 2u32)
+    std.bytes.store_u32_le(mut v12, 8u64, 3u32)
+    let t64_v = std.buf.view_of(t64)
+    let v12_v = std.buf.view_of(v12)
+    while (b.step()) {
+        let res = try {
+            let w = cells.World.new()
+            let c_tf = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 64u32, align: 4u32 } })?
+            let c_p = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 } })?
+            let c_r = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 } })?
+            let c_v = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 } })?
+            let es = w.spawn_batch_with([c_tf, c_p, c_r, c_v], 10_000u64)?
+            for e in es {
+                w.set_bytes(e, c_tf, t64_v)?
+                w.set_bytes(e, c_p, v12_v)?
+                w.set_bytes(e, c_r, v12_v)?
+                w.set_bytes(e, c_v, v12_v)?
+            }
+            w.live_count() + std.bytes.load_u32_le(w.get_bytes(es[9999], c_tf)?, 0u64).to_u64() + std.bytes.load_u32_le(w.get_bytes(es[9999], c_v)?, 8u64).to_u64()
+        } catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(res)
+    }
+    acc.black_box()
+}
+
+/// Strict `ecs_bench_suite` `simple_iter` (scalar): 10,000 entities with `(Transform, Position, Rotation, Velocity)`.
 pub fn bench_simple_iter_10k(mut b: std.perf.Bencher) -> u64 {
-    let (w, c_pos, c_vel, q) = build_pos_vel_world(10_000u64) catch {
+    let (w, c_pos, c_vel, q, last_e) = build_pos_vel_world(10_000u64) catch {
         err => {
             let _ = err
             return 0u64
@@ -197,7 +304,7 @@ pub fn bench_simple_iter_10k(mut b: std.perf.Bencher) -> u64 {
     }
     let acc: u64 = 0u64
     while (b.step()) {
-        let n = step_pos_vel_blocks(mut w, c_pos, c_vel, q) catch {
+        let n = step_pos_vel_scalar(mut w, c_pos, c_vel, q) catch {
             err => {
                 let _ = err
                 0u64
@@ -205,12 +312,13 @@ pub fn bench_simple_iter_10k(mut b: std.perf.Bencher) -> u64 {
         }
         acc = acc.wrapping_add(n)
     }
+    acc = acc.wrapping_add(read_pos_checksum(w, last_e, c_pos))
     acc.black_box()
 }
 
-/// Conventional `ecs_bench_suite`: iterate 100,000 `(Position, Velocity)` entities via block bytes.
+/// Strict `ecs_bench_suite` `simple_iter` (scalar): 100,000 entities with `(Transform, Position, Rotation, Velocity)`.
 pub fn bench_simple_iter_100k(mut b: std.perf.Bencher) -> u64 {
-    let (w, c_pos, c_vel, q) = build_pos_vel_world(100_000u64) catch {
+    let (w, c_pos, c_vel, q, last_e) = build_pos_vel_world(100_000u64) catch {
         err => {
             let _ = err
             return 0u64
@@ -218,7 +326,7 @@ pub fn bench_simple_iter_100k(mut b: std.perf.Bencher) -> u64 {
     }
     let acc: u64 = 0u64
     while (b.step()) {
-        let n = step_pos_vel_blocks(mut w, c_pos, c_vel, q) catch {
+        let n = step_pos_vel_scalar(mut w, c_pos, c_vel, q) catch {
             err => {
                 let _ = err
                 0u64
@@ -226,10 +334,55 @@ pub fn bench_simple_iter_100k(mut b: std.perf.Bencher) -> u64 {
         }
         acc = acc.wrapping_add(n)
     }
+    acc = acc.wrapping_add(read_pos_checksum(w, last_e, c_pos))
     acc.black_box()
 }
 
-/// Typed `@derive(std.SoA)` + `std.simd.f32x8` baseline for 100,000 `(Position, Velocity)` entities.
+/// Explicit `std.simd.f32x8` over ECS `Bytes` columns: 10,000 entities with `(Transform, Position, Rotation, Velocity)`.
+pub fn bench_simple_iter_ecs_simd_10k(mut b: std.perf.Bencher) -> u64 {
+    let (w, c_pos, c_vel, q, last_e) = build_pos_vel_world(10_000u64) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let n = step_pos_vel_simd(mut w, c_pos, c_vel, q) catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(n)
+    }
+    acc = acc.wrapping_add(read_pos_checksum(w, last_e, c_pos))
+    acc.black_box()
+}
+
+/// Explicit `std.simd.f32x8` over ECS `Bytes` columns: 100,000 entities with `(Transform, Position, Rotation, Velocity)`.
+pub fn bench_simple_iter_ecs_simd_100k(mut b: std.perf.Bencher) -> u64 {
+    let (w, c_pos, c_vel, q, last_e) = build_pos_vel_world(100_000u64) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let n = step_pos_vel_simd(mut w, c_pos, c_vel, q) catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(n)
+    }
+    acc = acc.wrapping_add(read_pos_checksum(w, last_e, c_pos))
+    acc.black_box()
+}
+
+/// Typed `@derive(std.SoA)` + `std.simd.f32x8` reference floor for 100,000 `(Position, Velocity)` entities.
 pub fn bench_simple_iter_simd_100k(mut b: std.perf.Bencher) -> u64 {
     let n: u64 = 100_000u64
     let pos = Pos3SoA.SoA.with_capacity(n)
@@ -242,12 +395,14 @@ pub fn bench_simple_iter_simd_100k(mut b: std.perf.Bencher) -> u64 {
     while (b.step()) {
         acc = acc.wrapping_add(step_pos_vel_soa_simd(mut pos, vel))
     }
+    let pv = pos.view_of()
+    acc = acc.wrapping_add(std.f32.to_bits(pv.x[n - 1u64]).to_u64())
     acc.black_box()
 }
 
-/// Exact `ecs_bench_suite` `frag_iter`: 26 archetypes × 20 entities = 520.
+/// Exact `ecs_bench_suite` `frag_iter`: 26 archetypes × 20 entities = 520, `Data(f32) * 2.0`.
 pub fn bench_frag_iter_520(mut b: std.perf.Bencher) -> u64 {
-    let (w, c_data, q) = build_frag_world(20u64) catch {
+    let (w, c_data, q, last_e) = build_frag_world(20u64) catch {
         err => {
             let _ = err
             return 0u64
@@ -263,12 +418,19 @@ pub fn bench_frag_iter_520(mut b: std.perf.Bencher) -> u64 {
         }
         acc = acc.wrapping_add(n)
     }
+    let tail = w.get_bytes(last_e, c_data) catch {
+        err => {
+            let _ = err
+            return acc.black_box()
+        },
+    }
+    acc = acc.wrapping_add(std.bytes.load_u32_le(tail, 0u64).to_u64())
     acc.black_box()
 }
 
-/// Scaled `frag_iter`: 26 archetypes × 400 entities = 10,400.
+/// Scaled `frag_iter`: 26 archetypes × 400 entities = 10,400, `Data(f32) * 2.0`.
 pub fn bench_frag_iter_10k(mut b: std.perf.Bencher) -> u64 {
-    let (w, c_data, q) = build_frag_world(400u64) catch {
+    let (w, c_data, q, last_e) = build_frag_world(400u64) catch {
         err => {
             let _ = err
             return 0u64
@@ -284,23 +446,30 @@ pub fn bench_frag_iter_10k(mut b: std.perf.Bencher) -> u64 {
         }
         acc = acc.wrapping_add(n)
     }
+    let tail = w.get_bytes(last_e, c_data) catch {
+        err => {
+            let _ = err
+            return acc.black_box()
+        },
+    }
+    acc = acc.wrapping_add(std.bytes.load_u32_le(tail, 0u64).to_u64())
     acc.black_box()
 }
 
-/// Structural add/remove of a `.Table` component across 10,000 entities (archetype move).
+/// Exact `ecs_bench_suite` `add_remove_component`: add/remove 4B `f32` `.Table` component across 10,000 entities.
 pub fn bench_add_remove_table_10k(mut b: std.perf.Bencher) -> u64 {
     let w = cells.World.new()
-    let c_base = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Words }) catch { err => { let _ = err; return 0u64 } }
-    let c_tog = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Words }) catch { err => { let _ = err; return 0u64 } }
-    let es = w.spawn_batch(10_000u64)
-    for e in es {
-        w.set_word(e, c_base, 1u64) catch { err => { let _ = err; return 0u64 } }
-    }
+    let c_base = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 } }) catch { err => { let _ = err; return 0u64 } }
+    let c_tog = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 } }) catch { err => { let _ = err; return 0u64 } }
+    let es = w.spawn_batch_with([c_base], 10_000u64) catch { err => { let _ = err; return 0u64 } }
+    let pay: buf<u8> = std.buf.filled(4u64, 0u8)
+    std.bytes.store_u32_le(mut pay, 0u64, std.f32.to_bits(7.0f32))
+    let pay_v = std.buf.view_of(pay)
     let acc: u64 = 0u64
     while (b.step()) {
         let ok = try {
             for e in es {
-                w.set_word(e, c_tog, 7u64)?
+                w.set_bytes(e, c_tog, pay_v)?
             }
             for e in es {
                 let _ = w.remove_component(e, c_tog)?
@@ -314,23 +483,30 @@ pub fn bench_add_remove_table_10k(mut b: std.perf.Bencher) -> u64 {
         }
         acc = acc.wrapping_add(ok)
     }
+    let tail = w.get_bytes(es[9999], c_base) catch {
+        err => {
+            let _ = err
+            return acc.black_box()
+        },
+    }
+    acc = acc.wrapping_add(std.bytes.load_u32_le(tail, 0u64).to_u64())
     acc.black_box()
 }
 
-/// Structural add/remove of a `.Sparse` (`DontFragment`) component across 10,000 entities.
+/// Structural add/remove of a 4B `f32` `.Sparse` (`DontFragment`) component across 10,000 entities.
 pub fn bench_add_remove_sparse_10k(mut b: std.perf.Bencher) -> u64 {
     let w = cells.World.new()
-    let c_base = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Words }) catch { err => { let _ = err; return 0u64 } }
-    let c_tog = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Sparse, layout: cells.ColumnKind.Words }) catch { err => { let _ = err; return 0u64 } }
-    let es = w.spawn_batch(10_000u64)
-    for e in es {
-        w.set_word(e, c_base, 1u64) catch { err => { let _ = err; return 0u64 } }
-    }
+    let c_base = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 } }) catch { err => { let _ = err; return 0u64 } }
+    let c_tog = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Sparse, layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 } }) catch { err => { let _ = err; return 0u64 } }
+    let es = w.spawn_batch_with([c_base], 10_000u64) catch { err => { let _ = err; return 0u64 } }
+    let pay: buf<u8> = std.buf.filled(4u64, 0u8)
+    std.bytes.store_u32_le(mut pay, 0u64, std.f32.to_bits(7.0f32))
+    let pay_v = std.buf.view_of(pay)
     let acc: u64 = 0u64
     while (b.step()) {
         let ok = try {
             for e in es {
-                w.set_word(e, c_tog, 7u64)?
+                w.set_bytes(e, c_tog, pay_v)?
             }
             for e in es {
                 let _ = w.remove_component(e, c_tog)?
@@ -344,6 +520,13 @@ pub fn bench_add_remove_sparse_10k(mut b: std.perf.Bencher) -> u64 {
         }
         acc = acc.wrapping_add(ok)
     }
+    let tail = w.get_bytes(es[9999], c_base) catch {
+        err => {
+            let _ = err
+            return acc.black_box()
+        },
+    }
+    acc = acc.wrapping_add(std.bytes.load_u32_le(tail, 0u64).to_u64())
     acc.black_box()
 }
 
@@ -447,6 +630,151 @@ pub fn bench_serialize_snapshot_1k(mut b: std.perf.Bencher) -> u64 {
             },
         }
         acc = acc.wrapping_add(h)
+    }
+    acc.black_box()
+}
+
+/// Builds a `Transform(64B) + Position(Floats{3}) + Rotation(Floats{3}) + Velocity(Floats{3})` world.
+priv fn build_pos_vel_soa_world(
+    count: u64,
+) -> (cells.World, cells.ComponentId, cells.ComponentId, cells.QueryHandle, cells.EntityId) fails { cells.Error } {
+    let w = cells.World.new()
+    let c_tf = w.register_component(cells.ComponentSpec {
+        key: "tf",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Bytes { stride: 64u32, align: 4u32 },
+    })?
+    let c_pos = w.register_component(cells.ComponentSpec {
+        key: "pos_f32",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 3u32 },
+    })?
+    let c_rot = w.register_component(cells.ComponentSpec {
+        key: "rot_f32",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 3u32 },
+    })?
+    let c_vel = w.register_component(cells.ComponentSpec {
+        key: "vel_f32",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 3u32 },
+    })?
+    let q = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel] })?
+    let es = w.spawn_batch_with([c_tf, c_pos, c_rot, c_vel], count)?
+    w.for_each_archetype_floats_mut(q, c_vel) { li, n, mut lane =>
+        let v = (li + 1u64).to_f32()
+        for i in 0..n {
+            lane[i] = v
+        }
+    }?
+    let last_e = if (es.is_empty()) { cells.EntityId.null() } else { es[es.len() - 1u64] }
+    (w, c_pos, c_vel, q, last_e)
+}
+
+@overflow(wrap)
+priv fn step_pos_vel_ecs_soa(
+    mut w: cells.World,
+    c_pos: cells.ComponentId,
+    c_vel: cells.ComponentId,
+    q: cells.QueryHandle,
+) -> u64 fails { cells.Error } {
+    let checksum: u64 = 0u64
+    w.for_each_archetype_floats_rw(q, c_vel, c_pos) { _, count, vel, mut pos =>
+        for i in 0..count {
+            pos[i] = pos[i] + vel[i]
+        }
+        checksum = checksum + count
+    }?
+    checksum
+}
+
+/// Planar `ColumnKind.Floats { lanes: 3 }` ECS iteration over 100,000 entities (auto-vectorizable).
+pub fn bench_simple_iter_ecs_soa_100k(mut b: std.perf.Bencher) -> u64 {
+    let (w, c_pos, c_vel, q, last_e) = build_pos_vel_soa_world(100_000u64) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let n = step_pos_vel_ecs_soa(mut w, c_pos, c_vel, q) catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        let lx = w.get_float_lane(last_e, c_pos, 0u64) catch { err => { let _ = err; 0.0f32 } }
+        let ly = w.get_float_lane(last_e, c_pos, 1u64) catch { err => { let _ = err; 0.0f32 } }
+        let lz = w.get_float_lane(last_e, c_pos, 2u64) catch { err => { let _ = err; 0.0f32 } }
+        acc = acc.wrapping_add(n ^ std.f32.to_bits(lx).to_u64() ^ std.f32.to_bits(ly).to_u64() ^ std.f32.to_bits(lz).to_u64())
+    }
+    acc.black_box()
+}
+
+/// Builds 26 archetypes × `per_arch` entities holding planar `Data(Floats{1})` + 26 distinct 4B comps.
+priv fn build_frag_soa_world(
+    per_arch: u64,
+) -> (cells.World, cells.ComponentId, cells.QueryHandle, cells.EntityId) fails { cells.Error } {
+    let w = cells.World.new()
+    let c_data = w.register_component(cells.ComponentSpec {
+        key: "data_f32",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 1u32 },
+    })?
+    let frag_comps: Vec<cells.ComponentId> = []
+    for _ in 0..26 {
+        frag_comps.push(w.register_component(cells.ComponentSpec {
+            storage: cells.StorageMode.Table,
+            layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 },
+        })?)
+    }
+    let q = w.register_query(cells.QueryFilter { with_comps: [c_data] })?
+    let last_e = cells.EntityId.null()
+    for ti in 0..26 {
+        let es = w.spawn_batch_with([c_data, frag_comps[ti]], per_arch)?
+        if (!es.is_empty()) {
+            last_e = es[es.len() - 1u64]
+        }
+    }
+    w.for_each_archetype_floats_mut(q, c_data) { _, n, mut ds =>
+        for i in 0..n {
+            ds[i] = 1.0f32
+        }
+    }?
+    (w, c_data, q, last_e)
+}
+
+@overflow(wrap)
+priv fn run_frag_iter_soa(mut w: cells.World, c_data: cells.ComponentId, q: cells.QueryHandle) -> u64 fails { cells.Error } {
+    let total: u64 = 0u64
+    w.for_each_archetype_floats_mut(q, c_data) { _, n, mut ds =>
+        for i in 0..n {
+            ds[i] = ds[i] * 2.0f32
+        }
+        total += n
+    }?
+    total
+}
+
+/// Planar `ColumnKind.Floats { lanes: 1 }` `frag_iter`: 26 archetypes × 400 = 10,400 entities (auto-vectorizable).
+pub fn bench_frag_iter_soa_10k(mut b: std.perf.Bencher) -> u64 {
+    let (w, c_data, q, last_e) = build_frag_soa_world(400u64) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let n = run_frag_iter_soa(mut w, c_data, q) catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        let d = w.get_float_lane(last_e, c_data, 0u64) catch { err => { let _ = err; 0.0f32 } }
+        acc = acc.wrapping_add(n ^ std.f32.to_bits(d).to_u64())
     }
     acc.black_box()
 }

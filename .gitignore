@@ -8,6 +8,9 @@
 # Build artifacts
 /out/
 
+# Benchmark lock files
+benches/baselines/*.lock
+
 # OS / Editor
 .DS_Store
 Thumbs.db

@@ -1,6 +1,8 @@
 namespace cells
 
 /// Returns a 64-bit mask with the lowest `count` bits set (`count <= 64`).
+@inline
+@overflow(wrap)
 pub fn mask64_all(count: u8) -> u64 {
     let n = count.to_u64()
     if (n >= 64u64) {
@@ -11,11 +13,15 @@ pub fn mask64_all(count: u8) -> u64 {
 }
 
 /// Returns a 64-bit mask with bit `row` set (`row < 64`).
+@inline
+@overflow(wrap)
 pub fn mask64_bit(row: u8) -> u64 {
     1u64 << row.to_u64()
 }
 
 /// Copies bit `last` into position `row` and clears bit `last`.
+@inline
+@overflow(wrap)
 pub fn mask64_swap_remove(mask: u64, row: u8, last: u8) -> u64 {
     let last_bit = mask64_bit(last)
     if (row == last) {
@@ -69,6 +75,8 @@ pub fn HiBitSet.is_empty(b: HiBitSet) -> bool {
     b.count == 0u64
 }
 
+@inline
+@overflow(wrap)
 pub fn HiBitSet.contains(b: HiBitSet, bit: u64) -> bool {
     let wi = bit >> 6u64
     if (wi >= b.words.len()) {
@@ -77,9 +85,8 @@ pub fn HiBitSet.contains(b: HiBitSet, bit: u64) -> bool {
     (b.words[wi] & (1u64 << (bit & 63u64))) != 0u64
 }
 
-pub fn HiBitSet.set(mut b: HiBitSet, bit: u64) -> bool {
-    let wi = bit >> 6u64
-    let si = wi >> 6u64
+@cold
+priv fn grow_hibitset(mut b: HiBitSet, wi: u64, si: u64) {
     if (wi >= b.words.len()) {
         b.words.reserve(wi + 1u64 - b.words.len())
         while (b.words.len() <= wi) {
@@ -92,6 +99,16 @@ pub fn HiBitSet.set(mut b: HiBitSet, bit: u64) -> bool {
             b.summary.push(0u64)
         }
     }
+}
+
+@inline
+@overflow(wrap)
+pub fn HiBitSet.set(mut b: HiBitSet, bit: u64) -> bool {
+    let wi = bit >> 6u64
+    let si = wi >> 6u64
+    if (wi >= b.words.len() || si >= b.summary.len()) {
+        grow_hibitset(mut b, wi, si)
+    }
     let word_mask = 1u64 << (bit & 63u64)
     let prev = b.words[wi]
     if ((prev & word_mask) != 0u64) {
@@ -103,6 +120,8 @@ pub fn HiBitSet.set(mut b: HiBitSet, bit: u64) -> bool {
     true
 }
 
+@inline
+@overflow(wrap)
 pub fn HiBitSet.clear(mut b: HiBitSet, bit: u64) -> bool {
     let wi = bit >> 6u64
     if (wi >= b.words.len()) {

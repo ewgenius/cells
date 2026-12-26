@@ -1,0 +1,186 @@
+namespace cells
+
+test "hooks: OnAdd/OnChange/OnRemove ordering, dying value capture, and event log" {
+    let w = World.new()
+    w.set_lifecycle_logging(true)
+
+    let c_pos = w.register_component(ComponentSpec {
+        key: "pos",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let c_tag = w.register_component(ComponentSpec {
+        key: "tag",
+        storage: StorageMode.Tag,
+        layout: ColumnKind.Tag,
+    })?
+    let c_req = w.register_component(ComponentSpec {
+        key: "req",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+        required: [c_pos],
+    })?
+
+    let e = w.spawn()
+    w.set_word(e, c_pos, 42u64)?
+    w.set_word(e, c_pos, 55u64)?
+    w.add_tag(e, c_tag)?
+
+    let evs = w.drain_lifecycle_events()
+    assert evs.len() == 4u64
+    assert evs[0].kind == HookKind.OnAdd && evs[0].component == c_pos
+    assert evs[1].kind == HookKind.OnChange && evs[1].component == c_pos
+    assert evs[2].kind == HookKind.OnChange && evs[2].component == c_pos
+    assert evs[3].kind == HookKind.OnAdd && evs[3].component == c_tag
+    assert w.lifecycle_events().is_empty()
+
+    // Transitive required component fires OnAdd for both c_pos and c_req.
+    let e2 = w.spawn()
+    w.set_word(e2, c_req, 7u64)?
+    let evs2 = w.drain_lifecycle_events()
+    assert evs2.len() == 3u64
+    assert evs2[0].kind == HookKind.OnAdd && evs2[0].component == c_pos
+    assert evs2[1].kind == HookKind.OnAdd && evs2[1].component == c_req
+    assert evs2[2].kind == HookKind.OnChange && evs2[2].component == c_req
+
+    // spawn_batch_with emits OnAdd per entity × component.
+    let batch = w.spawn_batch_with([c_pos, c_tag], 2u64)?
+    assert batch.len() == 2u64
+    let evs3 = w.drain_lifecycle_events()
+    assert evs3.len() == 4u64
+    assert evs3[0].kind == HookKind.OnAdd && evs3[0].entity == batch[0]
+
+    // OnRemove observer captures dying component value before removal.
+    let oid = w.observe(ObserverSpec {
+        kind: HookKind.OnRemove,
+        component: .Some(c_pos),
+        tag: 10u64,
+    })?
+    assert w.observer_count() == 1u64
+    assert w.remove_component(e, c_pos)?
+    assert w.pending_observer_count() == 1u64
+
+    let dying_val: u64 = 0u64
+    let n = w.flush_observers() { _, trig, _ =>
+        if (trig.tag == 10u64 && trig.removed is .Some(SnapshotPayload.Word { value })) {
+            dying_val = value
+        }
+        .None
+    }?
+    assert n == 1u64
+    assert dying_val == 55u64
+
+    // Removing absent component must not emit OnRemove.
+    let _ = w.drain_lifecycle_events()
+    assert !w.remove_component(e, c_pos)?
+    assert w.lifecycle_events().is_empty()
+    assert w.pending_observer_count() == 0u64
+
+    // Cascade despawn emits OnRemove on child and captures child's dying value.
+    let parent = w.spawn()
+    let child = w.spawn()
+    w.set_word(child, c_pos, 777u64)?
+    w.link(child, RelationId.new(REL_CHILD_OF), parent)?
+    w.despawn(parent)?
+
+    let dying_child: u64 = 0u64
+    let n2 = w.flush_observers() { _, trig, _ =>
+        if (trig.event.entity == child && trig.removed is .Some(SnapshotPayload.Word { value })) {
+            dying_child = value
+        }
+        .None
+    }?
+    assert n2 == 1u64
+    assert dying_child == 777u64
+
+    assert w.remove_observer(oid)
+    assert !w.remove_observer(oid)
+    assert w.observer_count() == 0u64
+}
+
+test "hooks: OnEnable/OnDisable transitions, scoping, ordering, wave cascade, and recursion guard" {
+    let w = World.new()
+    let c_a = w.register_component(ComponentSpec {
+        key: "a",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let c_tag = w.register_component(ComponentSpec {
+        key: "a_tag",
+        storage: StorageMode.Tag,
+        layout: ColumnKind.Tag,
+    })?
+    let c_sp = w.register_component(ComponentSpec {
+        key: "sp",
+        storage: StorageMode.Sparse,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+
+    let _ = w.observe(ObserverSpec { kind: HookKind.OnChange, component: .Some(c_a), tag: 1u64 })?
+    let _ = w.observe(ObserverSpec { kind: HookKind.OnChange, component: .Some(c_a), tag: 2u64 })?
+    let _ = w.observe(ObserverSpec { kind: HookKind.OnAdd, component: .Some(c_a), tag: 3u64 })?
+    let _ = w.observe(ObserverSpec { kind: HookKind.OnAdd, component: .Some(c_tag), tag: 4u64 })?
+
+    let e1 = w.spawn()
+    let e2 = w.spawn()
+    w.set_word(e1, c_a, 10u64)?
+
+    // Ascending ObserverId order + deferred CommandBuffer wave cascade (tag 3 attaches c_tag -> wave 2 fires tag 4).
+    let order: Vec<u64> = []
+    let dispatched = w.flush_observers() { _, trig, mut cb =>
+        order.push(trig.tag)
+        if (trig.tag == 3u64) {
+            cb.push_add_tag(trig.event.entity, c_tag)
+        }
+        .None
+    }?
+    assert dispatched == 4u64
+    assert w.has_component(e1, c_tag)
+    assert order.len() == 4u64
+    assert order[0] == 3u64
+    assert order[1] == 1u64
+    assert order[2] == 2u64
+    assert order[3] == 4u64
+
+    // Entity-scoped OnDisable observer fires only for e1 and only on true -> false transitions.
+    let _ = w.observe(ObserverSpec { kind: HookKind.OnDisable, entity: .Some(e1), tag: 5u64 })?
+    w.set_word(e2, c_a, 20u64)?
+    w.set_word(e1, c_sp, 30u64)?
+    let _ = w.drain_observer_triggers()
+
+    w.set_enabled(e2, c_a, false)?
+    assert w.pending_observer_count() == 0u64
+    w.set_enabled(e1, c_a, false)?
+    w.set_enabled(e1, c_a, false)? // no-op transition
+    w.set_enabled(e1, c_sp, false)? // sparse transition
+    let disables: u64 = 0u64
+    let _ = w.flush_observers() { _, trig, _ =>
+        if (trig.tag == 5u64) {
+            disables += 1u64
+        }
+        .None
+    }?
+    assert disables == 2u64
+
+    // Recursion depth guard rejects infinite cascading OnChange loop.
+    let _ = w.observe(ObserverSpec { kind: HookKind.OnChange, component: .Some(c_sp), tag: 99u64 })?
+    w.set_word(e1, c_sp, 1u64)?
+    let depth_err = try {
+        let _ = w.flush_observers() { mut world, trig, _ =>
+            if (trig.tag == 99u64) {
+                world.set_word(trig.event.entity, trig.event.component, trig.event.tick + 1u64) catch {
+                    err => return .Some(err.clone()),
+                }
+            }
+            .None
+        }?
+        false
+    } catch {
+        Error.InvalidCommand { .. } => true,
+        other => fail other,
+    }
+    assert depth_err
+}

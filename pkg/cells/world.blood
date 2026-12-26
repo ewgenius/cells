@@ -1,11 +1,10 @@
 namespace cells
 
-/// Per-entity slot record indexing directly into an archetype block.
+/// Per-entity slot record indexing directly into an archetype table.
 @derive(Copy, Eq, Show)
 pub struct EntityMeta {
     pub archetype_id: u32
-    pub block_idx: u32
-    pub row_in_block: u8
+    pub row: u32
     pub gen: u32
     pub alive: bool
 }
@@ -16,6 +15,7 @@ pub enum SnapshotPayload {
     Word { value: u64 },
     Bytes { data: Vec<u8> },
     Blob { data: Vec<u8> },
+    Floats { data: Vec<f32> },
 }
 
 /// Component entry inside a `SnapshotEntity`.
@@ -43,12 +43,14 @@ pub struct World {
     priv comp_archetypes: Map<ComponentId, Vec<ArchetypeId>>
     priv non_empty_mask: HiBitSet
     priv sparse_stores: Vec<SparseStore>
-    priv sparse_slot: Map<ComponentId, u64>
+    priv sparse_slot_dense: Vec<u32>
+    priv scratch_cols: Vec<ColumnData>
     priv resources: Map<str, Vec<u8>>
     priv queries: Vec<QueryState>
     priv query_by_comp: Map<ComponentId, Vec<QueryId>>
     priv all_queries: Vec<QueryId>
     priv relations: RelationStore
+    priv hooks: HookStore
 }
 
 pub fn World.new() -> World {
@@ -72,12 +74,14 @@ pub fn World.with_registry(move registry: Registry) -> World {
         comp_archetypes: Map.new(),
         non_empty_mask: HiBitSet.new(),
         sparse_stores: [],
-        sparse_slot: Map.new(),
+        sparse_slot_dense: [],
+        scratch_cols: [],
         resources: Map.new(),
         queries: [],
         query_by_comp: Map.new(),
         all_queries: [],
         relations: RelationStore.new(),
+        hooks: new_hook_store(),
     }
 }
 
@@ -94,6 +98,8 @@ pub fn World.archetype_count(w: World) -> u64 {
     w.archetypes.len()
 }
 
+@inline
+@overflow(wrap)
 pub fn World.is_alive(w: World, id: EntityId) -> bool {
     if (id.is_null()) {
         return false
@@ -106,6 +112,8 @@ pub fn World.is_alive(w: World, id: EntityId) -> bool {
     meta.alive && meta.gen == id.gen()
 }
 
+@inline
+@overflow(wrap)
 priv fn require_alive(w: World, id: EntityId) -> EntityMeta fails { Error } {
     if (id.is_null()) {
         fail Error.EntityNotFound { id }
@@ -121,26 +129,56 @@ priv fn require_alive(w: World, id: EntityId) -> EntityMeta fails { Error } {
     meta
 }
 
-priv fn require_component_meta(w: World, id: ComponentId) -> (StorageMode, ColumnKind, ComponentFlags) fails { Error } {
-    match w.registry.component(id) {
-        .Some(desc) => (desc.storage, desc.layout, desc.flags),
+@inline
+@overflow(wrap)
+priv fn require_component_meta(w: World, id: ComponentId) -> (StorageMode, ColumnKind, ComponentFlags, bool) fails { Error } {
+    match w.registry.component_meta(id) {
+        .Some(m) => (m.storage, m.layout, m.flags, m.has_required),
         .None => fail Error.ComponentNotFound { id },
     }
 }
 
+@inline
 priv fn is_sparse_storage(storage: StorageMode) -> bool {
     storage is StorageMode.Sparse
 }
 
+@inline
+@overflow(wrap)
+priv fn lookup_sparse_slot(w: World, comp: ComponentId) -> Option<u64> {
+    if (comp.raw < BUILTIN_ID_LIMIT) {
+        return .None
+    }
+    let idx = (comp.raw - BUILTIN_ID_LIMIT).to_u64()
+    if (idx >= w.sparse_slot_dense.len()) {
+        return .None
+    }
+    let slot = w.sparse_slot_dense[idx]
+    if (slot == DENSE_NONE) { .None } else { .Some(slot.to_u64()) }
+}
+
+@cold
+priv fn create_sparse_store(mut w: World, comp: ComponentId, kind: ColumnKind) -> u64 {
+    let slot = w.sparse_stores.len()
+    w.sparse_stores.push(SparseStore.new(comp, kind))
+    let idx = (comp.raw - BUILTIN_ID_LIMIT).to_u64()
+    if (idx >= w.sparse_slot_dense.len()) {
+        let extra = idx + 1u64 - w.sparse_slot_dense.len()
+        w.sparse_slot_dense.reserve(extra)
+        for _ in 0..extra {
+            w.sparse_slot_dense.push(DENSE_NONE)
+        }
+    }
+    w.sparse_slot_dense[idx] = slot.to_u32()
+    slot
+}
+
+@inline
+@overflow(wrap)
 priv fn ensure_sparse_store(mut w: World, comp: ComponentId, kind: ColumnKind) -> u64 {
-    match w.sparse_slot.lookup(comp) {
+    match lookup_sparse_slot(w, comp) {
         .Some(slot) => slot,
-        .None => {
-            let slot = w.sparse_stores.len()
-            w.sparse_stores.push(SparseStore.new(comp, kind))
-            w.sparse_slot.insert(comp, slot)
-            slot
-        },
+        .None => create_sparse_store(mut w, comp, kind),
     }
 }
 
@@ -182,6 +220,7 @@ priv fn sorted_remove_sig(base: Vec<ComponentId>, comp: ComponentId) -> Vec<Comp
     out
 }
 
+@cold
 priv fn find_or_create_archetype(mut w: World, sig: Vec<ComponentId>) -> ArchetypeId fails { Error } {
     match w.archetype_index.index_of_slice_opt(sig.view_of()) {
         .Some(_) => {
@@ -195,7 +234,7 @@ priv fn find_or_create_archetype(mut w: World, sig: Vec<ComponentId>) -> Archety
     }
     let kinds: Vec<ColumnKind> = Vec.with_capacity(sig.len())
     for cid in sig {
-        let (_, layout, _) = require_component_meta(w, cid)?
+        let (_, layout, _, _) = require_component_meta(w, cid)?
         kinds.push(layout)
     }
     let aid = ArchetypeId.new(w.archetypes.len().to_u32())
@@ -210,113 +249,422 @@ priv fn find_or_create_archetype(mut w: World, sig: Vec<ComponentId>) -> Archety
     aid
 }
 
+@cold
 priv fn resolve_add_archetype(mut w: World, src_id: ArchetypeId, comp: ComponentId) -> ArchetypeId fails { Error } {
     let src_idx = src_id.index()
     if (w.archetypes[src_idx].has_component(comp)) {
         return src_id
     }
-    match w.archetypes[src_idx].add_edges.lookup(comp) {
+    match w.archetypes[src_idx].lookup_add_edge(comp) {
         .Some(dst_id) => return dst_id,
         .None => {},
     }
     let sig = sorted_insert_sig(w.archetypes[src_idx].components, comp)
     let dst_id = find_or_create_archetype(mut w, sig)?
-    w.archetypes[src_idx].add_edges.insert(comp, dst_id)
-    w.archetypes[dst_id.index()].remove_edges.insert(comp, src_id)
+    w.archetypes[src_idx].set_add_edge(comp, dst_id)
+    w.archetypes[dst_id.index()].set_remove_edge(comp, src_id)
     dst_id
 }
 
+@cold
 priv fn resolve_remove_archetype(mut w: World, src_id: ArchetypeId, comp: ComponentId) -> ArchetypeId fails { Error } {
     let src_idx = src_id.index()
     if (!w.archetypes[src_idx].has_component(comp)) {
         return src_id
     }
-    match w.archetypes[src_idx].remove_edges.lookup(comp) {
+    match w.archetypes[src_idx].lookup_remove_edge(comp) {
         .Some(dst_id) => return dst_id,
         .None => {},
     }
     let sig = sorted_remove_sig(w.archetypes[src_idx].components, comp)
     let dst_id = find_or_create_archetype(mut w, sig)?
-    w.archetypes[src_idx].remove_edges.insert(comp, dst_id)
-    w.archetypes[dst_id.index()].add_edges.insert(comp, src_id)
+    w.archetypes[src_idx].set_remove_edge(comp, dst_id)
+    w.archetypes[dst_id.index()].set_add_edge(comp, src_id)
     dst_id
 }
 
+@overflow(wrap)
 priv fn migrate_entity_archetype(
     mut w: World,
     entity_index: u32,
     src_id: ArchetypeId,
     dst_id: ArchetypeId,
-) -> (u32, u8) fails { Error } {
+) -> u32 fails { Error } {
     let meta = w.entities[entity_index.to_u64()]
     let src_idx = src_id.index()
     let dst_idx = dst_id.index()
     if (src_idx == dst_idx) {
-        return (meta.block_idx, meta.row_in_block)
+        return meta.row
     }
-    let src_arch = w.archetypes.replace(src_idx, Archetype.empty_placeholder()) catch {
-        std.NotFound => fail Error.OutOfBounds { index: src_idx, len: w.archetypes.len() },
+    if (src_idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: src_idx, len: w.archetypes.len() }
     }
-    let dst_arch = w.archetypes.replace(dst_idx, Archetype.empty_placeholder()) catch {
-        std.NotFound => {
-            let _ = w.archetypes.replace(src_idx, move src_arch) catch {
-                std.NotFound => Archetype.empty_placeholder(),
+    if (dst_idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: dst_idx, len: w.archetypes.len() }
+    }
+
+    std.mem.swap(mut w.archetypes[src_idx].columns, mut w.scratch_cols)
+    let dst_was_empty = w.archetypes[dst_idx].len == 0u64
+    let dst_row_u64 = w.archetypes[dst_idx].push_entity_slot(entity_index)
+    let src_row_u64 = meta.row.to_u64()
+    let src_blk = src_row_u64 >> 6u64
+    let src_bit = (meta.row & 63u32).to_u8()
+    let dst_blk = dst_row_u64 >> 6u64
+    let dst_bit = (dst_row_u64 & 63u64).to_u8()
+    let tick = w.tick
+
+    let copy_res = try {
+        let src_nc = w.archetypes[src_idx].components.len()
+        let dst_nc = w.archetypes[dst_idx].components.len()
+        let sci: u64 = 0u64
+        let dci: u64 = 0u64
+        while (dci < dst_nc) {
+            let d_raw = w.archetypes[dst_idx].components[dci].raw
+            while (sci < src_nc && w.archetypes[src_idx].components[sci].raw < d_raw) {
+                sci += 1u64
             }
-            fail Error.OutOfBounds { index: dst_idx, len: w.archetypes.len() }
+            w.archetypes[dst_idx].ensure_meta_slot(dci, dst_blk, dst_bit, tick)
+            if (sci < src_nc && w.archetypes[src_idx].components[sci].raw == d_raw) {
+                let src_meta = w.archetypes[src_idx].col_meta[sci][src_blk]
+                copy_row_into(
+                    w.scratch_cols[sci],
+                    src_row_u64,
+                    mut w.archetypes[dst_idx].columns[dci],
+                )?
+                w.archetypes[dst_idx].col_meta[dci][dst_blk].set_enabled(
+                    dst_bit,
+                    src_meta.is_enabled(src_bit),
+                )
+                if (src_meta.added_tick < w.archetypes[dst_idx].col_meta[dci][dst_blk].added_tick) {
+                    w.archetypes[dst_idx].col_meta[dci][dst_blk].added_tick = src_meta.added_tick
+                }
+                if (src_meta.changed_tick > w.archetypes[dst_idx].col_meta[dci][dst_blk].changed_tick) {
+                    w.archetypes[dst_idx].col_meta[dci][dst_blk].changed_tick = src_meta.changed_tick
+                }
+                sci += 1u64
+            } else {
+                w.archetypes[dst_idx].columns[dci].push_zeroed(1u64)
+                w.archetypes[dst_idx].col_meta[dci][dst_blk].mark_added(dst_bit, tick)
+            }
+            dci += 1u64
+        }
+        w.archetypes[dst_idx].len = dst_row_u64 + 1u64
+    } catch {
+        err => {
+            std.mem.swap(mut w.archetypes[src_idx].columns, mut w.scratch_cols)
+            fail err
         },
     }
+    let _ = copy_res
+    std.mem.swap(mut w.archetypes[src_idx].columns, mut w.scratch_cols)
+    let moved_opt = w.archetypes[src_idx].swap_remove(meta.row)?
+    let src_now_empty = w.archetypes[src_idx].len == 0u64
 
-    let (dst_b_idx, dst_row) = dst_arch.push_zeroed_row(entity_index, w.tick)
-    let src_b_u64 = meta.block_idx.to_u64()
-    let src_r_u64 = meta.row_in_block.to_u64()
-    let dst_b_u64 = dst_b_idx.to_u64()
-    let dst_r_u64 = dst_row.to_u64()
-
-    let dst_nc = dst_arch.components.len()
-    for dci in 0..dst_nc {
-        let comp = dst_arch.components[dci]
-        if (src_arch.col_index(comp) is .Some(sci)) {
-            let src_meta = src_arch.blocks[src_b_u64].meta[sci]
-            overwrite_row_from(
-                mut dst_arch.blocks[dst_b_u64].columns[dci],
-                dst_r_u64,
-                src_arch.blocks[src_b_u64].columns[sci],
-                src_r_u64,
-            )?
-            dst_arch.blocks[dst_b_u64].meta[dci].set_enabled(
-                dst_row,
-                src_meta.is_enabled(meta.row_in_block),
-            )
-            if (src_meta.added_tick < dst_arch.blocks[dst_b_u64].meta[dci].added_tick) {
-                dst_arch.blocks[dst_b_u64].meta[dci].added_tick = src_meta.added_tick
-            }
-        }
-    }
-
-    let moved_opt = src_arch.swap_remove(meta.block_idx, meta.row_in_block)?
-    let src_non_empty = src_arch.len > 0u64
-    let dst_non_empty = dst_arch.len > 0u64
-
-    let _ = w.archetypes.replace(src_idx, move src_arch) catch {
-        std.NotFound => Archetype.empty_placeholder(),
-    }
-    let _ = w.archetypes.replace(dst_idx, move dst_arch) catch {
-        std.NotFound => Archetype.empty_placeholder(),
-    }
-
+    let dst_row = dst_row_u64.to_u32()
     if (moved_opt is .Some(moved_idx)) {
-        w.entities[moved_idx.to_u64()].block_idx = meta.block_idx
-        w.entities[moved_idx.to_u64()].row_in_block = meta.row_in_block
+        w.entities[moved_idx.to_u64()].row = meta.row
     }
     w.entities[entity_index.to_u64()].archetype_id = dst_id.raw
-    w.entities[entity_index.to_u64()].block_idx = dst_b_idx
-    w.entities[entity_index.to_u64()].row_in_block = dst_row
+    w.entities[entity_index.to_u64()].row = dst_row
 
-    update_non_empty_flag(mut w, src_id, src_non_empty)
-    update_non_empty_flag(mut w, dst_id, dst_non_empty)
-    (dst_b_idx, dst_row)
+    if (src_now_empty) {
+        update_non_empty_flag(mut w, src_id, false)
+    }
+    if (dst_was_empty) {
+        update_non_empty_flag(mut w, dst_id, true)
+    }
+    dst_row
 }
 
+@overflow(wrap)
+priv fn migrate_add_word(
+    mut w: World,
+    entity_index: u32,
+    src_id: ArchetypeId,
+    dst_id: ArchetypeId,
+    add_comp: ComponentId,
+    value: u64,
+) -> u32 fails { Error } {
+    let meta = w.entities[entity_index.to_u64()]
+    let src_idx = src_id.index()
+    let dst_idx = dst_id.index()
+    if (src_idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: src_idx, len: w.archetypes.len() }
+    }
+    if (dst_idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: dst_idx, len: w.archetypes.len() }
+    }
+
+    std.mem.swap(mut w.archetypes[src_idx].columns, mut w.scratch_cols)
+    let dst_was_empty = w.archetypes[dst_idx].len == 0u64
+    let dst_row_u64 = w.archetypes[dst_idx].push_entity_slot(entity_index)
+    let src_row_u64 = meta.row.to_u64()
+    let src_blk = src_row_u64 >> 6u64
+    let src_bit = (meta.row & 63u32).to_u8()
+    let dst_blk = dst_row_u64 >> 6u64
+    let dst_bit = (dst_row_u64 & 63u64).to_u8()
+    let tick = w.tick
+    let add_raw = add_comp.raw
+
+    let copy_res = try {
+        let src_nc = w.archetypes[src_idx].components.len()
+        let dst_nc = w.archetypes[dst_idx].components.len()
+        let sci: u64 = 0u64
+        let dci: u64 = 0u64
+        while (dci < dst_nc) {
+            let d_raw = w.archetypes[dst_idx].components[dci].raw
+            while (sci < src_nc && w.archetypes[src_idx].components[sci].raw < d_raw) {
+                sci += 1u64
+            }
+            w.archetypes[dst_idx].ensure_meta_slot(dci, dst_blk, dst_bit, tick)
+            if (d_raw == add_raw) {
+                w.archetypes[dst_idx].columns[dci].push_word(value)?
+                w.archetypes[dst_idx].col_meta[dci][dst_blk].mark_added(dst_bit, tick)
+            } else if (sci < src_nc && w.archetypes[src_idx].components[sci].raw == d_raw) {
+                let src_meta = w.archetypes[src_idx].col_meta[sci][src_blk]
+                copy_row_into(
+                    w.scratch_cols[sci],
+                    src_row_u64,
+                    mut w.archetypes[dst_idx].columns[dci],
+                )?
+                w.archetypes[dst_idx].col_meta[dci][dst_blk].set_enabled(
+                    dst_bit,
+                    src_meta.is_enabled(src_bit),
+                )
+                if (src_meta.added_tick < w.archetypes[dst_idx].col_meta[dci][dst_blk].added_tick) {
+                    w.archetypes[dst_idx].col_meta[dci][dst_blk].added_tick = src_meta.added_tick
+                }
+                if (src_meta.changed_tick > w.archetypes[dst_idx].col_meta[dci][dst_blk].changed_tick) {
+                    w.archetypes[dst_idx].col_meta[dci][dst_blk].changed_tick = src_meta.changed_tick
+                }
+                sci += 1u64
+            } else {
+                w.archetypes[dst_idx].columns[dci].push_zeroed(1u64)
+                w.archetypes[dst_idx].col_meta[dci][dst_blk].mark_added(dst_bit, tick)
+            }
+            dci += 1u64
+        }
+        w.archetypes[dst_idx].len = dst_row_u64 + 1u64
+    } catch {
+        err => {
+            std.mem.swap(mut w.archetypes[src_idx].columns, mut w.scratch_cols)
+            fail err
+        },
+    }
+    let _ = copy_res
+    std.mem.swap(mut w.archetypes[src_idx].columns, mut w.scratch_cols)
+    let moved_opt = w.archetypes[src_idx].swap_remove(meta.row)?
+    let src_now_empty = w.archetypes[src_idx].len == 0u64
+
+    let dst_row = dst_row_u64.to_u32()
+    if (moved_opt is .Some(moved_idx)) {
+        w.entities[moved_idx.to_u64()].row = meta.row
+    }
+    w.entities[entity_index.to_u64()].archetype_id = dst_id.raw
+    w.entities[entity_index.to_u64()].row = dst_row
+
+    if (src_now_empty) {
+        update_non_empty_flag(mut w, src_id, false)
+    }
+    if (dst_was_empty) {
+        update_non_empty_flag(mut w, dst_id, true)
+    }
+    dst_row
+}
+
+@overflow(wrap)
+priv fn migrate_add_bytes(
+    mut w: World,
+    entity_index: u32,
+    src_id: ArchetypeId,
+    dst_id: ArchetypeId,
+    add_comp: ComponentId,
+    bytes: [u8],
+) -> u32 fails { Error } {
+    let meta = w.entities[entity_index.to_u64()]
+    let src_idx = src_id.index()
+    let dst_idx = dst_id.index()
+    if (src_idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: src_idx, len: w.archetypes.len() }
+    }
+    if (dst_idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: dst_idx, len: w.archetypes.len() }
+    }
+
+    std.mem.swap(mut w.archetypes[src_idx].columns, mut w.scratch_cols)
+    let dst_was_empty = w.archetypes[dst_idx].len == 0u64
+    let dst_row_u64 = w.archetypes[dst_idx].push_entity_slot(entity_index)
+    let src_row_u64 = meta.row.to_u64()
+    let src_blk = src_row_u64 >> 6u64
+    let src_bit = (meta.row & 63u32).to_u8()
+    let dst_blk = dst_row_u64 >> 6u64
+    let dst_bit = (dst_row_u64 & 63u64).to_u8()
+    let tick = w.tick
+    let add_raw = add_comp.raw
+
+    let copy_res = try {
+        let src_nc = w.archetypes[src_idx].components.len()
+        let dst_nc = w.archetypes[dst_idx].components.len()
+        let sci: u64 = 0u64
+        let dci: u64 = 0u64
+        while (dci < dst_nc) {
+            let d_raw = w.archetypes[dst_idx].components[dci].raw
+            while (sci < src_nc && w.archetypes[src_idx].components[sci].raw < d_raw) {
+                sci += 1u64
+            }
+            w.archetypes[dst_idx].ensure_meta_slot(dci, dst_blk, dst_bit, tick)
+            if (d_raw == add_raw) {
+                w.archetypes[dst_idx].columns[dci].push_bytes(bytes)?
+                w.archetypes[dst_idx].col_meta[dci][dst_blk].mark_added(dst_bit, tick)
+            } else if (sci < src_nc && w.archetypes[src_idx].components[sci].raw == d_raw) {
+                let src_meta = w.archetypes[src_idx].col_meta[sci][src_blk]
+                copy_row_into(
+                    w.scratch_cols[sci],
+                    src_row_u64,
+                    mut w.archetypes[dst_idx].columns[dci],
+                )?
+                w.archetypes[dst_idx].col_meta[dci][dst_blk].set_enabled(
+                    dst_bit,
+                    src_meta.is_enabled(src_bit),
+                )
+                if (src_meta.added_tick < w.archetypes[dst_idx].col_meta[dci][dst_blk].added_tick) {
+                    w.archetypes[dst_idx].col_meta[dci][dst_blk].added_tick = src_meta.added_tick
+                }
+                if (src_meta.changed_tick > w.archetypes[dst_idx].col_meta[dci][dst_blk].changed_tick) {
+                    w.archetypes[dst_idx].col_meta[dci][dst_blk].changed_tick = src_meta.changed_tick
+                }
+                sci += 1u64
+            } else {
+                w.archetypes[dst_idx].columns[dci].push_zeroed(1u64)
+                w.archetypes[dst_idx].col_meta[dci][dst_blk].mark_added(dst_bit, tick)
+            }
+            dci += 1u64
+        }
+        w.archetypes[dst_idx].len = dst_row_u64 + 1u64
+    } catch {
+        err => {
+            std.mem.swap(mut w.archetypes[src_idx].columns, mut w.scratch_cols)
+            fail err
+        },
+    }
+    let _ = copy_res
+    std.mem.swap(mut w.archetypes[src_idx].columns, mut w.scratch_cols)
+    let moved_opt = w.archetypes[src_idx].swap_remove(meta.row)?
+    let src_now_empty = w.archetypes[src_idx].len == 0u64
+
+    let dst_row = dst_row_u64.to_u32()
+    if (moved_opt is .Some(moved_idx)) {
+        w.entities[moved_idx.to_u64()].row = meta.row
+    }
+    w.entities[entity_index.to_u64()].archetype_id = dst_id.raw
+    w.entities[entity_index.to_u64()].row = dst_row
+
+    if (src_now_empty) {
+        update_non_empty_flag(mut w, src_id, false)
+    }
+    if (dst_was_empty) {
+        update_non_empty_flag(mut w, dst_id, true)
+    }
+    dst_row
+}
+
+@overflow(wrap)
+priv fn migrate_add_floats(
+    mut w: World,
+    entity_index: u32,
+    src_id: ArchetypeId,
+    dst_id: ArchetypeId,
+    add_comp: ComponentId,
+    vals: [f32],
+) -> u32 fails { Error } {
+    let meta = w.entities[entity_index.to_u64()]
+    let src_idx = src_id.index()
+    let dst_idx = dst_id.index()
+    if (src_idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: src_idx, len: w.archetypes.len() }
+    }
+    if (dst_idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: dst_idx, len: w.archetypes.len() }
+    }
+
+    std.mem.swap(mut w.archetypes[src_idx].columns, mut w.scratch_cols)
+    let dst_was_empty = w.archetypes[dst_idx].len == 0u64
+    let dst_row_u64 = w.archetypes[dst_idx].push_entity_slot(entity_index)
+    let src_row_u64 = meta.row.to_u64()
+    let src_blk = src_row_u64 >> 6u64
+    let src_bit = (meta.row & 63u32).to_u8()
+    let dst_blk = dst_row_u64 >> 6u64
+    let dst_bit = (dst_row_u64 & 63u64).to_u8()
+    let tick = w.tick
+    let add_raw = add_comp.raw
+
+    let copy_res = try {
+        let src_nc = w.archetypes[src_idx].components.len()
+        let dst_nc = w.archetypes[dst_idx].components.len()
+        let sci: u64 = 0u64
+        let dci: u64 = 0u64
+        while (dci < dst_nc) {
+            let d_raw = w.archetypes[dst_idx].components[dci].raw
+            while (sci < src_nc && w.archetypes[src_idx].components[sci].raw < d_raw) {
+                sci += 1u64
+            }
+            w.archetypes[dst_idx].ensure_meta_slot(dci, dst_blk, dst_bit, tick)
+            if (d_raw == add_raw) {
+                w.archetypes[dst_idx].columns[dci].push_floats(vals)?
+                w.archetypes[dst_idx].col_meta[dci][dst_blk].mark_added(dst_bit, tick)
+            } else if (sci < src_nc && w.archetypes[src_idx].components[sci].raw == d_raw) {
+                let src_meta = w.archetypes[src_idx].col_meta[sci][src_blk]
+                copy_row_into(
+                    w.scratch_cols[sci],
+                    src_row_u64,
+                    mut w.archetypes[dst_idx].columns[dci],
+                )?
+                w.archetypes[dst_idx].col_meta[dci][dst_blk].set_enabled(
+                    dst_bit,
+                    src_meta.is_enabled(src_bit),
+                )
+                if (src_meta.added_tick < w.archetypes[dst_idx].col_meta[dci][dst_blk].added_tick) {
+                    w.archetypes[dst_idx].col_meta[dci][dst_blk].added_tick = src_meta.added_tick
+                }
+                if (src_meta.changed_tick > w.archetypes[dst_idx].col_meta[dci][dst_blk].changed_tick) {
+                    w.archetypes[dst_idx].col_meta[dci][dst_blk].changed_tick = src_meta.changed_tick
+                }
+                sci += 1u64
+            } else {
+                w.archetypes[dst_idx].columns[dci].push_zeroed(1u64)
+                w.archetypes[dst_idx].col_meta[dci][dst_blk].mark_added(dst_bit, tick)
+            }
+            dci += 1u64
+        }
+        w.archetypes[dst_idx].len = dst_row_u64 + 1u64
+    } catch {
+        err => {
+            std.mem.swap(mut w.archetypes[src_idx].columns, mut w.scratch_cols)
+            fail err
+        },
+    }
+    let _ = copy_res
+    std.mem.swap(mut w.archetypes[src_idx].columns, mut w.scratch_cols)
+    let moved_opt = w.archetypes[src_idx].swap_remove(meta.row)?
+    let src_now_empty = w.archetypes[src_idx].len == 0u64
+
+    let dst_row = dst_row_u64.to_u32()
+    if (moved_opt is .Some(moved_idx)) {
+        w.entities[moved_idx.to_u64()].row = meta.row
+    }
+    w.entities[entity_index.to_u64()].archetype_id = dst_id.raw
+    w.entities[entity_index.to_u64()].row = dst_row
+
+    if (src_now_empty) {
+        update_non_empty_flag(mut w, src_id, false)
+    }
+    if (dst_was_empty) {
+        update_non_empty_flag(mut w, dst_id, true)
+    }
+    dst_row
+}
+
+@cold
 priv fn collect_missing_required(w: World, entity_index: u32, root: ComponentId) -> Vec<ComponentId> {
     let stack: Vec<ComponentId> = []
     let seen: Set<ComponentId> = Set.new()
@@ -355,7 +703,7 @@ priv fn has_component_by_index(w: World, entity_index: u32, comp: ComponentId) -
     match w.registry.component(comp) {
         .Some(desc) => {
             if (is_sparse_storage(desc.storage)) {
-                match w.sparse_slot.lookup(comp) {
+                match lookup_sparse_slot(w, comp) {
                     .Some(slot) => w.sparse_stores[slot].contains(entity_index),
                     .None => false,
                 }
@@ -368,10 +716,12 @@ priv fn has_component_by_index(w: World, entity_index: u32, comp: ComponentId) -
     }
 }
 
+@cold
 priv fn ensure_required_components(mut w: World, entity_index: u32, comp: ComponentId) fails { Error } {
     let missing = collect_missing_required(w, entity_index, comp)
+    let eid = EntityId.from_parts(entity_index, w.entities[entity_index.to_u64()].gen)
     for req in missing {
-        let (storage, layout, _) = require_component_meta(w, req)?
+        let (storage, layout, _, _) = require_component_meta(w, req)?
         if (is_sparse_storage(storage)) {
             let slot = ensure_sparse_store(mut w, req, layout)
             match layout {
@@ -385,30 +735,40 @@ priv fn ensure_required_components(mut w: World, entity_index: u32, comp: Compon
                     let empty: [u8; 0] = []
                     let _ = w.sparse_stores[slot].insert_blob(entity_index, empty, w.tick)?
                 },
+                ColumnKind.Floats { lanes } => {
+                    let zeros: Vec<f32> = Vec.with_capacity(lanes.to_u64())
+                    for _ in 0..lanes.to_u64() {
+                        zeros.push(0.0f32)
+                    }
+                    let _ = w.sparse_stores[slot].insert_floats(entity_index, zeros.view_of(), w.tick)?
+                },
             }
         } else {
             let src_id = ArchetypeId.new(w.entities[entity_index.to_u64()].archetype_id)
             let dst_id = resolve_add_archetype(mut w, src_id, req)?
             let _ = migrate_entity_archetype(mut w, entity_index, src_id, dst_id)?
         }
+        if (w.hooks.active_count > 0u64) {
+            emit_hook(mut w, HookKind.OnAdd, eid, req)?
+        }
     }
 }
 
-priv fn ensure_table_membership(mut w: World, entity_index: u32, comp: ComponentId) -> (u64, u64, u8, u64) fails { Error } {
-    let cur_arch = ArchetypeId.new(w.entities[entity_index.to_u64()].archetype_id)
-    let target_arch = if (w.archetypes[cur_arch.index()].has_component(comp)) {
-        cur_arch
-    } else {
-        let dst = resolve_add_archetype(mut w, cur_arch, comp)?
-        let _ = migrate_entity_archetype(mut w, entity_index, cur_arch, dst)?
-        dst
-    }
+priv fn ensure_table_membership(mut w: World, entity_index: u32, comp: ComponentId) -> (u64, u32, u64, bool) fails { Error } {
     let meta = w.entities[entity_index.to_u64()]
-    let col_idx = match w.archetypes[target_arch.index()].col_index(comp) {
+    let cur_arch = ArchetypeId.new(meta.archetype_id)
+    let cur_idx = cur_arch.index()
+    if (w.archetypes[cur_idx].col_index(comp) is .Some(ci)) {
+        return (cur_idx, meta.row, ci, false)
+    }
+    let dst = resolve_add_archetype(mut w, cur_arch, comp)?
+    let row = migrate_entity_archetype(mut w, entity_index, cur_arch, dst)?
+    let dst_idx = dst.index()
+    let col_idx = match w.archetypes[dst_idx].col_index(comp) {
         .Some(ci) => ci,
         .None => fail Error.ComponentNotFound { id: comp },
     }
-    (target_arch.index(), meta.block_idx.to_u64(), meta.row_in_block, col_idx)
+    (dst_idx, row, col_idx, true)
 }
 
 pub fn World.register_component(mut w: World, move spec: ComponentSpec) -> ComponentId fails { Error } {
@@ -425,8 +785,7 @@ pub fn World.spawn(mut w: World) -> EntityId {
             let new_idx = w.entities.len().to_u32()
             w.entities.push(EntityMeta {
                 archetype_id: 0u32,
-                block_idx: 0u32,
-                row_in_block: 0u8,
+                row: 0u32,
                 gen: 1u32,
                 alive: false,
             })
@@ -434,11 +793,10 @@ pub fn World.spawn(mut w: World) -> EntityId {
         },
     }
     let gen = w.entities[idx.to_u64()].gen
-    let (b_idx, row) = w.archetypes[0].push_zeroed_row(idx, w.tick)
+    let row = w.archetypes[0].push_zeroed_row(idx, w.tick)
     w.entities[idx.to_u64()] = EntityMeta {
         archetype_id: 0u32,
-        block_idx: b_idx,
-        row_in_block: row,
+        row,
         gen,
         alive: true,
     }
@@ -447,11 +805,230 @@ pub fn World.spawn(mut w: World) -> EntityId {
     EntityId.from_parts(idx, gen)
 }
 
-pub fn World.spawn_batch(mut w: World, count: u64) -> Vec<EntityId> {
+priv fn sorted_insert_unique(mut list: Vec<ComponentId>, comp: ComponentId) {
+    let n = list.len()
+    for i in 0..n {
+        let cur = list[i]
+        if (cur == comp) {
+            return
+        }
+        if (comp.raw < cur.raw) {
+            list.push(comp)
+            let j = list.len() - 1u64
+            while (j > i) {
+                list.swap(j, j - 1u64)
+                j -= 1u64
+            }
+            return
+        }
+    }
+    list.push(comp)
+}
+
+priv fn spawn_into_archetype(mut w: World, arch_id: ArchetypeId, count: u64) -> Vec<EntityId> {
+    if (count == 0u64) {
+        return []
+    }
     let out: Vec<EntityId> = Vec.with_capacity(count)
-    w.entities.reserve(count)
-    for _ in 0..count {
-        out.push(w.spawn())
+    let e_indices: buf<u32> = std.buf.filled(count, 0u32)
+    let free_len = w.free_list.len()
+    if (count > free_len) {
+        w.entities.reserve(count - free_len)
+    }
+    for i in 0..count {
+        let idx: u32 = w.free_list.pop() catch {
+            std.NotFound => {
+                let new_idx = w.entities.len().to_u32()
+                w.entities.push(EntityMeta {
+                    archetype_id: arch_id.raw,
+                    row: 0u32,
+                    gen: 1u32,
+                    alive: true,
+                })
+                new_idx
+            },
+        }
+        let gen = w.entities[idx.to_u64()].gen
+        std.buf.set(mut e_indices, i, idx)
+        out.push(EntityId.from_parts(idx, gen))
+    }
+
+    let arch_idx = arch_id.index()
+    let was_empty = w.archetypes[arch_idx].len == 0u64
+    let start_row = w.archetypes[arch_idx].push_batch_zeroed(std.buf.view_of(e_indices), w.tick)
+    for i in 0..count {
+        let e_u64 = std.buf.get(e_indices, i).to_u64()
+        w.entities[e_u64].archetype_id = arch_id.raw
+        w.entities[e_u64].row = start_row + i.to_u32()
+        w.entities[e_u64].alive = true
+    }
+
+    w.live_count += count
+    if (was_empty) {
+        update_non_empty_flag(mut w, arch_id, true)
+    }
+    out
+}
+
+pub fn World.spawn_batch(mut w: World, count: u64) -> Vec<EntityId> {
+    spawn_into_archetype(mut w, ArchetypeId.new(0u32), count)
+}
+
+priv fn resolve_spawn_components(w: World, comps: [ComponentId]) -> (Vec<ComponentId>, Vec<ComponentId>) fails { Error } {
+    let table_comps: Vec<ComponentId> = []
+    let sparse_comps: Vec<ComponentId> = []
+    let stack: Vec<ComponentId> = Vec.with_capacity(comps.len())
+    let seen: Set<ComponentId> = Set.new()
+    for cid in comps {
+        stack.push(cid)
+    }
+    while (!stack.is_empty()) {
+        let cur = stack.pop() catch {
+            std.NotFound => break,
+        }
+        if (!seen.insert(cur)) {
+            continue
+        }
+        let (storage, _, _, has_req) = require_component_meta(w, cur)?
+        if (is_sparse_storage(storage)) {
+            sorted_insert_unique(mut sparse_comps, cur)
+        } else {
+            sorted_insert_unique(mut table_comps, cur)
+        }
+        if (has_req && w.registry.component(cur) is .Some(desc)) {
+            for req in desc.required {
+                if (!seen.contains(req)) {
+                    stack.push(req)
+                }
+            }
+        }
+    }
+    (table_comps, sparse_comps)
+}
+
+priv fn init_sparse_defaults(mut w: World, e_idx: u32, sparse_comps: Vec<ComponentId>) fails { Error } {
+    for sc in sparse_comps {
+        let (_, layout, _, _) = require_component_meta(w, sc)?
+        let slot = ensure_sparse_store(mut w, sc, layout)
+        match layout {
+            ColumnKind.Tag => { let _ = w.sparse_stores[slot].insert_tag(e_idx, w.tick)? },
+            ColumnKind.Words => { let _ = w.sparse_stores[slot].insert_word(e_idx, 0u64, w.tick)? },
+            ColumnKind.Bytes { stride, .. } => {
+                let zeros: Vec<u8> = Vec.zeroed_u8(stride.to_u64())
+                let _ = w.sparse_stores[slot].insert_bytes(e_idx, zeros.view_of(), w.tick)?
+            },
+            ColumnKind.Blobs => {
+                let empty: [u8; 0] = []
+                let _ = w.sparse_stores[slot].insert_blob(e_idx, empty, w.tick)?
+            },
+            ColumnKind.Floats { lanes } => {
+                let zeros: Vec<f32> = Vec.with_capacity(lanes.to_u64())
+                for _ in 0..lanes.to_u64() {
+                    zeros.push(0.0f32)
+                }
+                let _ = w.sparse_stores[slot].insert_floats(e_idx, zeros.view_of(), w.tick)?
+            },
+        }
+    }
+}
+
+/// Spawns a single entity directly into the archetype matching `comps` (plus transitive `required` components)
+/// with zero archetype migrations.
+pub fn World.spawn_with(mut w: World, comps: [ComponentId]) -> EntityId fails { Error } {
+    let (table_comps, sparse_comps) = resolve_spawn_components(w, comps)?
+    let target_arch = find_or_create_archetype(mut w, table_comps)?
+    let idx: u32 = w.free_list.pop() catch {
+        std.NotFound => {
+            let new_idx = w.entities.len().to_u32()
+            w.entities.push(EntityMeta {
+                archetype_id: target_arch.raw,
+                row: 0u32,
+                gen: 1u32,
+                alive: false,
+            })
+            new_idx
+        },
+    }
+    let gen = w.entities[idx.to_u64()].gen
+    let arch_idx = target_arch.index()
+    let was_empty = w.archetypes[arch_idx].len == 0u64
+    let row = w.archetypes[arch_idx].push_zeroed_row(idx, w.tick)
+    w.entities[idx.to_u64()] = EntityMeta {
+        archetype_id: target_arch.raw,
+        row,
+        gen,
+        alive: true,
+    }
+    w.live_count += 1u64
+    if (was_empty) {
+        update_non_empty_flag(mut w, target_arch, true)
+    }
+    if (!sparse_comps.is_empty()) {
+        init_sparse_defaults(mut w, idx, sparse_comps)?
+    }
+    let eid = EntityId.from_parts(idx, gen)
+    if (w.hooks.active_count > 0u64) {
+        let all_comps: Vec<ComponentId> = Vec.with_capacity(table_comps.len() + sparse_comps.len())
+        for cid in table_comps {
+            sorted_insert_unique(mut all_comps, cid)
+        }
+        for cid in sparse_comps {
+            sorted_insert_unique(mut all_comps, cid)
+        }
+        for cid in all_comps {
+            emit_hook(mut w, HookKind.OnAdd, eid, cid)?
+        }
+    }
+    eid
+}
+
+/// Spawns `count` entities directly into the archetype matching `comps` (plus transitive `required` components),
+/// allocating 64-entity blocks in bulk with zero archetype migrations.
+pub fn World.spawn_batch_with(mut w: World, comps: [ComponentId], count: u64) -> Vec<EntityId> fails { Error } {
+    let (table_comps, sparse_comps) = resolve_spawn_components(w, comps)?
+    let target_arch = find_or_create_archetype(mut w, table_comps)?
+    let out = spawn_into_archetype(mut w, target_arch, count)
+    if (!sparse_comps.is_empty() && count > 0u64) {
+        for sc in sparse_comps {
+            let (_, layout, _, _) = require_component_meta(w, sc)?
+            let slot = ensure_sparse_store(mut w, sc, layout)
+            for eid in out {
+                let e_idx = eid.index()
+                match layout {
+                    ColumnKind.Tag => { let _ = w.sparse_stores[slot].insert_tag(e_idx, w.tick)? },
+                    ColumnKind.Words => { let _ = w.sparse_stores[slot].insert_word(e_idx, 0u64, w.tick)? },
+                    ColumnKind.Bytes { stride, .. } => {
+                        let zeros: Vec<u8> = Vec.zeroed_u8(stride.to_u64())
+                        let _ = w.sparse_stores[slot].insert_bytes(e_idx, zeros.view_of(), w.tick)?
+                    },
+                    ColumnKind.Blobs => {
+                        let empty: [u8; 0] = []
+                        let _ = w.sparse_stores[slot].insert_blob(e_idx, empty, w.tick)?
+                    },
+                    ColumnKind.Floats { lanes } => {
+                        let zeros: Vec<f32> = Vec.with_capacity(lanes.to_u64())
+                        for _ in 0..lanes.to_u64() {
+                            zeros.push(0.0f32)
+                        }
+                        let _ = w.sparse_stores[slot].insert_floats(e_idx, zeros.view_of(), w.tick)?
+                    },
+                }
+            }
+        }
+    }
+    if (w.hooks.active_count > 0u64 && count > 0u64) {
+        let all_comps: Vec<ComponentId> = Vec.with_capacity(table_comps.len() + sparse_comps.len())
+        for cid in table_comps {
+            sorted_insert_unique(mut all_comps, cid)
+        }
+        for cid in sparse_comps {
+            sorted_insert_unique(mut all_comps, cid)
+        }
+        for eid in out {
+            for cid in all_comps {
+                emit_hook(mut w, HookKind.OnAdd, eid, cid)?
+            }
+        }
     }
     out
 }
@@ -463,28 +1040,48 @@ pub fn World.despawn(mut w: World, id: EntityId) fails { Error } {
         if (!w.is_alive(target)) {
             continue
         }
-        detach_all_edges_for(mut w, target)
-        let meta = w.entities[target.index().to_u64()]
         let e_idx = target.index()
+        if (w.hooks.active_count > 0u64) {
+            let meta_pre = w.entities[e_idx.to_u64()]
+            let a_idx_pre = meta_pre.archetype_id.to_u64()
+            let present: Vec<ComponentId> = []
+            let nc_pre = w.archetypes[a_idx_pre].components.len()
+            for ci in 0..nc_pre {
+                sorted_insert_unique(mut present, w.archetypes[a_idx_pre].components[ci])
+            }
+            let ns_pre = w.sparse_stores.len()
+            for si in 0..ns_pre {
+                if (w.sparse_stores[si].contains(e_idx)) {
+                    sorted_insert_unique(mut present, w.sparse_stores[si].component_id)
+                }
+            }
+            for cid in present {
+                emit_hook(mut w, HookKind.OnRemove, target, cid)?
+            }
+            if (!w.is_alive(target)) {
+                continue
+            }
+        }
+        detach_all_edges_for(mut w, target)
+        let meta = w.entities[e_idx.to_u64()]
         let ns = w.sparse_stores.len()
         for si in 0..ns {
             let _ = w.sparse_stores[si].remove(e_idx)?
         }
         let arch_id = ArchetypeId.new(meta.archetype_id)
         let arch_idx = arch_id.index()
-        let moved_opt = w.archetypes[arch_idx].swap_remove(meta.block_idx, meta.row_in_block)?
+        let moved_opt = w.archetypes[arch_idx].swap_remove(meta.row)?
         if (moved_opt is .Some(moved_idx)) {
-            w.entities[moved_idx.to_u64()].block_idx = meta.block_idx
-            w.entities[moved_idx.to_u64()].row_in_block = meta.row_in_block
+            w.entities[moved_idx.to_u64()].row = meta.row
         }
-        let non_empty = w.archetypes[arch_idx].len > 0u64
-        update_non_empty_flag(mut w, arch_id, non_empty)
+        if (w.archetypes[arch_idx].len == 0u64) {
+            update_non_empty_flag(mut w, arch_id, false)
+        }
 
         let next_gen = next_generation(meta.gen)
         w.entities[e_idx.to_u64()] = EntityMeta {
             archetype_id: 0u32,
-            block_idx: 0u32,
-            row_in_block: 0u8,
+            row: 0u32,
             gen: next_gen,
             alive: false,
         }
@@ -493,6 +1090,8 @@ pub fn World.despawn(mut w: World, id: EntityId) fails { Error } {
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn World.has_component(w: World, id: EntityId, comp: ComponentId) -> bool {
     if (!w.is_alive(id)) {
         return false
@@ -502,42 +1101,71 @@ pub fn World.has_component(w: World, id: EntityId, comp: ComponentId) -> bool {
 
 pub fn World.add_tag(mut w: World, id: EntityId, comp: ComponentId) fails { Error } {
     let _ = require_alive(w, id)?
-    let (storage, layout, _) = require_component_meta(w, comp)?
+    let (storage, layout, _, has_req) = require_component_meta(w, comp)?
     if (!(layout is ColumnKind.Tag)) {
         fail Error.InvalidLayout { message: "add_tag requires ColumnKind.Tag" }
     }
     let e_idx = id.index()
-    ensure_required_components(mut w, e_idx, comp)?
-    if (is_sparse_storage(storage)) {
+    if (has_req) {
+        ensure_required_components(mut w, e_idx, comp)?
+    }
+    let was_added = if (is_sparse_storage(storage)) {
         let slot = ensure_sparse_store(mut w, comp, layout)
-        let _ = w.sparse_stores[slot].insert_tag(e_idx, w.tick)?
+        w.sparse_stores[slot].insert_tag(e_idx, w.tick)?
     } else {
-        let (a_idx, b_idx, row, ci) = ensure_table_membership(mut w, e_idx, comp)?
-        w.archetypes[a_idx].blocks[b_idx].meta[ci].mark_changed(row, w.tick)
+        let (a_idx, row, ci, added) = ensure_table_membership(mut w, e_idx, comp)?
+        w.archetypes[a_idx].col_meta[ci][row.to_u64() >> 6u64].mark_changed((row & 63u32).to_u8(), w.tick)
+        added
+    }
+    if (w.hooks.active_count > 0u64 && was_added) {
+        emit_hook(mut w, HookKind.OnAdd, id, comp)?
     }
 }
 
+@overflow(wrap)
 pub fn World.set_word(mut w: World, id: EntityId, comp: ComponentId, value: u64) fails { Error } {
     let _ = require_alive(w, id)?
-    let (storage, layout, _) = require_component_meta(w, comp)?
+    let (storage, layout, _, has_req) = require_component_meta(w, comp)?
     if (!(layout is ColumnKind.Words)) {
         fail Error.InvalidLayout { message: "set_word requires ColumnKind.Words" }
     }
     let e_idx = id.index()
-    ensure_required_components(mut w, e_idx, comp)?
-    if (is_sparse_storage(storage)) {
+    if (has_req) {
+        ensure_required_components(mut w, e_idx, comp)?
+    }
+    let was_added = if (is_sparse_storage(storage)) {
         let slot = ensure_sparse_store(mut w, comp, layout)
-        let _ = w.sparse_stores[slot].insert_word(e_idx, value, w.tick)?
+        w.sparse_stores[slot].insert_word(e_idx, value, w.tick)?
     } else {
-        let (a_idx, b_idx, row, ci) = ensure_table_membership(mut w, e_idx, comp)?
-        w.archetypes[a_idx].blocks[b_idx].columns[ci].set_word(row.to_u64(), value)?
-        w.archetypes[a_idx].blocks[b_idx].meta[ci].mark_changed(row, w.tick)
+        let meta = w.entities[e_idx.to_u64()]
+        let cur_arch = ArchetypeId.new(meta.archetype_id)
+        let cur_idx = cur_arch.index()
+        if (w.archetypes[cur_idx].col_index(comp) is .Some(ci)) {
+            let row_u64 = meta.row.to_u64()
+            w.archetypes[cur_idx].columns[ci].set_word(row_u64, value)?
+            w.archetypes[cur_idx].col_meta[ci][row_u64 >> 6u64].mark_changed((meta.row & 63u32).to_u8(), w.tick)
+            false
+        } else {
+            let dst = match w.archetypes[cur_idx].lookup_add_edge(comp) {
+                .Some(d) => d,
+                .None => resolve_add_archetype(mut w, cur_arch, comp)?,
+            }
+            let _ = migrate_add_word(mut w, e_idx, cur_arch, dst, comp, value)?
+            true
+        }
+    }
+    if (w.hooks.active_count > 0u64) {
+        if (was_added) {
+            emit_hook(mut w, HookKind.OnAdd, id, comp)?
+        }
+        emit_hook(mut w, HookKind.OnChange, id, comp)?
     }
 }
 
+@overflow(wrap)
 pub fn World.set_bytes(mut w: World, id: EntityId, comp: ComponentId, bytes: [u8]) fails { Error } {
     let _ = require_alive(w, id)?
-    let (storage, layout, _) = require_component_meta(w, comp)?
+    let (storage, layout, _, has_req) = require_component_meta(w, comp)?
     match layout {
         ColumnKind.Bytes { stride, .. } => {
             if (bytes.len() != stride.to_u64()) {
@@ -547,50 +1175,247 @@ pub fn World.set_bytes(mut w: World, id: EntityId, comp: ComponentId, bytes: [u8
         _ => fail Error.InvalidLayout { message: "set_bytes requires ColumnKind.Bytes" },
     }
     let e_idx = id.index()
-    ensure_required_components(mut w, e_idx, comp)?
-    if (is_sparse_storage(storage)) {
+    if (has_req) {
+        ensure_required_components(mut w, e_idx, comp)?
+    }
+    let was_added = if (is_sparse_storage(storage)) {
         let slot = ensure_sparse_store(mut w, comp, layout)
-        let _ = w.sparse_stores[slot].insert_bytes(e_idx, bytes, w.tick)?
+        w.sparse_stores[slot].insert_bytes(e_idx, bytes, w.tick)?
     } else {
-        let (a_idx, b_idx, row, ci) = ensure_table_membership(mut w, e_idx, comp)?
-        w.archetypes[a_idx].blocks[b_idx].columns[ci].set_bytes(row.to_u64(), bytes)?
-        w.archetypes[a_idx].blocks[b_idx].meta[ci].mark_changed(row, w.tick)
+        let meta = w.entities[e_idx.to_u64()]
+        let cur_arch = ArchetypeId.new(meta.archetype_id)
+        let cur_idx = cur_arch.index()
+        if (w.archetypes[cur_idx].col_index(comp) is .Some(ci)) {
+            let row_u64 = meta.row.to_u64()
+            w.archetypes[cur_idx].columns[ci].set_bytes(row_u64, bytes)?
+            w.archetypes[cur_idx].col_meta[ci][row_u64 >> 6u64].mark_changed((meta.row & 63u32).to_u8(), w.tick)
+            false
+        } else {
+            let dst = match w.archetypes[cur_idx].lookup_add_edge(comp) {
+                .Some(d) => d,
+                .None => resolve_add_archetype(mut w, cur_arch, comp)?,
+            }
+            let _ = migrate_add_bytes(mut w, e_idx, cur_arch, dst, comp, bytes)?
+            true
+        }
+    }
+    if (w.hooks.active_count > 0u64) {
+        if (was_added) {
+            emit_hook(mut w, HookKind.OnAdd, id, comp)?
+        }
+        emit_hook(mut w, HookKind.OnChange, id, comp)?
     }
 }
 
 pub fn World.set_blob(mut w: World, id: EntityId, comp: ComponentId, bytes: [u8]) fails { Error } {
     let _ = require_alive(w, id)?
-    let (storage, layout, _) = require_component_meta(w, comp)?
+    let (storage, layout, _, has_req) = require_component_meta(w, comp)?
     if (!(layout is ColumnKind.Blobs)) {
         fail Error.InvalidLayout { message: "set_blob requires ColumnKind.Blobs" }
     }
     let e_idx = id.index()
-    ensure_required_components(mut w, e_idx, comp)?
-    if (is_sparse_storage(storage)) {
+    if (has_req) {
+        ensure_required_components(mut w, e_idx, comp)?
+    }
+    let was_added = if (is_sparse_storage(storage)) {
         let slot = ensure_sparse_store(mut w, comp, layout)
-        let _ = w.sparse_stores[slot].insert_blob(e_idx, bytes, w.tick)?
+        w.sparse_stores[slot].insert_blob(e_idx, bytes, w.tick)?
     } else {
-        let (a_idx, b_idx, row, ci) = ensure_table_membership(mut w, e_idx, comp)?
-        w.archetypes[a_idx].blocks[b_idx].columns[ci].set_blob(row.to_u64(), bytes)?
-        w.archetypes[a_idx].blocks[b_idx].meta[ci].mark_changed(row, w.tick)
+        let (a_idx, row, ci, added) = ensure_table_membership(mut w, e_idx, comp)?
+        let row_u64 = row.to_u64()
+        w.archetypes[a_idx].columns[ci].set_blob(row_u64, bytes)?
+        w.archetypes[a_idx].col_meta[ci][row_u64 >> 6u64].mark_changed((row & 63u32).to_u8(), w.tick)
+        added
+    }
+    if (w.hooks.active_count > 0u64) {
+        if (was_added) {
+            emit_hook(mut w, HookKind.OnAdd, id, comp)?
+        }
+        emit_hook(mut w, HookKind.OnChange, id, comp)?
     }
 }
 
+@overflow(wrap)
+pub fn World.set_floats(mut w: World, id: EntityId, comp: ComponentId, vals: [f32]) fails { Error } {
+    let _ = require_alive(w, id)?
+    let (storage, layout, _, has_req) = require_component_meta(w, comp)?
+    match layout {
+        ColumnKind.Floats { lanes } => {
+            if (vals.len() != lanes.to_u64()) {
+                fail Error.InvalidPayloadSize { expected: lanes, actual: vals.len() }
+            }
+        },
+        _ => fail Error.InvalidLayout { message: "set_floats requires ColumnKind.Floats" },
+    }
+    let e_idx = id.index()
+    if (has_req) {
+        ensure_required_components(mut w, e_idx, comp)?
+    }
+    let was_added = if (is_sparse_storage(storage)) {
+        let slot = ensure_sparse_store(mut w, comp, layout)
+        w.sparse_stores[slot].insert_floats(e_idx, vals, w.tick)?
+    } else {
+        let meta = w.entities[e_idx.to_u64()]
+        let cur_arch = ArchetypeId.new(meta.archetype_id)
+        let cur_idx = cur_arch.index()
+        if (w.archetypes[cur_idx].col_index(comp) is .Some(ci)) {
+            let row_u64 = meta.row.to_u64()
+            w.archetypes[cur_idx].columns[ci].set_floats(row_u64, vals)?
+            w.archetypes[cur_idx].col_meta[ci][row_u64 >> 6u64].mark_changed((meta.row & 63u32).to_u8(), w.tick)
+            false
+        } else {
+            let dst = match w.archetypes[cur_idx].lookup_add_edge(comp) {
+                .Some(d) => d,
+                .None => resolve_add_archetype(mut w, cur_arch, comp)?,
+            }
+            let _ = migrate_add_floats(mut w, e_idx, cur_arch, dst, comp, vals)?
+            true
+        }
+    }
+    if (w.hooks.active_count > 0u64) {
+        if (was_added) {
+            emit_hook(mut w, HookKind.OnAdd, id, comp)?
+        }
+        emit_hook(mut w, HookKind.OnChange, id, comp)?
+    }
+}
+
+pub fn World.set_floats_batch(mut w: World, entities: [EntityId], comp: ComponentId, vals: [f32]) fails { Error } {
+    let (storage, layout, _, has_req) = require_component_meta(w, comp)?
+    match layout {
+        ColumnKind.Floats { lanes } => {
+            if (vals.len() != lanes.to_u64()) {
+                fail Error.InvalidPayloadSize { expected: lanes, actual: vals.len() }
+            }
+        },
+        _ => fail Error.InvalidLayout { message: "set_floats_batch requires ColumnKind.Floats" },
+    }
+    let is_sparse = is_sparse_storage(storage)
+    let sparse_slot = if (is_sparse) { ensure_sparse_store(mut w, comp, layout) } else { 0u64 }
+    for eid in entities {
+        let _ = require_alive(w, eid)?
+        let e_idx = eid.index()
+        if (has_req) {
+            ensure_required_components(mut w, e_idx, comp)?
+        }
+        let was_added = if (is_sparse) {
+            w.sparse_stores[sparse_slot].insert_floats(e_idx, vals, w.tick)?
+        } else {
+            let meta = w.entities[e_idx.to_u64()]
+            let cur_arch = ArchetypeId.new(meta.archetype_id)
+            let cur_idx = cur_arch.index()
+            if (w.archetypes[cur_idx].col_index(comp) is .Some(ci)) {
+                let row_u64 = meta.row.to_u64()
+                w.archetypes[cur_idx].columns[ci].set_floats(row_u64, vals)?
+                w.archetypes[cur_idx].col_meta[ci][row_u64 >> 6u64].mark_changed((meta.row & 63u32).to_u8(), w.tick)
+                false
+            } else {
+                let dst = match w.archetypes[cur_idx].lookup_add_edge(comp) {
+                    .Some(d) => d,
+                    .None => resolve_add_archetype(mut w, cur_arch, comp)?,
+                }
+                let _ = migrate_add_floats(mut w, e_idx, cur_arch, dst, comp, vals)?
+                true
+            }
+        }
+        if (w.hooks.active_count > 0u64) {
+            if (was_added) {
+                emit_hook(mut w, HookKind.OnAdd, eid, comp)?
+            }
+            emit_hook(mut w, HookKind.OnChange, eid, comp)?
+        }
+    }
+}
+
+pub fn World.get_float_lane(w: World, id: EntityId, comp: ComponentId, lane: u64) -> f32 fails { Error } {
+    let meta = require_alive(w, id)?
+    let (storage, _, _, _) = require_component_meta(w, comp)?
+    if (is_sparse_storage(storage)) {
+        match lookup_sparse_slot(w, comp) {
+            .Some(slot) => match w.sparse_stores[slot].get_float_lane(id.index(), lane)? {
+                .Some(v) => v,
+                .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+            },
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+    } else {
+        let a_idx = meta.archetype_id.to_u64()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+        w.archetypes[a_idx].columns[ci].get_float_lane(lane, meta.row.to_u64())?
+    }
+}
+
+pub fn World.get_floats(w: World, id: EntityId, comp: ComponentId) -> Vec<f32> fails { Error } {
+    let meta = require_alive(w, id)?
+    let (storage, _, _, _) = require_component_meta(w, comp)?
+    if (is_sparse_storage(storage)) {
+        match lookup_sparse_slot(w, comp) {
+            .Some(slot) => match w.sparse_stores[slot].get_floats(id.index())? {
+                .Some(v) => v,
+                .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+            },
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+    } else {
+        let a_idx = meta.archetype_id.to_u64()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+        w.archetypes[a_idx].columns[ci].get_floats(meta.row.to_u64())?
+    }
+}
+
+@overflow(wrap)
 pub fn World.remove_component(mut w: World, id: EntityId, comp: ComponentId) -> bool fails { Error } {
     let meta = require_alive(w, id)?
-    let (storage, _, _) = require_component_meta(w, comp)?
+    let (storage, _, _, _) = require_component_meta(w, comp)?
     let e_idx = id.index()
     if (is_sparse_storage(storage)) {
-        match w.sparse_slot.lookup(comp) {
-            .Some(slot) => w.sparse_stores[slot].remove(e_idx)?,
+        match lookup_sparse_slot(w, comp) {
+            .Some(slot) => {
+                if (!w.sparse_stores[slot].contains(e_idx)) {
+                    return false
+                }
+                if (w.hooks.active_count > 0u64) {
+                    emit_hook(mut w, HookKind.OnRemove, id, comp)?
+                    if (!w.is_alive(id)) {
+                        return true
+                    }
+                }
+                w.sparse_stores[slot].remove(e_idx)?
+            },
             .None => false,
         }
     } else {
         let src_id = ArchetypeId.new(meta.archetype_id)
-        if (!w.archetypes[src_id.index()].has_component(comp)) {
-            return false
+        let src_idx = src_id.index()
+        let dst_id = match w.archetypes[src_idx].lookup_remove_edge(comp) {
+            .Some(d) => d,
+            .None => {
+                if (!w.archetypes[src_idx].has_component(comp)) {
+                    return false
+                }
+                resolve_remove_archetype(mut w, src_id, comp)?
+            },
         }
-        let dst_id = resolve_remove_archetype(mut w, src_id, comp)?
+        if (w.hooks.active_count > 0u64) {
+            emit_hook(mut w, HookKind.OnRemove, id, comp)?
+            if (!w.is_alive(id)) {
+                return true
+            }
+            let cur_meta = w.entities[e_idx.to_u64()]
+            let cur_src = ArchetypeId.new(cur_meta.archetype_id)
+            if (!w.archetypes[cur_src.index()].has_component(comp)) {
+                return true
+            }
+            let cur_dst = resolve_remove_archetype(mut w, cur_src, comp)?
+            let _ = migrate_entity_archetype(mut w, e_idx, cur_src, cur_dst)?
+            return true
+        }
         let _ = migrate_entity_archetype(mut w, e_idx, src_id, dst_id)?
         true
     }
@@ -598,9 +1423,9 @@ pub fn World.remove_component(mut w: World, id: EntityId, comp: ComponentId) -> 
 
 pub fn World.get_word(w: World, id: EntityId, comp: ComponentId) -> u64 fails { Error } {
     let meta = require_alive(w, id)?
-    let (storage, _, _) = require_component_meta(w, comp)?
+    let (storage, _, _, _) = require_component_meta(w, comp)?
     if (is_sparse_storage(storage)) {
-        match w.sparse_slot.lookup(comp) {
+        match lookup_sparse_slot(w, comp) {
             .Some(slot) => match w.sparse_stores[slot].get_word(id.index())? {
                 .Some(v) => v,
                 .None => fail Error.ComponentNotPresent { entity: id, component: comp },
@@ -613,15 +1438,15 @@ pub fn World.get_word(w: World, id: EntityId, comp: ComponentId) -> u64 fails { 
             .Some(c) => c,
             .None => fail Error.ComponentNotPresent { entity: id, component: comp },
         }
-        w.archetypes[a_idx].blocks[meta.block_idx.to_u64()].columns[ci].get_word(meta.row_in_block.to_u64())?
+        w.archetypes[a_idx].columns[ci].get_word(meta.row.to_u64())?
     }
 }
 
 pub fn World.get_bytes(w: World, id: EntityId, comp: ComponentId) -> [u8] from { w } fails { Error } {
     let meta = require_alive(w, id)?
-    let (storage, _, _) = require_component_meta(w, comp)?
+    let (storage, _, _, _) = require_component_meta(w, comp)?
     if (is_sparse_storage(storage)) {
-        match w.sparse_slot.lookup(comp) {
+        match lookup_sparse_slot(w, comp) {
             .Some(slot) => match w.sparse_stores[slot].get_bytes(id.index())? {
                 .Some(v) => v,
                 .None => fail Error.ComponentNotPresent { entity: id, component: comp },
@@ -634,15 +1459,15 @@ pub fn World.get_bytes(w: World, id: EntityId, comp: ComponentId) -> [u8] from {
             .Some(c) => c,
             .None => fail Error.ComponentNotPresent { entity: id, component: comp },
         }
-        w.archetypes[a_idx].blocks[meta.block_idx.to_u64()].columns[ci].get_bytes(meta.row_in_block.to_u64())?
+        w.archetypes[a_idx].columns[ci].get_bytes(meta.row.to_u64())?
     }
 }
 
 pub fn World.get_blob(w: World, id: EntityId, comp: ComponentId) -> [u8] from { w } fails { Error } {
     let meta = require_alive(w, id)?
-    let (storage, _, _) = require_component_meta(w, comp)?
+    let (storage, _, _, _) = require_component_meta(w, comp)?
     if (is_sparse_storage(storage)) {
-        match w.sparse_slot.lookup(comp) {
+        match lookup_sparse_slot(w, comp) {
             .Some(slot) => match w.sparse_stores[slot].get_blob(id.index())? {
                 .Some(v) => v,
                 .None => fail Error.ComponentNotPresent { entity: id, component: comp },
@@ -655,42 +1480,289 @@ pub fn World.get_blob(w: World, id: EntityId, comp: ComponentId) -> [u8] from { 
             .Some(c) => c,
             .None => fail Error.ComponentNotPresent { entity: id, component: comp },
         }
-        w.archetypes[a_idx].blocks[meta.block_idx.to_u64()].columns[ci].get_blob(meta.row_in_block.to_u64())?
+        w.archetypes[a_idx].columns[ci].get_blob(meta.row.to_u64())?
     }
 }
 
+@overflow(wrap)
 pub fn World.set_enabled(mut w: World, id: EntityId, comp: ComponentId, enabled: bool) fails { Error } {
     let meta = require_alive(w, id)?
-    let (storage, _, flags) = require_component_meta(w, comp)?
+    let (storage, _, flags, _) = require_component_meta(w, comp)?
     if (!flags.is_enableable()) {
         fail Error.NotEnableable { component: comp }
     }
-    if (is_sparse_storage(storage)) {
-        let slot = match w.sparse_slot.lookup(comp) {
+    let prev_enabled = if (is_sparse_storage(storage)) {
+        let slot = match lookup_sparse_slot(w, comp) {
             .Some(s) => s,
             .None => fail Error.ComponentNotPresent { entity: id, component: comp },
         }
         if (!w.sparse_stores[slot].contains(id.index())) {
             fail Error.ComponentNotPresent { entity: id, component: comp }
         }
+        let prev = w.sparse_stores[slot].is_enabled(id.index())
         w.sparse_stores[slot].set_enabled(id.index(), enabled)
+        prev
     } else {
         let a_idx = meta.archetype_id.to_u64()
         let ci = match w.archetypes[a_idx].col_index(comp) {
             .Some(c) => c,
             .None => fail Error.ComponentNotPresent { entity: id, component: comp },
         }
-        let b_idx = meta.block_idx.to_u64()
-        w.archetypes[a_idx].blocks[b_idx].meta[ci].set_enabled(meta.row_in_block, enabled)
-        w.archetypes[a_idx].blocks[b_idx].meta[ci].mark_changed(meta.row_in_block, w.tick)
+        let b_idx = meta.row.to_u64() >> 6u64
+        let bit_row = (meta.row & 63u32).to_u8()
+        let prev = w.archetypes[a_idx].col_meta[ci][b_idx].is_enabled(bit_row)
+        w.archetypes[a_idx].col_meta[ci][b_idx].set_enabled(bit_row, enabled)
+        w.archetypes[a_idx].col_meta[ci][b_idx].mark_changed(bit_row, w.tick)
+        prev
+    }
+    if (w.hooks.active_count > 0u64 && prev_enabled != enabled) {
+        let kind = if (enabled) { HookKind.OnEnable } else { HookKind.OnDisable }
+        emit_hook(mut w, kind, id, comp)?
+    }
+}
+
+/// Despawns all live entities in `entities` (skipping entities already dead or cascaded earlier in the batch).
+/// Returns the total number of entities despawned (including cascaded descendants).
+pub fn World.despawn_batch(mut w: World, entities: [EntityId]) -> u64 fails { Error } {
+    let before = w.live_count
+    for eid in entities {
+        if (w.is_alive(eid)) {
+            w.despawn(eid)?
+        }
+    }
+    before - w.live_count
+}
+
+/// Sets a `Words` component on every entity in `entities`, validating metadata once up front.
+pub fn World.set_word_batch(mut w: World, entities: [EntityId], comp: ComponentId, value: u64) fails { Error } {
+    let (storage, layout, _, has_req) = require_component_meta(w, comp)?
+    if (!(layout is ColumnKind.Words)) {
+        fail Error.InvalidLayout { message: "set_word_batch requires ColumnKind.Words" }
+    }
+    let is_sparse = is_sparse_storage(storage)
+    let sparse_slot = if (is_sparse) { ensure_sparse_store(mut w, comp, layout) } else { 0u64 }
+    for eid in entities {
+        let _ = require_alive(w, eid)?
+        let e_idx = eid.index()
+        if (has_req) {
+            ensure_required_components(mut w, e_idx, comp)?
+        }
+        let was_added = if (is_sparse) {
+            w.sparse_stores[sparse_slot].insert_word(e_idx, value, w.tick)?
+        } else {
+            let meta = w.entities[e_idx.to_u64()]
+            let cur_arch = ArchetypeId.new(meta.archetype_id)
+            let cur_idx = cur_arch.index()
+            if (w.archetypes[cur_idx].col_index(comp) is .Some(ci)) {
+                let row_u64 = meta.row.to_u64()
+                w.archetypes[cur_idx].columns[ci].set_word(row_u64, value)?
+                w.archetypes[cur_idx].col_meta[ci][row_u64 >> 6u64].mark_changed((meta.row & 63u32).to_u8(), w.tick)
+                false
+            } else {
+                let dst = match w.archetypes[cur_idx].lookup_add_edge(comp) {
+                    .Some(d) => d,
+                    .None => resolve_add_archetype(mut w, cur_arch, comp)?,
+                }
+                let _ = migrate_add_word(mut w, e_idx, cur_arch, dst, comp, value)?
+                true
+            }
+        }
+        if (w.hooks.active_count > 0u64) {
+            if (was_added) {
+                emit_hook(mut w, HookKind.OnAdd, eid, comp)?
+            }
+            emit_hook(mut w, HookKind.OnChange, eid, comp)?
+        }
+    }
+}
+
+/// Sets a `Bytes` component on every entity in `entities`, validating metadata and size once up front.
+pub fn World.set_bytes_batch(mut w: World, entities: [EntityId], comp: ComponentId, bytes: [u8]) fails { Error } {
+    let (storage, layout, _, has_req) = require_component_meta(w, comp)?
+    match layout {
+        ColumnKind.Bytes { stride, .. } => {
+            if (bytes.len() != stride.to_u64()) {
+                fail Error.InvalidPayloadSize { expected: stride, actual: bytes.len() }
+            }
+        },
+        _ => fail Error.InvalidLayout { message: "set_bytes_batch requires ColumnKind.Bytes" },
+    }
+    let is_sparse = is_sparse_storage(storage)
+    let sparse_slot = if (is_sparse) { ensure_sparse_store(mut w, comp, layout) } else { 0u64 }
+    for eid in entities {
+        let _ = require_alive(w, eid)?
+        let e_idx = eid.index()
+        if (has_req) {
+            ensure_required_components(mut w, e_idx, comp)?
+        }
+        let was_added = if (is_sparse) {
+            w.sparse_stores[sparse_slot].insert_bytes(e_idx, bytes, w.tick)?
+        } else {
+            let meta = w.entities[e_idx.to_u64()]
+            let cur_arch = ArchetypeId.new(meta.archetype_id)
+            let cur_idx = cur_arch.index()
+            if (w.archetypes[cur_idx].col_index(comp) is .Some(ci)) {
+                let row_u64 = meta.row.to_u64()
+                w.archetypes[cur_idx].columns[ci].set_bytes(row_u64, bytes)?
+                w.archetypes[cur_idx].col_meta[ci][row_u64 >> 6u64].mark_changed((meta.row & 63u32).to_u8(), w.tick)
+                false
+            } else {
+                let dst = match w.archetypes[cur_idx].lookup_add_edge(comp) {
+                    .Some(d) => d,
+                    .None => resolve_add_archetype(mut w, cur_arch, comp)?,
+                }
+                let _ = migrate_add_bytes(mut w, e_idx, cur_arch, dst, comp, bytes)?
+                true
+            }
+        }
+        if (w.hooks.active_count > 0u64) {
+            if (was_added) {
+                emit_hook(mut w, HookKind.OnAdd, eid, comp)?
+            }
+            emit_hook(mut w, HookKind.OnChange, eid, comp)?
+        }
+    }
+}
+
+/// Adds a `Tag` component to every entity in `entities`, validating metadata once up front.
+pub fn World.add_tag_batch(mut w: World, entities: [EntityId], comp: ComponentId) fails { Error } {
+    let (storage, layout, _, has_req) = require_component_meta(w, comp)?
+    if (!(layout is ColumnKind.Tag)) {
+        fail Error.InvalidLayout { message: "add_tag_batch requires ColumnKind.Tag" }
+    }
+    let is_sparse = is_sparse_storage(storage)
+    let sparse_slot = if (is_sparse) { ensure_sparse_store(mut w, comp, layout) } else { 0u64 }
+    for eid in entities {
+        let _ = require_alive(w, eid)?
+        let e_idx = eid.index()
+        if (has_req) {
+            ensure_required_components(mut w, e_idx, comp)?
+        }
+        let was_added = if (is_sparse) {
+            w.sparse_stores[sparse_slot].insert_tag(e_idx, w.tick)?
+        } else {
+            let (a_idx, row, ci, added) = ensure_table_membership(mut w, e_idx, comp)?
+            w.archetypes[a_idx].col_meta[ci][row.to_u64() >> 6u64].mark_changed((row & 63u32).to_u8(), w.tick)
+            added
+        }
+        if (w.hooks.active_count > 0u64 && was_added) {
+            emit_hook(mut w, HookKind.OnAdd, eid, comp)?
+        }
+    }
+}
+
+/// Removes `comp` from every entity in `entities`, returning the count of entities that actually had `comp`.
+pub fn World.remove_component_batch(mut w: World, entities: [EntityId], comp: ComponentId) -> u64 fails { Error } {
+    let (storage, _, _, _) = require_component_meta(w, comp)?
+    let is_sparse = is_sparse_storage(storage)
+    let sparse_slot_opt: Option<u64> = if (is_sparse) { lookup_sparse_slot(w, comp) } else { .None }
+    let removed: u64 = 0u64
+    for eid in entities {
+        let meta = require_alive(w, eid)?
+        let e_idx = eid.index()
+        let did_remove = if (is_sparse) {
+            match sparse_slot_opt {
+                .Some(slot) => {
+                    if (!w.sparse_stores[slot].contains(e_idx)) {
+                        false
+                    } else {
+                        if (w.hooks.active_count > 0u64) {
+                            emit_hook(mut w, HookKind.OnRemove, eid, comp)?
+                            if (!w.is_alive(eid)) {
+                                removed += 1u64
+                                continue
+                            }
+                        }
+                        w.sparse_stores[slot].remove(e_idx)?
+                    }
+                },
+                .None => false,
+            }
+        } else {
+            let src_id = ArchetypeId.new(meta.archetype_id)
+            let src_idx = src_id.index()
+            let dst_id = match w.archetypes[src_idx].lookup_remove_edge(comp) {
+                .Some(d) => d,
+                .None => {
+                    if (!w.archetypes[src_idx].has_component(comp)) {
+                        continue
+                    }
+                    resolve_remove_archetype(mut w, src_id, comp)?
+                },
+            }
+            if (w.hooks.active_count > 0u64) {
+                emit_hook(mut w, HookKind.OnRemove, eid, comp)?
+                if (!w.is_alive(eid)) {
+                    removed += 1u64
+                    continue
+                }
+                let cur_meta = w.entities[e_idx.to_u64()]
+                let cur_src = ArchetypeId.new(cur_meta.archetype_id)
+                if (!w.archetypes[cur_src.index()].has_component(comp)) {
+                    removed += 1u64
+                    continue
+                }
+                let cur_dst = resolve_remove_archetype(mut w, cur_src, comp)?
+                let _ = migrate_entity_archetype(mut w, e_idx, cur_src, cur_dst)?
+                true
+            } else {
+                let _ = migrate_entity_archetype(mut w, e_idx, src_id, dst_id)?
+                true
+            }
+        }
+        if (did_remove) {
+            removed += 1u64
+        }
+    }
+    removed
+}
+
+/// Sets the enabled bit for an enableable component on every entity in `entities`.
+pub fn World.set_enabled_batch(mut w: World, entities: [EntityId], comp: ComponentId, enabled: bool) fails { Error } {
+    let (storage, _, flags, _) = require_component_meta(w, comp)?
+    if (!flags.is_enableable()) {
+        fail Error.NotEnableable { component: comp }
+    }
+    let is_sparse = is_sparse_storage(storage)
+    let sparse_slot_opt: Option<u64> = if (is_sparse) { lookup_sparse_slot(w, comp) } else { .None }
+    for eid in entities {
+        let meta = require_alive(w, eid)?
+        let prev_enabled = if (is_sparse) {
+            let slot = match sparse_slot_opt {
+                .Some(s) => s,
+                .None => fail Error.ComponentNotPresent { entity: eid, component: comp },
+            }
+            if (!w.sparse_stores[slot].contains(eid.index())) {
+                fail Error.ComponentNotPresent { entity: eid, component: comp }
+            }
+            let prev = w.sparse_stores[slot].is_enabled(eid.index())
+            w.sparse_stores[slot].set_enabled(eid.index(), enabled)
+            prev
+        } else {
+            let a_idx = meta.archetype_id.to_u64()
+            let ci = match w.archetypes[a_idx].col_index(comp) {
+                .Some(c) => c,
+                .None => fail Error.ComponentNotPresent { entity: eid, component: comp },
+            }
+            let b_idx = meta.row.to_u64() >> 6u64
+            let bit_row = (meta.row & 63u32).to_u8()
+            let prev = w.archetypes[a_idx].col_meta[ci][b_idx].is_enabled(bit_row)
+            w.archetypes[a_idx].col_meta[ci][b_idx].set_enabled(bit_row, enabled)
+            w.archetypes[a_idx].col_meta[ci][b_idx].mark_changed(bit_row, w.tick)
+            prev
+        }
+        if (w.hooks.active_count > 0u64 && prev_enabled != enabled) {
+            let kind = if (enabled) { HookKind.OnEnable } else { HookKind.OnDisable }
+            emit_hook(mut w, kind, eid, comp)?
+        }
     }
 }
 
 pub fn World.is_enabled(w: World, id: EntityId, comp: ComponentId) -> bool fails { Error } {
     let meta = require_alive(w, id)?
-    let (storage, _, _) = require_component_meta(w, comp)?
+    let (storage, _, _, _) = require_component_meta(w, comp)?
     if (is_sparse_storage(storage)) {
-        let slot = match w.sparse_slot.lookup(comp) {
+        let slot = match lookup_sparse_slot(w, comp) {
             .Some(s) => s,
             .None => fail Error.ComponentNotPresent { entity: id, component: comp },
         }
@@ -704,7 +1776,7 @@ pub fn World.is_enabled(w: World, id: EntityId, comp: ComponentId) -> bool fails
             .Some(c) => c,
             .None => fail Error.ComponentNotPresent { entity: id, component: comp },
         }
-        w.archetypes[a_idx].blocks[meta.block_idx.to_u64()].meta[ci].is_enabled(meta.row_in_block)
+        w.archetypes[a_idx].col_meta[ci][meta.row.to_u64() >> 6u64].is_enabled((meta.row & 63u32).to_u8())
     }
 }
 
@@ -715,9 +1787,9 @@ pub fn World.entity_archetype(w: World, id: EntityId) -> ArchetypeId fails { Err
 
 pub fn World.component_changed_tick(w: World, id: EntityId, comp: ComponentId) -> u64 fails { Error } {
     let meta = require_alive(w, id)?
-    let (storage, _, _) = require_component_meta(w, comp)?
+    let (storage, _, _, _) = require_component_meta(w, comp)?
     if (is_sparse_storage(storage)) {
-        let slot = match w.sparse_slot.lookup(comp) {
+        let slot = match lookup_sparse_slot(w, comp) {
             .Some(s) => s,
             .None => fail Error.ComponentNotPresent { entity: id, component: comp },
         }
@@ -731,7 +1803,7 @@ pub fn World.component_changed_tick(w: World, id: EntityId, comp: ComponentId) -
             .Some(c) => c,
             .None => fail Error.ComponentNotPresent { entity: id, component: comp },
         }
-        w.archetypes[a_idx].blocks[meta.block_idx.to_u64()].meta[ci].changed_tick
+        w.archetypes[a_idx].col_meta[ci][meta.row.to_u64() >> 6u64].changed_tick
     }
 }
 
@@ -756,14 +1828,28 @@ pub fn World.remove_resource(mut w: World, key: str) -> bool {
     w.resources.remove(key) is .Some(_)
 }
 
-// --- Direct Block Accessors for SIMD / Hot Iteration ---
+// --- Direct Block & Archetype Accessors for SIMD / Hot Iteration ---
+
+@overflow(wrap)
+priv fn stamp_col_meta_all(mut a: Archetype, ci: u64, tick: u64) {
+    let full = a.len >> 6u64
+    for bi in 0..full {
+        a.col_meta[ci][bi].changed_tick = tick
+        a.col_meta[ci][bi].dirty_mask = std.u64.MAX
+    }
+    let tail = (a.len & 63u64).to_u8()
+    if (tail > 0u8) {
+        a.col_meta[ci][full].changed_tick = tick
+        a.col_meta[ci][full].dirty_mask = a.col_meta[ci][full].dirty_mask | mask64_all(tail)
+    }
+}
 
 pub fn World.archetype_block_count(w: World, arch: ArchetypeId) -> u64 fails { Error } {
     let idx = arch.index()
     if (idx >= w.archetypes.len()) {
         fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
     }
-    w.archetypes[idx].blocks.len()
+    w.archetypes[idx].block_count()
 }
 
 pub fn World.block_len(w: World, arch: ArchetypeId, block_idx: u64) -> u8 fails { Error } {
@@ -771,10 +1857,11 @@ pub fn World.block_len(w: World, arch: ArchetypeId, block_idx: u64) -> u8 fails 
     if (idx >= w.archetypes.len()) {
         fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
     }
-    if (block_idx >= w.archetypes[idx].blocks.len()) {
-        fail Error.OutOfBounds { index: block_idx, len: w.archetypes[idx].blocks.len() }
+    let nb = w.archetypes[idx].block_count()
+    if (block_idx >= nb) {
+        fail Error.OutOfBounds { index: block_idx, len: nb }
     }
-    w.archetypes[idx].blocks[block_idx].count
+    w.archetypes[idx].block_len(block_idx)
 }
 
 pub fn World.block_entities_view(w: World, arch: ArchetypeId, block_idx: u64) -> [u32] from { w } fails { Error } {
@@ -782,10 +1869,11 @@ pub fn World.block_entities_view(w: World, arch: ArchetypeId, block_idx: u64) ->
     if (idx >= w.archetypes.len()) {
         fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
     }
-    if (block_idx >= w.archetypes[idx].blocks.len()) {
-        fail Error.OutOfBounds { index: block_idx, len: w.archetypes[idx].blocks.len() }
+    let nb = w.archetypes[idx].block_count()
+    if (block_idx >= nb) {
+        fail Error.OutOfBounds { index: block_idx, len: nb }
     }
-    w.archetypes[idx].blocks[block_idx].entities_view()
+    w.archetypes[idx].block_entities_view(block_idx)
 }
 
 pub fn World.block_bytes_view(w: World, arch: ArchetypeId, block_idx: u64, comp: ComponentId) -> [u8] from { w } fails { Error } {
@@ -793,11 +1881,17 @@ pub fn World.block_bytes_view(w: World, arch: ArchetypeId, block_idx: u64, comp:
     if (idx >= w.archetypes.len()) {
         fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
     }
+    let nb = w.archetypes[idx].block_count()
+    if (block_idx >= nb) {
+        fail Error.OutOfBounds { index: block_idx, len: nb }
+    }
     let ci = match w.archetypes[idx].col_index(comp) {
         .Some(c) => c,
         .None => fail Error.ComponentNotFound { id: comp },
     }
-    w.archetypes[idx].blocks[block_idx].columns[ci].bytes_view()?
+    let start = block_idx << 6u64
+    let end = start + w.archetypes[idx].block_len(block_idx).to_u64()
+    w.archetypes[idx].columns[ci].bytes_slice(start, end)?
 }
 
 pub fn World.block_words_view(w: World, arch: ArchetypeId, block_idx: u64, comp: ComponentId) -> [u64] from { w } fails { Error } {
@@ -805,11 +1899,17 @@ pub fn World.block_words_view(w: World, arch: ArchetypeId, block_idx: u64, comp:
     if (idx >= w.archetypes.len()) {
         fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
     }
+    let nb = w.archetypes[idx].block_count()
+    if (block_idx >= nb) {
+        fail Error.OutOfBounds { index: block_idx, len: nb }
+    }
     let ci = match w.archetypes[idx].col_index(comp) {
         .Some(c) => c,
         .None => fail Error.ComponentNotFound { id: comp },
     }
-    w.archetypes[idx].blocks[block_idx].columns[ci].words_view()?
+    let start = block_idx << 6u64
+    let end = start + w.archetypes[idx].block_len(block_idx).to_u64()
+    w.archetypes[idx].columns[ci].words_slice(start, end)?
 }
 
 pub fn World.with_block_bytes_mut(
@@ -823,16 +1923,22 @@ pub fn World.with_block_bytes_mut(
     if (idx >= w.archetypes.len()) {
         fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
     }
+    let nb = w.archetypes[idx].block_count()
+    if (block_idx >= nb) {
+        fail Error.OutOfBounds { index: block_idx, len: nb }
+    }
     let ci = match w.archetypes[idx].col_index(comp) {
         .Some(c) => c,
         .None => fail Error.ComponentNotFound { id: comp },
     }
-    let count = w.archetypes[idx].blocks[block_idx].count
-    w.archetypes[idx].blocks[block_idx].columns[ci].with_bytes_mut(f)?
-    let m = w.archetypes[idx].blocks[block_idx].meta[ci]
+    let count = w.archetypes[idx].block_len(block_idx)
+    let start = block_idx << 6u64
+    let end = start + count.to_u64()
+    w.archetypes[idx].columns[ci].with_bytes_slice_mut(start, end, f)?
+    let m = w.archetypes[idx].col_meta[ci][block_idx]
     m.changed_tick = w.tick
     m.dirty_mask = m.dirty_mask | mask64_all(count)
-    w.archetypes[idx].blocks[block_idx].meta[ci] = m
+    w.archetypes[idx].col_meta[ci][block_idx] = m
 }
 
 pub fn World.with_block_words_mut(
@@ -846,16 +1952,991 @@ pub fn World.with_block_words_mut(
     if (idx >= w.archetypes.len()) {
         fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
     }
+    let nb = w.archetypes[idx].block_count()
+    if (block_idx >= nb) {
+        fail Error.OutOfBounds { index: block_idx, len: nb }
+    }
     let ci = match w.archetypes[idx].col_index(comp) {
         .Some(c) => c,
         .None => fail Error.ComponentNotFound { id: comp },
     }
-    let count = w.archetypes[idx].blocks[block_idx].count
-    w.archetypes[idx].blocks[block_idx].columns[ci].with_words_mut(f)?
-    let m = w.archetypes[idx].blocks[block_idx].meta[ci]
+    let count = w.archetypes[idx].block_len(block_idx)
+    let start = block_idx << 6u64
+    let end = start + count.to_u64()
+    w.archetypes[idx].columns[ci].with_words_slice_mut(start, end, f)?
+    let m = w.archetypes[idx].col_meta[ci][block_idx]
     m.changed_tick = w.tick
     m.dirty_mask = m.dirty_mask | mask64_all(count)
-    w.archetypes[idx].blocks[block_idx].meta[ci] = m
+    w.archetypes[idx].col_meta[ci][block_idx] = m
+}
+
+/// Mutates the entire contiguous `Bytes` column for an archetype in place.
+pub fn World.with_archetype_bytes_mut(
+    mut w: World,
+    arch: ArchetypeId,
+    comp: ComponentId,
+    f: (mut [u8]) -> (),
+) fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].columns[ci].with_bytes_mut(f)?
+    stamp_col_meta_all(mut w.archetypes[idx], ci, w.tick)
+}
+
+/// Mutates the entire contiguous `Words` column for an archetype in place.
+pub fn World.with_archetype_words_mut(
+    mut w: World,
+    arch: ArchetypeId,
+    comp: ComponentId,
+    f: (mut [u64]) -> (),
+) fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].columns[ci].with_words_mut(f)?
+    stamp_col_meta_all(mut w.archetypes[idx], ci, w.tick)
+}
+
+/// Mutates one planar `f32` lane of a `ColumnKind.Floats` archetype column in place.
+pub fn World.with_archetype_float_lane_mut(
+    mut w: World,
+    arch: ArchetypeId,
+    comp: ComponentId,
+    lane: u64,
+    f: (u64, mut [f32]) -> (),
+) fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].columns[ci].with_float_lane_counted_mut(lane, f)?
+    stamp_col_meta_all(mut w.archetypes[idx], ci, w.tick)
+}
+
+/// Zero-allocation, zero-copy planar `f32` iterator calling `f(lane_idx, count, mut lane)` per lane per archetype.
+pub fn World.for_each_archetype_floats_mut(
+    mut w: World,
+    q: QueryHandle,
+    comp: ComponentId,
+    f: (u64, u64, mut [f32]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let a_idx = w.queries[q_idx].non_empty_matched[mi].index()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: comp },
+        }
+        w.archetypes[a_idx].columns[ci].with_floats_lanes_counted_mut(f)?
+        stamp_col_meta_all(mut w.archetypes[a_idx], ci, tick)
+    }
+}
+
+/// Zero-allocation, zero-copy planar `f32` RW iterator calling `f(lane_idx, count, read_lane, mut write_lane)` per lane per archetype.
+pub fn World.for_each_archetype_floats_rw(
+    mut w: World,
+    q: QueryHandle,
+    read_comp: ComponentId,
+    write_comp: ComponentId,
+    f: (u64, u64, [f32], mut [f32]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let a_idx = w.queries[q_idx].non_empty_matched[mi].index()
+        let read_ci = match w.archetypes[a_idx].col_index(read_comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: read_comp },
+        }
+        let write_ci = match w.archetypes[a_idx].col_index(write_comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: write_comp },
+        }
+        if (read_ci == write_ci) {
+            fail Error.InvalidLayout { message: "for_each_archetype_floats_rw requires distinct read and write components" }
+        }
+        let arch_len = w.archetypes[a_idx].len
+        let read_lanes = w.archetypes[a_idx].columns[read_ci].float_lane_count()?
+        let write_col = w.archetypes[a_idx].columns.replace(write_ci, ColumnData.Tag { count: 0u64 }) catch {
+            std.NotFound => fail Error.OutOfBounds { index: write_ci, len: w.archetypes[a_idx].columns.len() },
+        }
+        let write_lanes = write_col.float_lane_count() catch {
+            err => {
+                let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                    std.NotFound => ColumnData.Tag { count: 0u64 },
+                }
+                fail err
+            },
+        }
+        if (read_lanes != write_lanes) {
+            let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                std.NotFound => ColumnData.Tag { count: 0u64 },
+            }
+            fail Error.InvalidLayout { message: "for_each_archetype_floats_rw requires matching lane counts" }
+        }
+        let res = try {
+            for li in 0..read_lanes {
+                let read_view = w.archetypes[a_idx].columns[read_ci].float_lane_view(li)?
+                write_col.with_floats_lane_rw_counted(li, arch_len, read_view, f)?
+            }
+        } catch {
+            err => {
+                let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                    std.NotFound => ColumnData.Tag { count: 0u64 },
+                }
+                fail err
+            },
+        }
+        let _ = res
+        let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+            std.NotFound => ColumnData.Tag { count: 0u64 },
+        }
+        stamp_col_meta_all(mut w.archetypes[a_idx], write_ci, tick)
+    }
+}
+
+/// Extracts the contiguous `Words` backing buffer for an archetype column with zero copy.
+pub fn World.take_archetype_words_buf(
+    mut w: World,
+    arch: ArchetypeId,
+    comp: ComponentId,
+) -> (buf<u64>, u64) fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].columns[ci].take_words_buf()?
+}
+
+/// Restores a previously extracted `Words` backing buffer and marks all rows changed at `w.tick`.
+pub fn World.restore_archetype_words_buf(
+    mut w: World,
+    arch: ArchetypeId,
+    comp: ComponentId,
+    move data: buf<u64>,
+    len: u64,
+) fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].columns[ci].restore_words_buf(move data, len)?
+    stamp_col_meta_all(mut w.archetypes[idx], ci, w.tick)
+}
+
+/// Extracts the contiguous `Bytes` backing buffer for an archetype column with zero copy.
+pub fn World.take_archetype_bytes_buf(
+    mut w: World,
+    arch: ArchetypeId,
+    comp: ComponentId,
+) -> (buf<u8>, u64, u32) fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].columns[ci].take_bytes_buf()?
+}
+
+/// Restores a previously extracted `Bytes` backing buffer and marks all rows changed at `w.tick`.
+pub fn World.restore_archetype_bytes_buf(
+    mut w: World,
+    arch: ArchetypeId,
+    comp: ComponentId,
+    move data: buf<u8>,
+    len: u64,
+) fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].columns[ci].restore_bytes_buf(move data, len)?
+    stamp_col_meta_all(mut w.archetypes[idx], ci, w.tick)
+}
+
+/// Zero-copy disjoint read/write access to two `Bytes` columns in a 64-row block range.
+pub fn World.with_block_bytes_rw(
+    mut w: World,
+    arch: ArchetypeId,
+    block_idx: u64,
+    read_comp: ComponentId,
+    write_comp: ComponentId,
+    f: ([u8], mut [u8]) -> (),
+) fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let nb = w.archetypes[idx].block_count()
+    if (block_idx >= nb) {
+        fail Error.OutOfBounds { index: block_idx, len: nb }
+    }
+    let read_ci = match w.archetypes[idx].col_index(read_comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: read_comp },
+    }
+    let write_ci = match w.archetypes[idx].col_index(write_comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: write_comp },
+    }
+    if (read_ci == write_ci) {
+        fail Error.InvalidLayout { message: "with_block_bytes_rw requires distinct read and write components" }
+    }
+    let count = w.archetypes[idx].block_len(block_idx)
+    let start = block_idx << 6u64
+    let end = start + count.to_u64()
+    let write_col = w.archetypes[idx].columns.replace(write_ci, ColumnData.Tag { count: 0u64 }) catch {
+        std.NotFound => fail Error.OutOfBounds { index: write_ci, len: w.archetypes[idx].columns.len() },
+    }
+    let res = try {
+        let read_view = w.archetypes[idx].columns[read_ci].bytes_slice(start, end)?
+        write_col.with_bytes_slice_rw(start, end, read_view, f)?
+    } catch {
+        err => {
+            let _ = w.archetypes[idx].columns.replace(write_ci, move write_col) catch {
+                std.NotFound => ColumnData.Tag { count: 0u64 },
+            }
+            fail err
+        },
+    }
+    let _ = res
+    let _ = w.archetypes[idx].columns.replace(write_ci, move write_col) catch {
+        std.NotFound => ColumnData.Tag { count: 0u64 },
+    }
+    let m = w.archetypes[idx].col_meta[write_ci][block_idx]
+    m.changed_tick = w.tick
+    m.dirty_mask = m.dirty_mask | mask64_all(count)
+    w.archetypes[idx].col_meta[write_ci][block_idx] = m
+}
+
+/// Zero-copy disjoint read/write access to two `Words` columns in a 64-row block range.
+pub fn World.with_block_words_rw(
+    mut w: World,
+    arch: ArchetypeId,
+    block_idx: u64,
+    read_comp: ComponentId,
+    write_comp: ComponentId,
+    f: ([u64], mut [u64]) -> (),
+) fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let nb = w.archetypes[idx].block_count()
+    if (block_idx >= nb) {
+        fail Error.OutOfBounds { index: block_idx, len: nb }
+    }
+    let read_ci = match w.archetypes[idx].col_index(read_comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: read_comp },
+    }
+    let write_ci = match w.archetypes[idx].col_index(write_comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: write_comp },
+    }
+    if (read_ci == write_ci) {
+        fail Error.InvalidLayout { message: "with_block_words_rw requires distinct read and write components" }
+    }
+    let count = w.archetypes[idx].block_len(block_idx)
+    let start = block_idx << 6u64
+    let end = start + count.to_u64()
+    let write_col = w.archetypes[idx].columns.replace(write_ci, ColumnData.Tag { count: 0u64 }) catch {
+        std.NotFound => fail Error.OutOfBounds { index: write_ci, len: w.archetypes[idx].columns.len() },
+    }
+    let res = try {
+        let read_view = w.archetypes[idx].columns[read_ci].words_slice(start, end)?
+        write_col.with_words_slice_rw(start, end, read_view, f)?
+    } catch {
+        err => {
+            let _ = w.archetypes[idx].columns.replace(write_ci, move write_col) catch {
+                std.NotFound => ColumnData.Tag { count: 0u64 },
+            }
+            fail err
+        },
+    }
+    let _ = res
+    let _ = w.archetypes[idx].columns.replace(write_ci, move write_col) catch {
+        std.NotFound => ColumnData.Tag { count: 0u64 },
+    }
+    let m = w.archetypes[idx].col_meta[write_ci][block_idx]
+    m.changed_tick = w.tick
+    m.dirty_mask = m.dirty_mask | mask64_all(count)
+    w.archetypes[idx].col_meta[write_ci][block_idx] = m
+}
+
+/// Zero-allocation contiguous column iterator calling `f(mut words)` once per non-empty archetype matching `q`.
+pub fn World.for_each_archetype_words_mut(
+    mut w: World,
+    q: QueryHandle,
+    comp: ComponentId,
+    f: (mut [u64]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let a_idx = w.queries[q_idx].non_empty_matched[mi].index()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: comp },
+        }
+        w.archetypes[a_idx].columns[ci].with_words_mut(f)?
+        stamp_col_meta_all(mut w.archetypes[a_idx], ci, tick)
+    }
+}
+
+/// Zero-allocation contiguous column iterator calling `f(count, mut bytes)` once per non-empty archetype matching `q`.
+pub fn World.for_each_archetype_bytes_mut(
+    mut w: World,
+    q: QueryHandle,
+    comp: ComponentId,
+    f: (u64, mut [u8]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let a_idx = w.queries[q_idx].non_empty_matched[mi].index()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: comp },
+        }
+        w.archetypes[a_idx].columns[ci].with_bytes_counted_mut(f)?
+        stamp_col_meta_all(mut w.archetypes[a_idx], ci, tick)
+    }
+}
+
+/// Zero-allocation, zero-copy contiguous RW column iterator calling `f(count, read, mut write)` once per archetype.
+pub fn World.for_each_archetype_bytes_rw(
+    mut w: World,
+    q: QueryHandle,
+    read_comp: ComponentId,
+    write_comp: ComponentId,
+    f: (u64, [u8], mut [u8]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let a_idx = w.queries[q_idx].non_empty_matched[mi].index()
+        let read_ci = match w.archetypes[a_idx].col_index(read_comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: read_comp },
+        }
+        let write_ci = match w.archetypes[a_idx].col_index(write_comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: write_comp },
+        }
+        if (read_ci == write_ci) {
+            fail Error.InvalidLayout { message: "for_each_archetype_bytes_rw requires distinct read and write components" }
+        }
+        let arch_len = w.archetypes[a_idx].len
+        let write_col = w.archetypes[a_idx].columns.replace(write_ci, ColumnData.Tag { count: 0u64 }) catch {
+            std.NotFound => fail Error.OutOfBounds { index: write_ci, len: w.archetypes[a_idx].columns.len() },
+        }
+        let res = try {
+            let read_view = w.archetypes[a_idx].columns[read_ci].bytes_view()?
+            write_col.with_bytes_rw_counted(arch_len, read_view, f)?
+        } catch {
+            err => {
+                let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                    std.NotFound => ColumnData.Tag { count: 0u64 },
+                }
+                fail err
+            },
+        }
+        let _ = res
+        let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+            std.NotFound => ColumnData.Tag { count: 0u64 },
+        }
+        stamp_col_meta_all(mut w.archetypes[a_idx], write_ci, tick)
+    }
+}
+
+/// Zero-allocation, zero-copy contiguous RW column iterator calling `f(count, read, mut write)` once per archetype.
+pub fn World.for_each_archetype_words_rw(
+    mut w: World,
+    q: QueryHandle,
+    read_comp: ComponentId,
+    write_comp: ComponentId,
+    f: (u64, [u64], mut [u64]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let a_idx = w.queries[q_idx].non_empty_matched[mi].index()
+        let read_ci = match w.archetypes[a_idx].col_index(read_comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: read_comp },
+        }
+        let write_ci = match w.archetypes[a_idx].col_index(write_comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: write_comp },
+        }
+        if (read_ci == write_ci) {
+            fail Error.InvalidLayout { message: "for_each_archetype_words_rw requires distinct read and write components" }
+        }
+        let arch_len = w.archetypes[a_idx].len
+        let write_col = w.archetypes[a_idx].columns.replace(write_ci, ColumnData.Tag { count: 0u64 }) catch {
+            std.NotFound => fail Error.OutOfBounds { index: write_ci, len: w.archetypes[a_idx].columns.len() },
+        }
+        let res = try {
+            let read_view = w.archetypes[a_idx].columns[read_ci].words_view()?
+            write_col.with_words_rw_counted(arch_len, read_view, f)?
+        } catch {
+            err => {
+                let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                    std.NotFound => ColumnData.Tag { count: 0u64 },
+                }
+                fail err
+            },
+        }
+        let _ = res
+        let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+            std.NotFound => ColumnData.Tag { count: 0u64 },
+        }
+        stamp_col_meta_all(mut w.archetypes[a_idx], write_ci, tick)
+    }
+}
+
+/// Zero-allocation, zero-copy contiguous iterator reading two `Bytes` columns and mutating a third.
+pub fn World.for_each_archetype_bytes_rw2(
+    mut w: World,
+    q: QueryHandle,
+    read_a: ComponentId,
+    read_b: ComponentId,
+    write_c: ComponentId,
+    f: (u64, [u8], [u8], mut [u8]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let a_idx = w.queries[q_idx].non_empty_matched[mi].index()
+        let read_a_ci = match w.archetypes[a_idx].col_index(read_a) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: read_a },
+        }
+        let read_b_ci = match w.archetypes[a_idx].col_index(read_b) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: read_b },
+        }
+        let write_ci = match w.archetypes[a_idx].col_index(write_c) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: write_c },
+        }
+        if (write_ci == read_a_ci || write_ci == read_b_ci) {
+            fail Error.InvalidLayout { message: "for_each_archetype_bytes_rw2 requires write component distinct from reads" }
+        }
+        let arch_len = w.archetypes[a_idx].len
+        let write_col = w.archetypes[a_idx].columns.replace(write_ci, ColumnData.Tag { count: 0u64 }) catch {
+            std.NotFound => fail Error.OutOfBounds { index: write_ci, len: w.archetypes[a_idx].columns.len() },
+        }
+        let res = try {
+            let view_a = w.archetypes[a_idx].columns[read_a_ci].bytes_view()?
+            let view_b = w.archetypes[a_idx].columns[read_b_ci].bytes_view()?
+            write_col.with_bytes_rw2_counted(arch_len, view_a, view_b, f)?
+        } catch {
+            err => {
+                let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                    std.NotFound => ColumnData.Tag { count: 0u64 },
+                }
+                fail err
+            },
+        }
+        let _ = res
+        let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+            std.NotFound => ColumnData.Tag { count: 0u64 },
+        }
+        stamp_col_meta_all(mut w.archetypes[a_idx], write_ci, tick)
+    }
+}
+
+/// Zero-allocation, zero-copy contiguous iterator reading two `Words` columns and mutating a third.
+pub fn World.for_each_archetype_words_rw2(
+    mut w: World,
+    q: QueryHandle,
+    read_a: ComponentId,
+    read_b: ComponentId,
+    write_c: ComponentId,
+    f: (u64, [u64], [u64], mut [u64]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let a_idx = w.queries[q_idx].non_empty_matched[mi].index()
+        let read_a_ci = match w.archetypes[a_idx].col_index(read_a) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: read_a },
+        }
+        let read_b_ci = match w.archetypes[a_idx].col_index(read_b) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: read_b },
+        }
+        let write_ci = match w.archetypes[a_idx].col_index(write_c) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: write_c },
+        }
+        if (write_ci == read_a_ci || write_ci == read_b_ci) {
+            fail Error.InvalidLayout { message: "for_each_archetype_words_rw2 requires write component distinct from reads" }
+        }
+        let arch_len = w.archetypes[a_idx].len
+        let write_col = w.archetypes[a_idx].columns.replace(write_ci, ColumnData.Tag { count: 0u64 }) catch {
+            std.NotFound => fail Error.OutOfBounds { index: write_ci, len: w.archetypes[a_idx].columns.len() },
+        }
+        let res = try {
+            let view_a = w.archetypes[a_idx].columns[read_a_ci].words_view()?
+            let view_b = w.archetypes[a_idx].columns[read_b_ci].words_view()?
+            write_col.with_words_rw2_counted(arch_len, view_a, view_b, f)?
+        } catch {
+            err => {
+                let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                    std.NotFound => ColumnData.Tag { count: 0u64 },
+                }
+                fail err
+            },
+        }
+        let _ = res
+        let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+            std.NotFound => ColumnData.Tag { count: 0u64 },
+        }
+        stamp_col_meta_all(mut w.archetypes[a_idx], write_ci, tick)
+    }
+}
+
+/// Zero-allocation, zero-copy contiguous iterator reading one `Bytes` column and mutating two disjoint columns.
+pub fn World.for_each_archetype_bytes_rww(
+    mut w: World,
+    q: QueryHandle,
+    read_a: ComponentId,
+    write_b: ComponentId,
+    write_c: ComponentId,
+    f: (u64, [u8], mut [u8], mut [u8]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let a_idx = w.queries[q_idx].non_empty_matched[mi].index()
+        let read_a_ci = match w.archetypes[a_idx].col_index(read_a) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: read_a },
+        }
+        let write_b_ci = match w.archetypes[a_idx].col_index(write_b) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: write_b },
+        }
+        let write_c_ci = match w.archetypes[a_idx].col_index(write_c) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: write_c },
+        }
+        if (write_b_ci == read_a_ci || write_c_ci == read_a_ci || write_b_ci == write_c_ci) {
+            fail Error.InvalidLayout { message: "for_each_archetype_bytes_rww requires three distinct components" }
+        }
+        let arch_len = w.archetypes[a_idx].len
+        let write_col_b = w.archetypes[a_idx].columns.replace(write_b_ci, ColumnData.Tag { count: 0u64 }) catch {
+            std.NotFound => fail Error.OutOfBounds { index: write_b_ci, len: w.archetypes[a_idx].columns.len() },
+        }
+        let write_col_c = w.archetypes[a_idx].columns.replace(write_c_ci, ColumnData.Tag { count: 0u64 }) catch {
+            std.NotFound => {
+                let _ = w.archetypes[a_idx].columns.replace(write_b_ci, move write_col_b) catch {
+                    std.NotFound => ColumnData.Tag { count: 0u64 },
+                }
+                fail Error.OutOfBounds { index: write_c_ci, len: w.archetypes[a_idx].columns.len() }
+            },
+        }
+        let res = try {
+            let view_a = w.archetypes[a_idx].columns[read_a_ci].bytes_view()?
+            with_bytes_rww_counted(mut write_col_b, mut write_col_c, arch_len, view_a, f)?
+        } catch {
+            err => {
+                let _ = w.archetypes[a_idx].columns.replace(write_b_ci, move write_col_b) catch {
+                    std.NotFound => ColumnData.Tag { count: 0u64 },
+                }
+                let _ = w.archetypes[a_idx].columns.replace(write_c_ci, move write_col_c) catch {
+                    std.NotFound => ColumnData.Tag { count: 0u64 },
+                }
+                fail err
+            },
+        }
+        let _ = res
+        let _ = w.archetypes[a_idx].columns.replace(write_b_ci, move write_col_b) catch {
+            std.NotFound => ColumnData.Tag { count: 0u64 },
+        }
+        let _ = w.archetypes[a_idx].columns.replace(write_c_ci, move write_col_c) catch {
+            std.NotFound => ColumnData.Tag { count: 0u64 },
+        }
+        stamp_col_meta_all(mut w.archetypes[a_idx], write_b_ci, tick)
+        stamp_col_meta_all(mut w.archetypes[a_idx], write_c_ci, tick)
+    }
+}
+
+/// Zero-allocation, zero-copy contiguous iterator with an optional read `Bytes` column and mutable write column.
+pub fn World.for_each_archetype_bytes_opt_rw(
+    mut w: World,
+    q: QueryHandle,
+    opt_read_comp: ComponentId,
+    write_comp: ComponentId,
+    f: (u64, Option<[u8]>, mut [u8]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let a_idx = w.queries[q_idx].non_empty_matched[mi].index()
+        let write_ci = match w.archetypes[a_idx].col_index(write_comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: write_comp },
+        }
+        let arch_len = w.archetypes[a_idx].len
+        match w.archetypes[a_idx].col_index(opt_read_comp) {
+            .Some(read_ci) => {
+                if (read_ci == write_ci) {
+                    fail Error.InvalidLayout { message: "for_each_archetype_bytes_opt_rw requires distinct read and write components" }
+                }
+                let write_col = w.archetypes[a_idx].columns.replace(write_ci, ColumnData.Tag { count: 0u64 }) catch {
+                    std.NotFound => fail Error.OutOfBounds { index: write_ci, len: w.archetypes[a_idx].columns.len() },
+                }
+                let res = try {
+                    let read_view = w.archetypes[a_idx].columns[read_ci].bytes_view()?
+                    write_col.with_bytes_opt_rw_counted(arch_len, .Some(read_view), f)?
+                } catch {
+                    err => {
+                        let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                            std.NotFound => ColumnData.Tag { count: 0u64 },
+                        }
+                        fail err
+                    },
+                }
+                let _ = res
+                let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                    std.NotFound => ColumnData.Tag { count: 0u64 },
+                }
+            },
+            .None => {
+                w.archetypes[a_idx].columns[write_ci].with_bytes_opt_rw_counted(arch_len, .None, f)?
+            },
+        }
+        stamp_col_meta_all(mut w.archetypes[a_idx], write_ci, tick)
+    }
+}
+
+/// Zero-allocation, zero-copy contiguous iterator with an optional read `Words` column and mutable write column.
+pub fn World.for_each_archetype_words_opt_rw(
+    mut w: World,
+    q: QueryHandle,
+    opt_read_comp: ComponentId,
+    write_comp: ComponentId,
+    f: (u64, Option<[u64]>, mut [u64]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let a_idx = w.queries[q_idx].non_empty_matched[mi].index()
+        let write_ci = match w.archetypes[a_idx].col_index(write_comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: write_comp },
+        }
+        let arch_len = w.archetypes[a_idx].len
+        match w.archetypes[a_idx].col_index(opt_read_comp) {
+            .Some(read_ci) => {
+                if (read_ci == write_ci) {
+                    fail Error.InvalidLayout { message: "for_each_archetype_words_opt_rw requires distinct read and write components" }
+                }
+                let write_col = w.archetypes[a_idx].columns.replace(write_ci, ColumnData.Tag { count: 0u64 }) catch {
+                    std.NotFound => fail Error.OutOfBounds { index: write_ci, len: w.archetypes[a_idx].columns.len() },
+                }
+                let res = try {
+                    let read_view = w.archetypes[a_idx].columns[read_ci].words_view()?
+                    write_col.with_words_opt_rw_counted(arch_len, .Some(read_view), f)?
+                } catch {
+                    err => {
+                        let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                            std.NotFound => ColumnData.Tag { count: 0u64 },
+                        }
+                        fail err
+                    },
+                }
+                let _ = res
+                let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                    std.NotFound => ColumnData.Tag { count: 0u64 },
+                }
+            },
+            .None => {
+                w.archetypes[a_idx].columns[write_ci].with_words_opt_rw_counted(arch_len, .None, f)?
+            },
+        }
+        stamp_col_meta_all(mut w.archetypes[a_idx], write_ci, tick)
+    }
+}
+
+/// Zero-allocation block iterator calling `f(count, mut words)` for every non-empty 64-row block matching `q`.
+pub fn World.for_each_block_words_mut(
+    mut w: World,
+    q: QueryHandle,
+    comp: ComponentId,
+    f: (u64, mut [u64]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let aid = w.queries[q_idx].non_empty_matched[mi]
+        let a_idx = aid.index()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: comp },
+        }
+        let nb = w.archetypes[a_idx].block_count()
+        for bi in 0..nb {
+            let count = w.archetypes[a_idx].block_len(bi)
+            if (count == 0u8) {
+                continue
+            }
+            let start = bi << 6u64
+            let count_u64 = count.to_u64()
+            w.archetypes[a_idx].columns[ci].with_words_slice_counted_mut(start, start + count_u64, f)?
+            let m = w.archetypes[a_idx].col_meta[ci][bi]
+            m.changed_tick = tick
+            m.dirty_mask = m.dirty_mask | mask64_all(count)
+            w.archetypes[a_idx].col_meta[ci][bi] = m
+        }
+    }
+}
+
+/// Zero-allocation block iterator calling `f(count, mut bytes)` for every non-empty 64-row block matching `q`.
+pub fn World.for_each_block_bytes_mut(
+    mut w: World,
+    q: QueryHandle,
+    comp: ComponentId,
+    f: (u64, mut [u8]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let aid = w.queries[q_idx].non_empty_matched[mi]
+        let a_idx = aid.index()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: comp },
+        }
+        let nb = w.archetypes[a_idx].block_count()
+        for bi in 0..nb {
+            let count = w.archetypes[a_idx].block_len(bi)
+            if (count == 0u8) {
+                continue
+            }
+            let start = bi << 6u64
+            let count_u64 = count.to_u64()
+            w.archetypes[a_idx].columns[ci].with_bytes_slice_counted_mut(start, start + count_u64, f)?
+            let m = w.archetypes[a_idx].col_meta[ci][bi]
+            m.changed_tick = tick
+            m.dirty_mask = m.dirty_mask | mask64_all(count)
+            w.archetypes[a_idx].col_meta[ci][bi] = m
+        }
+    }
+}
+
+/// Zero-allocation, zero-copy disjoint RW block iterator over matching `Bytes` columns.
+pub fn World.for_each_block_bytes_rw(
+    mut w: World,
+    q: QueryHandle,
+    read_comp: ComponentId,
+    write_comp: ComponentId,
+    f: (u64, [u8], mut [u8]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let aid = w.queries[q_idx].non_empty_matched[mi]
+        let a_idx = aid.index()
+        let read_ci = match w.archetypes[a_idx].col_index(read_comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: read_comp },
+        }
+        let write_ci = match w.archetypes[a_idx].col_index(write_comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: write_comp },
+        }
+        if (read_ci == write_ci) {
+            fail Error.InvalidLayout { message: "for_each_block_bytes_rw requires distinct read and write components" }
+        }
+        let nb = w.archetypes[a_idx].block_count()
+        for bi in 0..nb {
+            let count = w.archetypes[a_idx].block_len(bi)
+            if (count == 0u8) {
+                continue
+            }
+            let start = bi << 6u64
+            let count_u64 = count.to_u64()
+            let end = start + count_u64
+            let write_col = w.archetypes[a_idx].columns.replace(write_ci, ColumnData.Tag { count: 0u64 }) catch {
+                std.NotFound => fail Error.OutOfBounds { index: write_ci, len: w.archetypes[a_idx].columns.len() },
+            }
+            let res = try {
+                let read_view = w.archetypes[a_idx].columns[read_ci].bytes_slice(start, end)?
+                write_col.with_bytes_slice_rw_counted(start, end, read_view, f)?
+            } catch {
+                err => {
+                    let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                        std.NotFound => ColumnData.Tag { count: 0u64 },
+                    }
+                    fail err
+                },
+            }
+            let _ = res
+            let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                std.NotFound => ColumnData.Tag { count: 0u64 },
+            }
+            let m = w.archetypes[a_idx].col_meta[write_ci][bi]
+            m.changed_tick = tick
+            m.dirty_mask = m.dirty_mask | mask64_all(count)
+            w.archetypes[a_idx].col_meta[write_ci][bi] = m
+        }
+    }
+}
+
+/// Zero-allocation, zero-copy disjoint RW block iterator over matching `Words` columns.
+pub fn World.for_each_block_words_rw(
+    mut w: World,
+    q: QueryHandle,
+    read_comp: ComponentId,
+    write_comp: ComponentId,
+    f: (u64, [u64], mut [u64]) -> (),
+) fails { Error } {
+    let q_idx = q.id.index()
+    if (q_idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: q_idx, len: w.queries.len() }
+    }
+    let nm = w.queries[q_idx].non_empty_matched.len()
+    let tick = w.tick
+    for mi in 0..nm {
+        let aid = w.queries[q_idx].non_empty_matched[mi]
+        let a_idx = aid.index()
+        let read_ci = match w.archetypes[a_idx].col_index(read_comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: read_comp },
+        }
+        let write_ci = match w.archetypes[a_idx].col_index(write_comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotFound { id: write_comp },
+        }
+        if (read_ci == write_ci) {
+            fail Error.InvalidLayout { message: "for_each_block_words_rw requires distinct read and write components" }
+        }
+        let nb = w.archetypes[a_idx].block_count()
+        for bi in 0..nb {
+            let count = w.archetypes[a_idx].block_len(bi)
+            if (count == 0u8) {
+                continue
+            }
+            let start = bi << 6u64
+            let count_u64 = count.to_u64()
+            let end = start + count_u64
+            let write_col = w.archetypes[a_idx].columns.replace(write_ci, ColumnData.Tag { count: 0u64 }) catch {
+                std.NotFound => fail Error.OutOfBounds { index: write_ci, len: w.archetypes[a_idx].columns.len() },
+            }
+            let res = try {
+                let read_view = w.archetypes[a_idx].columns[read_ci].words_slice(start, end)?
+                write_col.with_words_slice_rw_counted(start, end, read_view, f)?
+            } catch {
+                err => {
+                    let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                        std.NotFound => ColumnData.Tag { count: 0u64 },
+                    }
+                    fail err
+                },
+            }
+            let _ = res
+            let _ = w.archetypes[a_idx].columns.replace(write_ci, move write_col) catch {
+                std.NotFound => ColumnData.Tag { count: 0u64 },
+            }
+            let m = w.archetypes[a_idx].col_meta[write_ci][bi]
+            m.changed_tick = tick
+            m.dirty_mask = m.dirty_mask | mask64_all(count)
+            w.archetypes[a_idx].col_meta[write_ci][bi] = m
+        }
+    }
 }
 
 // --- Raw Snapshot Hydration ---
@@ -887,8 +2968,7 @@ pub fn World.from_snapshot(
         for _ in 0..need {
             w.entities.push(EntityMeta {
                 archetype_id: 0u32,
-                block_idx: 0u32,
-                row_in_block: 0u8,
+                row: 0u32,
                 gen: 1u32,
                 alive: false,
             })
@@ -900,11 +2980,10 @@ pub fn World.from_snapshot(
         if (w.entities[idx_u64].alive) {
             fail Error.InvalidCommand { reason: "duplicate entity index in snapshot" }
         }
-        let (b_idx, row) = w.archetypes[0].push_zeroed_row(idx, tick)
+        let row = w.archetypes[0].push_zeroed_row(idx, tick)
         w.entities[idx_u64] = EntityMeta {
             archetype_id: 0u32,
-            block_idx: b_idx,
-            row_in_block: row,
+            row,
             gen: se.id.gen(),
             alive: true,
         }
@@ -917,6 +2996,7 @@ pub fn World.from_snapshot(
                 SnapshotPayload.Word { value } => w.set_word(se.id, sc.id, value)?,
                 SnapshotPayload.Bytes { data } => w.set_bytes(se.id, sc.id, data.view_of())?,
                 SnapshotPayload.Blob { data } => w.set_blob(se.id, sc.id, data.view_of())?,
+                SnapshotPayload.Floats { data } => w.set_floats(se.id, sc.id, data.view_of())?,
             }
             if (!sc.enabled) {
                 w.set_enabled(se.id, sc.id, false)?
@@ -948,8 +3028,7 @@ pub fn World.restore_entity(mut w: World, id: EntityId) fails { Error } {
         for i in old_len..need {
             w.entities.push(EntityMeta {
                 archetype_id: 0u32,
-                block_idx: 0u32,
-                row_in_block: 0u8,
+                row: 0u32,
                 gen: 1u32,
                 alive: false,
             })
@@ -969,11 +3048,10 @@ pub fn World.restore_entity(mut w: World, id: EntityId) fails { Error } {
             }
         }
     }
-    let (b_idx, row) = w.archetypes[0].push_zeroed_row(idx, w.tick)
+    let row = w.archetypes[0].push_zeroed_row(idx, w.tick)
     w.entities[idx_u64] = EntityMeta {
         archetype_id: 0u32,
-        block_idx: b_idx,
-        row_in_block: row,
+        row,
         gen: id.gen(),
         alive: true,
     }
@@ -1025,24 +3103,27 @@ pub fn World.entity_components(w: World, id: EntityId) -> Vec<SnapshotComponent>
     let meta = require_alive(w, id)?
     let out: Vec<SnapshotComponent> = []
     let a_idx = meta.archetype_id.to_u64()
-    let b_idx = meta.block_idx.to_u64()
-    let row = meta.row_in_block
-    let row_u64 = row.to_u64()
+    let row_u64 = meta.row.to_u64()
+    let b_idx = row_u64 >> 6u64
+    let bit_row = (meta.row & 63u32).to_u8()
 
     let nc = w.archetypes[a_idx].components.len()
     for ci in 0..nc {
         let cid = w.archetypes[a_idx].components[ci]
-        let enabled = w.archetypes[a_idx].blocks[b_idx].meta[ci].is_enabled(row)
-        let payload = match w.archetypes[a_idx].blocks[b_idx].columns[ci].kind() {
+        let enabled = w.archetypes[a_idx].col_meta[ci][b_idx].is_enabled(bit_row)
+        let payload = match w.archetypes[a_idx].columns[ci].kind() {
             ColumnKind.Tag => SnapshotPayload.Tag,
             ColumnKind.Words => SnapshotPayload.Word {
-                value: w.archetypes[a_idx].blocks[b_idx].columns[ci].get_word(row_u64)?,
+                value: w.archetypes[a_idx].columns[ci].get_word(row_u64)?,
             },
             ColumnKind.Bytes { .. } => SnapshotPayload.Bytes {
-                data: clone_slice_u8(w.archetypes[a_idx].blocks[b_idx].columns[ci].get_bytes(row_u64)?),
+                data: clone_slice_u8(w.archetypes[a_idx].columns[ci].get_bytes(row_u64)?),
             },
             ColumnKind.Blobs => SnapshotPayload.Blob {
-                data: clone_slice_u8(w.archetypes[a_idx].blocks[b_idx].columns[ci].get_blob(row_u64)?),
+                data: clone_slice_u8(w.archetypes[a_idx].columns[ci].get_blob(row_u64)?),
+            },
+            ColumnKind.Floats { .. } => SnapshotPayload.Floats {
+                data: w.archetypes[a_idx].columns[ci].get_floats(row_u64)?,
             },
         }
         sorted_insert_snapshot_comp(mut out, SnapshotComponent { id: cid, payload, enabled })
@@ -1054,7 +3135,7 @@ pub fn World.entity_components(w: World, id: EntityId) -> Vec<SnapshotComponent>
         if (w.sparse_stores[si].contains(e_idx)) {
             let cid = w.sparse_stores[si].component_id
             let enabled = w.sparse_stores[si].is_enabled(e_idx)
-            let (_, layout, _) = require_component_meta(w, cid)?
+            let (_, layout, _, _) = require_component_meta(w, cid)?
             let payload = match layout {
                 ColumnKind.Tag => SnapshotPayload.Tag,
                 ColumnKind.Words => SnapshotPayload.Word {
@@ -1073,6 +3154,13 @@ pub fn World.entity_components(w: World, id: EntityId) -> Vec<SnapshotComponent>
                         .None => [],
                     }
                     SnapshotPayload.Blob { data: bytes }
+                },
+                ColumnKind.Floats { .. } => {
+                    let vals = match w.sparse_stores[si].get_floats(e_idx)? {
+                        .Some(v) => v,
+                        .None => [],
+                    }
+                    SnapshotPayload.Floats { data: vals }
                 },
             }
             sorted_insert_snapshot_comp(mut out, SnapshotComponent { id: cid, payload, enabled })
@@ -1102,14 +3190,15 @@ pub fn World.block_dirty_mask(w: World, arch: ArchetypeId, block_idx: u64, comp:
     if (idx >= w.archetypes.len()) {
         fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
     }
-    if (block_idx >= w.archetypes[idx].blocks.len()) {
-        fail Error.OutOfBounds { index: block_idx, len: w.archetypes[idx].blocks.len() }
+    let nb = w.archetypes[idx].block_count()
+    if (block_idx >= nb) {
+        fail Error.OutOfBounds { index: block_idx, len: nb }
     }
     let ci = match w.archetypes[idx].col_index(comp) {
         .Some(c) => c,
         .None => fail Error.ComponentNotFound { id: comp },
     }
-    w.archetypes[idx].blocks[block_idx].meta[ci].dirty_mask
+    w.archetypes[idx].col_meta[ci][block_idx].dirty_mask
 }
 
 pub fn World.block_changed_tick(w: World, arch: ArchetypeId, block_idx: u64, comp: ComponentId) -> u64 fails { Error } {
@@ -1117,24 +3206,25 @@ pub fn World.block_changed_tick(w: World, arch: ArchetypeId, block_idx: u64, com
     if (idx >= w.archetypes.len()) {
         fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
     }
-    if (block_idx >= w.archetypes[idx].blocks.len()) {
-        fail Error.OutOfBounds { index: block_idx, len: w.archetypes[idx].blocks.len() }
+    let nb = w.archetypes[idx].block_count()
+    if (block_idx >= nb) {
+        fail Error.OutOfBounds { index: block_idx, len: nb }
     }
     let ci = match w.archetypes[idx].col_index(comp) {
         .Some(c) => c,
         .None => fail Error.ComponentNotFound { id: comp },
     }
-    w.archetypes[idx].blocks[block_idx].meta[ci].changed_tick
+    w.archetypes[idx].col_meta[ci][block_idx].changed_tick
 }
 
 pub fn World.clear_all_dirty_masks(mut w: World) {
     let na = w.archetypes.len()
     for ai in 0..na {
-        let nb = w.archetypes[ai].blocks.len()
-        for bi in 0..nb {
-            let nm = w.archetypes[ai].blocks[bi].meta.len()
-            for mi in 0..nm {
-                w.archetypes[ai].blocks[bi].meta[mi].clear_dirty()
+        let nc = w.archetypes[ai].col_meta.len()
+        let nb = w.archetypes[ai].block_count()
+        for ci in 0..nc {
+            for bi in 0..nb {
+                w.archetypes[ai].col_meta[ci][bi].clear_dirty()
             }
         }
     }

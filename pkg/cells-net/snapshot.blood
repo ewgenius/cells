@@ -70,6 +70,7 @@ priv fn apply_snapshot_comp(
         cells.SnapshotPayload.Word { value } => w.set_word(entity, sc.id, value)?,
         cells.SnapshotPayload.Bytes { data } => w.set_bytes(entity, sc.id, data.view_of())?,
         cells.SnapshotPayload.Blob { data } => w.set_blob(entity, sc.id, data.view_of())?,
+        cells.SnapshotPayload.Floats { data } => w.set_floats(entity, sc.id, data.view_of())?,
     }
     if (w.registry.component(sc.id) is .Some(desc)) {
         if (desc.flags.is_enableable()) {

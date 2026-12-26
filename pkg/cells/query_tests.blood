@@ -110,3 +110,351 @@ test "query: changed_since skips unchanged blocks and SIMD mutates block bytes" 
         assert std.f32.from_bits(std.bytes.load_u32_le(raw, 0u64)) == 3.5f32
     }
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn rw2_bytes_zero_alloc(
+    mut w: World,
+    q: QueryHandle,
+    a: ComponentId,
+    b: ComponentId,
+    c: ComponentId,
+) -> u64 fails { Error } {
+    let total: u64 = 0u64
+    w.for_each_archetype_bytes_rw2(q, a, b, c) { n, ra, rb, mut wc =>
+        for i in 0..n {
+            let off = i * 4u64
+            let va = std.f32.from_bits(std.bytes.load_u32_le(ra, off))
+            let vb = std.f32.from_bits(std.bytes.load_u32_le(rb, off))
+            std.bytes.store_u32_le_slice(mut wc, off, std.f32.to_bits(va + vb))
+        }
+        total += n
+    }?
+    total
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn rww_bytes_zero_alloc(
+    mut w: World,
+    q: QueryHandle,
+    a: ComponentId,
+    b: ComponentId,
+    c: ComponentId,
+) -> u64 fails { Error } {
+    let total: u64 = 0u64
+    w.for_each_archetype_bytes_rww(q, a, b, c) { n, ra, mut wb, mut wc =>
+        for i in 0..n {
+            let off = i * 4u64
+            let va = std.f32.from_bits(std.bytes.load_u32_le(ra, off))
+            std.bytes.store_u32_le_slice(mut wb, off, std.f32.to_bits(va * 2.0f32))
+            std.bytes.store_u32_le_slice(mut wc, off, std.f32.to_bits(va * 3.0f32))
+        }
+        total += n
+    }?
+    total
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn opt_rw_bytes_zero_alloc(
+    mut w: World,
+    q: QueryHandle,
+    opt_r: ComponentId,
+    write_c: ComponentId,
+) -> u64 fails { Error } {
+    let total: u64 = 0u64
+    w.for_each_archetype_bytes_opt_rw(q, opt_r, write_c) { n, maybe_r, mut wc =>
+        let has_opt = maybe_r is .Some(_)
+        for i in 0..n {
+            let off = i * 4u64
+            let add_v = match maybe_r {
+                .Some(rv) => std.f32.from_bits(std.bytes.load_u32_le(rv, off)),
+                .None => 10.0f32,
+            }
+            let cur = std.f32.from_bits(std.bytes.load_u32_le(wc, off))
+            std.bytes.store_u32_le_slice(mut wc, off, std.f32.to_bits(cur + add_v))
+        }
+        if (has_opt || !has_opt) {
+            total += n
+        }
+    }?
+    total
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn count_rel_query_zero_alloc(w: World, q: QueryHandle) -> u64 fails { Error } {
+    w.query_count(q)?
+}
+
+test "query: relation exact and wildcard filters with cached/ad-hoc parity" {
+    let w = World.new()
+    let c_a = w.register_component(ComponentSpec {
+        key: "a",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+    })?
+    let r_parent = w.register_relation(RelationSpec {
+        key: "parent_of",
+        exclusive: true,
+    })?
+    let r_like = w.register_relation(RelationSpec {
+        key: "likes",
+    })?
+    let r_unregistered = RelationId.new(999u32)
+
+    let bad_rel = try {
+        let _ = w.register_query(QueryFilter {
+            with_relations: [RelationFilter { rel: r_unregistered }],
+        })?
+        false
+    } catch {
+        Error.RelationNotFound { .. } => true,
+        other => fail other,
+    }
+    assert bad_rel
+
+    let p1 = w.spawn_with([c_a])?
+    let p2 = w.spawn_with([c_a])?
+    let c1 = w.spawn_with([c_a])?
+    let c2 = w.spawn_with([c_a])?
+    let c3 = w.spawn_with([c_a])?
+
+    let _ = w.link(c1, r_parent, p1)?
+    let _ = w.link(c2, r_parent, p1)?
+    let _ = w.link(c3, r_parent, p2)?
+    let _ = w.link(c1, r_like, p2)?
+
+    let q_p1 = w.register_query(QueryFilter {
+        with_comps: [c_a],
+        with_relations: [RelationFilter { rel: r_parent, target: .Some(p1) }],
+    })?
+    let q_any_parent = w.register_query(QueryFilter {
+        with_comps: [c_a],
+        with_relations: [RelationFilter { rel: r_parent }],
+    })?
+    let q_roots_no_like = w.register_query(QueryFilter {
+        with_comps: [c_a],
+        without_relations: [RelationFilter { rel: r_parent }],
+    })?
+    let q_p1_not_like = w.register_query(QueryFilter {
+        with_comps: [c_a],
+        with_relations: [RelationFilter { rel: r_parent, target: .Some(p1) }],
+        without_relations: [RelationFilter { rel: r_like }],
+    })?
+
+    assert count_rel_query_zero_alloc(w, q_p1)? == 2u64
+    assert w.query_count(q_any_parent)? == 3u64
+    assert w.query_count(q_roots_no_like)? == 2u64
+    assert w.query_count(q_p1_not_like)? == 1u64
+
+    let adhoc_p1 = w.query_adhoc_entities(QueryFilter {
+        with_comps: [c_a],
+        with_relations: [RelationFilter { rel: r_parent, target: .Some(p1) }],
+    })?
+    assert adhoc_p1.len() == 2u64
+    assert adhoc_p1[0] == c1
+    assert adhoc_p1[1] == c2
+
+    let _ = w.unlink(c1, r_like, p2)?
+    assert w.query_count(q_p1_not_like)? == 2u64
+    let _ = w.unlink(c2, r_parent, p1)?
+    assert w.query_count(q_p1)? == 1u64
+    assert w.query_count(q_any_parent)? == 2u64
+    assert w.query_count(q_roots_no_like)? == 3u64
+}
+
+test "query: any_of across table, sparse, mixed, and enabled_only" {
+    let w = World.new()
+    let c_base = w.register_component(ComponentSpec {
+        key: "base",
+        storage: StorageMode.Tag,
+        layout: ColumnKind.Tag,
+    })?
+    let c_t1 = w.register_component(ComponentSpec {
+        key: "t1",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let c_t2 = w.register_component(ComponentSpec {
+        key: "t2",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let c_s1 = w.register_component(ComponentSpec {
+        key: "s1",
+        storage: StorageMode.Sparse,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let c_s2 = w.register_component(ComponentSpec {
+        key: "s2",
+        storage: StorageMode.Sparse,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let c_ban = w.register_component(ComponentSpec {
+        key: "ban",
+        storage: StorageMode.Tag,
+        layout: ColumnKind.Tag,
+    })?
+
+    // Register before matching archetypes exist (tests incremental matching & multi-anchor registration).
+    let q_tbl = w.register_query(QueryFilter {
+        any_of: [c_t1, c_t2],
+        without_comps: [c_ban],
+    })?
+    let q_tbl_en = w.register_query(QueryFilter {
+        any_of: [c_t1, c_t2],
+        without_comps: [c_ban],
+        enabled_only: true,
+    })?
+    let q_sparse = w.register_query(QueryFilter {
+        with_comps: [c_base],
+        any_of: [c_s1, c_s2],
+    })?
+    let q_mixed = w.register_query(QueryFilter {
+        any_of: [c_t1, c_s1],
+    })?
+    let q_mixed_en = w.register_query(QueryFilter {
+        any_of: [c_t1, c_s1],
+        enabled_only: true,
+    })?
+
+    let e_none = w.spawn_with([c_base])?
+    let e_t1 = w.spawn_with([c_t1])?
+    let e_t2 = w.spawn_with([c_t2])?
+    let e_both = w.spawn_with([c_t1, c_t2])?
+    let e_banned = w.spawn_with([c_t1, c_ban])?
+    let e_s1 = w.spawn_with([c_base, c_s1])?
+    let e_s2 = w.spawn_with([c_base, c_s2])?
+    let _ = e_none
+    let _ = e_banned
+
+    assert w.query_count(q_tbl)? == 3u64
+    assert w.query_count(q_tbl_en)? == 3u64
+    assert w.query_count(q_sparse)? == 2u64
+    assert w.query_count(q_mixed)? == 4u64
+    assert w.query_count(q_mixed_en)? == 4u64
+
+    let adhoc_tbl = w.query_adhoc_entities(QueryFilter {
+        any_of: [c_t1, c_t2],
+        without_comps: [c_ban],
+    })?
+    assert adhoc_tbl.len() == 3u64
+
+    let adhoc_mixed = w.query_adhoc_entities(QueryFilter {
+        any_of: [c_t1, c_s1],
+    })?
+    assert adhoc_mixed.len() == 4u64
+
+    // Disable t1 on e_both: t2 is still enabled so e_both still matches q_tbl_en.
+    w.set_enabled(e_both, c_t1, false)?
+    w.set_enabled(e_t1, c_t1, false)?
+    w.set_enabled(e_s1, c_s1, false)?
+    assert w.query_count(q_tbl_en)? == 2u64
+    assert w.query_count(q_mixed_en)? == 1u64
+    let _ = e_t2
+    let _ = e_s2
+}
+
+test "query: multi-column disjoint RW2, RWW, and optional read iterators" {
+    let w = World.new()
+    let c_a = w.register_component(ComponentSpec {
+        key: "fa",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 4u32, align: 4u32 },
+    })?
+    let c_b = w.register_component(ComponentSpec {
+        key: "fb",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 4u32, align: 4u32 },
+    })?
+    let c_c = w.register_component(ComponentSpec {
+        key: "fc",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 4u32, align: 4u32 },
+    })?
+    let c_wa = w.register_component(ComponentSpec {
+        key: "wa",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+    })?
+    let c_wb = w.register_component(ComponentSpec {
+        key: "wb",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+    })?
+    let c_wc = w.register_component(ComponentSpec {
+        key: "wc",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+    })?
+
+    let es = w.spawn_batch_with([c_a, c_b, c_c], 8u64)?
+    let va: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let vb: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    std.bytes.store_u32_le_slice(mut va, 0u64, std.f32.to_bits(2.0f32))
+    std.bytes.store_u32_le_slice(mut vb, 0u64, std.f32.to_bits(5.0f32))
+    w.set_bytes_batch(es.view_of(), c_a, va)?
+    w.set_bytes_batch(es.view_of(), c_b, vb)?
+
+    let q_abc = w.register_query(QueryFilter { with_comps: [c_a, c_b, c_c] })?
+    assert rw2_bytes_zero_alloc(mut w, q_abc, c_a, c_b, c_c)? == 8u64
+    assert std.f32.from_bits(std.bytes.load_u32_le(w.get_bytes(es[0], c_c)?, 0u64)) == 7.0f32
+
+    assert rww_bytes_zero_alloc(mut w, q_abc, c_a, c_b, c_c)? == 8u64
+    assert std.f32.from_bits(std.bytes.load_u32_le(w.get_bytes(es[7], c_b)?, 0u64)) == 4.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(w.get_bytes(es[7], c_c)?, 0u64)) == 6.0f32
+
+    // Optional read: archetype with c_a adds 2.0, archetype without c_a adds 10.0.
+    let es_no_a = w.spawn_batch_with([c_c], 4u64)?
+    let q_c = w.register_query(QueryFilter { with_comps: [c_c] })?
+    assert opt_rw_bytes_zero_alloc(mut w, q_c, c_a, c_c)? == 12u64
+    assert std.f32.from_bits(std.bytes.load_u32_le(w.get_bytes(es[0], c_c)?, 0u64)) == 8.0f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(w.get_bytes(es_no_a[0], c_c)?, 0u64)) == 10.0f32
+
+    // Words rw2 & opt_rw
+    let wes1 = w.spawn_batch_with([c_wa, c_wb, c_wc], 4u64)?
+    let wes2 = w.spawn_batch_with([c_wc], 2u64)?
+    w.set_word_batch(wes1.view_of(), c_wa, 3u64)?
+    w.set_word_batch(wes1.view_of(), c_wb, 4u64)?
+    let q_wabc = w.register_query(QueryFilter { with_comps: [c_wa, c_wb, c_wc] })?
+    w.for_each_archetype_words_rw2(q_wabc, c_wa, c_wb, c_wc) { n, ra, rb, mut wc =>
+        for i in 0..n {
+            wc[i] = ra[i] + rb[i]
+        }
+    }?
+    assert w.get_word(wes1[3], c_wc)? == 7u64
+
+    let q_wc = w.register_query(QueryFilter { with_comps: [c_wc] })?
+    w.for_each_archetype_words_opt_rw(q_wc, c_wa, c_wc) { n, maybe_r, mut wc =>
+        for i in 0..n {
+            let bonus = match maybe_r {
+                .Some(rv) => rv[i],
+                .None => 100u64,
+            }
+            wc[i] = wc[i] + bonus
+        }
+    }?
+    assert w.get_word(wes1[0], c_wc)? == 10u64
+    assert w.get_word(wes2[1], c_wc)? == 100u64
+
+    // Aliasing write column with read/write must fail.
+    let alias_rw2 = try {
+        w.for_each_archetype_bytes_rw2(q_abc, c_a, c_b, c_a) { _, _, _, mut _ => {} }?
+        false
+    } catch {
+        Error.InvalidLayout { .. } => true,
+        other => fail other,
+    }
+    assert alias_rw2
+
+    let alias_rww = try {
+        w.for_each_archetype_bytes_rww(q_abc, c_a, c_b, c_b) { _, _, mut _, mut _ => {} }?
+        false
+    } catch {
+        Error.InvalidLayout { .. } => true,
+        other => fail other,
+    }
+    assert alias_rww
+}

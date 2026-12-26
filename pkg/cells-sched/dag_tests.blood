@@ -1,0 +1,357 @@
+namespace cells.sched
+
+const TAG_TASK_A: u64 = 1u64
+const TAG_TASK_B: u64 = 2u64
+const TAG_WINNER_0: u64 = 3u64
+const TAG_WINNER_1: u64 = 4u64
+const TAG_WORDS_ADD10: u64 = 10u64
+const TAG_BYTES_ADD1: u64 = 11u64
+
+priv fn noop_world_sys(mut w: cells.World, mut cb: cells.CommandBuffer) -> Option<cells.Error> {
+    let _ = w
+    let _ = cb
+    .None
+}
+
+priv fn spawn_world_sys(mut w: cells.World, mut cb: cells.CommandBuffer) -> Option<cells.Error> {
+    let _ = w
+    cb.push_spawn()
+    .None
+}
+
+priv fn run_when_tick_even(w: cells.World) -> bool {
+    (w.tick & 1u64) == 0u64
+}
+
+priv fn dispatch_test_tasks(task: ParallelTask) -> cells.CommandBuffer {
+    let cb = cells.CommandBuffer.new(task.system_id)
+    if (task.tag == TAG_TASK_A) {
+        cb.push_spawn()
+        let v: [u8; 1] = [1u8]
+        cb.push_set_resource("r_a", v)
+    } else if (task.tag == TAG_TASK_B) {
+        cb.push_spawn()
+        let v: [u8; 1] = [2u8]
+        cb.push_set_resource("r_b", v)
+    } else if (task.tag == TAG_WINNER_0) {
+        let v: [u8; 1] = [10u8]
+        cb.push_set_resource("winner", v)
+    } else if (task.tag == TAG_WINNER_1) {
+        let v: [u8; 1] = [20u8]
+        cb.push_set_resource("winner", v)
+    }
+    cb
+}
+
+priv fn dispatch_test_columns(job_idx: u64, mut jobs: [ColumnJob]) {
+    let _ = job_idx
+    let n = jobs.len()
+    for i in 0..n {
+        if (jobs[i].tag == TAG_WORDS_ADD10) {
+            let ws = jobs[i].words_mut()
+            for r in 0..ws.len() {
+                ws[r] = ws[r] + 10u64
+            }
+        } else if (jobs[i].tag == TAG_BYTES_ADD1) {
+            let bs = jobs[i].bytes_mut()
+            for r in 0..bs.len() {
+                bs[r] = bs[r] + 1u8
+            }
+        }
+    }
+}
+
+priv fn add_five_words_chunk(chunk_idx: u64, mut chunk: [u64]) {
+    let _ = chunk_idx
+    for i in 0..chunk.len() {
+        chunk[i] = chunk[i] + 5u64
+    }
+}
+
+priv fn add_two_bytes_chunk(chunk_idx: u64, mut chunk: [u8]) {
+    let _ = chunk_idx
+    for i in 0..chunk.len() {
+        chunk[i] = chunk[i] + 2u8
+    }
+}
+
+priv fn reject_spawn_validator(w: cells.World, h: cells.CmdHeader, payload: [u8]) -> Option<cells.Error> {
+    let _ = w
+    let _ = h
+    let _ = payload
+    .Some(cells.Error.ValidationRejected { reason: "nope" })
+}
+
+test "sched.dag: conflict-free systems share one wave; conflicts serialize deterministically" {
+    let c_pos = cells.ComponentId.new(256u32)
+    let c_vel = cells.ComponentId.new(257u32)
+    let c_hp = cells.ComponentId.new(258u32)
+
+    let s_free = Schedule.new()
+    let r1 = s_free.add_system(SystemSpec {
+        name: "read_pos_1",
+        access: Access { read_comps: [c_pos], read_resources: ["cfg"] },
+        body: SystemBody.WorldFn { run: noop_world_sys },
+    })?
+    let r2 = s_free.add_system(SystemSpec {
+        name: "read_pos_2",
+        access: Access { read_comps: [c_pos], read_resources: ["cfg"] },
+        body: SystemBody.WorldFn { run: noop_world_sys },
+    })?
+    let w_hp = s_free.add_system(SystemSpec {
+        name: "write_hp",
+        access: Access { write_comps: [c_hp], write_resources: ["hud"] },
+        body: SystemBody.WorldFn { run: noop_world_sys },
+    })?
+    assert !s_free.check_conflicts(r1, r2)?
+    assert !s_free.check_conflicts(r1, w_hp)?
+    let p_free = s_free.compile()?
+    assert p_free.waves.len() == 1u64
+    assert p_free.waves[0].systems.len() == 3u64
+
+    let s_conf = Schedule.new()
+    let a = s_conf.add_system(SystemSpec {
+        name: "a_write_pos",
+        access: Access { write_comps: [c_pos] },
+        body: SystemBody.WorldFn { run: noop_world_sys },
+    })?
+    let b = s_conf.add_system(SystemSpec {
+        name: "b_read_pos",
+        access: Access { read_comps: [c_pos] },
+        body: SystemBody.WorldFn { run: noop_world_sys },
+    })?
+    let c = s_conf.add_system(SystemSpec {
+        name: "c_write_res",
+        access: Access { write_resources: ["clock"], write_comps: [c_vel] },
+        body: SystemBody.WorldFn { run: noop_world_sys },
+    })?
+    let d = s_conf.add_system(SystemSpec {
+        name: "d_read_res",
+        access: Access { read_resources: ["clock"] },
+        body: SystemBody.WorldFn { run: noop_world_sys },
+    })?
+    let e = s_conf.add_system(SystemSpec {
+        name: "e_exclusive",
+        access: Access { exclusive: true },
+        body: SystemBody.WorldFn { run: noop_world_sys },
+    })?
+    assert s_conf.check_conflicts(a, b)?
+    assert s_conf.check_conflicts(c, d)?
+    assert s_conf.check_conflicts(a, e)?
+    assert !s_conf.check_conflicts(a, c)?
+
+    let p_conf = s_conf.compile()?
+    assert p_conf.waves.len() == 3u64
+    assert p_conf.waves[0].systems.len() == 2u64
+    assert p_conf.waves[0].systems[0] == a
+    assert p_conf.waves[0].systems[1] == c
+    assert p_conf.waves[1].systems.len() == 2u64
+    assert p_conf.waves[1].systems[0] == b
+    assert p_conf.waves[1].systems[1] == d
+    assert p_conf.waves[2].systems.len() == 1u64
+    assert p_conf.waves[2].systems[0] == e
+}
+
+test "sched.dag: explicit deps, multi-stage order, and error validation" {
+    let c_pos = cells.ComponentId.new(256u32)
+
+    let s = Schedule.new()
+    let first = s.add_system(SystemSpec {
+        name: "first",
+        access: Access { write_comps: [c_pos] },
+        body: SystemBody.WorldFn { run: noop_world_sys },
+    })?
+    let second = s.add_system(SystemSpec {
+        name: "second",
+        access: Access { write_comps: [c_pos] },
+        before: [first],
+        body: SystemBody.WorldFn { run: noop_world_sys },
+    })?
+    let p = s.compile()?
+    assert p.waves.len() == 2u64
+    assert p.waves[0].systems[0] == second
+    assert p.waves[1].systems[0] == first
+
+    let dup_err = try {
+        let _ = s.add_system(SystemSpec {
+            name: "first",
+            body: SystemBody.WorldFn { run: noop_world_sys },
+        })?
+        false
+    } catch {
+        Error.DuplicateSystemName { .. } => true,
+        other => fail other,
+    }
+    assert dup_err
+
+    let unk_err = try {
+        s.add_dependency(first, SystemId.new(99u32))?
+        false
+    } catch {
+        Error.UnknownSystem { .. } => true,
+        other => fail other,
+    }
+    assert unk_err
+
+    let s_cyc = Schedule.new()
+    let x = s_cyc.add_system(SystemSpec { name: "x", body: SystemBody.WorldFn { run: noop_world_sys } })?
+    let y = s_cyc.add_system(SystemSpec { name: "y", after: [x], body: SystemBody.WorldFn { run: noop_world_sys } })?
+    s_cyc.add_dependency(y, x)?
+    let cyc_err = try {
+        let _ = s_cyc.compile()?
+        false
+    } catch {
+        Error.CycleDetected { remaining } => remaining.len() == 2u64,
+        other => fail other,
+    }
+    assert cyc_err
+
+    let s_st = Schedule.new()
+    let st2 = s_st.add_system(SystemSpec { name: "st2", stage: 2u32, body: SystemBody.WorldFn { run: noop_world_sys } })?
+    let st0 = s_st.add_system(SystemSpec { name: "st0", stage: 0u32, body: SystemBody.WorldFn { run: noop_world_sys } })?
+    let st1 = s_st.add_system(SystemSpec { name: "st1", stage: 1u32, after: [st0], body: SystemBody.WorldFn { run: noop_world_sys } })?
+    let p_st = s_st.compile()?
+    assert p_st.waves.len() == 3u64
+    assert p_st.waves[0].stage == 0u32 && p_st.waves[0].systems[0] == st0
+    assert p_st.waves[1].stage == 1u32 && p_st.waves[1].systems[0] == st1
+    assert p_st.waves[2].stage == 2u32 && p_st.waves[2].systems[0] == st2
+
+    s_st.add_dependency(st2, st0)?
+    let stage_err = try {
+        let _ = s_st.compile()?
+        false
+    } catch {
+        Error.InvalidStageOrder { .. } => true,
+        other => fail other,
+    }
+    assert stage_err
+}
+
+test "sched.dag: run_if skipping and deterministic sequential vs parallel Task waves" {
+    let w_seq = cells.World.new()
+    let w_par = cells.World.new()
+
+    let s = Schedule.new()
+    let _ = s.add_system(SystemSpec {
+        name: "task_a",
+        access: Access { write_resources: ["r_a"] },
+        body: SystemBody.Task { tag: TAG_TASK_A },
+    })?
+    let _ = s.add_system(SystemSpec {
+        name: "task_b",
+        access: Access { write_resources: ["r_b"] },
+        body: SystemBody.Task { tag: TAG_TASK_B },
+    })?
+    let _ = s.add_system(SystemSpec {
+        name: "even_only",
+        run_if: .Some(run_when_tick_even),
+        body: SystemBody.WorldFn { run: spawn_world_sys },
+    })?
+    let _ = s.add_system(SystemSpec {
+        name: "winner_0",
+        stage: 1u32,
+        access: Access { write_resources: ["winner"] },
+        body: SystemBody.Task { tag: TAG_WINNER_0 },
+    })?
+    let _ = s.add_system(SystemSpec {
+        name: "winner_1",
+        stage: 1u32,
+        access: Access { write_resources: ["winner"] },
+        body: SystemBody.Task { tag: TAG_WINNER_1 },
+    })?
+
+    let st_seq = s.run_with(mut w_seq, dispatch_test_tasks, noop_column_dispatch, cells.noop_validator)?
+    assert st_seq.systems_executed == 4u64
+    assert st_seq.systems_skipped == 1u64
+    assert st_seq.spawned == 2u64
+    assert w_seq.live_count() == 2u64
+    assert w_seq.get_resource("winner") is .Some(v1) && v1[0] == 20u8
+
+    let st_par = provide { std.tasks.PoolTasks } {
+        s.run_parallel(mut w_par, dispatch_test_tasks, noop_column_dispatch)?
+    }
+    assert st_par.systems_executed == 4u64
+    assert st_par.systems_skipped == 1u64
+    assert st_par.spawned == 2u64
+    assert w_par.live_count() == 2u64
+    assert w_par.get_resource("r_a") is .Some(ra) && ra[0] == 1u8
+    assert w_par.get_resource("r_b") is .Some(rb) && rb[0] == 2u8
+    assert w_par.get_resource("winner") is .Some(v2) && v2[0] == 20u8
+}
+
+test "sched.dag: zero-copy parallel column waves, query helpers, and guarded rollback" {
+    let w = cells.World.new()
+    let c_w = w.register_component(cells.ComponentSpec {
+        key: "w",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    })?
+    let c_b = w.register_component(cells.ComponentSpec {
+        key: "b",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 },
+    })?
+    let q = w.register_query(cells.QueryFilter { with_comps: [c_w, c_b] })?
+    let es = w.spawn_batch_with([c_w, c_b], 64u64)?
+    let t0 = w.tick
+    let _ = w.advance_tick()
+
+    let s = Schedule.new()
+    let _ = s.add_system(SystemSpec {
+        name: "words_par",
+        body: SystemBody.ColumnWords { query: q, comp: c_w, tag: TAG_WORDS_ADD10 },
+    })?
+    let _ = s.add_system(SystemSpec {
+        name: "bytes_par",
+        body: SystemBody.ColumnBytes { query: q, comp: c_b, tag: TAG_BYTES_ADD1 },
+    })?
+    // Adding a second ColumnWords on the same component auto-serializes into wave 2.
+    let _ = s.add_system(SystemSpec {
+        name: "words_par_2",
+        body: SystemBody.ColumnWords { query: q, comp: c_w, tag: TAG_WORDS_ADD10 },
+    })?
+
+    let p = s.compile()?
+    assert p.waves.len() == 2u64
+    assert p.waves[0].systems.len() == 2u64
+    assert p.waves[1].systems.len() == 1u64
+
+    let stats = provide { std.tasks.PoolTasks } {
+        s.run_parallel(mut w, noop_task_dispatch, dispatch_test_columns)?
+    }
+    assert stats.waves_executed == 2u64
+    assert stats.systems_executed == 3u64
+    assert w.get_word(es[0], c_w)? == 20u64
+    assert w.get_word(es[63], c_w)? == 20u64
+    let b0 = w.get_bytes(es[0], c_b)?
+    assert b0[0] == 1u8 && b0[3] == 1u8
+    let arch = w.entity_archetype(es[0])?
+    assert w.block_changed_tick(arch, 0u64, c_w)? > t0
+    assert w.block_changed_tick(arch, 0u64, c_b)? > t0
+
+    // Direct zero-copy query column parallel helpers.
+    provide { std.tasks.PoolTasks } {
+        par_mutate_query_words(mut w, q, c_w, 16u64, add_five_words_chunk)?
+        par_mutate_query_bytes(mut w, q, c_b, 16u64, add_two_bytes_chunk)?
+    }
+    assert w.get_word(es[0], c_w)? == 25u64
+    assert w.get_bytes(es[63], c_b)?[0] == 3u8
+
+    // Guarded rollback rejects command flush atomically.
+    let s_bad = Schedule.new()
+    let _ = s_bad.add_system(SystemSpec {
+        name: "spawn_blocked",
+        body: SystemBody.WorldFn { run: spawn_world_sys },
+    })?
+    let rejected = provide { std.tasks.PoolTasks } {
+        try {
+            let _ = s_bad.run_parallel_guarded(mut w, noop_task_dispatch, noop_column_dispatch, reject_spawn_validator)?
+            false
+        } catch {
+            Error.Core { err: cells.Error.ValidationRejected { .. } } => true,
+            other => fail other,
+        }
+    }
+    assert rejected
+    assert w.live_count() == 64u64
+}
