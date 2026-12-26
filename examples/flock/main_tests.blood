@@ -329,3 +329,93 @@ test "flock fishing loop tosses bread, emits water cues, catches fish into boat,
     assert flock_ecs_despawn(h, 0u64) == 0u32
     assert flock_close(h) == 1u32
 }
+
+test "flock ECS owns hawk, wind, fisher, fish, bread, and birds with zero mirrors" {
+    let sim = FlockSim.new(0xEC55_0001u64, 150u32)?
+    assert sim.w.is_alive(sim.flock_entity)
+    assert sim.w.is_alive(sim.hawk_entity)
+    assert sim.w.is_alive(sim.fisher_entity)
+    assert sim.w.has_component(sim.flock_entity, sim.c_flock_wind)
+    assert sim.w.has_component(sim.hawk_entity, sim.c_hawk_flight)
+    assert sim.w.has_component(sim.hawk_entity, sim.c_hawk)
+    assert sim.w.has_component(sim.fisher_entity, sim.c_fisher_state)
+    assert sim.w.has_component(sim.fisher_entity, sim.c_fisher)
+    assert sim.w.query_matched_archetypes(sim.q_birds)?.len() == 1u64
+    assert sim.w.query_matched_archetypes(sim.q_fish)?.len() == 1u64
+    assert sim.w.query_matched_archetypes(sim.q_bread)?.len() == 1u64
+    assert sim.w.query_matched_archetypes(sim.q_trees)?.len() == 1u64
+
+    // Wind advances in cells.World each step
+    let w0_spd = sim.w.get_float_lane(sim.flock_entity, sim.c_flock_wind, 2u64)?
+    let w0_ang = sim.w.get_float_lane(sim.flock_entity, sim.c_flock_wind, 5u64)?
+    for _ in 0..90 {
+        sim.step()?
+    }
+    let w1_spd = sim.w.get_float_lane(sim.flock_entity, sim.c_flock_wind, 2u64)?
+    let w1_ang = sim.w.get_float_lane(sim.flock_entity, sim.c_flock_wind, 5u64)?
+    assert w1_spd > 2.5 && w1_spd < 9.0
+    assert w1_spd != w0_spd || w1_ang != w0_ang
+
+    // Direct ECS edit on bird pos/vel/wing takes effect immediately with zero mirror sync
+    let b_arch = sim.w.query_matched_archetypes(sim.q_birds)?[0]
+    sim.w.with_archetype_float_lane_mut(b_arch, sim.c_pos, 1u64) { n, mut ys =>
+        assert n == 150u64
+        ys[0] = 27.5
+    }?
+    let planes = FlockPlanes.new()
+    sim.pack_planes(mut planes)
+    assert planes.birds[1] == 27.5
+
+    // Direct ECS edit on hawk flight active lane propagates immediately
+    let hf = sim.w.get_floats(sim.hawk_entity, sim.c_hawk_flight)?
+    hf[0] = 1.0
+    sim.w.set_floats(sim.hawk_entity, sim.c_hawk_flight, hf.view_of())?
+    sim.sync_after_world_edit(sim.hawk_entity.raw, sim.c_hawk_flight.raw)?
+    sim.pack_planes(mut planes)
+    assert planes.telemetry[6] == 1.0
+    assert sim.w.get_float_lane(sim.flock_entity, sim.c_flock_center, 3u64)? == 1.0
+}
+
+test "flock manual hawk inputs drive turn, bank, dive, tuck, and speed via WASM FFI" {
+    let h = flock_open(0x4A3C_9001u64, 140u32)
+    assert h != 0u64
+    assert flock_reset_hawk(h) == 1u32
+    let out0: [f32; 24] = [0.0; 24]
+    assert flock_read_hawk(h, mut out0) == 24u32
+    assert out0[2] == -16.0
+    assert out0[3] == 13.0
+    assert out0[4] == 18.0
+    let yaw0 = out0[11]
+    let spd0 = out0[14]
+
+    // Bank left & dive with boost
+    assert flock_set_hawk_input(h, 1u32, 1.0, -1.0, 1u32) == 1u32
+    assert flock_step(h, 40u32) == 1u32
+    let out1: [f32; 24] = [0.0; 24]
+    assert flock_read_hawk(h, mut out1) == 24u32
+    assert out1[0] == 1.0
+    assert out1[1] == 1.0
+    assert out1[13] < -0.5      // banked left
+    assert out1[11] > yaw0      // turned left
+    assert out1[12] < -0.3      // pitched nose-down
+    assert out1[14] > spd0 + 3.0 // accelerated in dive + boost
+    assert out1[17] > 0.3       // dive wing tuck engaged
+    assert out1[21] > 2.5       // live wind speed exported
+
+    // Reset hawk returns cleanly to spawn
+    assert flock_reset_hawk(h) == 1u32
+    let out2: [f32; 24] = [0.0; 24]
+    assert flock_read_hawk(h, mut out2) == 24u32
+    assert out2[2] == -16.0
+    assert out2[3] == 13.0
+    assert out2[4] == 18.0
+    assert out2[13] == 0.0
+    assert out2[17] == 0.0
+
+    // Release manual input back to AI mode
+    assert flock_set_hawk_input(h, 0u32, 0.0, 0.0, 0u32) == 1u32
+    let out3: [f32; 24] = [0.0; 24]
+    assert flock_read_hawk(h, mut out3) == 24u32
+    assert out3[1] == 0.0
+    assert flock_close(h) == 1u32
+}

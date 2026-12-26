@@ -587,3 +587,30 @@ test "world: entity_at, archetype_entities_view, and archetype_bytes_view" {
     }
     assert found
 }
+
+test "world: archetype_float_lane_view and archetype_words_view" {
+    let w = World.new()
+    let c_pos = w.register_component(ComponentSpec {
+        key: "pos2",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Floats { lanes: 2u32 },
+    })?
+    let c_id = w.register_component(ComponentSpec {
+        key: "tag_word",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+    })?
+    let es = w.spawn_batch_with([c_pos, c_id], 3u64)?
+    w.set_floats(es[0], c_pos, [1.5f32, -2.0f32])?
+    w.set_floats(es[2], c_pos, [3.25f32, 4.5f32])?
+    w.set_word(es[0], c_id, 111u64)?
+    w.set_word(es[2], c_id, 333u64)?
+
+    let arch = w.entity_archetype(es[0])?
+    let xs = w.archetype_float_lane_view(arch, c_pos, 0u64)?
+    let ys = w.archetype_float_lane_view(arch, c_pos, 1u64)?
+    let ws = w.archetype_words_view(arch, c_id)?
+    assert xs.len() == 3u64 && ys.len() == 3u64 && ws.len() == 3u64
+    assert xs[0] == 1.5f32 && ys[0] == -2.0f32 && ws[0] == 111u64
+    assert xs[2] == 3.25f32 && ys[2] == 4.5f32 && ws[2] == 333u64
+}

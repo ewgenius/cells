@@ -5,6 +5,7 @@ export const TREE_SEG_STRIDE = 8;
 export const TELEMETRY_LEN = 16;
 export const FISH_STRIDE = 8;
 export const FISHER_LEN = 12;
+export const HAWK_LEN = 24;
 
 export const ISLAND_RX = 48.0;
 export const ISLAND_RZ = 22.0;

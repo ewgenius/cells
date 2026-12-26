@@ -1,6 +1,7 @@
 // Flock 3D — Zero-import WASM client + Free 3D Camera + UI controller
 
 import { BIRD_STRIDE, TREE_SEG_STRIDE, TELEMETRY_LEN, FISH_STRIDE, FISHER_LEN, BOAT_POS, BOAT_YAW, islandHeight, FlockWebGPURenderer } from './flock_webgpu.js';
+import { HAWK_LEN } from './flock_constants.js';
 import { FlockAudioEngine } from './flock_audio.js';
 import { FlockDebugPanel } from './flock_debug_panel.js';
 import { createWasmEcsBridge } from './ecs_explorer.js';
@@ -137,6 +138,7 @@ class FlockWasm {
     this.telBuf = new WasmBuffer(exports);
     this.fishBuf = new WasmBuffer(exports);
     this.fisherBuf = new WasmBuffer(exports);
+    this.hawkBuf = new WasmBuffer(exports);
     this.scriptBuf = new WasmBuffer(exports);
     this.audioCueBuf = new WasmBuffer(exports);
     this._utf8Enc = new TextEncoder();
@@ -146,6 +148,7 @@ class FlockWasm {
     this.telemetry = new Float32Array(TELEMETRY_LEN);
     this.fish = new Float32Array(0);
     this.fisher = new Float32Array(FISHER_LEN);
+    this.hawk = new Float32Array(HAWK_LEN);
     this.birdCount = 0;
     this.treeSegCount = 0;
     this.fishCount = 0;
@@ -193,9 +196,14 @@ class FlockWasm {
     this.e.flock_trigger_burst(this.handle);
   }
 
-  setHawkPose(manual, x, y, z, vx, vy, vz) {
-    if (typeof this.e.flock_set_hawk_pose !== 'function' || this.handle === 0n) return;
-    this.e.flock_set_hawk_pose(this.handle, manual ? 1 : 0, x, y, z, vx, vy, vz);
+  setHawkInput(manual, turnIn, pitchIn, boost) {
+    if (typeof this.e.flock_set_hawk_input !== 'function' || this.handle === 0n) return;
+    this.e.flock_set_hawk_input(this.handle, manual ? 1 : 0, turnIn, pitchIn, boost ? 1 : 0);
+  }
+
+  resetHawk() {
+    if (typeof this.e.flock_reset_hawk !== 'function' || this.handle === 0n) return;
+    this.e.flock_reset_hawk(this.handle);
   }
 
   setListener(x, y, z) {
@@ -251,6 +259,14 @@ class FlockWasm {
       const kv = this.fisherBuf.f32View(nfisher);
       this.e.flock_read_fisher(this.handle, this.fisherBuf.ptr, nfisher);
       this.fisher.set(kv.subarray(0, Math.min(nfisher, FISHER_LEN)));
+    }
+
+    if (typeof this.e.flock_read_hawk === 'function') {
+      const hv = this.hawkBuf.f32View(HAWK_LEN);
+      const got = this.e.flock_read_hawk(this.handle, this.hawkBuf.ptr, HAWK_LEN) >>> 0;
+      if (got > 0) {
+        this.hawk.set(hv.subarray(0, Math.min(got, HAWK_LEN)));
+      }
     }
   }
 
@@ -323,6 +339,7 @@ class FlockWasm {
     this.telBuf.free();
     this.fishBuf.free();
     this.fisherBuf.free();
+    this.hawkBuf.free();
     this.scriptBuf.free();
     this.audioCueBuf.free();
   }
@@ -367,15 +384,10 @@ function clamp(v, lo, hi) {
 
 const WIND_COMPASS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
 
-// Global prevailing lakeside wind slowly meandering in direction and gusting in strength
-function sampleWind(timeSec) {
-  const angle = 0.42 + 0.22 * Math.sin(timeSec * 0.07) + 0.11 * Math.cos(timeSec * 0.13);
-  const speed = 5.4 + 1.4 * Math.sin(timeSec * 0.19) + 0.7 * Math.cos(timeSec * 0.37);
-  const dirX = Math.cos(angle);
-  const dirZ = Math.sin(angle);
+// Pure presentation helper formatting a compass label from ECS wind direction.
+function windCompassLabel(dirX, dirZ) {
   const deg = ((Math.atan2(dirX, -dirZ) * 180) / Math.PI + 360) % 360;
-  const compass = WIND_COMPASS[Math.round(deg / 45) % 8];
-  return { wx: dirX * speed, wz: dirZ * speed, speed, dirX, dirZ, compass };
+  return WIND_COMPASS[Math.round(deg / 45) % 8];
 }
 
 class FreeCamera {
@@ -584,22 +596,13 @@ async function boot() {
     followPrevIdx: -1,
     followPrevPos: [0, 8, 0],
     followVel: [0, 0, 0],
-    // Player-piloted hawk state
-    hx: -16.0,
-    hy: 13.0,
-    hz: 18.0,
-    hYaw: -0.68,
-    hPitch: -0.06,
-    hBank: 0.0,
-    hSpeed: 13.5,
-    hWingPhase: 0.0,
-    hWingAmp: 0.72,
-    hDiveTuck: 0.0,
+    // Hawk chase-camera presentation state (flight physics lives 100% in Blood ECS)
     hFov: 48.0,
-    hSpeedFx: 0.0,
     hChaseDist: 4.8,
     hLookYawOff: 0.0,
     hLookPitchOff: 0.0,
+    hDragTurn: 0.0,
+    hDragPitch: 0.0,
     hCamPos: [-20, 15, 22],
     hLookPos: [-10, 12, 10],
     hBlendReset: true,
@@ -1174,16 +1177,12 @@ async function boot() {
   };
 
   const resetHawkSpawn = () => {
-    state.hx = -16.0;
-    state.hy = 13.0;
-    state.hz = 18.0;
-    state.hYaw = -0.68;
-    state.hPitch = -0.06;
-    state.hBank = 0.0;
-    state.hSpeed = 13.5;
-    state.hDiveTuck = 0.0;
+    sim.resetHawk();
+    sim.pullFrame(false);
     state.hLookYawOff = 0.0;
     state.hLookPitchOff = 0.0;
+    state.hDragTurn = 0.0;
+    state.hDragPitch = 0.0;
     state.hBlendReset = true;
   };
 
@@ -1192,32 +1191,24 @@ async function boot() {
     const prev = state.camMode;
     if (next === prev) return;
     if (prev === 'hawk') {
-      const f = cam._forwardVec(state.hYaw, state.hPitch);
-      sim.setHawkPose(false, state.hx, state.hy, state.hz, f[0] * state.hSpeed, f[1] * state.hSpeed, f[2] * state.hSpeed);
+      sim.setHawkInput(false, 0, 0, false);
+      state.hDragTurn = 0;
+      state.hDragPitch = 0;
       applyParams();
     }
     state.camMode = next;
     if (next === 'hawk') {
-      if (sim.telemetry && sim.telemetry[6] > 0.5) {
-        state.hx = sim.telemetry[7];
-        state.hy = Math.max(3.5, sim.telemetry[8]);
-        state.hz = sim.telemetry[9];
-        const vx = sim.telemetry[10], vy = sim.telemetry[11], vz = sim.telemetry[12];
-        const sp = Math.hypot(vx, vy, vz);
-        if (sp > 0.5) {
-          state.hYaw = Math.atan2(-vx, -vz);
-          state.hPitch = clamp(Math.asin(clamp(vy / sp, -0.9, 0.9)), -0.85, 0.85);
-          state.hSpeed = clamp(sp, 8.5, 22.0);
-        }
-        state.hBank = 0;
+      if (!(sim.hawk && sim.hawk[0] > 0.5)) {
+        resetHawkSpawn();
+      } else {
         state.hLookYawOff = 0;
         state.hLookPitchOff = 0;
+        state.hDragTurn = 0;
+        state.hDragPitch = 0;
         state.hBlendReset = true;
-      } else {
-        resetHawkSpawn();
       }
-      const f = cam._forwardVec(state.hYaw, state.hPitch);
-      sim.setHawkPose(true, state.hx, state.hy, state.hz, f[0] * state.hSpeed, f[1] * state.hSpeed, f[2] * state.hSpeed);
+      sim.setHawkInput(true, 0, 0, false);
+      sim.pullFrame(false);
     } else if (next === 'follow') {
       if (state.followBirdIdx < 0 || state.followBirdIdx >= sim.birdCount) {
         const picked = pickBirdAtScreen(0, 0, lastViewProj, true);
@@ -1339,9 +1330,8 @@ async function boot() {
           state.hLookYawOff = clamp(state.hLookYawOff - dx * 0.0055, -2.4, 2.4);
           state.hLookPitchOff = clamp(state.hLookPitchOff - dy * 0.0045, -1.0, 1.0);
         } else {
-          state.hYaw -= dx * 0.0042;
-          state.hPitch = clamp(state.hPitch - dy * 0.0036, -0.95, 0.95);
-          state.hBank = clamp(state.hBank + dx * 0.02, -1.05, 1.05);
+          state.hDragTurn = clamp(state.hDragTurn - dx * 0.06, -1.0, 1.0);
+          state.hDragPitch = clamp(state.hDragPitch - dy * 0.06, -1.0, 1.0);
         }
       } else if (state.camMode === 'follow') {
         state.followYawOff -= dx * 0.0055;
@@ -1456,106 +1446,75 @@ async function boot() {
     let viewProj;
     let invViewProj;
     let camRight = [1, 0, 0];
-    const wind = sampleWind(now * 0.001);
+    const windWx = sim.hawk[19] || 0;
+    const windWz = sim.hawk[20] || 0;
+    const windSpeed = sim.hawk[21] || 0;
+    const windDirX = sim.hawk[22] || 1;
+    const windDirZ = sim.hawk[23] || 0;
+    const wind = {
+      wx: windWx,
+      wz: windWz,
+      speed: windSpeed,
+      dirX: windDirX,
+      dirZ: windDirZ,
+      compass: windCompassLabel(windDirX, windDirZ),
+    };
     let flightWind = null;
     let flightFx = [0, 0, wind.wx, wind.wz];
     let flightVel = [0, 0, -1, 0];
 
     if (state.camMode === 'hawk') {
-      // Flight-simulator controls: A/D bank & steer, W nose down (dive), S nose up (climb), Shift accelerate
-      const turnIn = (k.has('KeyA') || k.has('ArrowLeft') ? 1 : 0) - (k.has('KeyD') || k.has('ArrowRight') ? 1 : 0);
-      const pitchIn = (k.has('KeyS') || k.has('ArrowDown') ? 1 : 0) - (k.has('KeyW') || k.has('ArrowUp') ? 1 : 0);
+      // Forward raw flight inputs to Blood ECS; zero JS kinematics.
+      const keyTurn = (k.has('KeyA') || k.has('ArrowLeft') ? 1 : 0) - (k.has('KeyD') || k.has('ArrowRight') ? 1 : 0);
+      const keyPitch = (k.has('KeyS') || k.has('ArrowDown') ? 1 : 0) - (k.has('KeyW') || k.has('ArrowUp') ? 1 : 0);
+      const turnIn = clamp(keyTurn + state.hDragTurn, -1.0, 1.0);
+      const pitchIn = clamp(keyPitch + state.hDragPitch, -1.0, 1.0);
       const boosting = k.has('ShiftLeft') || k.has('ShiftRight') || k.has('Space');
+      state.hDragTurn = 0;
+      state.hDragPitch = 0;
+      sim.setHawkInput(true, turnIn, pitchIn, boosting);
 
-      const targetBank = clamp(-turnIn * 0.96, -1.10, 1.10);
-      state.hBank += (targetBank - state.hBank) * (1 - Math.exp(-6.8 * dt));
-      state.hYaw += (-state.hBank * 1.55 + turnIn * 0.45) * dt;
+      const hk = sim.hawk;
+      const hx = hk[2], hy = hk[3], hz = hk[4];
+      const hvx = hk[5], hvy = hk[6], hvz = hk[7];
+      const hfx = hk[8], hfy = hk[9], hfz = hk[10];
+      const hYaw = hk[11], hPitch = hk[12], hBank = hk[13];
+      const hSpeed = hk[14];
+      const hWingPhase = hk[15], hWingAmp = hk[16], hDiveTuck = hk[17], hSpeedFx = hk[18];
 
-      if (pitchIn !== 0) {
-        const pitchRate = pitchIn < 0 ? 1.55 : 1.35;
-        state.hPitch = clamp(state.hPitch + pitchIn * pitchRate * dt, -1.18, 0.95);
-      } else {
-        state.hPitch *= Math.exp(-0.65 * dt);
-      }
-
-      const hFwd = cam._forwardVec(state.hYaw, state.hPitch);
-      // Gravity dive acceleration: stooping picks up speed, pulling up trades speed for altitude
-      const thrustSpeed = boosting ? 25.0 : 13.5;
-      const gravityAccel = -hFwd[1] * 18.0;
-      state.hSpeed += (thrustSpeed - state.hSpeed) * (1 - Math.exp(-1.6 * dt)) + gravityAccel * dt;
-      state.hSpeed = clamp(state.hSpeed, 8.5, 30.0);
-
-      const hvx = hFwd[0] * state.hSpeed;
-      const hvy = hFwd[1] * state.hSpeed;
-      const hvz = hFwd[2] * state.hSpeed;
-
-      state.hx += hvx * dt;
-      state.hy += hvy * dt;
-      state.hz += hvz * dt;
-
-      // Soft terrain/water clearance & airspace keep-in
-      const minFloor = Math.max(1.6, islandHeight(state.hx, state.hz) + 1.1);
-      if (state.hy < minFloor) {
-        state.hy = minFloor;
-        if (state.hPitch < 0) state.hPitch *= 0.2;
-      }
-      if (state.hy > 48.0) {
-        state.hy = 48.0;
-        if (state.hPitch > 0) state.hPitch *= 0.2;
-      }
-      state.hx = clamp(state.hx, -115.0, 115.0);
-      state.hz = clamp(state.hz, -105.0, 105.0);
-
-      // Peregrine stoop: tuck wings tightly when diving nose-down
-      const targetTuck = clamp((-hFwd[1] - 0.10) / 0.55, 0.0, 1.0);
-      state.hDiveTuck += (targetTuck - state.hDiveTuck) * (1 - Math.exp(-7.2 * dt));
-      const targetAmp = state.hDiveTuck > 0.15
-        ? Math.max(0.06, 0.72 * (1.0 - state.hDiveTuck * 0.92))
-        : boosting ? 1.12 : hFwd[1] > 0.15 ? 1.02 : 0.72;
-      state.hWingAmp += (targetAmp - state.hWingAmp) * (1 - Math.exp(-5.8 * dt));
-      const flapFreq = state.hDiveTuck > 0.35 ? 0.8 : boosting ? 12.2 : 7.8;
-      state.hWingPhase = (state.hWingPhase + flapFreq * dt) % (Math.PI * 200);
-
-      sim.setHawkPose(true, state.hx, state.hy, state.hz, hvx, hvy, hvz);
       hawkPose = {
-        x: state.hx,
-        y: state.hy,
-        z: state.hz,
-        fx: hFwd[0],
-        fy: hFwd[1],
-        fz: hFwd[2],
-        bank: state.hBank,
-        wingPhase: state.hWingPhase,
-        wingAmp: state.hWingAmp,
-        diveTuck: state.hDiveTuck,
+        x: hx,
+        y: hy,
+        z: hz,
+        fx: hfx,
+        fy: hfy,
+        fz: hfz,
+        bank: hBank,
+        wingPhase: hWingPhase,
+        wingAmp: hWingAmp,
+        diveTuck: hDiveTuck,
       };
 
       // Smooth 3rd-person chase camera behind & slightly above hawk + subtle speed FOV & micro-buffet
-      const rawSpeedFx = clamp(
-        clamp((state.hSpeed - 18.5) / 11.5, 0, 1) * 0.65 + clamp((state.hDiveTuck - 0.2) / 0.8, 0, 1) * 0.45,
-        0,
-        1,
-      );
-      state.hSpeedFx += (rawSpeedFx - state.hSpeedFx) * (1 - Math.exp(-7.5 * dt));
-      const targetFov = 48.0 + state.hSpeedFx * 6.5 + state.hDiveTuck * 2.5;
+      const targetFov = 48.0 + hSpeedFx * 6.5 + hDiveTuck * 2.5;
       state.hFov += (targetFov - state.hFov) * (1 - Math.exp(-6.5 * dt));
 
-      const camYaw = state.hYaw + state.hLookYawOff;
-      const camPitch = clamp(state.hPitch - 0.18 + state.hLookPitchOff, -1.1, 0.9);
+      const camYaw = hYaw + state.hLookYawOff;
+      const camPitch = clamp(hPitch - 0.18 + state.hLookPitchOff, -1.1, 0.9);
       const cf = cam._forwardVec(camYaw, camPitch);
       const buffetT = now * 0.001;
-      const buffetAmp = state.hSpeedFx > 0.25 ? state.hSpeedFx * state.hSpeedFx * 0.014 : 0.0;
+      const buffetAmp = hSpeedFx > 0.25 ? hSpeedFx * hSpeedFx * 0.014 : 0.0;
       const buffetX = Math.sin(buffetT * 37.0) * buffetAmp;
       const buffetY = Math.cos(buffetT * 43.0) * buffetAmp;
       const wantCam = [
-        state.hx - cf[0] * state.hChaseDist + buffetX,
-        Math.max(1.0, state.hy - cf[1] * state.hChaseDist + 0.55 + buffetY),
-        state.hz - cf[2] * state.hChaseDist,
+        hx - cf[0] * state.hChaseDist + buffetX,
+        Math.max(1.0, hy - cf[1] * state.hChaseDist + 0.55 + buffetY),
+        hz - cf[2] * state.hChaseDist,
       ];
       const wantLook = [
-        state.hx + hFwd[0] * 3.8,
-        state.hy + hFwd[1] * 2.5 + 0.15,
-        state.hz + hFwd[2] * 3.8,
+        hx + hfx * 3.8,
+        hy + hfy * 2.5 + 0.15,
+        hz + hfz * 3.8,
       ];
       const blend = state.hBlendReset ? 1.0 : 1 - Math.exp(-8.5 * dt);
       state.hBlendReset = false;
@@ -1570,23 +1529,23 @@ async function boot() {
       const proj = mat4Perspective((state.hFov * Math.PI) / 180, Math.max(0.1, aspect), 0.2, 420.0);
       viewProj = mat4Mul(proj, view);
       invViewProj = mat4Invert(viewProj);
-      const rl = Math.hypot(-hFwd[2], hFwd[0]) || 1;
-      camRight = [-hFwd[2] / rl, 0, hFwd[0] / rl];
+      const rl = Math.hypot(-hfz, hfx) || 1;
+      camRight = [-hfz / rl, 0, hfx / rl];
 
       const relX = hvx - wind.wx;
       const relY = hvy;
       const relZ = hvz - wind.wz;
       const ias = Math.hypot(relX, relY, relZ);
-      const headwind = -(hFwd[0] * wind.dirX + hFwd[2] * wind.dirZ);
+      const headwind = -(hfx * wind.dirX + hfz * wind.dirZ);
       const crosswind = camRight[0] * wind.dirX + camRight[2] * wind.dirZ;
-      flightWind = { active: true, ias, headwind, crosswind, dive: state.hDiveTuck, bank: state.hBank, windSpeed: wind.speed };
-      flightFx = [state.hSpeedFx, state.hDiveTuck, wind.wx, wind.wz];
-      flightVel = [relX, relY, relZ, clamp(state.hSpeedFx * 0.42, 0, 0.42)];
+      flightWind = { active: true, ias, headwind, crosswind, dive: hDiveTuck, bank: hBank, windSpeed: wind.speed };
+      flightFx = [hSpeedFx, hDiveTuck, wind.wx, wind.wz];
+      flightVel = [relX, relY, relZ, clamp(hSpeedFx * 0.42, 0, 0.42)];
 
       if (followBadge) {
-        const tag = state.hDiveTuck > 0.35 ? ' · STOOP' : '';
+        const tag = hDiveTuck > 0.35 ? ' · STOOP' : '';
         const wRel = headwind > 0.35 ? 'HEAD' : headwind < -0.35 ? 'TAIL' : 'XWIND';
-        followBadge.textContent = `HAWK${tag} · ${state.hSpeed.toFixed(1)} m/s · IAS ${ias.toFixed(1)} · WIND ${wind.speed.toFixed(1)} ${wind.compass} (${wRel})`;
+        followBadge.textContent = `HAWK${tag} · ${hSpeed.toFixed(1)} m/s · IAS ${ias.toFixed(1)} · WIND ${wind.speed.toFixed(1)} ${wind.compass} (${wRel})`;
       }
     } else if (state.camMode === 'follow' && sim.birdCount > 0) {
       const idx = clamp(state.followBirdIdx | 0, 0, sim.birdCount - 1);

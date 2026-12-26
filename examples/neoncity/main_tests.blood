@@ -429,3 +429,167 @@ test "neoncity procedural city generation produces distinct coastlines and distr
     }
     assert any_bld_diff
 }
+
+test "neoncity 100% cells.World entity state, live advancing components, toggle_signal, and direct ECS edits" {
+    let sim = NeonCitySim.new(0xC177_E001u64)?
+    let bld_q = sim.w.query_count(sim.q_buildings)?
+    let sig_q = sim.w.query_count(sim.q_signals)?
+    let car_q = sim.w.query_count(sim.q_cars)?
+    let fly_q = sim.w.query_count(sim.q_flyers)?
+    let ped_q = sim.w.query_count(sim.q_peds)?
+    assert bld_q == sim.building_count().to_u64() && bld_q > 0u64
+    assert sig_q == sim.signal_count().to_u64() && sig_q > 0u64
+    assert car_q == sim.car_count().to_u64() && car_q == DEFAULT_CARS.to_u64()
+    assert fly_q == sim.flyer_count().to_u64() && fly_q == DEFAULT_FLYERS.to_u64()
+    assert ped_q == sim.ped_count().to_u64() && ped_q == DEFAULT_PEDS.to_u64()
+    assert sim.w.live_count() == 1u64 + bld_q + sig_q + car_q + fly_q + ped_q
+
+    // Snapshot initial live component values directly from cells.World archetypes
+    let sig_arch = sim.w.query_matched_archetypes(sim.q_signals)?[0]
+    let car_arch = sim.w.query_matched_archetypes(sim.q_cars)?[0]
+    let fly_arch = sim.w.query_matched_archetypes(sim.q_flyers)?[0]
+    let ped_arch = sim.w.query_matched_archetypes(sim.q_peds)?[0]
+    let bld_arch = sim.w.query_matched_archetypes(sim.q_buildings)?[0]
+
+    let sig_timer_0 = sim.w.archetype_float_lane_view(sig_arch, sim.c_sig_state, 4u64)?[0]
+    let car_s_0 = sim.w.archetype_float_lane_view(car_arch, sim.c_car_drive, 0u64)?[0]
+    let fly_s_0 = sim.w.archetype_float_lane_view(fly_arch, sim.c_fly_drive, 0u64)?[0]
+    let fly_ph_0 = sim.w.archetype_float_lane_view(fly_arch, sim.c_fly_style, 3u64)?[0]
+    let ped_timer_0 = sim.w.archetype_float_lane_view(ped_arch, sim.c_ped_ai, 3u64)?[0]
+    let ped_ph_0 = sim.w.archetype_float_lane_view(ped_arch, sim.c_ped_style, 0u64)?[0]
+
+    let car_e0_idx = sim.w.archetype_entities_view(car_arch)?[0]
+    let bld_e0_idx = sim.w.archetype_entities_view(bld_arch)?[0]
+    let ped_e0_idx = sim.w.archetype_entities_view(ped_arch)?[0]
+
+    // Advance 10 ticks and confirm components advance directly inside cells.World
+    for _ in 0..10 {
+        sim.step()?
+    }
+    let sig_timer_1 = sim.w.archetype_float_lane_view(sig_arch, sim.c_sig_state, 4u64)?[0]
+    let car_s_1 = sim.w.archetype_float_lane_view(car_arch, sim.c_car_drive, 0u64)?[0]
+    let fly_s_1 = sim.w.archetype_float_lane_view(fly_arch, sim.c_fly_drive, 0u64)?[0]
+    let fly_ph_1 = sim.w.archetype_float_lane_view(fly_arch, sim.c_fly_style, 3u64)?[0]
+    let ped_timer_1 = sim.w.archetype_float_lane_view(ped_arch, sim.c_ped_ai, 3u64)?[0]
+    let ped_ph_1 = sim.w.archetype_float_lane_view(ped_arch, sim.c_ped_style, 0u64)?[0]
+    assert sig_timer_1 != sig_timer_0
+    assert car_s_1 != car_s_0
+    assert fly_s_1 != fly_s_0
+    assert fly_ph_1 != fly_ph_0
+    assert ped_timer_1 != ped_timer_0
+    assert ped_ph_1 != ped_ph_0
+
+    // Verify toggle_signal flips the real cells.World entity state and packed readback
+    sim.set_viewport(0.0, 0.0, 180.0, 0u32)
+    let planes = NeonCityPlanes.new()
+    sim.pack_planes(mut planes)
+    let found_sig_before = false
+    let ns_before: f32 = -1.0
+    let ew_before: f32 = -1.0
+    for i in 0..(planes.signals.len() / SIGNAL_STRIDE) {
+        let base = i * SIGNAL_STRIDE
+        if (abs_f32(planes.signals[base]) < 1.0 && abs_f32(planes.signals[base + 1u64]) < 1.0) {
+            ns_before = planes.signals[base + 2u64]
+            ew_before = planes.signals[base + 3u64]
+            found_sig_before = true
+            break
+        }
+    }
+    assert found_sig_before
+    assert sim.toggle_signal(0.0, 0.0)
+    sim.pack_planes(mut planes)
+    let ns_after: f32 = -1.0
+    let ew_after: f32 = -1.0
+    for i in 0..(planes.signals.len() / SIGNAL_STRIDE) {
+        let base = i * SIGNAL_STRIDE
+        if (abs_f32(planes.signals[base]) < 1.0 && abs_f32(planes.signals[base + 1u64]) < 1.0) {
+            ns_after = planes.signals[base + 2u64]
+            ew_after = planes.signals[base + 3u64]
+            break
+        }
+    }
+    assert ns_after != ns_before || ew_after != ew_before
+
+    // Verify direct ECS edits on building, car, and ped entities take effect immediately in readbacks
+    let bld_eid = match sim.w.entity_at(bld_e0_idx) { .Some(e) => e, .None => cells.EntityId.null() }
+    let car_eid = match sim.w.entity_at(car_e0_idx) { .Some(e) => e, .None => cells.EntityId.null() }
+    let ped_eid = match sim.w.entity_at(ped_e0_idx) { .Some(e) => e, .None => cells.EntityId.null() }
+    assert !bld_eid.is_null() && !car_eid.is_null() && !ped_eid.is_null()
+
+    let bld_x0 = sim.w.get_float_lane(bld_eid, sim.c_bldg_geom, 0u64)?
+    let bld_z0 = sim.w.get_float_lane(bld_eid, sim.c_bldg_geom, 1u64)?
+    let bld_w0 = sim.w.get_float_lane(bld_eid, sim.c_bldg_geom, 2u64)?
+    let bld_d0 = sim.w.get_float_lane(bld_eid, sim.c_bldg_geom, 3u64)?
+    let bld_sp0 = sim.w.get_float_lane(bld_eid, sim.c_bldg_geom, 5u64)?
+    assert sim.w.inspect_set_floats(bld_e0_idx.to_u64(), sim.c_bldg_geom.raw, [bld_x0, bld_z0, bld_w0, bld_d0, 412.5, bld_sp0])
+    sim.sync_after_world_edit(bld_e0_idx.to_u64(), sim.c_bldg_geom.raw)?
+    sim.set_viewport(0.0, 0.0, 1180.0, 3u32)
+    sim.pack_planes(mut planes)
+    let saw_edited_bld = false
+    for i in 0..(planes.buildings.len() / BUILDING_STRIDE) {
+        let base = i * BUILDING_STRIDE
+        if (planes.buildings[base + 11u64].to_u32() == bld_e0_idx) {
+            assert planes.buildings[base + 4u64] == 412.5
+            saw_edited_bld = true
+            break
+        }
+    }
+    assert saw_edited_bld
+
+    // Edit car hue + max_speed directly in cells.World and verify it persists through step() & readback
+    let c_len = sim.w.get_float_lane(car_eid, sim.c_car_style, 0u64)?
+    let c_wid = sim.w.get_float_lane(car_eid, sim.c_car_style, 1u64)?
+    let c_kind = sim.w.get_float_lane(car_eid, sim.c_car_style, 2u64)?
+    let c_siren = sim.w.get_float_lane(car_eid, sim.c_car_style, 4u64)?
+    assert sim.w.inspect_set_floats(car_e0_idx.to_u64(), sim.c_car_style.raw, [c_len, c_wid, c_kind, 0.777, c_siren])
+    let c_s = sim.w.get_float_lane(car_eid, sim.c_car_drive, 0u64)?
+    let c_brk = sim.w.get_float_lane(car_eid, sim.c_car_drive, 3u64)?
+    let c_lane = sim.w.get_float_lane(car_eid, sim.c_car_drive, 4u64)?
+    assert sim.w.inspect_set_floats(car_e0_idx.to_u64(), sim.c_car_drive.raw, [c_s, 19.0, 29.5, c_brk, c_lane])
+    sim.step()?
+    assert sim.w.get_float_lane(car_eid, sim.c_car_drive, 2u64)? == 29.5
+    sim.set_viewport(0.0, 0.0, 1180.0, 0u32)
+    sim.pack_planes(mut planes)
+    let saw_edited_car = false
+    for i in 0..(planes.cars.len() / CAR_STRIDE) {
+        let base = i * CAR_STRIDE
+        if (planes.cars[base + 11u64].to_u32() == car_e0_idx) {
+            assert abs_f32(planes.cars[base + 8u64] - 0.777) < 0.0005
+            saw_edited_car = true
+            break
+        }
+    }
+    assert saw_edited_car
+
+    // Edit ped state directly in cells.World and confirm immediate readback
+    let p_ax = sim.w.get_float_lane(ped_eid, sim.c_ped_ai, 0u64)?
+    let p_rd = sim.w.get_float_lane(ped_eid, sim.c_ped_ai, 1u64)?
+    let p_tm = sim.w.get_float_lane(ped_eid, sim.c_ped_ai, 3u64)?
+    let p_sp = sim.w.get_float_lane(ped_eid, sim.c_ped_ai, 4u64)?
+    let p_dr = sim.w.get_float_lane(ped_eid, sim.c_ped_ai, 5u64)?
+    let p_spos = sim.w.get_float_lane(ped_eid, sim.c_ped_ai, 6u64)?
+    let p_ssig = sim.w.get_float_lane(ped_eid, sim.c_ped_ai, 7u64)?
+    let p_spot = sim.w.get_float_lane(ped_eid, sim.c_ped_ai, 8u64)?
+    assert sim.w.inspect_set_floats(ped_e0_idx.to_u64(), sim.c_ped_ai.raw, [p_ax, p_rd, PED_STATE_HAILING.to_f32(), p_tm, p_sp, p_dr, p_spos, p_ssig, p_spot])
+    sim.pack_planes(mut planes)
+    let saw_edited_ped = false
+    for i in 0..(planes.peds.len() / PED_STRIDE) {
+        let base = i * PED_STRIDE
+        if (planes.peds[base + 7u64].to_u32() == ped_e0_idx) {
+            let st = planes.peds[base + 6u64].to_u32() % 16u32
+            assert st == PED_STATE_HAILING
+            saw_edited_ped = true
+            break
+        }
+    }
+    assert saw_edited_ped
+
+    // Verify city_entity is protected from despawn, while regular actors can be despawned cleanly
+    assert !sim.can_inspect_despawn(sim.city_entity.index().to_u64())
+    assert sim.can_inspect_despawn(car_e0_idx.to_u64())
+    assert sim.w.inspect_despawn(car_e0_idx.to_u64())
+    sim.sync_after_world_edit(car_e0_idx.to_u64(), 0u32)?
+    assert sim.car_count() == DEFAULT_CARS - 1u32
+    sim.step()?
+    assert sim.car_count() == DEFAULT_CARS - 1u32
+}

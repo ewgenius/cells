@@ -1930,6 +1930,32 @@ pub fn World.archetype_bytes_view(w: World, arch: ArchetypeId, comp: ComponentId
     w.archetypes[idx].columns[ci].bytes_view()?
 }
 
+/// Zero-copy read-only view of one planar `f32` lane in a `ColumnKind.Floats` column for archetype `arch`.
+pub fn World.archetype_float_lane_view(w: World, arch: ArchetypeId, comp: ComponentId, lane: u64) -> [f32] from { w } fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].columns[ci].float_lane_view(lane)?
+}
+
+/// Zero-copy read-only view of a `ColumnKind.Words` column across all live rows in archetype `arch`.
+pub fn World.archetype_words_view(w: World, arch: ArchetypeId, comp: ComponentId) -> [u64] from { w } fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].columns[ci].words_view()?
+}
+
 pub fn World.block_words_view(w: World, arch: ArchetypeId, block_idx: u64, comp: ComponentId) -> [u64] from { w } fails { Error } {
     let idx = arch.index()
     if (idx >= w.archetypes.len()) {

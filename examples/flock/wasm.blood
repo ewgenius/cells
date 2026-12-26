@@ -164,6 +164,55 @@ pub fn flock_set_hawk_pose(
     1u32
 }
 
+@export("flock_set_hawk_input")
+pub fn flock_set_hawk_input(
+    handle: u64,
+    manual: u32,
+    turn_in: f32,
+    pitch_in: f32,
+    boost: u32,
+) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    app.sim.set_hawk_input(HawkInput {
+        manual: manual != 0u32,
+        turn_in,
+        pitch_in,
+        boost: boost != 0u32,
+    })
+    1u32
+}
+
+@export("flock_reset_hawk")
+pub fn flock_reset_hawk(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    app.sim.reset_hawk()
+    1u32
+}
+
+@export("flock_read_hawk")
+pub fn flock_read_hawk(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    app.sim.read_hawk(mut out)
+}
+
 @export("flock_frame_counts")
 pub fn flock_frame_counts(handle: u64, mut out_counts: [u32]) -> u32 {
     if (handle == 0u64 || out_counts.len() < 3u64) {

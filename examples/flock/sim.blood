@@ -4,6 +4,7 @@ pub const ABI_VERSION: u32 = 1u32
 pub const BIRD_STRIDE: u64 = 12u64
 pub const TREE_SEG_STRIDE: u64 = 8u64
 pub const TELEMETRY_LEN: u64 = 16u64
+pub const HAWK_LEN: u64 = 24u64
 
 pub const AUDIO_CUE_STRIDE: u64 = 12u64
 pub const AUDIO_CUE_CHIRP: f32 = 1.0
@@ -41,7 +42,6 @@ const BOAT_COS: f32 = -0.2079117
 const BOAT_SIN: f32 = -0.9781476
 const BOBBER_BASE_X: f32 = 17.74506
 const BOBBER_BASE_Z: f32 = 30.09558
-const ROD_TIP_Y: f32 = 1.56
 const BOAT_HOLD_X: f32 = 21.6576
 const BOAT_HOLD_Y: f32 = 0.24
 const BOAT_HOLD_Z: f32 = 30.9272
@@ -65,7 +65,6 @@ const HASH_BUCKETS: u64 = 16384u64
 const HASH_MASK: u64 = 16383u64
 const EMPTY_BUCKET: u32 = 0xFFFF_FFFFu32
 const CELL_SIZE: f32 = 3.2
-const NEIGHBOR_RADIUS: f32 = 5.4
 const NEIGHBOR_RADIUS_SQ: f32 = 5.4 * 5.4
 const SEP_RADIUS: f32 = 1.45
 const SEP_RADIUS_SQ: f32 = 1.45 * 1.45
@@ -94,6 +93,73 @@ const PI: f32 = 3.1415927
 const ISLAND_RX: f32 = 48.0
 const ISLAND_RZ: f32 = 22.0
 
+// c_hawk_flight lanes (12)
+const HF_ACTIVE: u64 = 0u64
+const HF_MANUAL: u64 = 1u64
+const HF_YAW: u64 = 2u64
+const HF_PITCH: u64 = 3u64
+const HF_SPEED: u64 = 4u64
+const HF_SPEED_FX: u64 = 5u64
+const HF_FX: u64 = 6u64
+const HF_FY: u64 = 7u64
+const HF_FZ: u64 = 8u64
+const HF_IN_TURN: u64 = 9u64
+const HF_IN_PITCH: u64 = 10u64
+const HF_IN_BOOST: u64 = 11u64
+const HF_LANES: u32 = 12u32
+
+const HAWK_MODE_AI: f32 = 0.0
+const HAWK_MODE_MANUAL: f32 = 1.0
+const HAWK_MODE_POSE: f32 = 2.0
+
+const HAWK_SPAWN_X: f32 = -16.0
+const HAWK_SPAWN_Y: f32 = 13.0
+const HAWK_SPAWN_Z: f32 = 18.0
+const HAWK_SPAWN_YAW: f32 = -0.68
+const HAWK_SPAWN_PITCH: f32 = -0.06
+const HAWK_SPAWN_SPEED: f32 = 13.5
+
+// c_flock_wind lanes (8)
+const WF_WX: u64 = 0u64
+const WF_WZ: u64 = 1u64
+const WF_SPEED: u64 = 2u64
+const WF_DIR_X: u64 = 3u64
+const WF_DIR_Z: u64 = 4u64
+const WF_ANGLE: u64 = 5u64
+const WF_GUST: u64 = 6u64
+const WF_INFLUENCE: u64 = 7u64
+const WF_LANES: u32 = 8u32
+
+// c_fisher_state lanes (18)
+const FS_STATE: u64 = 0u64
+const FS_TIMER: u64 = 1u64
+const FS_ROD_BEND: u64 = 2u64
+const FS_ARM_POSE: u64 = 3u64
+const FS_BOBBER_X: u64 = 4u64
+const FS_BOBBER_Y: u64 = 5u64
+const FS_BOBBER_Z: u64 = 6u64
+const FS_BOB_TARGET_X: u64 = 7u64
+const FS_BOB_TARGET_Z: u64 = 8u64
+const FS_CAUGHT: u64 = 9u64
+const FS_HOOKED_IDX: u64 = 10u64
+const FS_SPLASH_PULSE: u64 = 11u64
+const FS_SPLASH_X: u64 = 12u64
+const FS_SPLASH_Z: u64 = 13u64
+const FS_BAIT_ACTIVE: u64 = 14u64
+const FS_BREAD_TOSSED: u64 = 15u64
+const FS_BITE_SOUNDED: u64 = 16u64
+const FS_CATCH_CURSOR: u64 = 17u64
+const FS_LANES: u32 = 18u32
+
+// c_fish_state lanes (4): [phase, state, slot, 0.0]
+const FISH_ST_PHASE: u64 = 0u64
+const FISH_ST_STATE: u64 = 1u64
+const FISH_ST_SLOT: u64 = 2u64
+
+// c_bread_state lanes (4): [life, active, 0.0, 0.0]
+const BREAD_ST_LIFE: u64 = 0u64
+const BREAD_ST_ACTIVE: u64 = 1u64
+
 /// Flat packed render buffers transferred across WASM to WebGPU.
 pub struct FlockPlanes {
     pub birds: Vec<f32>
@@ -114,6 +180,8 @@ pub fn FlockPlanes.new() -> FlockPlanes {
 }
 
 /// Complete deterministic pure-Blood 3D starling murmuration ECS simulation.
+/// Every simulated actor (birds, fish, bread, trees, fisher/bobber, hawk, wind,
+/// and flock singletons) lives directly inside `cells.World`.
 pub struct FlockSim {
     pub w: cells.World
     pub c_pos: cells.ComponentId
@@ -123,129 +191,117 @@ pub struct FlockSim {
     pub c_meta: cells.ComponentId
     pub c_bird: cells.ComponentId
     pub c_fish: cells.ComponentId
+    pub c_fish_state: cells.ComponentId
+    pub c_bread: cells.ComponentId
+    pub c_bread_state: cells.ComponentId
     pub c_tree: cells.ComponentId
+    pub c_fisher: cells.ComponentId
+    pub c_fisher_state: cells.ComponentId
+    pub c_hawk: cells.ComponentId
+    pub c_hawk_flight: cells.ComponentId
     pub c_flock: cells.ComponentId
     pub c_flock_counts: cells.ComponentId
     pub c_flock_center: cells.ComponentId
     pub c_flock_tuning: cells.ComponentId
     pub c_flock_audio: cells.ComponentId
+    pub c_flock_wind: cells.ComponentId
     pub flock_entity: cells.EntityId
+    pub hawk_entity: cells.EntityId
+    pub fisher_entity: cells.EntityId
     pub q_birds: cells.QueryHandle
+    pub q_fish: cells.QueryHandle
+    pub q_bread: cells.QueryHandle
+    pub q_trees: cells.QueryHandle
     priv scripts: plasmascript.ScriptEngine
     priv script_actions: Vec<plasmascript.PendingHostCall>
     priv audio_cues: Vec<f32>
     priv active_buckets: u32
+    // Static geometry caches (never entity mirrors)
     priv tree_segs: Vec<f32>
     priv roost_pts: Vec<f32>
+    // Transient spatial hash caches (never entity mirrors)
     priv cell_head: Vec<u32>
     priv bird_next: Vec<u32>
     priv nn_idx: Vec<u32>
     priv nn_d2: Vec<f32>
-    priv px: Vec<f32>
-    priv py: Vec<f32>
-    priv pz: Vec<f32>
-    priv pscale: Vec<f32>
-    priv vx: Vec<f32>
-    priv vy: Vec<f32>
-    priv vz: Vec<f32>
-    priv vspeed: Vec<f32>
-    priv wphase: Vec<f32>
-    priv wfreq: Vec<f32>
-    priv wbank: Vec<f32>
-    priv wstate: Vec<f32>
-    priv rx: Vec<f32>
-    priv ry: Vec<f32>
-    priv rz: Vec<f32>
-    priv rtimer: Vec<f32>
-    priv fx: Vec<f32>
-    priv fy: Vec<f32>
-    priv fz: Vec<f32>
-    priv tint: Vec<f32>
-    priv bird_count: u32
-    priv flying_count: u32
-    priv perched_count: u32
-    priv burst_count: u32
     priv mode: u32
-    priv sep_weight: f32
-    priv align_weight: f32
-    priv coh_weight: f32
-    priv speed_mul: f32
     priv sim_time: f32
     priv seed: u64
     priv rng: u64
-    priv hawk_active: bool
-    priv hawk_manual: bool
-    priv hawk_x: f32
-    priv hawk_y: f32
-    priv hawk_z: f32
-    priv hawk_vx: f32
-    priv hawk_vy: f32
-    priv hawk_vz: f32
     priv ext_attr_active: bool
     priv ext_attr_x: f32
     priv ext_attr_y: f32
     priv ext_attr_z: f32
-    priv flock_cx: f32
-    priv flock_cy: f32
-    priv flock_cz: f32
     priv listener_x: f32
     priv listener_y: f32
     priv listener_z: f32
     priv scatter_timer: f32
-    priv fish_x: Vec<f32>
-    priv fish_y: Vec<f32>
-    priv fish_z: Vec<f32>
-    priv fish_vx: Vec<f32>
-    priv fish_vz: Vec<f32>
-    priv fish_scale: Vec<f32>
-    priv fish_phase: Vec<f32>
-    priv fish_state: Vec<f32>
-    priv fish_slot: Vec<f32>
-    priv bread_x: Vec<f32>
-    priv bread_y: Vec<f32>
-    priv bread_z: Vec<f32>
-    priv bread_vx: Vec<f32>
-    priv bread_vy: Vec<f32>
-    priv bread_vz: Vec<f32>
-    priv bread_life: Vec<f32>
-    priv bread_active: Vec<bool>
-    priv fisher_state: f32
-    priv fisher_timer: f32
-    priv fisher_rod_bend: f32
-    priv fisher_arm_pose: f32
-    priv fisher_bobber_x: f32
-    priv fisher_bobber_y: f32
-    priv fisher_bobber_z: f32
-    priv fisher_bob_target_x: f32
-    priv fisher_bob_target_z: f32
-    priv fisher_caught: u32
-    priv fisher_hooked_idx: i32
-    priv fisher_splash_pulse: f32
-    priv fisher_splash_x: f32
-    priv fisher_splash_z: f32
-    priv fisher_bait_active: f32
-    priv fisher_bread_tossed: bool
-    priv fisher_bite_sounded: bool
-    priv fisher_catch_cursor: u32
+}
+
+struct BirdStepOut {
+    px: Vec<f32>
+    py: Vec<f32>
+    pz: Vec<f32>
+    vx: Vec<f32>
+    vy: Vec<f32>
+    vz: Vec<f32>
+    vspeed: Vec<f32>
+    wphase: Vec<f32>
+    wfreq: Vec<f32>
+    wbank: Vec<f32>
+    wstate: Vec<f32>
+    rtimer: Vec<f32>
+    fx: Vec<f32>
+    fy: Vec<f32>
+    fz: Vec<f32>
+    flying_count: u32
+    perched_count: u32
+    burst_count: u32
+    cx: f32
+    cy: f32
+    cz: f32
+    active_buckets: u32
+    rng: u64
 }
 
 @overflow(wrap)
-priv fn rng_next_u64(mut s: FlockSim) -> u64 {
-    let x = s.rng
+priv fn rng_next_val(mut rng: u64) -> u64 {
+    let x = rng
     x = x ^ (x << 13u64)
     x = x ^ (x >> 7u64)
     x = x ^ (x << 17u64)
-    s.rng = x
+    rng = x
     x
 }
 
-priv fn rng_unit(mut s: FlockSim) -> f32 {
-    let v = rng_next_u64(mut s) & 0x00FF_FFFFu64
+priv fn rng_unit_val(mut rng: u64) -> f32 {
+    let v = rng_next_val(mut rng) & 0x00FF_FFFFu64
     v.to_f32() / 16777216.0
 }
 
+priv fn rng_range_val(mut rng: u64, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * rng_unit_val(mut rng)
+}
+
+priv fn rng_next_u64(mut s: FlockSim) -> u64 {
+    let r = s.rng
+    let v = rng_next_val(mut r)
+    s.rng = r
+    v
+}
+
+priv fn rng_unit(mut s: FlockSim) -> f32 {
+    let r = s.rng
+    let v = rng_unit_val(mut r)
+    s.rng = r
+    v
+}
+
 priv fn rng_range(mut s: FlockSim, lo: f32, hi: f32) -> f32 {
-    lo + (hi - lo) * rng_unit(mut s)
+    let r = s.rng
+    let v = rng_range_val(mut r, lo, hi)
+    s.rng = r
+    v
 }
 
 priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
@@ -271,6 +327,11 @@ priv fn cell_hash(cx: i32, cy: i32, cz: i32) -> u64 {
     let hy = cy.to_u64() * 19349663u64
     let hz = cz.to_u64() * 83492791u64
     (hx ^ hy ^ hz) & HASH_MASK
+}
+
+priv fn forward_vec(yaw: f32, pitch: f32) -> (f32, f32, f32) {
+    let cp = std.f32.cos(pitch)
+    (-std.f32.sin(yaw) * cp, std.f32.sin(pitch), -std.f32.cos(yaw) * cp)
 }
 
 priv fn island_coast_scale(theta: f32) -> f32 {
@@ -371,6 +432,131 @@ priv fn curl_wind(x: f32, y: f32, z: f32, t: f32) -> (f32, f32, f32) {
     (d_az_dy - d_ay_dz, d_ax_dz - d_az_dx, d_ay_dx - d_ax_dy)
 }
 
+/// Computes slowly meandering prevailing lakeside wind matching the previous browser sampleWind().
+priv fn sample_wind_state(time_sec: f32) -> (f32, f32, f32, f32, f32, f32, f32) {
+    let angle = 0.42 + 0.22 * std.f32.sin(time_sec * 0.07) + 0.11 * std.f32.cos(time_sec * 0.13)
+    let speed = 5.4 + 1.4 * std.f32.sin(time_sec * 0.19) + 0.7 * std.f32.cos(time_sec * 0.37)
+    let dir_x = std.f32.cos(angle)
+    let dir_z = std.f32.sin(angle)
+    let wx = dir_x * speed
+    let wz = dir_z * speed
+    let gust = clamp_f32((speed - 3.3) / 4.2, 0.0, 1.0)
+    (wx, wz, speed, dir_x, dir_z, angle, gust)
+}
+
+priv fn query_total_len(w: cells.World, q: cells.QueryHandle) -> u64 {
+    let archs = w.query_matched_archetypes(q) catch { err => { let _ = err; return 0u64 } }
+    let total: u64 = 0u64
+    for ai in 0..archs.len() {
+        let alen = w.archetype_len(archs[ai]) catch { err => { let _ = err; 0u64 } }
+        total += alen
+    }
+    total
+}
+
+priv fn copy_query_archs(w: cells.World, q: cells.QueryHandle) -> Vec<cells.ArchetypeId> fails { cells.Error } {
+    let archs: Vec<cells.ArchetypeId> = []
+    let matched = w.query_matched_archetypes(q)?
+    for ai in 0..matched.len() {
+        archs.push(matched[ai])
+    }
+    archs
+}
+
+priv fn set_entity_float_lane(
+    mut w: cells.World,
+    id: cells.EntityId,
+    comp: cells.ComponentId,
+    lane: u64,
+    val: f32,
+) fails { cells.Error } {
+    let vals = w.get_floats(id, comp)?
+    if (lane < vals.len()) {
+        vals[lane] = val
+    }
+    w.set_floats(id, comp, vals.view_of())?
+}
+
+priv fn read_query_lane(
+    w: cells.World,
+    q: cells.QueryHandle,
+    comp: cells.ComponentId,
+    lane: u64,
+    mut out: Vec<f32>,
+) fails { cells.Error } {
+    out.clear()
+    let archs = w.query_matched_archetypes(q)?
+    for ai in 0..archs.len() {
+        let v = w.archetype_float_lane_view(archs[ai], comp, lane)?
+        for i in 0..v.len() {
+            out.push(v[i])
+        }
+    }
+}
+
+priv fn write_query_lane(
+    mut w: cells.World,
+    archs: [cells.ArchetypeId],
+    comp: cells.ComponentId,
+    lane: u64,
+    src: [f32],
+) fails { cells.Error } {
+    let off: u64 = 0u64
+    for ai in 0..archs.len() {
+        let base = off
+        let alen = w.archetype_len(archs[ai])?
+        w.with_archetype_float_lane_mut(archs[ai], comp, lane) { n, mut dst =>
+            for i in 0..n {
+                let si = base + i
+                if (si < src.len()) {
+                    dst[i] = src[si]
+                }
+            }
+        }?
+        off += alen
+    }
+}
+
+priv fn write_query_comp4(
+    mut w: cells.World,
+    q: cells.QueryHandle,
+    comp: cells.ComponentId,
+    a0: [f32],
+    a1: [f32],
+    a2: [f32],
+    a3: [f32],
+) fails { cells.Error } {
+    let archs = copy_query_archs(w, q)?
+    let av = archs.view_of()
+    write_query_lane(mut w, av, comp, 0u64, a0)?
+    write_query_lane(mut w, av, comp, 1u64, a1)?
+    write_query_lane(mut w, av, comp, 2u64, a2)?
+    write_query_lane(mut w, av, comp, 3u64, a3)?
+}
+
+priv fn ensure_spatial_capacity(mut s: FlockSim, n: u64) {
+    if (s.bird_next.len() != n) {
+        s.bird_next.clear()
+        for _ in 0..n {
+            s.bird_next.push(EMPTY_BUCKET)
+        }
+    }
+    if (s.cell_head.len() != HASH_BUCKETS) {
+        s.cell_head.clear()
+        for _ in 0..HASH_BUCKETS {
+            s.cell_head.push(EMPTY_BUCKET)
+        }
+    }
+    if (s.nn_idx.len() != TOPO_K) {
+        s.nn_idx.clear()
+        s.nn_d2.clear()
+        for _ in 0..TOPO_K {
+            s.nn_idx.push(EMPTY_BUCKET)
+            s.nn_d2.push(1.0e9)
+        }
+    }
+}
+
 priv fn generate_branch(
     mut s: FlockSim,
     x0: f32, y0: f32, z0: f32,
@@ -386,7 +572,6 @@ priv fn generate_branch(
     let taper: f32 = if (depth == 0u32) { 0.68 } else { 0.62 }
     let r1 = max_f32(0.018, r0 * taper)
 
-    // Smooth quadratic Bezier arc for organic curved branches (3 sub-segments for depth 0..2)
     let mid_x = x0 + dir.0 * len * 0.5
     let mid_y = y0 + dir.1 * len * 0.5
     let mid_z = z0 + dir.2 * len * 0.5
@@ -453,7 +638,6 @@ priv fn generate_branch(
         if (rng_unit(mut s) < 0.65) { 2u32 } else { 1u32 }
     }
 
-    // Continue child branches from the curved tip tangent to eliminate angular kinks
     let end_dir = normalize3(x1 - cx, y1 - cy, z1 - cz, dir.0, dir.1, dir.2)
     let end_basis = build_ortho_basis(end_dir.0, end_dir.1, end_dir.2)
     let base_az = rng_range(mut s, 0.0, TWO_PI)
@@ -476,7 +660,6 @@ priv fn generate_branch(
         )
     }
 
-    // Add side spur twigs on primary/secondary limbs anchored along the Bezier curve
     if (depth == 1u32 || depth == 2u32) {
         let spurs: u32 = if (is_bush) { 2u32 } else { 1u32 }
         for _ in 0..spurs {
@@ -506,181 +689,72 @@ priv fn generate_trees(mut s: FlockSim) fails { cells.Error } {
     s.tree_segs.clear()
     s.roost_pts.clear()
 
-    // Tree 0: far-west coastal alder
     let y0 = island_height(-34.0, 1.5) - 0.18
     generate_branch(mut s, -34.0, y0, 1.5, -0.08, 1.0, 0.04, 2.15, 0.19, 0u32, 4u32, 0.78, true)
 
-    // Tree 1: west knoll sentinel
     let y1 = island_height(-26.5, -3.4) - 0.18
     generate_branch(mut s, -26.5, y1, -3.4, -0.05, 1.0, -0.03, 3.65, 0.28, 0u32, 4u32, 0.66, false)
 
-    // Tree 2: west-mid broad bare canopy
     let y2 = island_height(-17.2, 2.4) - 0.18
     generate_branch(mut s, -17.2, y2, 2.4, 0.03, 1.0, 0.02, 4.10, 0.32, 0u32, 4u32, 0.68, false)
 
-    // Tree 3: center-left hero tree
     let y3 = island_height(-8.8, -1.6) - 0.18
     generate_branch(mut s, -8.8, y3, -1.6, -0.06, 1.0, 0.03, 4.45, 0.34, 0u32, 5u32, 0.66, false)
 
-    // Tree 4: center tallest stately hero tree
     let y4 = island_height(-1.2, 1.1) - 0.18
     generate_branch(mut s, -1.2, y4, 1.1, 0.03, 1.0, -0.02, 4.85, 0.38, 0u32, 5u32, 0.68, false)
 
-    // Tree 5: center-right hero overlapping canopy
     let y5 = island_height(6.6, -1.2) - 0.18
     generate_branch(mut s, 6.6, y5, -1.2, 0.08, 1.0, 0.04, 4.35, 0.33, 0u32, 5u32, 0.65, false)
 
-    // Tree 6: back-ridge parallax tree
     let y6 = island_height(2.2, -9.8) - 0.18
     generate_branch(mut s, 2.2, y6, -9.8, -0.02, 1.0, -0.04, 3.85, 0.29, 0u32, 4u32, 0.64, false)
 
-    // Tree 7: east knoll tall tree
     let y7 = island_height(16.8, 0.9) - 0.18
     generate_branch(mut s, 16.8, y7, 0.9, 0.06, 1.0, 0.02, 3.95, 0.30, 0u32, 4u32, 0.67, false)
 
-    // Tree 8: east spit thicket
     let y8 = island_height(25.4, 3.0) - 0.18
     generate_branch(mut s, 25.4, y8, 3.0, 0.05, 1.0, 0.03, 2.40, 0.22, 0u32, 5u32, 0.80, true)
 
-    // Spawn 9 lightweight ECS tree entities representing the grove
-    let _ = s.w.spawn_batch_with([s.c_pos, s.c_tree], 9u64)?
-}
-
-priv fn ensure_scratch_capacity(mut s: FlockSim, n: u64) {
-    s.px.clear()
-    s.py.clear()
-    s.pz.clear()
-    s.pscale.clear()
-    s.vx.clear()
-    s.vy.clear()
-    s.vz.clear()
-    s.vspeed.clear()
-    s.wphase.clear()
-    s.wfreq.clear()
-    s.wbank.clear()
-    s.wstate.clear()
-    s.rx.clear()
-    s.ry.clear()
-    s.rz.clear()
-    s.rtimer.clear()
-    s.fx.clear()
-    s.fy.clear()
-    s.fz.clear()
-    s.tint.clear()
-    s.bird_next.clear()
-    for _ in 0..n {
-        s.px.push(0.0)
-        s.py.push(0.0)
-        s.pz.push(0.0)
-        s.pscale.push(1.0)
-        s.vx.push(0.0)
-        s.vy.push(0.0)
-        s.vz.push(0.0)
-        s.vspeed.push(0.0)
-        s.wphase.push(0.0)
-        s.wfreq.push(10.0)
-        s.wbank.push(0.0)
-        s.wstate.push(0.0)
-        s.rx.push(0.0)
-        s.ry.push(0.0)
-        s.rz.push(0.0)
-        s.rtimer.push(0.0)
-        s.fx.push(1.0)
-        s.fy.push(0.0)
-        s.fz.push(0.0)
-        s.tint.push(0.5)
-        s.bird_next.push(EMPTY_BUCKET)
-    }
-    if (s.cell_head.len() != HASH_BUCKETS) {
-        s.cell_head.clear()
-        for _ in 0..HASH_BUCKETS {
-            s.cell_head.push(EMPTY_BUCKET)
-        }
-    }
-    if (s.nn_idx.len() != TOPO_K) {
-        s.nn_idx.clear()
-        s.nn_d2.clear()
-        for _ in 0..TOPO_K {
-            s.nn_idx.push(EMPTY_BUCKET)
-            s.nn_d2.push(1.0e9)
-        }
-    }
-}
-
-priv fn read_comp4(
-    mut w: cells.World,
-    q: cells.QueryHandle,
-    comp: cells.ComponentId,
-    mut a0: [f32],
-    mut a1: [f32],
-    mut a2: [f32],
-    mut a3: [f32],
-) fails { cells.Error } {
-    w.for_each_archetype_floats_mut(q, comp) { lane_idx, n, mut lane =>
-        if (lane_idx == 0u64) {
-            for i in 0..n { a0[i] = lane[i] }
-        } else if (lane_idx == 1u64) {
-            for i in 0..n { a1[i] = lane[i] }
-        } else if (lane_idx == 2u64) {
-            for i in 0..n { a2[i] = lane[i] }
-        } else if (lane_idx == 3u64) {
-            for i in 0..n { a3[i] = lane[i] }
-        }
-    }?
-}
-
-priv fn write_comp4(
-    mut w: cells.World,
-    q: cells.QueryHandle,
-    comp: cells.ComponentId,
-    a0: [f32],
-    a1: [f32],
-    a2: [f32],
-    a3: [f32],
-) fails { cells.Error } {
-    w.for_each_archetype_floats_mut(q, comp) { lane_idx, n, mut lane =>
-        if (lane_idx == 0u64) {
-            for i in 0..n { lane[i] = a0[i] }
-        } else if (lane_idx == 1u64) {
-            for i in 0..n { lane[i] = a1[i] }
-        } else if (lane_idx == 2u64) {
-            for i in 0..n { lane[i] = a2[i] }
-        } else if (lane_idx == 3u64) {
-            for i in 0..n { lane[i] = a3[i] }
-        }
-    }?
-}
-
-priv fn sync_scratch_to_world(mut s: FlockSim) fails { cells.Error } {
-    let n = s.bird_count.to_u64()
-    if (n == 0u64) {
-        return
-    }
-    write_comp4(mut s.w, s.q_birds, s.c_pos, s.px.view_of(), s.py.view_of(), s.pz.view_of(), s.pscale.view_of())?
-    write_comp4(mut s.w, s.q_birds, s.c_vel, s.vx.view_of(), s.vy.view_of(), s.vz.view_of(), s.vspeed.view_of())?
-    write_comp4(mut s.w, s.q_birds, s.c_wing, s.wphase.view_of(), s.wfreq.view_of(), s.wbank.view_of(), s.wstate.view_of())?
-    write_comp4(mut s.w, s.q_birds, s.c_behavior, s.rx.view_of(), s.ry.view_of(), s.rz.view_of(), s.rtimer.view_of())?
-    write_comp4(mut s.w, s.q_birds, s.c_meta, s.fx.view_of(), s.fy.view_of(), s.fz.view_of(), s.tint.view_of())?
-}
-
-priv fn sync_world_to_scratch(mut s: FlockSim) fails { cells.Error } {
-    let n = s.bird_count.to_u64()
-    if (n == 0u64) {
-        return
-    }
-    read_comp4(mut s.w, s.q_birds, s.c_pos, mut s.px.items.slice_mut(0u64, n), mut s.py.items.slice_mut(0u64, n), mut s.pz.items.slice_mut(0u64, n), mut s.pscale.items.slice_mut(0u64, n))?
-    read_comp4(mut s.w, s.q_birds, s.c_vel, mut s.vx.items.slice_mut(0u64, n), mut s.vy.items.slice_mut(0u64, n), mut s.vz.items.slice_mut(0u64, n), mut s.vspeed.items.slice_mut(0u64, n))?
-    read_comp4(mut s.w, s.q_birds, s.c_wing, mut s.wphase.items.slice_mut(0u64, n), mut s.wfreq.items.slice_mut(0u64, n), mut s.wbank.items.slice_mut(0u64, n), mut s.wstate.items.slice_mut(0u64, n))?
-    read_comp4(mut s.w, s.q_birds, s.c_behavior, mut s.rx.items.slice_mut(0u64, n), mut s.ry.items.slice_mut(0u64, n), mut s.rz.items.slice_mut(0u64, n), mut s.rtimer.items.slice_mut(0u64, n))?
-    read_comp4(mut s.w, s.q_birds, s.c_meta, mut s.fx.items.slice_mut(0u64, n), mut s.fy.items.slice_mut(0u64, n), mut s.fz.items.slice_mut(0u64, n), mut s.tint.items.slice_mut(0u64, n))?
+    let tree_ents = s.w.spawn_batch_with([s.c_pos, s.c_tree], 9u64)?
+    s.w.set_floats(tree_ents[0], s.c_pos, [-34.0, y0, 1.5, 0.19])?
+    s.w.set_floats(tree_ents[1], s.c_pos, [-26.5, y1, -3.4, 0.28])?
+    s.w.set_floats(tree_ents[2], s.c_pos, [-17.2, y2, 2.4, 0.32])?
+    s.w.set_floats(tree_ents[3], s.c_pos, [-8.8, y3, -1.6, 0.34])?
+    s.w.set_floats(tree_ents[4], s.c_pos, [-1.2, y4, 1.1, 0.38])?
+    s.w.set_floats(tree_ents[5], s.c_pos, [6.6, y5, -1.2, 0.33])?
+    s.w.set_floats(tree_ents[6], s.c_pos, [2.2, y6, -9.8, 0.29])?
+    s.w.set_floats(tree_ents[7], s.c_pos, [16.8, y7, 0.9, 0.30])?
+    s.w.set_floats(tree_ents[8], s.c_pos, [25.4, y8, 3.0, 0.22])?
 }
 
 priv fn populate_birds(mut s: FlockSim, requested_count: u32) fails { cells.Error } {
     let clamped = clamp_f32(requested_count.to_f32(), MIN_BIRDS.to_f32(), MAX_BIRDS.to_f32()).to_u32()
-    s.bird_count = clamped
     let n = clamped.to_u64()
     let _ = s.w.spawn_batch_with([s.c_pos, s.c_vel, s.c_wing, s.c_behavior, s.c_meta, s.c_bird], n)?
-    ensure_scratch_capacity(mut s, n)
+    ensure_spatial_capacity(mut s, n)
+
+    // Local transient init buffers (dropped as soon as written into cells.World)
+    let px: Vec<f32> = Vec.with_capacity(n)
+    let py: Vec<f32> = Vec.with_capacity(n)
+    let pz: Vec<f32> = Vec.with_capacity(n)
+    let pscale: Vec<f32> = Vec.with_capacity(n)
+    let vx: Vec<f32> = Vec.with_capacity(n)
+    let vy: Vec<f32> = Vec.with_capacity(n)
+    let vz: Vec<f32> = Vec.with_capacity(n)
+    let vspeed: Vec<f32> = Vec.with_capacity(n)
+    let wphase: Vec<f32> = Vec.with_capacity(n)
+    let wfreq: Vec<f32> = Vec.with_capacity(n)
+    let wbank: Vec<f32> = Vec.with_capacity(n)
+    let wstate: Vec<f32> = Vec.with_capacity(n)
+    let rx: Vec<f32> = Vec.with_capacity(n)
+    let ry: Vec<f32> = Vec.with_capacity(n)
+    let rz: Vec<f32> = Vec.with_capacity(n)
+    let rtimer: Vec<f32> = Vec.with_capacity(n)
+    let fx: Vec<f32> = Vec.with_capacity(n)
+    let fy: Vec<f32> = Vec.with_capacity(n)
+    let fz: Vec<f32> = Vec.with_capacity(n)
+    let tint: Vec<f32> = Vec.with_capacity(n)
 
     let roost_n = s.roost_pts.len() / 3u64
     let sum_x: f32 = 0.0
@@ -690,130 +764,159 @@ priv fn populate_birds(mut s: FlockSim, requested_count: u32) fails { cells.Erro
     let p_cnt: u32 = 0u32
     let b_cnt: u32 = 0u32
 
-    for i in 0..n {
+    for _ in 0..n {
         let r_idx = if (roost_n > 0u64) { (rng_next_u64(mut s) % roost_n) * 3u64 } else { 0u64 }
         let rtx: f32 = if (roost_n > 0u64) { s.roost_pts[r_idx] } else { rng_range(mut s, -8.0, 9.0) }
         let rty: f32 = if (roost_n > 0u64) { s.roost_pts[r_idx + 1u64] } else { rng_range(mut s, 6.0, 12.0) }
         let rtz: f32 = if (roost_n > 0u64) { s.roost_pts[r_idx + 2u64] } else { rng_range(mut s, -4.0, 4.0) }
 
-        s.rx[i] = rtx
-        s.ry[i] = rty
-        s.rz[i] = rtz
-        s.pscale[i] = rng_range(mut s, 0.44, 0.64)
-        s.wphase[i] = rng_range(mut s, 0.0, TWO_PI)
-        s.wfreq[i] = rng_range(mut s, 9.5, 13.8)
-        s.tint[i] = rng_unit(mut s)
+        rx.push(rtx)
+        ry.push(rty)
+        rz.push(rtz)
+        pscale.push(rng_range(mut s, 0.44, 0.64))
+        wphase.push(rng_range(mut s, 0.0, TWO_PI))
+        wfreq.push(rng_range(mut s, 9.5, 13.8))
+        tint.push(rng_unit(mut s))
+
+        let bpx: f32 = 0.0
+        let bpy: f32 = 0.0
+        let bpz: f32 = 0.0
+        let bvx: f32 = 0.0
+        let bvy: f32 = 0.0
+        let bvz: f32 = 0.0
+        let bspd: f32 = 0.0
+        let bfx: f32 = 1.0
+        let bfy: f32 = 0.0
+        let bfz: f32 = 0.0
+        let bbk: f32 = 0.0
+        let bst: f32 = STATE_FLYING
+        let brt: f32 = 2.0
 
         let roll = rng_unit(mut s)
         if (roll < 0.12 && roost_n > 0u64) {
-            // Perched right on a real 3D branch tip
-            s.px[i] = rtx
-            s.py[i] = rty
-            s.pz[i] = rtz
-            s.vx[i] = 0.0
-            s.vy[i] = 0.0
-            s.vz[i] = 0.0
-            s.vspeed[i] = 0.0
-            s.wbank[i] = 0.0
-            s.wstate[i] = STATE_PERCHED
-            s.rtimer[i] = rng_range(mut s, 1.4, 7.0)
+            bpx = rtx
+            bpy = rty
+            bpz = rtz
+            bst = STATE_PERCHED
+            brt = rng_range(mut s, 1.4, 7.0)
             let yaw = rng_range(mut s, 0.0, TWO_PI)
-            s.fx[i] = std.f32.cos(yaw)
-            s.fy[i] = rng_range(mut s, 0.0, 0.12)
-            s.fz[i] = std.f32.sin(yaw)
+            bfx = std.f32.cos(yaw)
+            bfy = rng_range(mut s, 0.0, 0.12)
+            bfz = std.f32.sin(yaw)
             p_cnt += 1u32
         } else if (roll < 0.48) {
-            // Sweeping central arch flowing above the 9 canopies
             let u = rng_range(mut s, -1.0, 1.0)
             let x = u * 34.0 + rng_range(mut s, -4.5, 4.5)
             let arch_y = 16.5 - u * u * 5.2 + std.f32.sin(u * PI) * 2.8
             let y = arch_y + rng_range(mut s, -4.2, 4.2)
             let z = std.f32.sin(u * PI) * 9.5 + rng_range(mut s, -7.0, 7.0)
-            s.px[i] = x
-            s.py[i] = max_f32(y, island_height(x, z) + 2.4)
-            s.pz[i] = z
+            bpx = x
+            bpy = max_f32(y, island_height(x, z) + 2.4)
+            bpz = z
             let spd = rng_range(mut s, 8.6, 11.4)
             let tx = 0.92 + rng_range(mut s, -0.22, 0.22)
             let ty = -u * 0.24 + rng_range(mut s, -0.18, 0.22)
             let tz = std.f32.cos(u * PI) * 0.35 + rng_range(mut s, -0.20, 0.20)
             let dir = normalize3(tx, ty, tz, 1.0, 0.0, 0.0)
-            s.vx[i] = dir.0 * spd
-            s.vy[i] = dir.1 * spd
-            s.vz[i] = dir.2 * spd
-            s.vspeed[i] = spd
-            s.fx[i] = dir.0
-            s.fy[i] = dir.1
-            s.fz[i] = dir.2
-            s.wbank[i] = rng_range(mut s, -0.35, 0.35)
-            s.wstate[i] = STATE_FLYING
-            s.rtimer[i] = rng_range(mut s, 2.0, 8.0)
+            bvx = dir.0 * spd
+            bvy = dir.1 * spd
+            bvz = dir.2 * spd
+            bspd = spd
+            bfx = dir.0
+            bfy = dir.1
+            bfz = dir.2
+            bbk = rng_range(mut s, -0.35, 0.35)
+            bst = STATE_FLYING
+            brt = rng_range(mut s, 2.0, 8.0)
             f_cnt += 1u32
         } else if (roll < 0.74) {
-            // Canopy rising ribbon lifting off to the left
             let u = rng_range(mut s, 0.0, 1.0)
             let x = -36.0 + u * 40.0 + rng_range(mut s, -4.5, 4.5)
             let y = 7.4 + u * 11.5 + rng_range(mut s, -3.2, 3.2)
             let z = -7.5 + std.f32.cos(u * PI * 1.4) * 9.0 + rng_range(mut s, -6.0, 6.0)
-            s.px[i] = x
-            s.py[i] = max_f32(y, island_height(x, z) + 2.4)
-            s.pz[i] = z
+            bpx = x
+            bpy = max_f32(y, island_height(x, z) + 2.4)
+            bpz = z
             let spd = rng_range(mut s, 8.4, 11.6)
             let dir = normalize3(0.76 + rng_range(mut s, -0.22, 0.22), 0.28 + rng_range(mut s, -0.15, 0.20), -0.32 + rng_range(mut s, -0.22, 0.22), 1.0, 0.2, 0.0)
-            s.vx[i] = dir.0 * spd
-            s.vy[i] = dir.1 * spd
-            s.vz[i] = dir.2 * spd
-            s.vspeed[i] = spd
-            s.fx[i] = dir.0
-            s.fy[i] = dir.1
-            s.fz[i] = dir.2
-            s.wbank[i] = rng_range(mut s, -0.30, 0.30)
+            bvx = dir.0 * spd
+            bvy = dir.1 * spd
+            bvz = dir.2 * spd
+            bspd = spd
+            bfx = dir.0
+            bfy = dir.1
+            bfz = dir.2
+            bbk = rng_range(mut s, -0.30, 0.30)
             if (u < 0.32) {
-                s.wstate[i] = STATE_BURST
-                s.rtimer[i] = rng_range(mut s, 0.6, 1.8)
+                bst = STATE_BURST
+                brt = rng_range(mut s, 0.6, 1.8)
                 b_cnt += 1u32
             } else {
-                s.wstate[i] = STATE_FLYING
-                s.rtimer[i] = rng_range(mut s, 2.0, 7.5)
+                bst = STATE_FLYING
+                brt = rng_range(mut s, 2.0, 7.5)
                 f_cnt += 1u32
             }
         } else {
-            // Outer sweeping return ribbon curling across the right flank over the lake
             let u = rng_range(mut s, 0.0, 1.0)
             let x = 36.0 - u * 40.0 + rng_range(mut s, -4.5, 4.5)
             let y = 12.2 + std.f32.sin(u * PI) * 6.8 + rng_range(mut s, -3.4, 3.4)
             let z = 6.0 - std.f32.sin(u * PI * 1.2) * 11.5 + rng_range(mut s, -6.0, 6.0)
-            s.px[i] = x
-            s.py[i] = max_f32(y, island_height(x, z) + 2.4)
-            s.pz[i] = z
+            bpx = x
+            bpy = max_f32(y, island_height(x, z) + 2.4)
+            bpz = z
             let spd = rng_range(mut s, 8.2, 11.4)
             let dir = normalize3(-0.78 + rng_range(mut s, -0.22, 0.22), rng_range(mut s, -0.22, 0.20), -0.36 + rng_range(mut s, -0.22, 0.22), -1.0, 0.0, 0.0)
-            s.vx[i] = dir.0 * spd
-            s.vy[i] = dir.1 * spd
-            s.vz[i] = dir.2 * spd
-            s.vspeed[i] = spd
-            s.fx[i] = dir.0
-            s.fy[i] = dir.1
-            s.fz[i] = dir.2
-            s.wbank[i] = rng_range(mut s, -0.30, 0.30)
-            s.wstate[i] = STATE_FLYING
-            s.rtimer[i] = rng_range(mut s, 2.0, 8.0)
+            bvx = dir.0 * spd
+            bvy = dir.1 * spd
+            bvz = dir.2 * spd
+            bspd = spd
+            bfx = dir.0
+            bfy = dir.1
+            bfz = dir.2
+            bbk = rng_range(mut s, -0.30, 0.30)
+            bst = STATE_FLYING
+            brt = rng_range(mut s, 2.0, 8.0)
             f_cnt += 1u32
         }
 
-        sum_x += s.px[i]
-        sum_y += s.py[i]
-        sum_z += s.pz[i]
+        px.push(bpx)
+        py.push(bpy)
+        pz.push(bpz)
+        vx.push(bvx)
+        vy.push(bvy)
+        vz.push(bvz)
+        vspeed.push(bspd)
+        wbank.push(bbk)
+        wstate.push(bst)
+        rtimer.push(brt)
+        fx.push(bfx)
+        fy.push(bfy)
+        fz.push(bfz)
+
+        sum_x += bpx
+        sum_y += bpy
+        sum_z += bpz
     }
 
-    s.flying_count = f_cnt
-    s.perched_count = p_cnt
-    s.burst_count = b_cnt
-    let inv_n = 1.0 / max_f32(n.to_f32(), 1.0)
-    s.flock_cx = sum_x * inv_n
-    s.flock_cy = sum_y * inv_n
-    s.flock_cz = sum_z * inv_n
+    write_query_comp4(mut s.w, s.q_birds, s.c_pos, px.view_of(), py.view_of(), pz.view_of(), pscale.view_of())?
+    write_query_comp4(mut s.w, s.q_birds, s.c_vel, vx.view_of(), vy.view_of(), vz.view_of(), vspeed.view_of())?
+    write_query_comp4(mut s.w, s.q_birds, s.c_wing, wphase.view_of(), wfreq.view_of(), wbank.view_of(), wstate.view_of())?
+    write_query_comp4(mut s.w, s.q_birds, s.c_behavior, rx.view_of(), ry.view_of(), rz.view_of(), rtimer.view_of())?
+    write_query_comp4(mut s.w, s.q_birds, s.c_meta, fx.view_of(), fy.view_of(), fz.view_of(), tint.view_of())?
 
-    sync_scratch_to_world(mut s)?
+    let inv_n = 1.0 / max_f32(n.to_f32(), 1.0)
+    s.w.set_floats(s.flock_entity, s.c_flock_counts, [
+        clamped.to_f32(),
+        f_cnt.to_f32(),
+        p_cnt.to_f32(),
+        b_cnt.to_f32(),
+    ])?
+    s.w.set_floats(s.flock_entity, s.c_flock_center, [
+        sum_x * inv_n,
+        sum_y * inv_n,
+        sum_z * inv_n,
+        0.0,
+    ])?
 }
 
 priv const SCRIPT_AVIAN_CHORUS_SRC: str = """
@@ -966,6 +1069,79 @@ priv fn emit_script_event(mut s: FlockSim, topic: str, value: f64) {
     }
 }
 
+priv fn pick_vocal_bird_from_world(
+    w: cells.World,
+    q_birds: cells.QueryHandle,
+    c_pos: cells.ComponentId,
+    c_vel: cells.ComponentId,
+    c_wing: cells.ComponentId,
+    c_meta: cells.ComponentId,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    prefer_perched: bool,
+    mut rng: u64,
+    fallback_x: f32,
+    fallback_y: f32,
+    fallback_z: f32,
+) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32) fails { cells.Error } {
+    let timbre_seed = rng_unit_val(mut rng)
+    let archs = w.query_matched_archetypes(q_birds)?
+    if (archs.len() == 0u64) {
+        return (fallback_x, fallback_y, fallback_z, 0.0, 0.0, 0.0, -1.0, 1.0, timbre_seed)
+    }
+    let arch = archs[0]
+    let n = w.archetype_len(arch)?
+    if (n == 0u64) {
+        return (fallback_x, fallback_y, fallback_z, 0.0, 0.0, 0.0, -1.0, 1.0, timbre_seed)
+    }
+    let px = w.archetype_float_lane_view(arch, c_pos, 0u64)?
+    let py = w.archetype_float_lane_view(arch, c_pos, 1u64)?
+    let pz = w.archetype_float_lane_view(arch, c_pos, 2u64)?
+    let pscale = w.archetype_float_lane_view(arch, c_pos, 3u64)?
+    let vx = w.archetype_float_lane_view(arch, c_vel, 0u64)?
+    let vy = w.archetype_float_lane_view(arch, c_vel, 1u64)?
+    let vz = w.archetype_float_lane_view(arch, c_vel, 2u64)?
+    let wstate = w.archetype_float_lane_view(arch, c_wing, 3u64)?
+    let tint = w.archetype_float_lane_view(arch, c_meta, 3u64)?
+
+    let start = rng_next_val(mut rng) % n
+    let chosen = start
+    let bias_near = rng_unit_val(mut rng) < 0.45
+    if (bias_near) {
+        let best_d2: f32 = 1.0e12
+        for k in 0..24u64 {
+            let idx = (start + k * 53u64) % n
+            let match_state = if (prefer_perched) { wstate[idx] == STATE_PERCHED } else { wstate[idx] != STATE_PERCHED }
+            if (!match_state) {
+                continue
+            }
+            let dx = px[idx] - lx
+            let dy = py[idx] - ly
+            let dz = pz[idx] - lz
+            let d2 = dx * dx + dy * dy + dz * dz
+            if (d2 < best_d2) {
+                best_d2 = d2
+                chosen = idx
+            }
+        }
+    } else {
+        for k in 0..20u64 {
+            let idx = (start + k * 37u64) % n
+            if (prefer_perched && wstate[idx] == STATE_PERCHED) {
+                chosen = idx
+                break
+            } else if (!prefer_perched && wstate[idx] != STATE_PERCHED) {
+                chosen = idx
+                break
+            }
+        }
+    }
+    let voice_base = clamp_f32(1.16 - (pscale[chosen] - 0.44) * 0.9 + (tint[chosen] - 0.5) * 0.24, 0.78, 1.34)
+    let mixed = clamp_f32(tint[chosen] * 0.35 + timbre_seed * 0.65, 0.0, 1.0)
+    (px[chosen], py[chosen], pz[chosen], vx[chosen], vy[chosen], vz[chosen], chosen.to_f32(), voice_base, mixed)
+}
+
 priv fn push_flock_audio_cue(
     mut s: FlockSim,
     kind: f32,
@@ -984,9 +1160,14 @@ priv fn push_flock_audio_cue(
     if (a_gain <= 0.01) {
         return
     }
-    let x = s.flock_cx
-    let y = s.flock_cy
-    let z = s.flock_cz
+    let cx = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 0u64)?
+    let cy = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 1u64)?
+    let cz = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 2u64)?
+    let hawk_active = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_ACTIVE)? > 0.5
+
+    let x = cx
+    let y = cy
+    let z = cz
     let vx: f32 = 0.0
     let vy: f32 = 0.0
     let vz: f32 = 0.0
@@ -994,62 +1175,31 @@ priv fn push_flock_audio_cue(
     let voice_base: f32 = 1.0
     let timbre_seed = rng_unit(mut s)
 
-    if (from_hawk && s.hawk_active) {
-        x = s.hawk_x
-        y = s.hawk_y
-        z = s.hawk_z
-        vx = s.hawk_vx
-        vy = s.hawk_vy
-        vz = s.hawk_vz
+    if (from_hawk && hawk_active) {
+        x = s.w.get_float_lane(s.hawk_entity, s.c_pos, 0u64)?
+        y = s.w.get_float_lane(s.hawk_entity, s.c_pos, 1u64)?
+        z = s.w.get_float_lane(s.hawk_entity, s.c_pos, 2u64)?
+        vx = s.w.get_float_lane(s.hawk_entity, s.c_vel, 0u64)?
+        vy = s.w.get_float_lane(s.hawk_entity, s.c_vel, 1u64)?
+        vz = s.w.get_float_lane(s.hawk_entity, s.c_vel, 2u64)?
         bird_id = -1.0
-    } else if (s.bird_count > 0u32) {
-        let n = s.bird_count.to_u64()
-        let start = rng_next_u64(mut s) % n
-        let chosen = start
-        let bias_near = rng_unit(mut s) < 0.45
-        if (bias_near) {
-            let best_d2: f32 = 1.0e12
-            let lx = s.listener_x
-            let ly = s.listener_y
-            let lz = s.listener_z
-            for k in 0..24u64 {
-                let idx = (start + k * 53u64) % n
-                let match_state = if (prefer_perched) { s.wstate[idx] == STATE_PERCHED } else { s.wstate[idx] != STATE_PERCHED }
-                if (!match_state) {
-                    continue
-                }
-                let dx = s.px[idx] - lx
-                let dy = s.py[idx] - ly
-                let dz = s.pz[idx] - lz
-                let d2 = dx * dx + dy * dy + dz * dz
-                if (d2 < best_d2) {
-                    best_d2 = d2
-                    chosen = idx
-                }
-            }
-        } else {
-            for k in 0..20u64 {
-                let idx = (start + k * 37u64) % n
-                if (prefer_perched && s.wstate[idx] == STATE_PERCHED) {
-                    chosen = idx
-                    break
-                } else if (!prefer_perched && s.wstate[idx] != STATE_PERCHED) {
-                    chosen = idx
-                    break
-                }
-            }
-        }
-        x = s.px[chosen]
-        y = s.py[chosen]
-        z = s.pz[chosen]
-        vx = s.vx[chosen]
-        vy = s.vy[chosen]
-        vz = s.vz[chosen]
-        bird_id = chosen.to_f32()
-        // Smaller starlings naturally sing slightly higher; tint adds per-bird vocal identity.
-        voice_base = clamp_f32(1.16 - (s.pscale[chosen] - 0.44) * 0.9 + (s.tint[chosen] - 0.5) * 0.24, 0.78, 1.34)
-        let mixed = s.tint[chosen] * 0.35 + timbre_seed * 0.65
-        timbre_seed = clamp_f32(mixed, 0.0, 1.0)
+    } else {
+        let r = s.rng
+        let picked = pick_vocal_bird_from_world(
+            s.w, s.q_birds, s.c_pos, s.c_vel, s.c_wing, s.c_meta,
+            s.listener_x, s.listener_y, s.listener_z, prefer_perched, mut r,
+            cx, cy, cz,
+        )?
+        s.rng = r
+        x = picked.0
+        y = picked.1
+        z = picked.2
+        vx = picked.3
+        vy = picked.4
+        vz = picked.5
+        bird_id = picked.6
+        voice_base = picked.7
+        timbre_seed = picked.8
     }
 
     let inten_base = if (raw_intensity > 0.0) { raw_intensity } else { 0.7 }
@@ -1106,26 +1256,21 @@ priv fn push_water_audio_cue(
 }
 
 priv fn active_bread_count(s: FlockSim) -> u32 {
+    let archs = s.w.query_matched_archetypes(s.q_bread) catch { err => { let _ = err; return 0u32 } }
     let c: u32 = 0u32
-    for i in 0..MAX_BREAD {
-        if (s.bread_active[i]) {
-            c += 1u32
+    for ai in 0..archs.len() {
+        let act = s.w.archetype_float_lane_view(archs[ai], s.c_bread_state, BREAD_ST_ACTIVE) catch { err => { let _ = err; return c } }
+        for i in 0..act.len() {
+            if (act[i] > 0.5) {
+                c += 1u32
+            }
         }
     }
     c
 }
 
-priv fn populate_fish(mut s: FlockSim) fails { cells.Error } {
-    s.fish_x.clear()
-    s.fish_y.clear()
-    s.fish_z.clear()
-    s.fish_vx.clear()
-    s.fish_vz.clear()
-    s.fish_scale.clear()
-    s.fish_phase.clear()
-    s.fish_state.clear()
-    s.fish_slot.clear()
-    let _ = s.w.spawn_batch_with([s.c_pos, s.c_fish], FISH_COUNT)?
+priv fn populate_fish_and_bread(mut s: FlockSim) fails { cells.Error } {
+    let fish_ents = s.w.spawn_batch_with([s.c_pos, s.c_vel, s.c_fish_state, s.c_fish], FISH_COUNT)?
     for i in 0..FISH_COUNT {
         let ang = rng_range(mut s, 0.0, TWO_PI)
         let rad = if (i < 10u64) {
@@ -1141,331 +1286,413 @@ priv fn populate_fish(mut s: FlockSim) fails { cells.Error } {
         let fy = rng_range(mut s, -0.82, -0.18)
         let spd = rng_range(mut s, 0.75, 1.55)
         let h = rng_range(mut s, 0.0, TWO_PI)
-        s.fish_x.push(fx)
-        s.fish_y.push(fy)
-        s.fish_z.push(fz)
-        s.fish_vx.push(std.f32.cos(h) * spd)
-        s.fish_vz.push(std.f32.sin(h) * spd)
-        s.fish_scale.push(rng_range(mut s, 0.28, 0.52))
-        s.fish_phase.push(rng_range(mut s, 0.0, TWO_PI))
-        s.fish_state.push(FISH_KIND_SWIM)
-        s.fish_slot.push(-1.0)
+        let eid = fish_ents[i]
+        s.w.set_floats(eid, s.c_pos, [fx, fy, fz, rng_range(mut s, 0.28, 0.52)])?
+        s.w.set_floats(eid, s.c_vel, [std.f32.cos(h) * spd, 0.0, std.f32.sin(h) * spd, spd])?
+        s.w.set_floats(eid, s.c_fish_state, [rng_range(mut s, 0.0, TWO_PI), FISH_KIND_SWIM, -1.0, 0.0])?
     }
 
-    s.bread_x.clear()
-    s.bread_y.clear()
-    s.bread_z.clear()
-    s.bread_vx.clear()
-    s.bread_vy.clear()
-    s.bread_vz.clear()
-    s.bread_life.clear()
-    s.bread_active.clear()
-    for _ in 0..MAX_BREAD {
-        s.bread_x.push(0.0)
-        s.bread_y.push(0.0)
-        s.bread_z.push(0.0)
-        s.bread_vx.push(0.0)
-        s.bread_vy.push(0.0)
-        s.bread_vz.push(0.0)
-        s.bread_life.push(0.0)
-        s.bread_active.push(false)
+    let bread_ents = s.w.spawn_batch_with([s.c_pos, s.c_vel, s.c_bread_state, s.c_bread], MAX_BREAD)?
+    for i in 0..MAX_BREAD {
+        let eid = bread_ents[i]
+        s.w.set_floats(eid, s.c_pos, [0.0, 0.0, 0.0, 0.11])?
+        s.w.set_floats(eid, s.c_vel, [0.0, 0.0, 0.0, 0.0])?
+        s.w.set_floats(eid, s.c_bread_state, [0.0, 0.0, 0.0, 0.0])?
     }
 
-    s.fisher_state = FISHER_PREP_BAIT
-    s.fisher_timer = 1.4
-    s.fisher_rod_bend = 0.04
-    s.fisher_arm_pose = -0.25
-    s.fisher_bobber_x = BOBBER_BASE_X
-    s.fisher_bobber_y = 0.02
-    s.fisher_bobber_z = BOBBER_BASE_Z
-    s.fisher_bob_target_x = BOBBER_BASE_X
-    s.fisher_bob_target_z = BOBBER_BASE_Z
-    s.fisher_caught = 0u32
-    s.fisher_hooked_idx = -1
-    s.fisher_splash_pulse = 0.0
-    s.fisher_splash_x = BOBBER_BASE_X
-    s.fisher_splash_z = BOBBER_BASE_Z
-    s.fisher_bait_active = 0.0
-    s.fisher_bread_tossed = false
-    s.fisher_bite_sounded = false
-    s.fisher_catch_cursor = 0u32
+    s.w.set_floats(s.fisher_entity, s.c_fisher_state, [
+        FISHER_PREP_BAIT,   // 0: state
+        1.4,                // 1: timer
+        0.04,               // 2: rod_bend
+        -0.25,              // 3: arm_pose
+        BOBBER_BASE_X,      // 4: bobber_x
+        0.02,               // 5: bobber_y
+        BOBBER_BASE_Z,      // 6: bobber_z
+        BOBBER_BASE_X,      // 7: bob_target_x
+        BOBBER_BASE_Z,      // 8: bob_target_z
+        0.0,                // 9: caught
+        -1.0,               // 10: hooked_idx
+        0.0,                // 11: splash_pulse
+        BOBBER_BASE_X,      // 12: splash_x
+        BOBBER_BASE_Z,      // 13: splash_z
+        0.0,                // 14: bait_active
+        0.0,                // 15: bread_tossed
+        0.0,                // 16: bite_sounded
+        0.0,                // 17: catch_cursor
+    ])?
 }
 
-priv fn spawn_bread_crumb(mut s: FlockSim, tx: f32, tz: f32) {
-    let slot: u64 = MAX_BREAD
+priv fn spawn_bread_crumb_local(
+    tx: f32,
+    tz: f32,
+    mut bread_x: [f32],
+    mut bread_y: [f32],
+    mut bread_z: [f32],
+    mut bread_vx: [f32],
+    mut bread_vy: [f32],
+    mut bread_vz: [f32],
+    mut bread_life: [f32],
+    mut bread_active: [f32],
+    mut rng: u64,
+) {
+    let n = bread_active.len()
+    if (n == 0u64) {
+        return
+    }
+    let slot: u64 = n
     let oldest_life: f32 = 1.0e9
     let oldest_slot: u64 = 0u64
-    for i in 0..MAX_BREAD {
-        if (!s.bread_active[i]) {
+    for i in 0..n {
+        if (bread_active[i] <= 0.5) {
             slot = i
             break
         }
-        if (s.bread_life[i] < oldest_life) {
-            oldest_life = s.bread_life[i]
+        if (bread_life[i] < oldest_life) {
+            oldest_life = bread_life[i]
             oldest_slot = i
         }
     }
-    let idx = if (slot < MAX_BREAD) { slot } else { oldest_slot }
-    let ox = BOAT_X + BOAT_SIN * 0.45 + rng_range(mut s, -0.18, 0.18)
-    let oz = BOAT_Z + BOAT_COS * 0.45 + rng_range(mut s, -0.18, 0.18)
-    let flight_t = rng_range(mut s, 0.58, 0.78)
+    let idx = if (slot < n) { slot } else { oldest_slot }
+    let ox = BOAT_X + BOAT_SIN * 0.45 + rng_range_val(mut rng, -0.18, 0.18)
+    let oz = BOAT_Z + BOAT_COS * 0.45 + rng_range_val(mut rng, -0.18, 0.18)
+    let flight_t = rng_range_val(mut rng, 0.58, 0.78)
     let oy: f32 = 1.02
-    s.bread_x[idx] = ox
-    s.bread_y[idx] = oy
-    s.bread_z[idx] = oz
-    s.bread_vx[idx] = (tx - ox) / flight_t
-    s.bread_vz[idx] = (tz - oz) / flight_t
-    s.bread_vy[idx] = (0.04 - oy + 0.5 * 9.81 * flight_t * flight_t) / flight_t
-    s.bread_life[idx] = rng_range(mut s, 14.0, 22.0)
-    s.bread_active[idx] = true
+    bread_x[idx] = ox
+    bread_y[idx] = oy
+    bread_z[idx] = oz
+    bread_vx[idx] = (tx - ox) / flight_t
+    bread_vz[idx] = (tz - oz) / flight_t
+    bread_vy[idx] = (0.04 - oy + 0.5 * 9.81 * flight_t * flight_t) / flight_t
+    bread_life[idx] = rng_range_val(mut rng, 14.0, 22.0)
+    bread_active[idx] = 1.0
 }
 
-priv fn step_fishing(mut s: FlockSim, dt: f32) {
+priv fn count_active_bread(bread_active: [f32]) -> u32 {
+    let c: u32 = 0u32
+    for bi in 0..bread_active.len() {
+        if (bread_active[bi] > 0.5) {
+            c += 1u32
+        }
+    }
+    c
+}
+
+priv fn step_fishing(mut s: FlockSim, dt: f32) fails { cells.Error } {
     let t = s.sim_time
-    if (s.fisher_splash_pulse > 0.0) {
-        s.fisher_splash_pulse = max_f32(0.0, s.fisher_splash_pulse - dt * 1.15)
+
+    // Read fisher state from cells.World
+    let f_state = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_STATE)?
+    let f_timer = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_TIMER)?
+    let f_rod_bend = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_ROD_BEND)?
+    let f_arm_pose = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_ARM_POSE)?
+    let f_bob_x = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_BOBBER_X)?
+    let f_bob_y = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_BOBBER_Y)?
+    let f_bob_z = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_BOBBER_Z)?
+    let f_tgt_x = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_BOB_TARGET_X)?
+    let f_tgt_z = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_BOB_TARGET_Z)?
+    let f_caught = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_CAUGHT)?.to_u32()
+    let f_hooked = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_HOOKED_IDX)?.to_i32()
+    let f_splash = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_SPLASH_PULSE)?
+    let f_splash_x = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_SPLASH_X)?
+    let f_splash_z = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_SPLASH_Z)?
+    let f_bait = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_BAIT_ACTIVE)?
+    let f_bread_tossed = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_BREAD_TOSSED)? > 0.5
+    let f_bite_sounded = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_BITE_SOUNDED)? > 0.5
+    let f_cursor = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_CATCH_CURSOR)?.to_u32()
+
+    // Read bread crumbs & fish from cells.World into transient local arrays
+    let bread_x: Vec<f32> = []
+    let bread_y: Vec<f32> = []
+    let bread_z: Vec<f32> = []
+    let bread_vx: Vec<f32> = []
+    let bread_vy: Vec<f32> = []
+    let bread_vz: Vec<f32> = []
+    let bread_life: Vec<f32> = []
+    let bread_active: Vec<f32> = []
+    read_query_lane(s.w, s.q_bread, s.c_pos, 0u64, mut bread_x)?
+    read_query_lane(s.w, s.q_bread, s.c_pos, 1u64, mut bread_y)?
+    read_query_lane(s.w, s.q_bread, s.c_pos, 2u64, mut bread_z)?
+    read_query_lane(s.w, s.q_bread, s.c_vel, 0u64, mut bread_vx)?
+    read_query_lane(s.w, s.q_bread, s.c_vel, 1u64, mut bread_vy)?
+    read_query_lane(s.w, s.q_bread, s.c_vel, 2u64, mut bread_vz)?
+    read_query_lane(s.w, s.q_bread, s.c_bread_state, BREAD_ST_LIFE, mut bread_life)?
+    read_query_lane(s.w, s.q_bread, s.c_bread_state, BREAD_ST_ACTIVE, mut bread_active)?
+
+    let fish_x: Vec<f32> = []
+    let fish_y: Vec<f32> = []
+    let fish_z: Vec<f32> = []
+    let fish_vx: Vec<f32> = []
+    let fish_vz: Vec<f32> = []
+    let fish_phase: Vec<f32> = []
+    let fish_state: Vec<f32> = []
+    let fish_slot: Vec<f32> = []
+    read_query_lane(s.w, s.q_fish, s.c_pos, 0u64, mut fish_x)?
+    read_query_lane(s.w, s.q_fish, s.c_pos, 1u64, mut fish_y)?
+    read_query_lane(s.w, s.q_fish, s.c_pos, 2u64, mut fish_z)?
+    read_query_lane(s.w, s.q_fish, s.c_vel, 0u64, mut fish_vx)?
+    read_query_lane(s.w, s.q_fish, s.c_vel, 2u64, mut fish_vz)?
+    read_query_lane(s.w, s.q_fish, s.c_fish_state, FISH_ST_PHASE, mut fish_phase)?
+    read_query_lane(s.w, s.q_fish, s.c_fish_state, FISH_ST_STATE, mut fish_state)?
+    read_query_lane(s.w, s.q_fish, s.c_fish_state, FISH_ST_SLOT, mut fish_slot)?
+
+    let bn = bread_active.len()
+    let fn_cnt = fish_x.len()
+    if (f_hooked >= fn_cnt.to_i32()) {
+        f_hooked = -1
     }
 
-    // 1. Update bread crumbs: parabolic toss arc -> water plop -> gentle bobbing drift -> decay
-    for i in 0..MAX_BREAD {
-        if (!s.bread_active[i]) {
+    if (f_splash > 0.0) {
+        f_splash = max_f32(0.0, f_splash - dt * 1.15)
+    }
+
+    // 1. Update bread crumbs
+    for i in 0..bn {
+        if (bread_active[i] <= 0.5) {
             continue
         }
-        if (s.bread_y[i] > 0.05 || s.bread_vy[i] != 0.0) {
-            s.bread_vy[i] -= 9.81 * dt
-            s.bread_x[i] += s.bread_vx[i] * dt
-            s.bread_y[i] += s.bread_vy[i] * dt
-            s.bread_z[i] += s.bread_vz[i] * dt
-            if (s.bread_y[i] <= 0.03) {
-                s.bread_y[i] = 0.03
-                s.bread_vx[i] = rng_range(mut s, -0.06, 0.06)
-                s.bread_vy[i] = 0.0
-                s.bread_vz[i] = rng_range(mut s, -0.06, 0.06)
-                s.fisher_splash_pulse = max_f32(s.fisher_splash_pulse, 0.65)
-                s.fisher_splash_x = s.bread_x[i]
-                s.fisher_splash_z = s.bread_z[i]
-                push_water_audio_cue(mut s, AUDIO_CUE_PLOP, s.bread_x[i], 0.0, s.bread_z[i], 0.55, rng_range(mut s, 1.05, 1.32), 0.22)
+        if (bread_y[i] > 0.05 || bread_vy[i] != 0.0) {
+            bread_vy[i] -= 9.81 * dt
+            bread_x[i] += bread_vx[i] * dt
+            bread_y[i] += bread_vy[i] * dt
+            bread_z[i] += bread_vz[i] * dt
+            if (bread_y[i] <= 0.03) {
+                bread_y[i] = 0.03
+                bread_vx[i] = rng_range(mut s, -0.06, 0.06)
+                bread_vy[i] = 0.0
+                bread_vz[i] = rng_range(mut s, -0.06, 0.06)
+                f_splash = max_f32(f_splash, 0.65)
+                f_splash_x = bread_x[i]
+                f_splash_z = bread_z[i]
+                push_water_audio_cue(mut s, AUDIO_CUE_PLOP, bread_x[i], 0.0, bread_z[i], 0.55, rng_range(mut s, 1.05, 1.32), 0.22)
             }
         } else {
-            s.bread_x[i] += (s.bread_vx[i] + std.f32.sin(t * 0.7 + i.to_f32()) * 0.04) * dt
-            s.bread_z[i] += (s.bread_vz[i] + std.f32.cos(t * 0.6 + i.to_f32()) * 0.04) * dt
-            s.bread_y[i] = 0.025 + std.f32.sin(t * 2.2 + i.to_f32() * 1.9) * 0.014
-            s.bread_life[i] -= dt
-            if (s.bread_life[i] <= 0.0) {
-                s.bread_active[i] = false
+            bread_x[i] += (bread_vx[i] + std.f32.sin(t * 0.7 + i.to_f32()) * 0.04) * dt
+            bread_z[i] += (bread_vz[i] + std.f32.cos(t * 0.6 + i.to_f32()) * 0.04) * dt
+            bread_y[i] = 0.025 + std.f32.sin(t * 2.2 + i.to_f32() * 1.9) * 0.014
+            bread_life[i] -= dt
+            if (bread_life[i] <= 0.0) {
+                bread_active[i] = 0.0
             }
         }
     }
 
     // 2. Old man fishing state machine
-    s.fisher_timer -= dt
-    let st = s.fisher_state
+    f_timer -= dt
+    let st = f_state
 
     if (st == FISHER_PREP_BAIT) {
-        s.fisher_bait_active = 0.0
-        s.fisher_arm_pose += (-0.36 + std.f32.sin(t * 3.8) * 0.14 - s.fisher_arm_pose) * clamp_f32(dt * 5.0, 0.0, 1.0)
-        s.fisher_rod_bend += (0.04 - s.fisher_rod_bend) * clamp_f32(dt * 4.5, 0.0, 1.0)
-        s.fisher_bobber_x += (BOBBER_BASE_X - s.fisher_bobber_x) * clamp_f32(dt * 4.0, 0.0, 1.0)
-        s.fisher_bobber_z += (BOBBER_BASE_Z - s.fisher_bobber_z) * clamp_f32(dt * 4.0, 0.0, 1.0)
-        s.fisher_bobber_y += (0.72 - s.fisher_bobber_y) * clamp_f32(dt * 4.0, 0.0, 1.0)
-        if (s.fisher_timer <= 0.0) {
-            let bc = active_bread_count(s)
-            if (bc < 2u32 || rng_unit(mut s) < 0.58) {
-                s.fisher_state = FISHER_TOSS_BREAD
-                s.fisher_timer = 1.0
-                s.fisher_bread_tossed = false
+        f_bait = 0.0
+        f_arm_pose += (-0.36 + std.f32.sin(t * 3.8) * 0.14 - f_arm_pose) * clamp_f32(dt * 5.0, 0.0, 1.0)
+        f_rod_bend += (0.04 - f_rod_bend) * clamp_f32(dt * 4.5, 0.0, 1.0)
+        f_bob_x += (BOBBER_BASE_X - f_bob_x) * clamp_f32(dt * 4.0, 0.0, 1.0)
+        f_bob_z += (BOBBER_BASE_Z - f_bob_z) * clamp_f32(dt * 4.0, 0.0, 1.0)
+        f_bob_y += (0.72 - f_bob_y) * clamp_f32(dt * 4.0, 0.0, 1.0)
+        if (f_timer <= 0.0) {
+            if (count_active_bread(bread_active.view_of()) < 2u32 || rng_unit(mut s) < 0.58) {
+                f_state = FISHER_TOSS_BREAD
+                f_timer = 1.0
+                f_bread_tossed = false
             } else {
-                s.fisher_state = FISHER_CAST
-                s.fisher_timer = 0.85
+                f_state = FISHER_CAST
+                f_timer = 0.85
             }
         }
     } else if (st == FISHER_TOSS_BREAD) {
-        let p = clamp_f32(1.0 - s.fisher_timer / 1.0, 0.0, 1.0)
-        let target_arm = if (p < 0.42) { -0.62 } else { 0.56 }
-        s.fisher_arm_pose += (target_arm - s.fisher_arm_pose) * clamp_f32(dt * 8.0, 0.0, 1.0)
-        s.fisher_rod_bend += (0.06 - s.fisher_rod_bend) * clamp_f32(dt * 5.0, 0.0, 1.0)
-        if (!s.fisher_bread_tossed && p >= 0.45) {
-            s.fisher_bread_tossed = true
+        let p = clamp_f32(1.0 - f_timer / 1.0, 0.0, 1.0)
+        let target_arm: f32 = if (p < 0.42) { -0.62 } else { 0.56 }
+        f_arm_pose += (target_arm - f_arm_pose) * clamp_f32(dt * 8.0, 0.0, 1.0)
+        f_rod_bend += (0.06 - f_rod_bend) * clamp_f32(dt * 5.0, 0.0, 1.0)
+        if (!f_bread_tossed && p >= 0.45 && bn > 0u64) {
+            f_bread_tossed = true
             let n_crumbs = if (rng_unit(mut s) < 0.5) { 3u32 } else { 2u32 }
             for _ in 0..n_crumbs {
                 let tx = BOBBER_BASE_X + rng_range(mut s, -1.8, 1.8)
                 let tz = BOBBER_BASE_Z + rng_range(mut s, -2.1, 2.1)
-                spawn_bread_crumb(mut s, tx, tz)
+                let r = s.rng
+                spawn_bread_crumb_local(
+                    tx, tz,
+                    mut bread_x.items.slice_mut(0u64, bn),
+                    mut bread_y.items.slice_mut(0u64, bn),
+                    mut bread_z.items.slice_mut(0u64, bn),
+                    mut bread_vx.items.slice_mut(0u64, bn),
+                    mut bread_vy.items.slice_mut(0u64, bn),
+                    mut bread_vz.items.slice_mut(0u64, bn),
+                    mut bread_life.items.slice_mut(0u64, bn),
+                    mut bread_active.items.slice_mut(0u64, bn),
+                    mut r,
+                )
+                s.rng = r
             }
         }
-        if (s.fisher_timer <= 0.0) {
-            s.fisher_state = FISHER_CAST
-            s.fisher_timer = 0.85
+        if (f_timer <= 0.0) {
+            f_state = FISHER_CAST
+            f_timer = 0.85
         }
     } else if (st == FISHER_CAST) {
-        let p = clamp_f32(1.0 - s.fisher_timer / 0.85, 0.0, 1.0)
-        let target_arm = if (p < 0.45) { -0.78 } else { 0.68 }
-        let target_bend = if (p < 0.45) { 0.28 } else { 0.14 }
-        s.fisher_arm_pose += (target_arm - s.fisher_arm_pose) * clamp_f32(dt * 11.0, 0.0, 1.0)
-        s.fisher_rod_bend += (target_bend - s.fisher_rod_bend) * clamp_f32(dt * 10.0, 0.0, 1.0)
+        let p = clamp_f32(1.0 - f_timer / 0.85, 0.0, 1.0)
+        let target_arm: f32 = if (p < 0.45) { -0.78 } else { 0.68 }
+        let target_bend: f32 = if (p < 0.45) { 0.28 } else { 0.14 }
+        f_arm_pose += (target_arm - f_arm_pose) * clamp_f32(dt * 11.0, 0.0, 1.0)
+        f_rod_bend += (target_bend - f_rod_bend) * clamp_f32(dt * 10.0, 0.0, 1.0)
         if (p >= 0.55) {
             let f = (p - 0.55) / 0.45
-            s.fisher_bobber_x = BOBBER_BASE_X + (s.fisher_bob_target_x - BOBBER_BASE_X) * f
-            s.fisher_bobber_z = BOBBER_BASE_Z + (s.fisher_bob_target_z - BOBBER_BASE_Z) * f
-            s.fisher_bobber_y = 0.04 + (1.0 - f) * 1.4
+            f_bob_x = BOBBER_BASE_X + (f_tgt_x - BOBBER_BASE_X) * f
+            f_bob_z = BOBBER_BASE_Z + (f_tgt_z - BOBBER_BASE_Z) * f
+            f_bob_y = 0.04 + (1.0 - f) * 1.4
         }
-        if (s.fisher_timer <= 0.0) {
+        if (f_timer <= 0.0) {
             let tx = BOBBER_BASE_X + rng_range(mut s, -1.35, 1.35)
             let tz = BOBBER_BASE_Z + rng_range(mut s, -1.55, 1.55)
-            s.fisher_bob_target_x = tx
-            s.fisher_bob_target_z = tz
-            s.fisher_bobber_x = tx
-            s.fisher_bobber_y = 0.02
-            s.fisher_bobber_z = tz
-            s.fisher_bait_active = 1.0
-            s.fisher_splash_pulse = 0.92
-            s.fisher_splash_x = tx
-            s.fisher_splash_z = tz
+            f_tgt_x = tx
+            f_tgt_z = tz
+            f_bob_x = tx
+            f_bob_y = 0.02
+            f_bob_z = tz
+            f_bait = 1.0
+            f_splash = 0.92
+            f_splash_x = tx
+            f_splash_z = tz
             push_water_audio_cue(mut s, AUDIO_CUE_PLOP, tx, 0.0, tz, 0.72, rng_range(mut s, 0.85, 1.08), 0.28)
-            s.fisher_state = FISHER_WAIT
-            s.fisher_timer = rng_range(mut s, 8.5, 13.0)
+            f_state = FISHER_WAIT
+            f_timer = rng_range(mut s, 8.5, 13.0)
         }
     } else if (st == FISHER_WAIT) {
-        s.fisher_bait_active = 1.0
-        s.fisher_arm_pose += (0.08 + std.f32.sin(t * 1.2) * 0.05 - s.fisher_arm_pose) * clamp_f32(dt * 4.0, 0.0, 1.0)
-        s.fisher_rod_bend += (0.12 + std.f32.sin(t * 1.8) * 0.02 - s.fisher_rod_bend) * clamp_f32(dt * 4.0, 0.0, 1.0)
-        s.fisher_bobber_x += (s.fisher_bob_target_x + std.f32.sin(t * 0.8) * 0.12 - s.fisher_bobber_x) * clamp_f32(dt * 3.0, 0.0, 1.0)
-        s.fisher_bobber_z += (s.fisher_bob_target_z + std.f32.cos(t * 0.65) * 0.12 - s.fisher_bobber_z) * clamp_f32(dt * 3.0, 0.0, 1.0)
-        s.fisher_bobber_y = 0.015 + std.f32.sin(t * 2.4) * 0.022
-        if (s.fisher_timer <= 0.0) {
-            if (active_bread_count(s) == 0u32) {
-                s.fisher_state = FISHER_TOSS_BREAD
-                s.fisher_timer = 1.0
-                s.fisher_bread_tossed = false
+        f_bait = 1.0
+        f_arm_pose += (0.08 + std.f32.sin(t * 1.2) * 0.05 - f_arm_pose) * clamp_f32(dt * 4.0, 0.0, 1.0)
+        f_rod_bend += (0.12 + std.f32.sin(t * 1.8) * 0.02 - f_rod_bend) * clamp_f32(dt * 4.0, 0.0, 1.0)
+        f_bob_x += (f_tgt_x + std.f32.sin(t * 0.8) * 0.12 - f_bob_x) * clamp_f32(dt * 3.0, 0.0, 1.0)
+        f_bob_z += (f_tgt_z + std.f32.cos(t * 0.65) * 0.12 - f_bob_z) * clamp_f32(dt * 3.0, 0.0, 1.0)
+        f_bob_y = 0.015 + std.f32.sin(t * 2.4) * 0.022
+        if (f_timer <= 0.0) {
+            if (count_active_bread(bread_active.view_of()) == 0u32) {
+                f_state = FISHER_TOSS_BREAD
+                f_timer = 1.0
+                f_bread_tossed = false
             } else {
-                s.fisher_state = FISHER_PREP_BAIT
-                s.fisher_timer = rng_range(mut s, 1.2, 2.0)
+                f_state = FISHER_PREP_BAIT
+                f_timer = rng_range(mut s, 1.2, 2.0)
             }
         }
     } else if (st == FISHER_BITE) {
-        s.fisher_bait_active = 1.0
+        f_bait = 1.0
         let jiggle = std.f32.sin(t * 26.0)
-        s.fisher_bobber_y = -0.17 + jiggle * 0.09
-        s.fisher_rod_bend += (0.56 + jiggle * 0.14 - s.fisher_rod_bend) * clamp_f32(dt * 14.0, 0.0, 1.0)
-        s.fisher_arm_pose += (0.28 + jiggle * 0.10 - s.fisher_arm_pose) * clamp_f32(dt * 10.0, 0.0, 1.0)
-        s.fisher_splash_pulse = max_f32(s.fisher_splash_pulse, 0.72)
-        s.fisher_splash_x = s.fisher_bobber_x
-        s.fisher_splash_z = s.fisher_bobber_z
-        if (!s.fisher_bite_sounded) {
-            s.fisher_bite_sounded = true
-            push_water_audio_cue(mut s, AUDIO_CUE_PLOP, s.fisher_bobber_x, 0.0, s.fisher_bobber_z, 0.90, rng_range(mut s, 0.72, 0.92), 0.34)
+        f_bob_y = -0.17 + jiggle * 0.09
+        f_rod_bend += (0.56 + jiggle * 0.14 - f_rod_bend) * clamp_f32(dt * 14.0, 0.0, 1.0)
+        f_arm_pose += (0.28 + jiggle * 0.10 - f_arm_pose) * clamp_f32(dt * 10.0, 0.0, 1.0)
+        f_splash = max_f32(f_splash, 0.72)
+        f_splash_x = f_bob_x
+        f_splash_z = f_bob_z
+        if (!f_bite_sounded) {
+            f_bite_sounded = true
+            push_water_audio_cue(mut s, AUDIO_CUE_PLOP, f_bob_x, 0.0, f_bob_z, 0.90, rng_range(mut s, 0.72, 0.92), 0.34)
         }
-        if (s.fisher_timer <= 0.0) {
-            s.fisher_bite_sounded = false
+        if (f_timer <= 0.0) {
+            f_bite_sounded = false
             let caught_roll = rng_unit(mut s)
-            if (s.fisher_hooked_idx >= 0 && caught_roll < 0.66) {
-                let hi = s.fisher_hooked_idx.to_u64()
-                s.fish_state[hi] = FISH_KIND_HOOKED
-                s.fisher_state = FISHER_REEL
-                s.fisher_timer = 1.65
-                s.fisher_splash_pulse = 1.0
-                s.fisher_splash_x = s.fisher_bobber_x
-                s.fisher_splash_z = s.fisher_bobber_z
-                push_water_audio_cue(mut s, AUDIO_CUE_SPLASH, s.fisher_bobber_x, 0.0, s.fisher_bobber_z, 1.05, rng_range(mut s, 0.88, 1.16), 0.56)
+            if (f_hooked >= 0 && caught_roll < 0.66) {
+                let hi = f_hooked.to_u64()
+                fish_state[hi] = FISH_KIND_HOOKED
+                f_state = FISHER_REEL
+                f_timer = 1.65
+                f_splash = 1.0
+                f_splash_x = f_bob_x
+                f_splash_z = f_bob_z
+                push_water_audio_cue(mut s, AUDIO_CUE_SPLASH, f_bob_x, 0.0, f_bob_z, 1.05, rng_range(mut s, 0.88, 1.16), 0.56)
             } else {
-                // Escaped: dart fish away from bobber
-                if (s.fisher_hooked_idx >= 0) {
-                    let hi = s.fisher_hooked_idx.to_u64()
+                if (f_hooked >= 0) {
+                    let hi = f_hooked.to_u64()
                     let ang = rng_range(mut s, 0.0, TWO_PI)
-                    s.fish_vx[hi] = std.f32.cos(ang) * 3.8
-                    s.fish_vz[hi] = std.f32.sin(ang) * 3.8
-                    s.fish_y[hi] = -0.45
+                    fish_vx[hi] = std.f32.cos(ang) * 3.8
+                    fish_vz[hi] = std.f32.sin(ang) * 3.8
+                    fish_y[hi] = -0.45
                 }
-                s.fisher_hooked_idx = -1
-                s.fisher_state = FISHER_WAIT
-                s.fisher_timer = rng_range(mut s, 5.0, 9.0)
+                f_hooked = -1
+                f_state = FISHER_WAIT
+                f_timer = rng_range(mut s, 5.0, 9.0)
             }
         }
     } else if (st == FISHER_REEL) {
-        let p = clamp_f32(1.0 - s.fisher_timer / 1.65, 0.0, 1.0)
-        s.fisher_bait_active = 1.0
-        s.fisher_arm_pose += (-0.50 + std.f32.sin(t * 10.0) * 0.18 - s.fisher_arm_pose) * clamp_f32(dt * 9.0, 0.0, 1.0)
-        s.fisher_rod_bend += (0.86 - p * 0.25 + std.f32.sin(t * 18.0) * 0.08 - s.fisher_rod_bend) * clamp_f32(dt * 12.0, 0.0, 1.0)
-        let bx = s.fisher_bob_target_x + (BOAT_HOLD_X - s.fisher_bob_target_x) * p
-        let bz = s.fisher_bob_target_z + (BOAT_HOLD_Z - s.fisher_bob_target_z) * p
+        let p = clamp_f32(1.0 - f_timer / 1.65, 0.0, 1.0)
+        f_bait = 1.0
+        f_arm_pose += (-0.50 + std.f32.sin(t * 10.0) * 0.18 - f_arm_pose) * clamp_f32(dt * 9.0, 0.0, 1.0)
+        f_rod_bend += (0.86 - p * 0.25 + std.f32.sin(t * 18.0) * 0.08 - f_rod_bend) * clamp_f32(dt * 12.0, 0.0, 1.0)
+        let bx = f_tgt_x + (BOAT_HOLD_X - f_tgt_x) * p
+        let bz = f_tgt_z + (BOAT_HOLD_Z - f_tgt_z) * p
         let arc_y = 0.04 + std.f32.sin(p * PI) * 1.15 + p * 0.55
-        s.fisher_bobber_x = bx
-        s.fisher_bobber_z = bz
-        s.fisher_bobber_y = arc_y
-        if (s.fisher_hooked_idx >= 0) {
-            let hi = s.fisher_hooked_idx.to_u64()
-            s.fish_x[hi] = bx + std.f32.sin(t * 22.0) * 0.08 * (1.0 - p)
-            s.fish_y[hi] = max_f32(-0.08, arc_y - 0.16)
-            s.fish_z[hi] = bz + std.f32.cos(t * 19.0) * 0.08 * (1.0 - p)
-            s.fish_phase[hi] += dt * 30.0
-            if (s.fish_y[hi] < 0.18) {
-                s.fisher_splash_pulse = max_f32(s.fisher_splash_pulse, 0.65)
-                s.fisher_splash_x = bx
-                s.fisher_splash_z = bz
+        f_bob_x = bx
+        f_bob_z = bz
+        f_bob_y = arc_y
+        if (f_hooked >= 0) {
+            let hi = f_hooked.to_u64()
+            fish_x[hi] = bx + std.f32.sin(t * 22.0) * 0.08 * (1.0 - p)
+            fish_y[hi] = max_f32(-0.08, arc_y - 0.16)
+            fish_z[hi] = bz + std.f32.cos(t * 19.0) * 0.08 * (1.0 - p)
+            fish_phase[hi] += dt * 30.0
+            if (fish_y[hi] < 0.18) {
+                f_splash = max_f32(f_splash, 0.65)
+                f_splash_x = bx
+                f_splash_z = bz
             }
         }
-        if (s.fisher_timer <= 0.0) {
+        if (f_timer <= 0.0) {
             push_water_audio_cue(mut s, AUDIO_CUE_PLOP, BOAT_HOLD_X, 0.25, BOAT_HOLD_Z, 0.48, rng_range(mut s, 0.9, 1.15), 0.22)
-            s.fisher_state = FISHER_PLACE
-            s.fisher_timer = 0.85
+            f_state = FISHER_PLACE
+            f_timer = 0.85
         }
     } else if (st == FISHER_PLACE) {
-        s.fisher_bait_active = 0.0
-        s.fisher_arm_pose += (0.24 - s.fisher_arm_pose) * clamp_f32(dt * 7.0, 0.0, 1.0)
-        s.fisher_rod_bend += (0.06 - s.fisher_rod_bend) * clamp_f32(dt * 6.0, 0.0, 1.0)
-        if (s.fisher_hooked_idx >= 0) {
-            let hi = s.fisher_hooked_idx.to_u64()
-            let slot_idx = s.fisher_catch_cursor % MAX_BOAT_FISH
-            // Recycle oldest fish in pile back into the cove once boat holds MAX_BOAT_FISH
-            for k in 0..FISH_COUNT {
-                if (k != hi && s.fish_state[k] == FISH_KIND_CAUGHT && s.fish_slot[k].to_u32() == slot_idx) {
+        f_bait = 0.0
+        f_arm_pose += (0.24 - f_arm_pose) * clamp_f32(dt * 7.0, 0.0, 1.0)
+        f_rod_bend += (0.06 - f_rod_bend) * clamp_f32(dt * 6.0, 0.0, 1.0)
+        if (f_hooked >= 0) {
+            let hi = f_hooked.to_u64()
+            let slot_idx = f_cursor % MAX_BOAT_FISH
+            for k in 0..fn_cnt {
+                if (k != hi && fish_state[k] == FISH_KIND_CAUGHT && fish_slot[k].to_u32() == slot_idx) {
                     let ang = rng_range(mut s, 0.0, TWO_PI)
                     let rad = rng_range(mut s, 3.0, 9.0)
-                    s.fish_x[k] = FISH_HOME_X + std.f32.cos(ang) * rad
-                    s.fish_z[k] = FISH_HOME_Z + std.f32.sin(ang) * rad * 0.78
-                    s.fish_y[k] = rng_range(mut s, -0.75, -0.22)
-                    s.fish_state[k] = FISH_KIND_SWIM
-                    s.fish_slot[k] = -1.0
+                    fish_x[k] = FISH_HOME_X + std.f32.cos(ang) * rad
+                    fish_z[k] = FISH_HOME_Z + std.f32.sin(ang) * rad * 0.78
+                    fish_y[k] = rng_range(mut s, -0.75, -0.22)
+                    fish_state[k] = FISH_KIND_SWIM
+                    fish_slot[k] = -1.0
                 }
             }
             let row = (slot_idx / 4u32).to_f32()
             let col = (slot_idx % 4u32).to_f32() - 1.5
             let lx = col * 0.16 + rng_range(mut s, -0.04, 0.04)
             let lz = 0.25 + row * 0.24 + rng_range(mut s, -0.05, 0.05)
-            s.fish_x[hi] = BOAT_X + lx * BOAT_COS + lz * BOAT_SIN
-            s.fish_y[hi] = BOAT_HOLD_Y + (row * 0.04)
-            s.fish_z[hi] = BOAT_Z - lx * BOAT_SIN + lz * BOAT_COS
+            fish_x[hi] = BOAT_X + lx * BOAT_COS + lz * BOAT_SIN
+            fish_y[hi] = BOAT_HOLD_Y + (row * 0.04)
+            fish_z[hi] = BOAT_Z - lx * BOAT_SIN + lz * BOAT_COS
             let hy = rng_range(mut s, -0.5, 0.5)
-            s.fish_vx[hi] = std.f32.cos(hy)
-            s.fish_vz[hi] = std.f32.sin(hy)
-            s.fish_state[hi] = FISH_KIND_CAUGHT
-            s.fish_slot[hi] = slot_idx.to_f32()
-            s.fisher_catch_cursor += 1u32
-            s.fisher_caught += 1u32
-            s.fisher_hooked_idx = -1
+            fish_vx[hi] = std.f32.cos(hy)
+            fish_vz[hi] = std.f32.sin(hy)
+            fish_state[hi] = FISH_KIND_CAUGHT
+            fish_slot[hi] = slot_idx.to_f32()
+            f_cursor += 1u32
+            f_caught += 1u32
+            f_hooked = -1
         }
-        if (s.fisher_timer <= 0.0) {
-            s.fisher_state = FISHER_PREP_BAIT
-            s.fisher_timer = rng_range(mut s, 1.3, 2.2)
+        if (f_timer <= 0.0) {
+            f_state = FISHER_PREP_BAIT
+            f_timer = rng_range(mut s, 1.3, 2.2)
         }
     }
 
-    // 3. Fish school steering: avoid island/boat, attracted to bread & baited bobber
-    let can_bite = s.fisher_state == FISHER_WAIT && s.fisher_bait_active > 0.5 && s.fisher_hooked_idx < 0
-    for i in 0..FISH_COUNT {
-        let fst = s.fish_state[i]
-        if (fst != FISH_KIND_SWIM) {
+    // 3. Fish school steering
+    let can_bite = f_state == FISHER_WAIT && f_bait > 0.5 && f_hooked < 0
+    for i in 0..fn_cnt {
+        if (fish_state[i] != FISH_KIND_SWIM) {
             continue
         }
-        let x = s.fish_x[i]
-        let z = s.fish_z[i]
-        let vx = s.fish_vx[i]
-        let vz = s.fish_vz[i]
+        let x = fish_x[i]
+        let z = fish_z[i]
+        let vx = fish_vx[i]
+        let vz = fish_vz[i]
 
         let ax: f32 = 0.0
         let az: f32 = 0.0
 
-        // Gentle circular cove wander around bobber zone
         let dx_h = FISH_HOME_X - x
         let dz_h = FISH_HOME_Z - z
         let dh = std.f32.sqrt(dx_h * dx_h + dz_h * dz_h)
@@ -1477,15 +1704,14 @@ priv fn step_fishing(mut s: FlockSim, dt: f32) {
             az += std.f32.cos(t * 0.43 + i.to_f32() * 2.3) * 0.55
         }
 
-        // Attract strongly to nearest floating bread crumb (and nibble life away)
         let best_bd2: f32 = 1.0e9
         let best_bi: i32 = -1
-        for bi in 0..MAX_BREAD {
-            if (!s.bread_active[bi] || s.bread_y[bi] > 0.12) {
+        for bi in 0..bn {
+            if (bread_active[bi] <= 0.5 || bread_y[bi] > 0.12) {
                 continue
             }
-            let bdx = s.bread_x[bi] - x
-            let bdz = s.bread_z[bi] - z
+            let bdx = bread_x[bi] - x
+            let bdz = bread_z[bi] - z
             let bd2 = bdx * bdx + bdz * bdz
             if (bd2 < best_bd2 && bd2 < 12.0 * 12.0) {
                 best_bd2 = bd2
@@ -1494,41 +1720,39 @@ priv fn step_fishing(mut s: FlockSim, dt: f32) {
         }
         if (best_bi >= 0) {
             let bi = best_bi.to_u64()
-            let bdx = s.bread_x[bi] - x
-            let bdz = s.bread_z[bi] - z
+            let bdx = bread_x[bi] - x
+            let bdz = bread_z[bi] - z
             let bd = max_f32(std.f32.sqrt(best_bd2), 0.12)
             ax += (bdx / bd) * 3.1
             az += (bdz / bd) * 3.1
             if (bd < 0.65) {
-                s.bread_life[bi] -= dt * 2.8
-                s.fish_y[i] += (-0.16 - s.fish_y[i]) * clamp_f32(dt * 3.0, 0.0, 1.0)
-                if (s.bread_life[bi] <= 0.0) {
-                    s.bread_active[bi] = false
+                bread_life[bi] -= dt * 2.8
+                fish_y[i] += (-0.16 - fish_y[i]) * clamp_f32(dt * 3.0, 0.0, 1.0)
+                if (bread_life[bi] <= 0.0) {
+                    bread_active[bi] = 0.0
                 }
             }
         }
 
-        // Attract toward baited bobber during WAIT
         if (can_bite) {
-            let hx = s.fisher_bobber_x - x
-            let hz = s.fisher_bobber_z - z
+            let hx = f_bob_x - x
+            let hz = f_bob_z - z
             let hd2 = hx * hx + hz * hz
             if (hd2 < 11.5 * 11.5) {
                 let hd = max_f32(std.f32.sqrt(hd2), 0.12)
-                let pull = if (best_bi >= 0) { 2.4 } else { 3.3 }
+                let pull: f32 = if (best_bi >= 0) { 2.4 } else { 3.3 }
                 ax += (hx / hd) * pull
                 az += (hz / hd) * pull
                 if (hd < 1.25 && rng_unit(mut s) < 0.045) {
-                    s.fisher_hooked_idx = i.to_i32()
-                    s.fisher_state = FISHER_BITE
-                    s.fisher_timer = rng_range(mut s, 0.95, 1.35)
-                    s.fisher_bite_sounded = false
+                    f_hooked = i.to_i32()
+                    f_state = FISHER_BITE
+                    f_timer = rng_range(mut s, 0.95, 1.35)
+                    f_bite_sounded = false
                     can_bite = false
                 }
             }
         }
 
-        // Repel from boat hull center and shallow island coastline
         let dbx = x - BOAT_X
         let dbz = z - BOAT_Z
         let db2 = dbx * dbx + dbz * dbz
@@ -1545,63 +1769,934 @@ priv fn step_fishing(mut s: FlockSim, dt: f32) {
         vz += az * dt
         let spd = std.f32.sqrt(vx * vx + vz * vz)
         let target_spd = clamp_f32(spd, 0.65, 2.35)
-        let inv = if (spd > 0.001) { target_spd / spd } else { 1.0 }
+        let inv: f32 = if (spd > 0.001) { target_spd / spd } else { 1.0 }
         vx *= inv
         vz *= inv
 
-        s.fish_vx[i] = vx
-        s.fish_vz[i] = vz
-        s.fish_x[i] = x + vx * dt
-        s.fish_z[i] = z + vz * dt
-        s.fish_y[i] += (-0.42 + std.f32.sin(t * 0.9 + i.to_f32()) * 0.22 - s.fish_y[i]) * clamp_f32(dt * 1.4, 0.0, 1.0)
-        s.fish_phase[i] = s.fish_phase[i] + (5.2 + target_spd * 3.8) * dt
-        if (s.fish_phase[i] > 628.3185) {
-            s.fish_phase[i] -= 628.3185
+        fish_vx[i] = vx
+        fish_vz[i] = vz
+        fish_x[i] = x + vx * dt
+        fish_z[i] = z + vz * dt
+        fish_y[i] += (-0.42 + std.f32.sin(t * 0.9 + i.to_f32()) * 0.22 - fish_y[i]) * clamp_f32(dt * 1.4, 0.0, 1.0)
+        fish_phase[i] = fish_phase[i] + (5.2 + target_spd * 3.8) * dt
+        if (fish_phase[i] > 628.3185) {
+            fish_phase[i] -= 628.3185
         }
     }
-}
-priv fn sync_flock_entity_from_sim(mut s: FlockSim) fails { cells.Error } {
-    if (!s.w.is_alive(s.flock_entity)) {
-        return
-    }
-    s.w.set_floats(s.flock_entity, s.c_flock_counts, [
-        s.bird_count.to_f32(),
-        s.flying_count.to_f32(),
-        s.perched_count.to_f32(),
-        s.burst_count.to_f32(),
-    ])?
-    s.w.set_floats(s.flock_entity, s.c_flock_center, [
-        s.flock_cx,
-        s.flock_cy,
-        s.flock_cz,
-        if (s.hawk_active) { 1.0 } else { 0.0 },
-    ])?
-    s.w.set_floats(s.flock_entity, s.c_flock_tuning, [
-        s.sep_weight,
-        s.align_weight,
-        s.coh_weight,
-        s.speed_mul,
+
+    // Write bread back into cells.World
+    let b_archs = copy_query_archs(s.w, s.q_bread)?
+    let bav = b_archs.view_of()
+    write_query_lane(mut s.w, bav, s.c_pos, 0u64, bread_x.view_of())?
+    write_query_lane(mut s.w, bav, s.c_pos, 1u64, bread_y.view_of())?
+    write_query_lane(mut s.w, bav, s.c_pos, 2u64, bread_z.view_of())?
+    write_query_lane(mut s.w, bav, s.c_vel, 0u64, bread_vx.view_of())?
+    write_query_lane(mut s.w, bav, s.c_vel, 1u64, bread_vy.view_of())?
+    write_query_lane(mut s.w, bav, s.c_vel, 2u64, bread_vz.view_of())?
+    write_query_lane(mut s.w, bav, s.c_bread_state, BREAD_ST_LIFE, bread_life.view_of())?
+    write_query_lane(mut s.w, bav, s.c_bread_state, BREAD_ST_ACTIVE, bread_active.view_of())?
+
+    // Write fish back into cells.World
+    let f_archs = copy_query_archs(s.w, s.q_fish)?
+    let fav = f_archs.view_of()
+    write_query_lane(mut s.w, fav, s.c_pos, 0u64, fish_x.view_of())?
+    write_query_lane(mut s.w, fav, s.c_pos, 1u64, fish_y.view_of())?
+    write_query_lane(mut s.w, fav, s.c_pos, 2u64, fish_z.view_of())?
+    write_query_lane(mut s.w, fav, s.c_vel, 0u64, fish_vx.view_of())?
+    write_query_lane(mut s.w, fav, s.c_vel, 2u64, fish_vz.view_of())?
+    write_query_lane(mut s.w, fav, s.c_fish_state, FISH_ST_PHASE, fish_phase.view_of())?
+    write_query_lane(mut s.w, fav, s.c_fish_state, FISH_ST_STATE, fish_state.view_of())?
+    write_query_lane(mut s.w, fav, s.c_fish_state, FISH_ST_SLOT, fish_slot.view_of())?
+
+    // Write fisher back into cells.World
+    s.w.set_floats(s.fisher_entity, s.c_fisher_state, [
+        f_state,
+        f_timer,
+        f_rod_bend,
+        f_arm_pose,
+        f_bob_x,
+        f_bob_y,
+        f_bob_z,
+        f_tgt_x,
+        f_tgt_z,
+        f_caught.to_f32(),
+        f_hooked.to_f32(),
+        f_splash,
+        f_splash_x,
+        f_splash_z,
+        f_bait,
+        if (f_bread_tossed) { 1.0 } else { 0.0 },
+        if (f_bite_sounded) { 1.0 } else { 0.0 },
+        f_cursor.to_f32(),
     ])?
 }
 
-priv fn sync_sim_tuning_from_entity(mut s: FlockSim) fails { cells.Error } {
-    if (!s.w.is_alive(s.flock_entity)) {
-        return
+priv fn step_wind(mut s: FlockSim) -> (f32, f32, f32, f32, f32, f32) fails { cells.Error } {
+    let influence = s.w.get_float_lane(s.flock_entity, s.c_flock_wind, WF_INFLUENCE)?
+    let wv = sample_wind_state(s.sim_time)
+    s.w.set_floats(s.flock_entity, s.c_flock_wind, [
+        wv.0, wv.1, wv.2, wv.3, wv.4, wv.5, wv.6, influence,
+    ])?
+    (wv.0, wv.1, wv.2, wv.3, wv.4, influence)
+}
+
+priv fn step_hawk(
+    mut s: FlockSim,
+    dt: f32,
+    flock_cx: f32,
+    flock_cy: f32,
+    flock_cz: f32,
+) -> (bool, f32, f32, f32) fails { cells.Error } {
+    let active = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_ACTIVE)? > 0.5
+    let hx = s.w.get_float_lane(s.hawk_entity, s.c_pos, 0u64)?
+    let hy = s.w.get_float_lane(s.hawk_entity, s.c_pos, 1u64)?
+    let hz = s.w.get_float_lane(s.hawk_entity, s.c_pos, 2u64)?
+    if (!active) {
+        return (false, hx, hy, hz)
     }
-    s.sep_weight = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 0u64)?, 0.2, 5.0)
-    s.align_weight = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 1u64)?, 0.1, 4.0)
-    s.coh_weight = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 2u64)?, 0.1, 4.0)
-    s.speed_mul = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 3u64)?, 0.35, 2.2)
+
+    let manual_mode = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_MANUAL)?
+    let vx = s.w.get_float_lane(s.hawk_entity, s.c_vel, 0u64)?
+    let vy = s.w.get_float_lane(s.hawk_entity, s.c_vel, 1u64)?
+    let vz = s.w.get_float_lane(s.hawk_entity, s.c_vel, 2u64)?
+    let wing_phase = s.w.get_float_lane(s.hawk_entity, s.c_wing, 0u64)?
+    let wing_amp = s.w.get_float_lane(s.hawk_entity, s.c_wing, 1u64)?
+    let bank = s.w.get_float_lane(s.hawk_entity, s.c_wing, 2u64)?
+    let dive_tuck = s.w.get_float_lane(s.hawk_entity, s.c_wing, 3u64)?
+    let yaw = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_YAW)?
+    let pitch = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_PITCH)?
+    let speed = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_SPEED)?
+    let speed_fx = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_SPEED_FX)?
+    let fx = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_FX)?
+    let fy = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_FY)?
+    let fz = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_FZ)?
+    let in_turn = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_IN_TURN)?
+    let in_pitch = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_IN_PITCH)?
+    let in_boost = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_IN_BOOST)?
+
+    if (manual_mode > 1.5) {
+        // Legacy pose-lock mode set via set_hawk_pose(true, ...)
+        return (true, hx, hy, hz)
+    }
+
+    if (manual_mode > 0.5) {
+        // Full manual flight-simulator physics inside Blood ECS
+        let target_bank = clamp_f32(-in_turn * 0.96, -1.10, 1.10)
+        bank += (target_bank - bank) * (1.0 - std.f32.exp(-6.8 * dt))
+        yaw += (-bank * 1.55 + in_turn * 0.45) * dt
+
+        if (in_pitch != 0.0) {
+            let pitch_rate: f32 = if (in_pitch < 0.0) { 1.55 } else { 1.35 }
+            pitch = clamp_f32(pitch + in_pitch * pitch_rate * dt, -1.18, 0.95)
+        } else {
+            pitch *= std.f32.exp(-0.65 * dt)
+        }
+
+        let hfwd = forward_vec(yaw, pitch)
+        let boosting = in_boost > 0.5
+        let thrust_speed: f32 = if (boosting) { 25.0 } else { 13.5 }
+        let gravity_accel = -hfwd.1 * 18.0
+        speed += (thrust_speed - speed) * (1.0 - std.f32.exp(-1.6 * dt)) + gravity_accel * dt
+        speed = clamp_f32(speed, 8.5, 30.0)
+
+        vx = hfwd.0 * speed
+        vy = hfwd.1 * speed
+        vz = hfwd.2 * speed
+
+        hx += vx * dt
+        hy += vy * dt
+        hz += vz * dt
+
+        let min_floor = max_f32(1.6, island_height(hx, hz) + 1.1)
+        if (hy < min_floor) {
+            hy = min_floor
+            if (pitch < 0.0) {
+                pitch *= 0.2
+            }
+        }
+        if (hy > 48.0) {
+            hy = 48.0
+            if (pitch > 0.0) {
+                pitch *= 0.2
+            }
+        }
+        hx = clamp_f32(hx, -115.0, 115.0)
+        hz = clamp_f32(hz, -105.0, 105.0)
+
+        let target_tuck = clamp_f32((-hfwd.1 - 0.10) / 0.55, 0.0, 1.0)
+        dive_tuck += (target_tuck - dive_tuck) * (1.0 - std.f32.exp(-7.2 * dt))
+        let target_amp: f32 = if (dive_tuck > 0.15) {
+            max_f32(0.06, 0.72 * (1.0 - dive_tuck * 0.92))
+        } else if (boosting) {
+            1.12
+        } else if (hfwd.1 > 0.15) {
+            1.02
+        } else {
+            0.72
+        }
+        wing_amp += (target_amp - wing_amp) * (1.0 - std.f32.exp(-5.8 * dt))
+        let flap_freq: f32 = if (dive_tuck > 0.35) { 0.8 } else if (boosting) { 12.2 } else { 7.8 }
+        wing_phase += flap_freq * dt
+        if (wing_phase > 628.3185) {
+            wing_phase -= 628.3185
+        }
+
+        let raw_sfx = clamp_f32(
+            clamp_f32((speed - 18.5) / 11.5, 0.0, 1.0) * 0.65
+                + clamp_f32((dive_tuck - 0.2) / 0.8, 0.0, 1.0) * 0.45,
+            0.0,
+            1.0,
+        )
+        speed_fx += (raw_sfx - speed_fx) * (1.0 - std.f32.exp(-7.5 * dt))
+        fx = hfwd.0
+        fy = hfwd.1
+        fz = hfwd.2
+    } else {
+        // Autonomous AI pursuit circling the murmuration centroid
+        let t = s.sim_time
+        let tx = flock_cx + std.f32.sin(t * 0.9) * 5.0
+        let ty = max_f32(6.5, flock_cy + std.f32.cos(t * 1.15) * 2.5)
+        let tz = flock_cz + std.f32.cos(t * 0.8) * 4.5
+        let hdx = tx - hx
+        let hdy = ty - hy
+        let hdz = tz - hz
+        let hd = max_f32(std.f32.sqrt(hdx * hdx + hdy * hdy + hdz * hdz), 0.1)
+        let h_steer: f32 = 10.5
+        let blend = clamp_f32(dt * 1.8 * h_steer * 0.25, 0.0, 1.0)
+        vx += ((hdx / hd) * 16.5 - vx) * blend
+        vy += ((hdy / hd) * 16.5 - vy) * blend
+        vz += ((hdz / hd) * 16.5 - vz) * blend
+        let hs = max_f32(std.f32.sqrt(vx * vx + vy * vy + vz * vz), 0.1)
+        let target_hs = clamp_f32(hs, 12.0, 18.5)
+        let hmul = target_hs / hs
+        vx *= hmul
+        vy *= hmul
+        vz *= hmul
+        hx += vx * dt
+        hy = max_f32(hy + vy * dt, 3.8)
+        hz += vz * dt
+
+        speed = target_hs
+        fx = vx / max_f32(speed, 0.001)
+        fy = vy / max_f32(speed, 0.001)
+        fz = vz / max_f32(speed, 0.001)
+        yaw = std.f32.atan2(-fx, -fz)
+        pitch = std.f32.asin(clamp_f32(fy, -0.95, 0.95))
+        bank = 0.25 * std.f32.sin(t * 2.1)
+        dive_tuck = clamp_f32((-fy - 0.12) / 0.55, 0.0, 1.0)
+        wing_amp = if (dive_tuck > 0.35) { 0.18 } else { 0.88 }
+        wing_phase += (if (dive_tuck > 0.35) { 1.2 } else { 6.5 }) * dt
+        if (wing_phase > 628.3185) {
+            wing_phase -= 628.3185
+        }
+        speed_fx = clamp_f32((dive_tuck - 0.2) / 0.8, 0.0, 1.0) * 0.45
+    }
+
+    s.w.set_floats(s.hawk_entity, s.c_pos, [hx, hy, hz, 1.42])?
+    s.w.set_floats(s.hawk_entity, s.c_vel, [vx, vy, vz, speed])?
+    s.w.set_floats(s.hawk_entity, s.c_wing, [wing_phase, wing_amp, bank, dive_tuck])?
+    s.w.set_floats(s.hawk_entity, s.c_hawk_flight, [
+        1.0, manual_mode, yaw, pitch, speed, speed_fx,
+        fx, fy, fz, in_turn, in_pitch, in_boost,
+    ])?
+    (true, hx, hy, hz)
+}
+
+priv fn step_birds_kernel(
+    px: [f32],
+    py: [f32],
+    pz: [f32],
+    vx: [f32],
+    vy: [f32],
+    vz: [f32],
+    vspeed: [f32],
+    wphase: [f32],
+    wfreq: [f32],
+    wbank: [f32],
+    wstate: [f32],
+    rx: [f32],
+    ry: [f32],
+    rz: [f32],
+    rtimer: [f32],
+    fx: [f32],
+    fy: [f32],
+    fz: [f32],
+    tint: [f32],
+    mut cell_head: [u32],
+    mut bird_next: [u32],
+    mut nn_idx: [u32],
+    mut nn_d2: [f32],
+    mut rng: u64,
+    dt: f32,
+    t: f32,
+    sep_w: f32,
+    ali_w: f32,
+    coh_w: f32,
+    mode: u32,
+    scatter_timer: f32,
+    hawk_active: bool,
+    hawk_x: f32,
+    hawk_y: f32,
+    hawk_z: f32,
+    wind_wx: f32,
+    wind_wz: f32,
+    wind_influence: f32,
+    ext_attr_active: bool,
+    ext_attr_x: f32,
+    ext_attr_y: f32,
+    ext_attr_z: f32,
+) -> BirdStepOut {
+    let n = px.len()
+    // 1. Rebuild 3D spatial hash over flying & bursting birds
+    for b in 0..HASH_BUCKETS {
+        cell_head[b] = EMPTY_BUCKET
+    }
+    let active_b: u32 = 0u32
+    for i in 0..n {
+        if (wstate[i] == STATE_PERCHED) {
+            bird_next[i] = EMPTY_BUCKET
+            continue
+        }
+        let h = cell_hash(
+            floor_i32(px[i] / CELL_SIZE),
+            floor_i32(py[i] / CELL_SIZE),
+            floor_i32(pz[i] / CELL_SIZE),
+        )
+        if (cell_head[h] == EMPTY_BUCKET) {
+            active_b += 1u32
+        }
+        bird_next[i] = cell_head[h]
+        cell_head[h] = i.to_u32()
+    }
+
+    let out_px: Vec<f32> = Vec.with_capacity(n)
+    let out_py: Vec<f32> = Vec.with_capacity(n)
+    let out_pz: Vec<f32> = Vec.with_capacity(n)
+    let out_vx: Vec<f32> = Vec.with_capacity(n)
+    let out_vy: Vec<f32> = Vec.with_capacity(n)
+    let out_vz: Vec<f32> = Vec.with_capacity(n)
+    let out_vspeed: Vec<f32> = Vec.with_capacity(n)
+    let out_wphase: Vec<f32> = Vec.with_capacity(n)
+    let out_wfreq: Vec<f32> = Vec.with_capacity(n)
+    let out_wbank: Vec<f32> = Vec.with_capacity(n)
+    let out_wstate: Vec<f32> = Vec.with_capacity(n)
+    let out_rtimer: Vec<f32> = Vec.with_capacity(n)
+    let out_fx: Vec<f32> = Vec.with_capacity(n)
+    let out_fy: Vec<f32> = Vec.with_capacity(n)
+    let out_fz: Vec<f32> = Vec.with_capacity(n)
+
+    let scattering = mode == MODE_SCATTER || scatter_timer > 0.0
+    let roosting = mode == MODE_ROOST && scatter_timer <= 0.0
+    let max_cands: u32 = if (n > 6000u64) { 10u32 } else if (n > 2800u64) { 16u32 } else { MAX_CANDIDATES }
+    let wind_ax = wind_wx * 0.045 * wind_influence
+    let wind_az = wind_wz * 0.045 * wind_influence
+
+    let sum_x: f32 = 0.0
+    let sum_y: f32 = 0.0
+    let sum_z: f32 = 0.0
+    let f_cnt: u32 = 0u32
+    let p_cnt: u32 = 0u32
+    let b_cnt: u32 = 0u32
+
+    for i in 0..n {
+        let state = wstate[i]
+        let xi = px[i]
+        let yi = py[i]
+        let zi = pz[i]
+
+        let opx = xi
+        let opy = yi
+        let opz = zi
+        let ovx = vx[i]
+        let ovy = vy[i]
+        let ovz = vz[i]
+        let ovspd = vspeed[i]
+        let owph = wphase[i]
+        let owfr = wfreq[i]
+        let owbk = wbank[i]
+        let owst = state
+        let ort = rtimer[i]
+        let ofx = fx[i]
+        let ofy = fy[i]
+        let ofz = fz[i]
+
+        if (state == STATE_PERCHED) {
+            ort -= dt
+            let hawk_near = if (hawk_active) {
+                let hdx = xi - hawk_x
+                let hdy = yi - hawk_y
+                let hdz = zi - hawk_z
+                hdx * hdx + hdy * hdy + hdz * hdz < 11.0 * 11.0
+            } else {
+                false
+            }
+            if (scattering || hawk_near || (!roosting && ort <= 0.0)) {
+                let spd = rng_range_val(mut rng, 7.5, 11.8)
+                let dx = xi * 0.14 + rng_range_val(mut rng, -0.5, 0.5)
+                let dy = rng_range_val(mut rng, 0.72, 1.15)
+                let dz = zi * 0.14 + rng_range_val(mut rng, -0.5, 0.5)
+                let dir = normalize3(dx, dy, dz, 0.0, 1.0, 0.0)
+                ovx = dir.0 * spd
+                ovy = dir.1 * spd
+                ovz = dir.2 * spd
+                ovspd = spd
+                ofx = dir.0
+                ofy = dir.1
+                ofz = dir.2
+                owst = STATE_BURST
+                ort = rng_range_val(mut rng, 1.0, 2.5)
+                owfr = rng_range_val(mut rng, 12.5, 16.5)
+                b_cnt += 1u32
+            } else {
+                owbk *= 0.88
+                owph *= 0.92
+                if (rng_unit_val(mut rng) < 0.012) {
+                    let yaw = rng_range_val(mut rng, 0.0, TWO_PI)
+                    ofx = std.f32.cos(yaw)
+                    ofy = rng_range_val(mut rng, -0.05, 0.16)
+                    ofz = std.f32.sin(yaw)
+                }
+                p_cnt += 1u32
+            }
+            sum_x += opx
+            sum_y += opy
+            sum_z += opz
+        } else {
+            let cx = floor_i32(xi / CELL_SIZE)
+            let cy = floor_i32(yi / CELL_SIZE)
+            let cz = floor_i32(zi / CELL_SIZE)
+            let vxi = ovx
+            let vyi = ovy
+            let vzi = ovz
+            let cur_spd = max_f32(std.f32.sqrt(vxi * vxi + vyi * vyi + vzi * vzi), 0.001)
+            let cur_fwd = normalize3(vxi, vyi, vzi, ofx, ofy, ofz)
+
+            for k in 0..TOPO_K {
+                nn_idx[k] = EMPTY_BUCKET
+                nn_d2[k] = 1.0e9
+            }
+            let nn_count: u64 = 0u64
+            let nn_max_d2: f32 = 1.0e9
+            let nn_max_slot: u64 = 0u64
+            let scanned: u32 = 0u32
+
+            let sep_x: f32 = 0.0
+            let sep_y: f32 = 0.0
+            let sep_z: f32 = 0.0
+
+            for ox in 0..3u32 {
+                if (scanned >= max_cands) {
+                    break
+                }
+                let ddx: i32 = if (ox == 0u32) { 0 } else if (ox == 1u32) { -1 } else { 1 }
+                for oy in 0..3u32 {
+                    if (scanned >= max_cands) {
+                        break
+                    }
+                    let ddy: i32 = if (oy == 0u32) { 0 } else if (oy == 1u32) { -1 } else { 1 }
+                    for oz in 0..3u32 {
+                        if (scanned >= max_cands) {
+                            break
+                        }
+                        let ddz: i32 = if (oz == 0u32) { 0 } else if (oz == 1u32) { -1 } else { 1 }
+                        let h = cell_hash(cx + ddx, cy + ddy, cz + ddz)
+                        let cur = cell_head[h]
+                        while (cur != EMPTY_BUCKET && scanned < max_cands) {
+                            let j_u32 = cur
+                            let j = j_u32.to_u64()
+                            cur = bird_next[j]
+                            if (j == i) {
+                                continue
+                            }
+                            let to_x = px[j] - xi
+                            let to_y = py[j] - yi
+                            let to_z = pz[j] - zi
+                            let d2 = to_x * to_x + to_y * to_y + to_z * to_z
+                            if (d2 > NEIGHBOR_RADIUS_SQ || d2 < 0.0001) {
+                                continue
+                            }
+                            scanned += 1u32
+                            let d = std.f32.sqrt(d2)
+
+                            if (d2 < SEP_RADIUS_SQ) {
+                                let inv_d = 1.0 / max_f32(d, 0.12)
+                                let nx_s = to_x / d
+                                let ny_s = to_y / d
+                                let nz_s = to_z / d
+                                let push = (SEP_RADIUS - d) * inv_d
+                                sep_x -= nx_s * push
+                                sep_y -= ny_s * push
+                                sep_z -= nz_s * push
+                                if (d2 < HARD_SEP_RADIUS_SQ) {
+                                    let hard = ((HARD_SEP_RADIUS - d) / HARD_SEP_RADIUS) * 8.5
+                                    sep_x -= nx_s * hard
+                                    sep_y -= ny_s * hard
+                                    sep_z -= nz_s * hard
+                                }
+                            }
+
+                            let dot_fwd = to_x * cur_fwd.0 + to_y * cur_fwd.1 + to_z * cur_fwd.2
+                            if (dot_fwd > BLIND_COS * d) {
+                                if (nn_count < TOPO_K) {
+                                    nn_idx[nn_count] = j_u32
+                                    nn_d2[nn_count] = d2
+                                    if (nn_count == 0u64 || d2 > nn_max_d2) {
+                                        nn_max_d2 = d2
+                                        nn_max_slot = nn_count
+                                    }
+                                    nn_count += 1u64
+                                } else if (d2 < nn_max_d2) {
+                                    nn_idx[nn_max_slot] = j_u32
+                                    nn_d2[nn_max_slot] = d2
+                                    nn_max_d2 = nn_d2[0u64]
+                                    nn_max_slot = 0u64
+                                    for m in 1..TOPO_K {
+                                        if (nn_d2[m] > nn_max_d2) {
+                                            nn_max_d2 = nn_d2[m]
+                                            nn_max_slot = m
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let sep_scale: f32 = if (roosting) { 0.40 } else { 1.0 }
+            let sfx = sep_x * sep_w * 3.6 * sep_scale
+            let sfy = sep_y * sep_w * 3.6 * sep_scale
+            let sfz = sep_z * sep_w * 3.6 * sep_scale
+            let sep_m2 = sfx * sfx + sfy * sfy + sfz * sfz
+            let sep_clamp: f32 = if (sep_m2 > 46.0 * 46.0) { 46.0 / std.f32.sqrt(sep_m2) } else { 1.0 }
+            let ax: f32 = sfx * sep_clamp
+            let ay: f32 = sfy * sep_clamp
+            let az: f32 = sfz * sep_clamp
+
+            if (nn_count > 0u64) {
+                let ali_x: f32 = 0.0
+                let ali_y: f32 = 0.0
+                let ali_z: f32 = 0.0
+                let coh_x: f32 = 0.0
+                let coh_y: f32 = 0.0
+                let coh_z: f32 = 0.0
+                for k in 0..nn_count {
+                    let j = nn_idx[k].to_u64()
+                    ali_x += vx[j]
+                    ali_y += vy[j]
+                    ali_z += vz[j]
+                    coh_x += px[j]
+                    coh_y += py[j]
+                    coh_z += pz[j]
+                }
+                let inv_c = 1.0 / nn_count.to_f32()
+                ax += (ali_x * inv_c - vxi) * ali_w * 1.65
+                ay += (ali_y * inv_c - vyi) * ali_w * 1.65
+                az += (ali_z * inv_c - vzi) * ali_w * 1.65
+                ax += (coh_x * inv_c - xi) * coh_w * 1.15
+                ay += (coh_y * inv_c - yi) * coh_w * 1.15
+                az += (coh_z * inv_c - zi) * coh_w * 1.15
+            }
+
+            let roost_dist: f32 = 100.0
+            let landed = false
+            if (scattering) {
+                let d = max_f32(std.f32.sqrt(xi * xi + zi * zi), 0.5)
+                ax += (xi / d) * 6.5
+                ay += 4.2
+                az += (zi / d) * 4.5
+            } else if (roosting) {
+                let rdx = rx[i] - xi
+                let rdy = ry[i] - yi
+                let rdz = rz[i] - zi
+                let rd = std.f32.sqrt(rdx * rdx + rdy * rdy + rdz * rdz)
+                roost_dist = rd
+                if (rd < 1.35) {
+                    opx = rx[i]
+                    opy = ry[i]
+                    opz = rz[i]
+                    ovx = 0.0
+                    ovy = 0.0
+                    ovz = 0.0
+                    ovspd = 0.0
+                    owbk = 0.0
+                    owst = STATE_PERCHED
+                    ort = rng_range_val(mut rng, 3.0, 9.0)
+                    p_cnt += 1u32
+                    landed = true
+                } else {
+                    let pull: f32 = if (rd < 5.0) { 16.5 } else { 11.5 }
+                    ax += (rdx / rd) * pull - vxi * 0.95
+                    ay += (rdy / rd) * pull - vyi * 0.95
+                    az += (rdz / rd) * pull - vzi * 0.95
+                }
+            } else {
+                let cw = curl_wind(xi, yi, zi, t)
+                ax += cw.0 * CURL_STRENGTH + wind_ax
+                ay += cw.1 * CURL_STRENGTH * 0.72
+                az += cw.2 * CURL_STRENGTH + wind_az
+
+                let r_xz = max_f32(std.f32.sqrt(xi * xi + zi * zi), 1.5)
+                ax += (-zi / r_xz) * 0.75
+                az += (xi / r_xz) * 0.75
+
+                if (ext_attr_active) {
+                    let tdx = ext_attr_x - xi
+                    let tdy = ext_attr_y - yi
+                    let tdz = ext_attr_z - zi
+                    let td = max_f32(std.f32.sqrt(tdx * tdx + tdy * tdy + tdz * tdz), 0.1)
+                    let pull: f32 = if (td < 2.8) { 0.0 } else { clamp_f32((td - 2.8) * 1.4, 0.0, 6.2) }
+                    ax += (tdx / td) * pull
+                    ay += (tdy / td) * pull
+                    az += (tdz / td) * pull
+                }
+            }
+
+            if (!landed) {
+                let hawk_evade = false
+                if (hawk_active) {
+                    let hdx = xi - hawk_x
+                    let hdy = yi - hawk_y
+                    let hdz = zi - hawk_z
+                    let hd2 = hdx * hdx + hdy * hdy + hdz * hdz
+                    if (hd2 < 9.5 * 9.5 && hd2 > 0.01) {
+                        hawk_evade = true
+                        let hd = std.f32.sqrt(hd2)
+                        let flee = (1.0 - hd / 9.5) * 36.0
+                        ax += (hdx / hd) * flee
+                        ay += (hdy / hd) * flee + 3.5
+                        az += (hdz / hd) * flee
+                    }
+                }
+
+                let ex = xi / ROOST_RX
+                let ey = (yi - ROOST_CY) / ROOST_RY
+                let ez = zi / ROOST_RZ
+                let er2 = ex * ex + ey * ey + ez * ez
+                if (er2 > 0.6084) {
+                    let er = std.f32.sqrt(er2)
+                    let gx = ex / ROOST_RX
+                    let gy = ey / ROOST_RY
+                    let gz = ez / ROOST_RZ
+                    let gn = max_f32(std.f32.sqrt(gx * gx + gy * gy + gz * gz), 0.001)
+                    let b_scale: f32 = if (scattering) { 0.45 } else { 1.0 }
+                    let turn_str = (if (er > 1.0) { 6.5 + (er - 1.0) * 19.0 } else { (er - 0.78) * 20.0 }) * b_scale
+                    ax -= (gx / gn) * turn_str
+                    ay -= (gy / gn) * turn_str * 1.15
+                    az -= (gz / gn) * turn_str
+                }
+
+                let floor_y = max_f32(2.2, island_height(xi, zi) + 1.6)
+                if (yi < floor_y + 2.2) {
+                    ay += (floor_y + 2.2 - yi) * 8.5
+                }
+
+                let raw_right = normalize3(-cur_fwd.2, 0.0, cur_fwd.0, 1.0, 0.0, 0.0)
+                let up_x = -raw_right.2 * cur_fwd.1
+                let up_y = raw_right.2 * cur_fwd.0 - raw_right.0 * cur_fwd.2
+                let up_z = raw_right.0 * cur_fwd.1
+
+                let s_fwd = ax * cur_fwd.0 + ay * cur_fwd.1 + az * cur_fwd.2
+                let s_lat = ax * raw_right.0 + ay * raw_right.1 + az * raw_right.2
+                let s_up = ax * up_x + ay * up_y + az * up_z
+
+                let target_bank = clamp_f32(std.f32.atan2(s_lat, GRAVITY), -MAX_BANK, MAX_BANK)
+                let bank_rate: f32 = if (state == STATE_BURST || hawk_evade) { 6.5 } else { 4.8 }
+                owbk = owbk + (target_bank - owbk) * clamp_f32(dt * bank_rate, 0.0, 1.0)
+
+                let bank_turn = 14.5 * std.f32.sin(owbk) * clamp_f32(cur_spd / V_CRUISE, 0.65, 1.35)
+                let lat_acc_final: f32 = if (roosting) {
+                    s_lat * 0.92 + bank_turn * 0.22
+                } else if (scattering || hawk_evade) {
+                    s_lat * 0.68 + bank_turn * 0.55
+                } else {
+                    s_lat * 0.35 + bank_turn * 0.85
+                }
+
+                let target_cruise: f32 = if (roosting) {
+                    clamp_f32(2.6 + roost_dist * 1.4, 2.6, 12.2)
+                } else if (state == STATE_BURST) {
+                    13.2
+                } else {
+                    V_CRUISE
+                }
+                let thrust = (target_cruise - cur_spd) * 2.8
+                let grav_acc = -GRAVITY * 0.42 * cur_fwd.1
+                let fwd_acc_final = thrust + grav_acc + s_fwd * (if (roosting) { 0.80 } else { 0.28 })
+                let up_acc_final = s_up * (if (roosting) { 1.0 } else { 0.86 })
+
+                let acc_x = cur_fwd.0 * fwd_acc_final + raw_right.0 * lat_acc_final + up_x * up_acc_final
+                let acc_y = cur_fwd.1 * fwd_acc_final + raw_right.1 * lat_acc_final + up_y * up_acc_final
+                let acc_z = cur_fwd.2 * fwd_acc_final + raw_right.2 * lat_acc_final + up_z * up_acc_final
+
+                let nvx = vxi + acc_x * dt
+                let nvy = vyi + acc_y * dt
+                let nvz = vzi + acc_z * dt
+                let spd = std.f32.sqrt(nvx * nvx + nvy * nvy + nvz * nvz)
+                let target_max: f32 = if (state == STATE_BURST || hawk_evade) { 15.8 } else { MAX_SPEED }
+                let target_min: f32 = if (roosting) { 2.0 } else { MIN_SPEED }
+                let cspd = clamp_f32(spd, target_min, target_max)
+                let inv_s: f32 = if (spd > 0.001) { cspd / spd } else { 1.0 }
+                let vx_f = nvx * inv_s
+                let vy_f = nvy * inv_s
+                let vz_f = nvz * inv_s
+
+                opx = xi + vx_f * dt
+                opy = max_f32(yi + vy_f * dt, floor_y)
+                opz = zi + vz_f * dt
+                ovx = vx_f
+                ovy = vy_f
+                ovz = vz_f
+                ovspd = cspd
+
+                let fwd = normalize3(vx_f, vy_f, vz_f, cur_fwd.0, cur_fwd.1, cur_fwd.2)
+                let diving = fwd.1 < -0.15
+                let glide_wave = std.f32.sin(t * 0.9 + tint[i] * 18.849556)
+                let gliding = state == STATE_FLYING && (diving || (glide_wave > 0.62 && fwd.1 < 0.08))
+                let climb_boost: f32 = if (gliding) {
+                    0.16
+                } else {
+                    clamp_f32(fwd.1 * 0.85 + 0.72, 0.35, 1.42)
+                }
+                let burst_boost: f32 = if (state == STATE_BURST) { 1.32 } else { 1.0 }
+                let next_phase = owph + owfr * climb_boost * burst_boost * dt
+                owph = if (next_phase > 628.3185) { next_phase - 628.3185 } else { next_phase }
+
+                if (state == STATE_BURST) {
+                    ort -= dt
+                    if (ort <= 0.0 && !scattering) {
+                        owst = STATE_FLYING
+                        ort = rng_range_val(mut rng, 3.0, 12.0)
+                        owfr = rng_range_val(mut rng, 9.5, 13.8)
+                        f_cnt += 1u32
+                    } else {
+                        b_cnt += 1u32
+                    }
+                } else {
+                    f_cnt += 1u32
+                }
+
+                let sm_a = clamp_f32(dt * 9.0, 0.0, 1.0)
+                let sfx2 = ofx + (fwd.0 - ofx) * sm_a
+                let sfy2 = ofy + (fwd.1 - ofy) * sm_a
+                let sfz2 = ofz + (fwd.2 - ofz) * sm_a
+                let sm_f = normalize3(sfx2, sfy2, sfz2, fwd.0, fwd.1, fwd.2)
+                ofx = sm_f.0
+                ofy = sm_f.1
+                ofz = sm_f.2
+            }
+            sum_x += opx
+            sum_y += opy
+            sum_z += opz
+        }
+
+        out_px.push(opx)
+        out_py.push(opy)
+        out_pz.push(opz)
+        out_vx.push(ovx)
+        out_vy.push(ovy)
+        out_vz.push(ovz)
+        out_vspeed.push(ovspd)
+        out_wphase.push(owph)
+        out_wfreq.push(owfr)
+        out_wbank.push(owbk)
+        out_wstate.push(owst)
+        out_rtimer.push(ort)
+        out_fx.push(ofx)
+        out_fy.push(ofy)
+        out_fz.push(ofz)
+    }
+
+    let inv_n = 1.0 / max_f32(n.to_f32(), 1.0)
+    BirdStepOut {
+        px: move out_px,
+        py: move out_py,
+        pz: move out_pz,
+        vx: move out_vx,
+        vy: move out_vy,
+        vz: move out_vz,
+        vspeed: move out_vspeed,
+        wphase: move out_wphase,
+        wfreq: move out_wfreq,
+        wbank: move out_wbank,
+        wstate: move out_wstate,
+        rtimer: move out_rtimer,
+        fx: move out_fx,
+        fy: move out_fy,
+        fz: move out_fz,
+        flying_count: f_cnt,
+        perched_count: p_cnt,
+        burst_count: b_cnt,
+        cx: sum_x * inv_n,
+        cy: sum_y * inv_n,
+        cz: sum_z * inv_n,
+        active_buckets: active_b,
+        rng,
+    }
+}
+
+priv fn step_birds_single_arch(
+    w: cells.World,
+    arch: cells.ArchetypeId,
+    c_pos: cells.ComponentId,
+    c_vel: cells.ComponentId,
+    c_wing: cells.ComponentId,
+    c_behavior: cells.ComponentId,
+    c_meta: cells.ComponentId,
+    mut cell_head: [u32],
+    mut bird_next: [u32],
+    mut nn_idx: [u32],
+    mut nn_d2: [f32],
+    mut rng: u64,
+    dt: f32,
+    t: f32,
+    sep_w: f32,
+    ali_w: f32,
+    coh_w: f32,
+    mode: u32,
+    scatter_timer: f32,
+    hawk_active: bool,
+    hawk_x: f32,
+    hawk_y: f32,
+    hawk_z: f32,
+    wind_wx: f32,
+    wind_wz: f32,
+    wind_influence: f32,
+    ext_attr_active: bool,
+    ext_attr_x: f32,
+    ext_attr_y: f32,
+    ext_attr_z: f32,
+) -> BirdStepOut fails { cells.Error } {
+    let px = w.archetype_float_lane_view(arch, c_pos, 0u64)?
+    let py = w.archetype_float_lane_view(arch, c_pos, 1u64)?
+    let pz = w.archetype_float_lane_view(arch, c_pos, 2u64)?
+    let vx = w.archetype_float_lane_view(arch, c_vel, 0u64)?
+    let vy = w.archetype_float_lane_view(arch, c_vel, 1u64)?
+    let vz = w.archetype_float_lane_view(arch, c_vel, 2u64)?
+    let vspeed = w.archetype_float_lane_view(arch, c_vel, 3u64)?
+    let wphase = w.archetype_float_lane_view(arch, c_wing, 0u64)?
+    let wfreq = w.archetype_float_lane_view(arch, c_wing, 1u64)?
+    let wbank = w.archetype_float_lane_view(arch, c_wing, 2u64)?
+    let wstate = w.archetype_float_lane_view(arch, c_wing, 3u64)?
+    let rx = w.archetype_float_lane_view(arch, c_behavior, 0u64)?
+    let ry = w.archetype_float_lane_view(arch, c_behavior, 1u64)?
+    let rz = w.archetype_float_lane_view(arch, c_behavior, 2u64)?
+    let rtimer = w.archetype_float_lane_view(arch, c_behavior, 3u64)?
+    let fx = w.archetype_float_lane_view(arch, c_meta, 0u64)?
+    let fy = w.archetype_float_lane_view(arch, c_meta, 1u64)?
+    let fz = w.archetype_float_lane_view(arch, c_meta, 2u64)?
+    let tint = w.archetype_float_lane_view(arch, c_meta, 3u64)?
+    step_birds_kernel(
+        px, py, pz, vx, vy, vz, vspeed,
+        wphase, wfreq, wbank, wstate,
+        rx, ry, rz, rtimer,
+        fx, fy, fz, tint,
+        mut cell_head, mut bird_next, mut nn_idx, mut nn_d2,
+        mut rng, dt, t, sep_w, ali_w, coh_w, mode, scatter_timer,
+        hawk_active, hawk_x, hawk_y, hawk_z,
+        wind_wx, wind_wz, wind_influence,
+        ext_attr_active, ext_attr_x, ext_attr_y, ext_attr_z,
+    )
+}
+
+priv fn step_birds_multi_arch(
+    w: cells.World,
+    q_birds: cells.QueryHandle,
+    c_pos: cells.ComponentId,
+    c_vel: cells.ComponentId,
+    c_wing: cells.ComponentId,
+    c_behavior: cells.ComponentId,
+    c_meta: cells.ComponentId,
+    mut cell_head: [u32],
+    mut bird_next: [u32],
+    mut nn_idx: [u32],
+    mut nn_d2: [f32],
+    mut rng: u64,
+    dt: f32,
+    t: f32,
+    sep_w: f32,
+    ali_w: f32,
+    coh_w: f32,
+    mode: u32,
+    scatter_timer: f32,
+    hawk_active: bool,
+    hawk_x: f32,
+    hawk_y: f32,
+    hawk_z: f32,
+    wind_wx: f32,
+    wind_wz: f32,
+    wind_influence: f32,
+    ext_attr_active: bool,
+    ext_attr_x: f32,
+    ext_attr_y: f32,
+    ext_attr_z: f32,
+) -> BirdStepOut fails { cells.Error } {
+    let px: Vec<f32> = []
+    let py: Vec<f32> = []
+    let pz: Vec<f32> = []
+    let vx: Vec<f32> = []
+    let vy: Vec<f32> = []
+    let vz: Vec<f32> = []
+    let vspeed: Vec<f32> = []
+    let wphase: Vec<f32> = []
+    let wfreq: Vec<f32> = []
+    let wbank: Vec<f32> = []
+    let wstate: Vec<f32> = []
+    let rx: Vec<f32> = []
+    let ry: Vec<f32> = []
+    let rz: Vec<f32> = []
+    let rtimer: Vec<f32> = []
+    let fx: Vec<f32> = []
+    let fy: Vec<f32> = []
+    let fz: Vec<f32> = []
+    let tint: Vec<f32> = []
+    read_query_lane(w, q_birds, c_pos, 0u64, mut px)?
+    read_query_lane(w, q_birds, c_pos, 1u64, mut py)?
+    read_query_lane(w, q_birds, c_pos, 2u64, mut pz)?
+    read_query_lane(w, q_birds, c_vel, 0u64, mut vx)?
+    read_query_lane(w, q_birds, c_vel, 1u64, mut vy)?
+    read_query_lane(w, q_birds, c_vel, 2u64, mut vz)?
+    read_query_lane(w, q_birds, c_vel, 3u64, mut vspeed)?
+    read_query_lane(w, q_birds, c_wing, 0u64, mut wphase)?
+    read_query_lane(w, q_birds, c_wing, 1u64, mut wfreq)?
+    read_query_lane(w, q_birds, c_wing, 2u64, mut wbank)?
+    read_query_lane(w, q_birds, c_wing, 3u64, mut wstate)?
+    read_query_lane(w, q_birds, c_behavior, 0u64, mut rx)?
+    read_query_lane(w, q_birds, c_behavior, 1u64, mut ry)?
+    read_query_lane(w, q_birds, c_behavior, 2u64, mut rz)?
+    read_query_lane(w, q_birds, c_behavior, 3u64, mut rtimer)?
+    read_query_lane(w, q_birds, c_meta, 0u64, mut fx)?
+    read_query_lane(w, q_birds, c_meta, 1u64, mut fy)?
+    read_query_lane(w, q_birds, c_meta, 2u64, mut fz)?
+    read_query_lane(w, q_birds, c_meta, 3u64, mut tint)?
+    step_birds_kernel(
+        px.view_of(), py.view_of(), pz.view_of(),
+        vx.view_of(), vy.view_of(), vz.view_of(), vspeed.view_of(),
+        wphase.view_of(), wfreq.view_of(), wbank.view_of(), wstate.view_of(),
+        rx.view_of(), ry.view_of(), rz.view_of(), rtimer.view_of(),
+        fx.view_of(), fy.view_of(), fz.view_of(), tint.view_of(),
+        mut cell_head, mut bird_next, mut nn_idx, mut nn_d2,
+        mut rng, dt, t, sep_w, ali_w, coh_w, mode, scatter_timer,
+        hawk_active, hawk_x, hawk_y, hawk_z,
+        wind_wx, wind_wz, wind_influence,
+        ext_attr_active, ext_attr_x, ext_attr_y, ext_attr_z,
+    )
 }
 
 priv fn run_scripts_step(mut s: FlockSim) fails { cells.Error } {
     if (!any_script_enabled(s) && s.scripts.stats().active_fibers == 0u64) {
         return
     }
-    sync_flock_entity_from_sim(mut s)?
     s.script_actions.clear()
     let _ = s.scripts.step(mut s.w, DT.to_f64(), mut s.script_actions)
-    sync_sim_tuning_from_entity(mut s)?
+    // Clamp tuning lanes after scripts may have mutated them
+    if (s.w.is_alive(s.flock_entity)) {
+        let sep = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 0u64)?, 0.2, 5.0)
+        let ali = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 1u64)?, 0.1, 4.0)
+        let coh = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 2u64)?, 0.1, 4.0)
+        let spd = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 3u64)?, 0.35, 2.2)
+        s.w.set_floats(s.flock_entity, s.c_flock_tuning, [sep, ali, coh, spd])?
+    }
     if (s.script_actions.is_empty()) {
         return
     }
@@ -1635,8 +2730,10 @@ priv fn run_scripts_step(mut s: FlockSim) fails { cells.Error } {
                 s.mode = MODE_MURMURATION
             },
             "hawk" => {
-                s.hawk_active = action.arg0 > 0.5
-                if (s.hawk_active) {
+                let on = action.arg0 > 0.5
+                set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_ACTIVE, if (on) { 1.0 } else { 0.0 })?
+                set_entity_float_lane(mut s.w, s.flock_entity, s.c_flock_center, 3u64, if (on) { 1.0 } else { 0.0 })?
+                if (on) {
                     emit_script_event(mut s, "hawk_on", 1.0)
                 }
             },
@@ -1716,8 +2813,29 @@ pub fn FlockSim.new(seed: u64, bird_count: u32) -> FlockSim fails { cells.Error 
     let c_fish = w.register_component(cells.ComponentSpec {
         key: "fish", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
     })?
+    let c_fish_state = w.register_component(cells.ComponentSpec {
+        key: "fish_state", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 4u32 }, flags: none,
+    })?
+    let c_bread = w.register_component(cells.ComponentSpec {
+        key: "bread", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
+    })?
+    let c_bread_state = w.register_component(cells.ComponentSpec {
+        key: "bread_state", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 4u32 }, flags: none,
+    })?
     let c_tree = w.register_component(cells.ComponentSpec {
         key: "tree", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
+    })?
+    let c_fisher = w.register_component(cells.ComponentSpec {
+        key: "fisher", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
+    })?
+    let c_fisher_state = w.register_component(cells.ComponentSpec {
+        key: "fisher_state", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: FS_LANES }, flags: none,
+    })?
+    let c_hawk = w.register_component(cells.ComponentSpec {
+        key: "hawk", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
+    })?
+    let c_hawk_flight = w.register_component(cells.ComponentSpec {
+        key: "hawk_flight", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: HF_LANES }, flags: none,
     })?
     let c_flock = w.register_component(cells.ComponentSpec {
         key: "flock", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
@@ -1734,22 +2852,56 @@ pub fn FlockSim.new(seed: u64, bird_count: u32) -> FlockSim fails { cells.Error 
     let c_flock_audio = w.register_component(cells.ComponentSpec {
         key: "flock_audio", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 4u32 }, flags: none,
     })?
+    let c_flock_wind = w.register_component(cells.ComponentSpec {
+        key: "flock_wind", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: WF_LANES }, flags: none,
+    })?
 
     let q_birds = w.register_query(cells.QueryFilter {
         with_comps: [c_pos, c_vel, c_wing, c_behavior, c_meta, c_bird],
     })?
+    let q_fish = w.register_query(cells.QueryFilter {
+        with_comps: [c_pos, c_vel, c_fish_state, c_fish],
+    })?
+    let q_bread = w.register_query(cells.QueryFilter {
+        with_comps: [c_pos, c_vel, c_bread_state, c_bread],
+    })?
+    let q_trees = w.register_query(cells.QueryFilter {
+        with_comps: [c_pos, c_tree],
+    })?
 
-    let flock_entity = w.spawn_with([c_flock_counts, c_flock_center, c_flock_tuning, c_flock_audio, c_flock])?
+    let flock_entity = w.spawn_with([c_flock_counts, c_flock_center, c_flock_tuning, c_flock_audio, c_flock_wind, c_flock])?
+    let init_wind = sample_wind_state(0.0)
     w.set_floats(flock_entity, c_flock_counts, [0.0, 0.0, 0.0, 0.0])?
     w.set_floats(flock_entity, c_flock_center, [0.0, 11.5, 0.0, 0.0])?
     w.set_floats(flock_entity, c_flock_tuning, [2.35, 1.45, 1.05, 1.0])?
     w.set_floats(flock_entity, c_flock_audio, [1.0, 1.0, 0.85, 1.0])?
+    w.set_floats(flock_entity, c_flock_wind, [
+        init_wind.0, init_wind.1, init_wind.2, init_wind.3, init_wind.4, init_wind.5, init_wind.6, 1.0,
+    ])?
+
+    let hawk_entity = w.spawn_with([c_pos, c_vel, c_wing, c_hawk_flight, c_hawk])?
+    let h_spd = std.f32.sqrt(11.0 * 11.0 + 4.0 * 4.0)
+    let h_fx = 11.0 / h_spd
+    let h_fz = 4.0 / h_spd
+    let h_yaw = std.f32.atan2(-h_fx, -h_fz)
+    w.set_floats(hawk_entity, c_pos, [-22.0, 16.0, -8.0, 1.42])?
+    w.set_floats(hawk_entity, c_vel, [11.0, 0.0, 4.0, h_spd])?
+    w.set_floats(hawk_entity, c_wing, [0.0, 0.72, 0.0, 0.0])?
+    w.set_floats(hawk_entity, c_hawk_flight, [
+        0.0, HAWK_MODE_AI, h_yaw, 0.0, h_spd, 0.0,
+        h_fx, 0.0, h_fz, 0.0, 0.0, 0.0,
+    ])?
+
+    let fisher_entity = w.spawn_with([c_fisher_state, c_fisher])?
 
     let scripts = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
     scripts.register_comp_name("flock", c_flock)
     scripts.register_comp_name("bird", c_bird)
     scripts.register_comp_name("fish", c_fish)
+    scripts.register_comp_name("bread", c_bread)
     scripts.register_comp_name("tree", c_tree)
+    scripts.register_comp_name("hawk", c_hawk)
+    scripts.register_comp_name("fisher", c_fisher)
     scripts.bind_float_lane("flock.count", c_flock_counts, 0u64)
     scripts.bind_float_lane("flock.flying", c_flock_counts, 1u64)
     scripts.bind_float_lane("flock.perched", c_flock_counts, 2u64)
@@ -1766,6 +2918,9 @@ pub fn FlockSim.new(seed: u64, bird_count: u32) -> FlockSim fails { cells.Error 
     scripts.bind_float_lane("flock.chirp_rate", c_flock_audio, 1u64)
     scripts.bind_float_lane("flock.wing_vol", c_flock_audio, 2u64)
     scripts.bind_float_lane("flock.call_gain", c_flock_audio, 3u64)
+    scripts.bind_float_lane("flock.wind_x", c_flock_wind, WF_WX)
+    scripts.bind_float_lane("flock.wind_z", c_flock_wind, WF_WZ)
+    scripts.bind_float_lane("flock.wind_speed", c_flock_wind, WF_SPEED)
 
     let sid_chorus = scripts.register_script("Avian Chorus", SCRIPT_AVIAN_CHORUS_SRC) catch {
         err => fail cells.Error.InvalidCommand { reason: err.describe() },
@@ -1802,10 +2957,12 @@ pub fn FlockSim.new(seed: u64, bird_count: u32) -> FlockSim fails { cells.Error 
     let init_seed = if (seed == 0u64) { 0xF10C_B12D_2026_0001u64 } else { seed }
     let sim = FlockSim {
         w,
-        c_pos, c_vel, c_wing, c_behavior, c_meta, c_bird, c_fish, c_tree,
-        c_flock, c_flock_counts, c_flock_center, c_flock_tuning, c_flock_audio,
-        flock_entity,
-        q_birds,
+        c_pos, c_vel, c_wing, c_behavior, c_meta, c_bird,
+        c_fish, c_fish_state, c_bread, c_bread_state, c_tree,
+        c_fisher, c_fisher_state, c_hawk, c_hawk_flight,
+        c_flock, c_flock_counts, c_flock_center, c_flock_tuning, c_flock_audio, c_flock_wind,
+        flock_entity, hawk_entity, fisher_entity,
+        q_birds, q_fish, q_bread, q_trees,
         scripts,
         script_actions: [],
         audio_cues: [],
@@ -1816,92 +2973,32 @@ pub fn FlockSim.new(seed: u64, bird_count: u32) -> FlockSim fails { cells.Error 
         bird_next: [],
         nn_idx: [],
         nn_d2: [],
-        px: [], py: [], pz: [], pscale: [],
-        vx: [], vy: [], vz: [], vspeed: [],
-        wphase: [], wfreq: [], wbank: [], wstate: [],
-        rx: [], ry: [], rz: [], rtimer: [],
-        fx: [], fy: [], fz: [], tint: [],
-        bird_count: 0u32,
-        flying_count: 0u32,
-        perched_count: 0u32,
-        burst_count: 0u32,
         mode: MODE_MURMURATION,
-        sep_weight: 2.35,
-        align_weight: 1.45,
-        coh_weight: 1.05,
-        speed_mul: 1.0,
         sim_time: 0.0,
         seed: init_seed,
         rng: init_seed,
-        hawk_active: false,
-        hawk_manual: false,
-        hawk_x: -22.0,
-        hawk_y: 16.0,
-        hawk_z: -8.0,
-        hawk_vx: 11.0,
-        hawk_vy: 0.0,
-        hawk_vz: 4.0,
         ext_attr_active: false,
         ext_attr_x: 0.0,
         ext_attr_y: 11.0,
         ext_attr_z: 0.0,
-        flock_cx: 0.0,
-        flock_cy: 11.5,
-        flock_cz: 0.0,
         listener_x: 3.5,
         listener_y: 7.2,
         listener_z: 62.0,
         scatter_timer: 0.0,
-        fish_x: [],
-        fish_y: [],
-        fish_z: [],
-        fish_vx: [],
-        fish_vz: [],
-        fish_scale: [],
-        fish_phase: [],
-        fish_state: [],
-        fish_slot: [],
-        bread_x: [],
-        bread_y: [],
-        bread_z: [],
-        bread_vx: [],
-        bread_vy: [],
-        bread_vz: [],
-        bread_life: [],
-        bread_active: [],
-        fisher_state: FISHER_PREP_BAIT,
-        fisher_timer: 1.4,
-        fisher_rod_bend: 0.04,
-        fisher_arm_pose: -0.25,
-        fisher_bobber_x: BOBBER_BASE_X,
-        fisher_bobber_y: 0.02,
-        fisher_bobber_z: BOBBER_BASE_Z,
-        fisher_bob_target_x: BOBBER_BASE_X,
-        fisher_bob_target_z: BOBBER_BASE_Z,
-        fisher_caught: 0u32,
-        fisher_hooked_idx: -1,
-        fisher_splash_pulse: 0.0,
-        fisher_splash_x: BOBBER_BASE_X,
-        fisher_splash_z: BOBBER_BASE_Z,
-        fisher_bait_active: 0.0,
-        fisher_bread_tossed: false,
-        fisher_bite_sounded: false,
-        fisher_catch_cursor: 0u32,
     }
     generate_trees(mut sim)?
     populate_birds(mut sim, bird_count)?
-    populate_fish(mut sim)?
-    sync_flock_entity_from_sim(mut sim)?
+    populate_fish_and_bread(mut sim)?
     sim
 }
 
 pub fn FlockSim.reset(mut s: FlockSim, bird_count: u32) fails { cells.Error } {
     let mode = s.mode
-    let sep = s.sep_weight
-    let align = s.align_weight
-    let coh = s.coh_weight
-    let spd = s.speed_mul
-    let hawk = s.hawk_active
+    let sep = s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 0u64)?
+    let align = s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 1u64)?
+    let coh = s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 2u64)?
+    let spd = s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 3u64)?
+    let hawk = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_ACTIVE)? > 0.5
     let saved_sources: Vec<str> = []
     let saved_enabled: Vec<bool> = []
     let sc = s.scripts.script_count()
@@ -1911,17 +3008,14 @@ pub fn FlockSim.reset(mut s: FlockSim, bird_count: u32) fails { cells.Error } {
     }
     let next = FlockSim.new(s.seed, bird_count)?
     next.mode = mode
-    next.sep_weight = sep
-    next.align_weight = align
-    next.coh_weight = coh
-    next.speed_mul = spd
-    next.hawk_active = hawk
+    next.w.set_floats(next.flock_entity, next.c_flock_tuning, [sep, align, coh, spd])?
+    set_entity_float_lane(mut next.w, next.hawk_entity, next.c_hawk_flight, HF_ACTIVE, if (hawk) { 1.0 } else { 0.0 })?
+    set_entity_float_lane(mut next.w, next.flock_entity, next.c_flock_center, 3u64, if (hawk) { 1.0 } else { 0.0 })?
     for i in 0..sc {
         let name = next.scripts.script_name(i)
         let _ = next.scripts.upsert_script(i, name, saved_sources[i.to_u64()])
         let _ = next.scripts.set_script_enabled(i, saved_enabled[i.to_u64()])
     }
-    sync_flock_entity_from_sim(mut next)?
     s = move next
 }
 
@@ -1994,10 +3088,27 @@ pub fn FlockSim.script_status_json(s: FlockSim) -> str {
         }
         push_json_str(mut b, logs[li])
     }
+    let bird_cnt = query_total_len(s.w, s.q_birds)
+    let fish_cnt = query_total_len(s.w, s.q_fish)
+    let flying_cnt: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_counts, 1u64) catch { err => { let _ = err; 0.0 } }
+    let perched_cnt: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_counts, 2u64) catch { err => { let _ = err; 0.0 } }
+    let burst_cnt: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_counts, 3u64) catch { err => { let _ = err; 0.0 } }
+    let sep: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 0u64) catch { err => { let _ = err; 2.35 } }
+    let ali: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 1u64) catch { err => { let _ = err; 1.45 } }
+    let coh: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 2u64) catch { err => { let _ = err; 1.05 } }
+    let spd: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 3u64) catch { err => { let _ = err; 1.0 } }
+    let cx: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 0u64) catch { err => { let _ = err; 0.0 } }
+    let cy: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 1u64) catch { err => { let _ = err; 11.5 } }
+    let cz: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 2u64) catch { err => { let _ = err; 0.0 } }
     let a_pitch: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_audio, 0u64) catch { err => { let _ = err; 1.0 } }
     let a_rate: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_audio, 1u64) catch { err => { let _ = err; 1.0 } }
     let a_wing: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_audio, 2u64) catch { err => { let _ = err; 0.85 } }
     let a_gain: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_audio, 3u64) catch { err => { let _ = err; 1.0 } }
+    let hawk_on = (s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_ACTIVE) catch { err => { let _ = err; 0.0 } }) > 0.5
+    let fisher_caught: f32 = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_CAUGHT) catch { err => { let _ = err; 0.0 } }
+    let fisher_st: f32 = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_STATE) catch { err => { let _ = err; 0.0 } }
+    let wind_spd: f32 = s.w.get_float_lane(s.flock_entity, s.c_flock_wind, WF_SPEED) catch { err => { let _ = err; 0.0 } }
+
     b.push_str("],\"ecs\":{\"tick\":")
     b.push_u64(s.w.tick)
     b.push_str(",\"entities\":")
@@ -2005,13 +3116,13 @@ pub fn FlockSim.script_status_json(s: FlockSim) -> str {
     b.push_str(",\"archetypes\":")
     b.push_u64(s.w.archetype_count())
     b.push_str(",\"birds\":")
-    b.push_u64(s.bird_count.to_u64())
+    b.push_u64(bird_cnt)
     b.push_str(",\"flying\":")
-    b.push_u64(s.flying_count.to_u64())
+    b.push_u64(flying_cnt.to_u64())
     b.push_str(",\"perched\":")
-    b.push_u64(s.perched_count.to_u64())
+    b.push_u64(perched_cnt.to_u64())
     b.push_str(",\"burst\":")
-    b.push_u64(s.burst_count.to_u64())
+    b.push_u64(burst_cnt.to_u64())
     b.push_str(",\"treeSegs\":")
     b.push_u64(s.tree_seg_count().to_u64())
     b.push_str(",\"roostPts\":")
@@ -2019,13 +3130,13 @@ pub fn FlockSim.script_status_json(s: FlockSim) -> str {
     b.push_str(",\"activeBuckets\":")
     b.push_u64(s.active_buckets.to_u64())
     b.push_str(",\"sep\":")
-    push_json_f32_milli(mut b, s.sep_weight)
+    push_json_f32_milli(mut b, sep)
     b.push_str(",\"align\":")
-    push_json_f32_milli(mut b, s.align_weight)
+    push_json_f32_milli(mut b, ali)
     b.push_str(",\"coh\":")
-    push_json_f32_milli(mut b, s.coh_weight)
+    push_json_f32_milli(mut b, coh)
     b.push_str(",\"speed\":")
-    push_json_f32_milli(mut b, s.speed_mul)
+    push_json_f32_milli(mut b, spd)
     b.push_str(",\"chirpPitch\":")
     push_json_f32_milli(mut b, a_pitch)
     b.push_str(",\"chirpRate\":")
@@ -2035,21 +3146,23 @@ pub fn FlockSim.script_status_json(s: FlockSim) -> str {
     b.push_str(",\"callGain\":")
     push_json_f32_milli(mut b, a_gain)
     b.push_str(",\"cx\":")
-    push_json_f32_milli(mut b, s.flock_cx)
+    push_json_f32_milli(mut b, cx)
     b.push_str(",\"cy\":")
-    push_json_f32_milli(mut b, s.flock_cy)
+    push_json_f32_milli(mut b, cy)
     b.push_str(",\"cz\":")
-    push_json_f32_milli(mut b, s.flock_cz)
+    push_json_f32_milli(mut b, cz)
     b.push_str(",\"hawk\":")
-    b.push_str(if (s.hawk_active) { "1" } else { "0" })
+    b.push_str(if (hawk_on) { "1" } else { "0" })
+    b.push_str(",\"windSpeed\":")
+    push_json_f32_milli(mut b, wind_spd)
     b.push_str(",\"fishCount\":")
-    b.push_u64(FISH_COUNT)
+    b.push_u64(fish_cnt)
     b.push_str(",\"breadCount\":")
     b.push_u64(active_bread_count(s).to_u64())
     b.push_str(",\"fishCaught\":")
-    b.push_u64(s.fisher_caught.to_u64())
+    b.push_u64(fisher_caught.to_u64())
     b.push_str(",\"fisherState\":")
-    b.push_u64(s.fisher_state.to_u64())
+    b.push_u64(fisher_st.to_u64())
     b.push_str("}}")
     b.to_str() catch {
         std.Malformed { .. } => "{}",
@@ -2058,7 +3171,7 @@ pub fn FlockSim.script_status_json(s: FlockSim) -> str {
 
 pub fn FlockSim.set_bird_count(mut s: FlockSim, bird_count: u32) fails { cells.Error } {
     let clamped = clamp_f32(bird_count.to_f32(), MIN_BIRDS.to_f32(), MAX_BIRDS.to_f32()).to_u32()
-    if (clamped == s.bird_count) {
+    if (clamped == s.bird_count()) {
         return
     }
     s.reset(clamped)?
@@ -2074,7 +3187,7 @@ pub fn FlockSim.set_params(
     hawk_on: bool,
 ) {
     let prev_mode = s.mode
-    let prev_hawk = s.hawk_active
+    let prev_hawk = (s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_ACTIVE) catch { err => { let _ = err; 0.0 } }) > 0.5
     s.mode = if (mode <= MODE_SCATTER) { mode } else { MODE_MURMURATION }
     if (s.mode == MODE_ROOST) {
         s.scatter_timer = 0.0
@@ -2082,12 +3195,15 @@ pub fn FlockSim.set_params(
             emit_script_event(mut s, "roost", 1.0)
         }
     }
-    s.sep_weight = clamp_f32(sep, 0.2, 5.0)
-    s.align_weight = clamp_f32(align, 0.1, 4.0)
-    s.coh_weight = clamp_f32(coh, 0.1, 4.0)
-    s.speed_mul = clamp_f32(speed_mul, 0.35, 2.2)
-    s.hawk_active = hawk_on
-    if (s.hawk_active && !prev_hawk) {
+    s.w.set_floats(s.flock_entity, s.c_flock_tuning, [
+        clamp_f32(sep, 0.2, 5.0),
+        clamp_f32(align, 0.1, 4.0),
+        clamp_f32(coh, 0.1, 4.0),
+        clamp_f32(speed_mul, 0.35, 2.2),
+    ]) catch { err => { let _ = err } }
+    set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_ACTIVE, if (hawk_on) { 1.0 } else { 0.0 }) catch { err => { let _ = err } }
+    set_entity_float_lane(mut s.w, s.flock_entity, s.c_flock_center, 3u64, if (hawk_on) { 1.0 } else { 0.0 }) catch { err => { let _ = err } }
+    if (hawk_on && !prev_hawk) {
         emit_script_event(mut s, "hawk_on", 1.0)
     }
 }
@@ -2106,7 +3222,79 @@ pub fn FlockSim.set_listener(mut s: FlockSim, x: f32, y: f32, z: f32) {
     s.listener_z = clamp_f32(z, -120.0, 120.0)
 }
 
-/// Switches hawk between autonomous AI pursuit (`manual = false`) and direct player flight control (`manual = true`).
+/// Resets the hawk entity to the player-pilot spawn pose inside `cells.World`.
+pub fn FlockSim.reset_hawk(mut s: FlockSim) {
+    let active = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_ACTIVE) catch { err => { let _ = err; 0.0 } }
+    let manual_mode = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_MANUAL) catch { err => { let _ = err; 0.0 } }
+    let fwd = forward_vec(HAWK_SPAWN_YAW, HAWK_SPAWN_PITCH)
+    s.w.set_floats(s.hawk_entity, s.c_pos, [HAWK_SPAWN_X, HAWK_SPAWN_Y, HAWK_SPAWN_Z, 1.42]) catch { err => { let _ = err } }
+    s.w.set_floats(s.hawk_entity, s.c_vel, [fwd.0 * HAWK_SPAWN_SPEED, fwd.1 * HAWK_SPAWN_SPEED, fwd.2 * HAWK_SPAWN_SPEED, HAWK_SPAWN_SPEED]) catch { err => { let _ = err } }
+    s.w.set_floats(s.hawk_entity, s.c_wing, [0.0, 0.72, 0.0, 0.0]) catch { err => { let _ = err } }
+    s.w.set_floats(s.hawk_entity, s.c_hawk_flight, [
+        active, manual_mode, HAWK_SPAWN_YAW, HAWK_SPAWN_PITCH, HAWK_SPAWN_SPEED, 0.0,
+        fwd.0, fwd.1, fwd.2, 0.0, 0.0, 0.0,
+    ]) catch { err => { let _ = err } }
+}
+
+/// Raw player input state forwarded to the hawk ECS entity.
+@derive(Copy)
+pub struct HawkInput {
+    pub manual: bool
+    pub turn_in: f32
+    pub pitch_in: f32
+    pub boost: bool
+}
+
+/// Feeds raw player flight inputs into the hawk ECS entity (flight physics runs in Blood `step()`).
+pub fn FlockSim.set_hawk_input(
+    mut s: FlockSim,
+    input: HawkInput,
+) {
+    let manual = input.manual
+    let turn_in = input.turn_in
+    let pitch_in = input.pitch_in
+    let boost = input.boost
+    if (!manual) {
+        set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_MANUAL, HAWK_MODE_AI) catch { err => { let _ = err } }
+        set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_IN_TURN, 0.0) catch { err => { let _ = err } }
+        set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_IN_PITCH, 0.0) catch { err => { let _ = err } }
+        set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_IN_BOOST, 0.0) catch { err => { let _ = err } }
+        return
+    }
+    let prev_active = (s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_ACTIVE) catch { err => { let _ = err; 0.0 } }) > 0.5
+    if (!prev_active) {
+        set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_ACTIVE, 1.0) catch { err => { let _ = err } }
+        set_entity_float_lane(mut s.w, s.flock_entity, s.c_flock_center, 3u64, 1.0) catch { err => { let _ = err } }
+        emit_script_event(mut s, "hawk_on", 1.0)
+    }
+    let vx = s.w.get_float_lane(s.hawk_entity, s.c_vel, 0u64) catch { err => { let _ = err; 0.0 } }
+    let vy = s.w.get_float_lane(s.hawk_entity, s.c_vel, 1u64) catch { err => { let _ = err; 0.0 } }
+    let vz = s.w.get_float_lane(s.hawk_entity, s.c_vel, 2u64) catch { err => { let _ = err; 0.0 } }
+    let prev_manual = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_MANUAL) catch { err => { let _ = err; 0.0 } }
+    if (prev_manual < 0.5 || prev_manual > 1.5) {
+        let sp = std.f32.sqrt(vx * vx + vy * vy + vz * vz)
+        if (sp > 0.5) {
+            let fx = vx / sp
+            let fy = vy / sp
+            let fz = vz / sp
+            let yaw = std.f32.atan2(-fx, -fz)
+            let pitch = clamp_f32(std.f32.asin(clamp_f32(fy, -0.9, 0.9)), -0.85, 0.85)
+            let clamped_spd = clamp_f32(sp, 8.5, 22.0)
+            set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_YAW, yaw) catch { err => { let _ = err } }
+            set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_PITCH, pitch) catch { err => { let _ = err } }
+            set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_SPEED, clamped_spd) catch { err => { let _ = err } }
+            set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_FX, fx) catch { err => { let _ = err } }
+            set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_FY, fy) catch { err => { let _ = err } }
+            set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_FZ, fz) catch { err => { let _ = err } }
+        }
+    }
+    set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_MANUAL, HAWK_MODE_MANUAL) catch { err => { let _ = err } }
+    set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_IN_TURN, clamp_f32(turn_in, -1.0, 1.0)) catch { err => { let _ = err } }
+    set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_IN_PITCH, clamp_f32(pitch_in, -1.0, 1.0)) catch { err => { let _ = err } }
+    set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_IN_BOOST, if (boost) { 1.0 } else { 0.0 }) catch { err => { let _ = err } }
+}
+
+/// Switches hawk between autonomous AI pursuit (`manual = false`) and locked pose (`manual = true`).
 pub fn FlockSim.set_hawk_pose(
     mut s: FlockSim,
     manual: bool,
@@ -2117,550 +3305,249 @@ pub fn FlockSim.set_hawk_pose(
     vy: f32,
     vz: f32,
 ) {
-    s.hawk_manual = manual
-    if (manual) {
-        if (!s.hawk_active) {
-            s.hawk_active = true
-            emit_script_event(mut s, "hawk_on", 1.0)
-        }
-        s.hawk_x = clamp_f32(x, -90.0, 90.0)
-        s.hawk_y = clamp_f32(y, 1.2, 60.0)
-        s.hawk_z = clamp_f32(z, -90.0, 90.0)
-        s.hawk_vx = vx
-        s.hawk_vy = vy
-        s.hawk_vz = vz
+    if (!manual) {
+        set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_MANUAL, HAWK_MODE_AI) catch { err => { let _ = err } }
+        set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_IN_TURN, 0.0) catch { err => { let _ = err } }
+        set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_IN_PITCH, 0.0) catch { err => { let _ = err } }
+        set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_IN_BOOST, 0.0) catch { err => { let _ = err } }
+        return
     }
+    let prev_active = (s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_ACTIVE) catch { err => { let _ = err; 0.0 } }) > 0.5
+    if (!prev_active) {
+        set_entity_float_lane(mut s.w, s.flock_entity, s.c_flock_center, 3u64, 1.0) catch { err => { let _ = err } }
+        emit_script_event(mut s, "hawk_on", 1.0)
+    }
+    let cx = clamp_f32(x, -90.0, 90.0)
+    let cy = clamp_f32(y, 1.2, 60.0)
+    let cz = clamp_f32(z, -90.0, 90.0)
+    let spd = std.f32.sqrt(vx * vx + vy * vy + vz * vz)
+    let inv: f32 = if (spd > 0.001) { 1.0 / spd } else { 0.0 }
+    let fx: f32 = if (spd > 0.001) { vx * inv } else { 0.0 }
+    let fy: f32 = if (spd > 0.001) { vy * inv } else { 0.0 }
+    let fz: f32 = if (spd > 0.001) { vz * inv } else { -1.0 }
+    let yaw = std.f32.atan2(-fx, -fz)
+    let pitch = std.f32.asin(clamp_f32(fy, -0.95, 0.95))
+    s.w.set_floats(s.hawk_entity, s.c_pos, [cx, cy, cz, 1.42]) catch { err => { let _ = err } }
+    s.w.set_floats(s.hawk_entity, s.c_vel, [vx, vy, vz, spd]) catch { err => { let _ = err } }
+    s.w.set_floats(s.hawk_entity, s.c_hawk_flight, [
+        1.0, HAWK_MODE_POSE, yaw, pitch, spd, 0.0,
+        fx, fy, fz, 0.0, 0.0, 0.0,
+    ]) catch { err => { let _ = err } }
 }
 
-/// Triggers a dramatic upward & outward murmuration explosion from the 4 trees.
+/// Reads the 24-float hawk & wind state directly from `cells.World`.
+pub fn FlockSim.read_hawk(s: FlockSim, mut out: [f32]) -> u32 {
+    if (out.len() < HAWK_LEN) {
+        return 0u32
+    }
+    let active = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_ACTIVE) catch { err => { let _ = err; 0.0 } }
+    let manual = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_MANUAL) catch { err => { let _ = err; 0.0 } }
+    let x = s.w.get_float_lane(s.hawk_entity, s.c_pos, 0u64) catch { err => { let _ = err; 0.0 } }
+    let y = s.w.get_float_lane(s.hawk_entity, s.c_pos, 1u64) catch { err => { let _ = err; 0.0 } }
+    let z = s.w.get_float_lane(s.hawk_entity, s.c_pos, 2u64) catch { err => { let _ = err; 0.0 } }
+    let vx = s.w.get_float_lane(s.hawk_entity, s.c_vel, 0u64) catch { err => { let _ = err; 0.0 } }
+    let vy = s.w.get_float_lane(s.hawk_entity, s.c_vel, 1u64) catch { err => { let _ = err; 0.0 } }
+    let vz = s.w.get_float_lane(s.hawk_entity, s.c_vel, 2u64) catch { err => { let _ = err; 0.0 } }
+    let fx = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_FX) catch { err => { let _ = err; 0.0 } }
+    let fy = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_FY) catch { err => { let _ = err; 0.0 } }
+    let fz = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_FZ) catch { err => { let _ = err; -1.0 } }
+    let yaw = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_YAW) catch { err => { let _ = err; 0.0 } }
+    let pitch = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_PITCH) catch { err => { let _ = err; 0.0 } }
+    let bank = s.w.get_float_lane(s.hawk_entity, s.c_wing, 2u64) catch { err => { let _ = err; 0.0 } }
+    let speed = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_SPEED) catch { err => { let _ = err; 0.0 } }
+    let wing_phase = s.w.get_float_lane(s.hawk_entity, s.c_wing, 0u64) catch { err => { let _ = err; 0.0 } }
+    let wing_amp = s.w.get_float_lane(s.hawk_entity, s.c_wing, 1u64) catch { err => { let _ = err; 0.72 } }
+    let dive_tuck = s.w.get_float_lane(s.hawk_entity, s.c_wing, 3u64) catch { err => { let _ = err; 0.0 } }
+    let speed_fx = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_SPEED_FX) catch { err => { let _ = err; 0.0 } }
+    let wind_wx = s.w.get_float_lane(s.flock_entity, s.c_flock_wind, WF_WX) catch { err => { let _ = err; 0.0 } }
+    let wind_wz = s.w.get_float_lane(s.flock_entity, s.c_flock_wind, WF_WZ) catch { err => { let _ = err; 0.0 } }
+    let wind_spd = s.w.get_float_lane(s.flock_entity, s.c_flock_wind, WF_SPEED) catch { err => { let _ = err; 0.0 } }
+    let wind_dx = s.w.get_float_lane(s.flock_entity, s.c_flock_wind, WF_DIR_X) catch { err => { let _ = err; 1.0 } }
+    let wind_dz = s.w.get_float_lane(s.flock_entity, s.c_flock_wind, WF_DIR_Z) catch { err => { let _ = err; 0.0 } }
+
+    out[0] = active
+    out[1] = if (manual > 0.5) { 1.0 } else { 0.0 }
+    out[2] = x
+    out[3] = y
+    out[4] = z
+    out[5] = vx
+    out[6] = vy
+    out[7] = vz
+    out[8] = fx
+    out[9] = fy
+    out[10] = fz
+    out[11] = yaw
+    out[12] = pitch
+    out[13] = bank
+    out[14] = speed
+    out[15] = wing_phase
+    out[16] = wing_amp
+    out[17] = dive_tuck
+    out[18] = speed_fx
+    out[19] = wind_wx
+    out[20] = wind_wz
+    out[21] = wind_spd
+    out[22] = wind_dx
+    out[23] = wind_dz
+    HAWK_LEN.to_u32()
+}
+
+/// Triggers a dramatic upward & outward murmuration explosion directly in `cells.World`.
 pub fn FlockSim.trigger_burst(mut s: FlockSim) fails { cells.Error } {
-    sync_world_to_scratch(mut s)?
-    let n = s.bird_count.to_u64()
-    let b_cnt: u32 = 0u32
+    let px: Vec<f32> = []
+    let pz: Vec<f32> = []
+    read_query_lane(s.w, s.q_birds, s.c_pos, 0u64, mut px)?
+    read_query_lane(s.w, s.q_birds, s.c_pos, 2u64, mut pz)?
+    let n = px.len()
+    let speed_mul = s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 3u64)?
+
+    let vx: Vec<f32> = Vec.with_capacity(n)
+    let vy: Vec<f32> = Vec.with_capacity(n)
+    let vz: Vec<f32> = Vec.with_capacity(n)
+    let vspd: Vec<f32> = Vec.with_capacity(n)
+    let fx: Vec<f32> = Vec.with_capacity(n)
+    let fy: Vec<f32> = Vec.with_capacity(n)
+    let fz: Vec<f32> = Vec.with_capacity(n)
+    let wstate: Vec<f32> = Vec.with_capacity(n)
+    let wfreq: Vec<f32> = Vec.with_capacity(n)
+    let rtimer: Vec<f32> = Vec.with_capacity(n)
+
     for i in 0..n {
-        let dx = s.px[i] - 0.2
-        let dz = s.pz[i] - 0.0
+        let dx = px[i] - 0.2
+        let dz = pz[i] - 0.0
         let dist = max_f32(std.f32.sqrt(dx * dx + dz * dz), 0.35)
-        let spd = rng_range(mut s, 10.5, 16.5) * s.speed_mul
+        let spd = rng_range(mut s, 10.5, 16.5) * speed_mul
         let jx = rng_range(mut s, -0.42, 0.42)
         let jz = rng_range(mut s, -0.42, 0.42)
         let dir = normalize3((dx / dist) * 0.92 + jx, rng_range(mut s, 0.45, 1.08), (dz / dist) * 0.85 + jz, 0.0, 1.0, 0.0)
-        s.vx[i] = dir.0 * spd
-        s.vy[i] = dir.1 * spd
-        s.vz[i] = dir.2 * spd
-        s.vspeed[i] = spd
-        s.fx[i] = dir.0
-        s.fy[i] = dir.1
-        s.fz[i] = dir.2
-        s.wstate[i] = STATE_BURST
-        s.rtimer[i] = rng_range(mut s, 1.4, 3.2)
-        s.wfreq[i] = rng_range(mut s, 13.0, 17.5)
-        b_cnt += 1u32
+        vx.push(dir.0 * spd)
+        vy.push(dir.1 * spd)
+        vz.push(dir.2 * spd)
+        vspd.push(spd)
+        fx.push(dir.0)
+        fy.push(dir.1)
+        fz.push(dir.2)
+        wstate.push(STATE_BURST)
+        wfreq.push(rng_range(mut s, 13.0, 17.5))
+        rtimer.push(rng_range(mut s, 1.4, 3.2))
     }
-    s.flying_count = 0u32
-    s.perched_count = 0u32
-    s.burst_count = b_cnt
+
+    let archs = copy_query_archs(s.w, s.q_birds)?
+    let av = archs.view_of()
+    write_query_lane(mut s.w, av, s.c_vel, 0u64, vx.view_of())?
+    write_query_lane(mut s.w, av, s.c_vel, 1u64, vy.view_of())?
+    write_query_lane(mut s.w, av, s.c_vel, 2u64, vz.view_of())?
+    write_query_lane(mut s.w, av, s.c_vel, 3u64, vspd.view_of())?
+    write_query_lane(mut s.w, av, s.c_meta, 0u64, fx.view_of())?
+    write_query_lane(mut s.w, av, s.c_meta, 1u64, fy.view_of())?
+    write_query_lane(mut s.w, av, s.c_meta, 2u64, fz.view_of())?
+    write_query_lane(mut s.w, av, s.c_wing, 1u64, wfreq.view_of())?
+    write_query_lane(mut s.w, av, s.c_wing, 3u64, wstate.view_of())?
+    write_query_lane(mut s.w, av, s.c_behavior, 3u64, rtimer.view_of())?
+
+    s.w.set_floats(s.flock_entity, s.c_flock_counts, [n.to_f32(), 0.0, 0.0, n.to_f32()])?
     s.scatter_timer = 2.6
-    sync_scratch_to_world(mut s)?
     emit_script_event(mut s, "burst", 1.0)
 }
 
 pub fn FlockSim.step(mut s: FlockSim) fails { cells.Error } {
-    let n = s.bird_count.to_u64()
+    let n = query_total_len(s.w, s.q_birds)
     if (n == 0u64) {
         s.w.tick += 1u64
         return
     }
-    sync_world_to_scratch(mut s)?
+    ensure_spatial_capacity(mut s, n)
 
-    let dt = DT * s.speed_mul
+    let sep_w = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 0u64)?, 0.2, 5.0)
+    let ali_w = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 1u64)?, 0.1, 4.0)
+    let coh_w = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 2u64)?, 0.1, 4.0)
+    let speed_mul = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 3u64)?, 0.35, 2.2)
+
+    let dt = DT * speed_mul
     s.sim_time += dt
     if (s.scatter_timer > 0.0) {
         s.scatter_timer = max_f32(0.0, s.scatter_timer - dt)
     }
 
-    // 1. Rebuild 3D spatial hash over flying & bursting birds (zero heap allocs)
-    for b in 0..HASH_BUCKETS {
-        s.cell_head[b] = EMPTY_BUCKET
-    }
-    let active_b: u32 = 0u32
-    for i in 0..n {
-        if (s.wstate[i] == STATE_PERCHED) {
-            s.bird_next[i] = EMPTY_BUCKET
-            continue
-        }
-        let h = cell_hash(
-            floor_i32(s.px[i] / CELL_SIZE),
-            floor_i32(s.py[i] / CELL_SIZE),
-            floor_i32(s.pz[i] / CELL_SIZE),
-        )
-        if (s.cell_head[h] == EMPTY_BUCKET) {
-            active_b += 1u32
-        }
-        s.bird_next[i] = s.cell_head[h]
-        s.cell_head[h] = i.to_u32()
-    }
-    s.active_buckets = active_b
+    // 1. Update prevailing lakeside wind inside cells.World
+    let wind = step_wind(mut s)?
 
-    // 2. Optional predator hawk chasing the flock centroid (unless player-piloted)
-    let t = s.sim_time
-    if (s.hawk_active && !s.hawk_manual) {
-        let tx = s.flock_cx + std.f32.sin(t * 0.9) * 5.0
-        let ty = max_f32(6.5, s.flock_cy + std.f32.cos(t * 1.15) * 2.5)
-        let tz = s.flock_cz + std.f32.cos(t * 0.8) * 4.5
-        let hdx = tx - s.hawk_x
-        let hdy = ty - s.hawk_y
-        let hdz = tz - s.hawk_z
-        let hd = max_f32(std.f32.sqrt(hdx * hdx + hdy * hdy + hdz * hdz), 0.1)
-        let h_steer = 10.5
-        s.hawk_vx += ((hdx / hd) * 16.5 - s.hawk_vx) * clamp_f32(dt * 1.8 * h_steer * 0.25, 0.0, 1.0)
-        s.hawk_vy += ((hdy / hd) * 16.5 - s.hawk_vy) * clamp_f32(dt * 1.8 * h_steer * 0.25, 0.0, 1.0)
-        s.hawk_vz += ((hdz / hd) * 16.5 - s.hawk_vz) * clamp_f32(dt * 1.8 * h_steer * 0.25, 0.0, 1.0)
-        let hs = max_f32(std.f32.sqrt(s.hawk_vx * s.hawk_vx + s.hawk_vy * s.hawk_vy + s.hawk_vz * s.hawk_vz), 0.1)
-        let target_hs = clamp_f32(hs, 12.0, 18.5)
-        let hmul = target_hs / hs
-        s.hawk_vx *= hmul
-        s.hawk_vy *= hmul
-        s.hawk_vz *= hmul
-        s.hawk_x += s.hawk_vx * dt
-        s.hawk_y = max_f32(s.hawk_y + s.hawk_vy * dt, 3.8)
-        s.hawk_z += s.hawk_vz * dt
+    // 2. Update hawk entity (AI pursuit or manual flight-sim physics) inside cells.World
+    let prev_cx = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 0u64)?
+    let prev_cy = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 1u64)?
+    let prev_cz = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 2u64)?
+    let hawk = step_hawk(mut s, dt, prev_cx, prev_cy, prev_cz)?
+
+    // 3. Step birds directly against cells.World archetype float lane views
+    let archs = copy_query_archs(s.w, s.q_birds)?
+    let r = s.rng
+    let out = if (archs.len() == 1u64) {
+        step_birds_single_arch(
+            s.w, archs[0], s.c_pos, s.c_vel, s.c_wing, s.c_behavior, s.c_meta,
+            mut s.cell_head.items.slice_mut(0u64, HASH_BUCKETS),
+            mut s.bird_next.items.slice_mut(0u64, n),
+            mut s.nn_idx.items.slice_mut(0u64, TOPO_K),
+            mut s.nn_d2.items.slice_mut(0u64, TOPO_K),
+            mut r, dt, s.sim_time, sep_w, ali_w, coh_w, s.mode, s.scatter_timer,
+            hawk.0, hawk.1, hawk.2, hawk.3,
+            wind.0, wind.1, wind.5,
+            s.ext_attr_active, s.ext_attr_x, s.ext_attr_y, s.ext_attr_z,
+        )?
+    } else {
+        step_birds_multi_arch(
+            s.w, s.q_birds, s.c_pos, s.c_vel, s.c_wing, s.c_behavior, s.c_meta,
+            mut s.cell_head.items.slice_mut(0u64, HASH_BUCKETS),
+            mut s.bird_next.items.slice_mut(0u64, n),
+            mut s.nn_idx.items.slice_mut(0u64, TOPO_K),
+            mut s.nn_d2.items.slice_mut(0u64, TOPO_K),
+            mut r, dt, s.sim_time, sep_w, ali_w, coh_w, s.mode, s.scatter_timer,
+            hawk.0, hawk.1, hawk.2, hawk.3,
+            wind.0, wind.1, wind.5,
+            s.ext_attr_active, s.ext_attr_x, s.ext_attr_y, s.ext_attr_z,
+        )?
     }
 
-    let sep_w = s.sep_weight
-    let ali_w = s.align_weight
-    let coh_w = s.coh_weight
-    let mode = s.mode
-    let scattering = mode == MODE_SCATTER || s.scatter_timer > 0.0
-    let roosting = mode == MODE_ROOST && s.scatter_timer <= 0.0
+    s.rng = out.rng
+    s.active_buckets = out.active_buckets
 
-    let sum_x: f32 = 0.0
-    let sum_y: f32 = 0.0
-    let sum_z: f32 = 0.0
-    let f_cnt: u32 = 0u32
-    let p_cnt: u32 = 0u32
-    let b_cnt: u32 = 0u32
-    let max_cands: u32 = if (n > 6000u64) { 10u32 } else if (n > 2800u64) { 16u32 } else { MAX_CANDIDATES }
+    // Write updated bird state back into cells.World
+    let av = archs.view_of()
+    write_query_lane(mut s.w, av, s.c_pos, 0u64, out.px.view_of())?
+    write_query_lane(mut s.w, av, s.c_pos, 1u64, out.py.view_of())?
+    write_query_lane(mut s.w, av, s.c_pos, 2u64, out.pz.view_of())?
+    write_query_lane(mut s.w, av, s.c_vel, 0u64, out.vx.view_of())?
+    write_query_lane(mut s.w, av, s.c_vel, 1u64, out.vy.view_of())?
+    write_query_lane(mut s.w, av, s.c_vel, 2u64, out.vz.view_of())?
+    write_query_lane(mut s.w, av, s.c_vel, 3u64, out.vspeed.view_of())?
+    write_query_lane(mut s.w, av, s.c_wing, 0u64, out.wphase.view_of())?
+    write_query_lane(mut s.w, av, s.c_wing, 1u64, out.wfreq.view_of())?
+    write_query_lane(mut s.w, av, s.c_wing, 2u64, out.wbank.view_of())?
+    write_query_lane(mut s.w, av, s.c_wing, 3u64, out.wstate.view_of())?
+    write_query_lane(mut s.w, av, s.c_behavior, 3u64, out.rtimer.view_of())?
+    write_query_lane(mut s.w, av, s.c_meta, 0u64, out.fx.view_of())?
+    write_query_lane(mut s.w, av, s.c_meta, 1u64, out.fy.view_of())?
+    write_query_lane(mut s.w, av, s.c_meta, 2u64, out.fz.view_of())?
 
-    for i in 0..n {
-        let state = s.wstate[i]
-        let xi = s.px[i]
-        let yi = s.py[i]
-        let zi = s.pz[i]
+    s.w.set_floats(s.flock_entity, s.c_flock_counts, [
+        n.to_f32(),
+        out.flying_count.to_f32(),
+        out.perched_count.to_f32(),
+        out.burst_count.to_f32(),
+    ])?
+    s.w.set_floats(s.flock_entity, s.c_flock_center, [
+        out.cx,
+        out.cy,
+        out.cz,
+        if (hawk.0) { 1.0 } else { 0.0 },
+    ])?
 
-        if (state == STATE_PERCHED) {
-            s.rtimer[i] -= dt
-            let hawk_near = if (s.hawk_active) {
-                let hdx = xi - s.hawk_x
-                let hdy = yi - s.hawk_y
-                let hdz = zi - s.hawk_z
-                hdx * hdx + hdy * hdy + hdz * hdz < 11.0 * 11.0
-            } else {
-                false
-            }
-            if (scattering || hawk_near || (!roosting && s.rtimer[i] <= 0.0)) {
-                let spd = rng_range(mut s, 7.5, 11.8)
-                let dx = xi * 0.14 + rng_range(mut s, -0.5, 0.5)
-                let dy = rng_range(mut s, 0.72, 1.15)
-                let dz = zi * 0.14 + rng_range(mut s, -0.5, 0.5)
-                let dir = normalize3(dx, dy, dz, 0.0, 1.0, 0.0)
-                s.vx[i] = dir.0 * spd
-                s.vy[i] = dir.1 * spd
-                s.vz[i] = dir.2 * spd
-                s.vspeed[i] = spd
-                s.fx[i] = dir.0
-                s.fy[i] = dir.1
-                s.fz[i] = dir.2
-                s.wstate[i] = STATE_BURST
-                s.rtimer[i] = rng_range(mut s, 1.0, 2.5)
-                s.wfreq[i] = rng_range(mut s, 12.5, 16.5)
-                b_cnt += 1u32
-            } else {
-                // Perched: smooth wing fold (bank -> 0), tiny ambient head look
-                s.wbank[i] *= 0.88
-                s.wphase[i] = s.wphase[i] * 0.92
-                if (rng_unit(mut s) < 0.012) {
-                    let yaw = rng_range(mut s, 0.0, TWO_PI)
-                    s.fx[i] = std.f32.cos(yaw)
-                    s.fy[i] = rng_range(mut s, -0.05, 0.16)
-                    s.fz[i] = std.f32.sin(yaw)
-                }
-                p_cnt += 1u32
-            }
-            sum_x += xi
-            sum_y += yi
-            sum_z += zi
-            continue
-        }
-
-        // Flying or Burst: true topological K = 7 nearest-neighbor selection (Ballerini 2008 / StarDisplay)
-        let cx = floor_i32(xi / CELL_SIZE)
-        let cy = floor_i32(yi / CELL_SIZE)
-        let cz = floor_i32(zi / CELL_SIZE)
-        let vxi = s.vx[i]
-        let vyi = s.vy[i]
-        let vzi = s.vz[i]
-        let cur_spd = max_f32(std.f32.sqrt(vxi * vxi + vyi * vyi + vzi * vzi), 0.001)
-        let cur_fwd = normalize3(vxi, vyi, vzi, s.fx[i], s.fy[i], s.fz[i])
-
-        for k in 0..TOPO_K {
-            s.nn_idx[k] = EMPTY_BUCKET
-            s.nn_d2[k] = 1.0e9
-        }
-        let nn_count: u64 = 0u64
-        let nn_max_d2: f32 = 1.0e9
-        let nn_max_slot: u64 = 0u64
-        let scanned: u32 = 0u32
-
-        let sep_x: f32 = 0.0
-        let sep_y: f32 = 0.0
-        let sep_z: f32 = 0.0
-
-        // Scan center cell (0,0,0) first so closest neighbors are always evaluated before the cap
-        for ox in 0..3u32 {
-            if (scanned >= max_cands) {
-                break
-            }
-            let ddx: i32 = if (ox == 0u32) { 0 } else if (ox == 1u32) { -1 } else { 1 }
-            for oy in 0..3u32 {
-                if (scanned >= max_cands) {
-                    break
-                }
-                let ddy: i32 = if (oy == 0u32) { 0 } else if (oy == 1u32) { -1 } else { 1 }
-                for oz in 0..3u32 {
-                    if (scanned >= max_cands) {
-                        break
-                    }
-                    let ddz: i32 = if (oz == 0u32) { 0 } else if (oz == 1u32) { -1 } else { 1 }
-                    let h = cell_hash(cx + ddx, cy + ddy, cz + ddz)
-                    let cur = s.cell_head[h]
-                    while (cur != EMPTY_BUCKET && scanned < max_cands) {
-                        let j_u32 = cur
-                        let j = j_u32.to_u64()
-                        cur = s.bird_next[j]
-                        if (j == i) {
-                            continue
-                        }
-                        let to_x = s.px[j] - xi
-                        let to_y = s.py[j] - yi
-                        let to_z = s.pz[j] - zi
-                        let d2 = to_x * to_x + to_y * to_y + to_z * to_z
-                        if (d2 > NEIGHBOR_RADIUS_SQ || d2 < 0.0001) {
-                            continue
-                        }
-                        scanned += 1u32
-                        let d = std.f32.sqrt(d2)
-
-                        // 360-degree short-range personal-space separation + hard core repulsion
-                        if (d2 < SEP_RADIUS_SQ) {
-                            let inv_d = 1.0 / max_f32(d, 0.12)
-                            let nx_s = to_x / d
-                            let ny_s = to_y / d
-                            let nz_s = to_z / d
-                            let push = (SEP_RADIUS - d) * inv_d
-                            sep_x -= nx_s * push
-                            sep_y -= ny_s * push
-                            sep_z -= nz_s * push
-                            if (d2 < HARD_SEP_RADIUS_SQ) {
-                                let hard = ((HARD_SEP_RADIUS - d) / HARD_SEP_RADIUS) * 8.5
-                                sep_x -= nx_s * hard
-                                sep_y -= ny_s * hard
-                                sep_z -= nz_s * hard
-                            }
-                        }
-
-                        // Avian visual field blind cone (~260-280 deg FOV) for alignment & cohesion
-                        let dot_fwd = to_x * cur_fwd.0 + to_y * cur_fwd.1 + to_z * cur_fwd.2
-                        if (dot_fwd > BLIND_COS * d) {
-                            if (nn_count < TOPO_K) {
-                                s.nn_idx[nn_count] = j_u32
-                                s.nn_d2[nn_count] = d2
-                                if (nn_count == 0u64 || d2 > nn_max_d2) {
-                                    nn_max_d2 = d2
-                                    nn_max_slot = nn_count
-                                }
-                                nn_count += 1u64
-                            } else if (d2 < nn_max_d2) {
-                                s.nn_idx[nn_max_slot] = j_u32
-                                s.nn_d2[nn_max_slot] = d2
-                                nn_max_d2 = s.nn_d2[0u64]
-                                nn_max_slot = 0u64
-                                for m in 1..TOPO_K {
-                                    if (s.nn_d2[m] > nn_max_d2) {
-                                        nn_max_d2 = s.nn_d2[m]
-                                        nn_max_slot = m
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let sep_scale: f32 = if (roosting) { 0.40 } else { 1.0 }
-        let sfx = sep_x * sep_w * 3.6 * sep_scale
-        let sfy = sep_y * sep_w * 3.6 * sep_scale
-        let sfz = sep_z * sep_w * 3.6 * sep_scale
-        let sep_m2 = sfx * sfx + sfy * sfy + sfz * sfz
-        let sep_clamp: f32 = if (sep_m2 > 46.0 * 46.0) { 46.0 / std.f32.sqrt(sep_m2) } else { 1.0 }
-        let ax: f32 = sfx * sep_clamp
-        let ay: f32 = sfy * sep_clamp
-        let az: f32 = sfz * sep_clamp
-
-        if (nn_count > 0u64) {
-            let ali_x: f32 = 0.0
-            let ali_y: f32 = 0.0
-            let ali_z: f32 = 0.0
-            let coh_x: f32 = 0.0
-            let coh_y: f32 = 0.0
-            let coh_z: f32 = 0.0
-            for k in 0..nn_count {
-                let j = s.nn_idx[k].to_u64()
-                ali_x += s.vx[j]
-                ali_y += s.vy[j]
-                ali_z += s.vz[j]
-                coh_x += s.px[j]
-                coh_y += s.py[j]
-                coh_z += s.pz[j]
-            }
-            let inv_c = 1.0 / nn_count.to_f32()
-            ax += (ali_x * inv_c - vxi) * ali_w * 1.65
-            ay += (ali_y * inv_c - vyi) * ali_w * 1.65
-            az += (ali_z * inv_c - vzi) * ali_w * 1.65
-            ax += (coh_x * inv_c - xi) * coh_w * 1.15
-            ay += (coh_y * inv_c - yi) * coh_w * 1.15
-            az += (coh_z * inv_c - zi) * coh_w * 1.15
-        }
-
-        // Roost-volume boundary steering + divergence-free curl wind / Roost / Scatter
-        let roost_dist: f32 = 100.0
-        if (scattering) {
-            let dx = xi
-            let dz = zi
-            let d = max_f32(std.f32.sqrt(dx * dx + dz * dz), 0.5)
-            ax += (dx / d) * 6.5
-            ay += 4.2
-            az += (dz / d) * 4.5
-        } else if (roosting) {
-            let rdx = s.rx[i] - xi
-            let rdy = s.ry[i] - yi
-            let rdz = s.rz[i] - zi
-            let rd = std.f32.sqrt(rdx * rdx + rdy * rdy + rdz * rdz)
-            roost_dist = rd
-            if (rd < 1.35) {
-                s.px[i] = s.rx[i]
-                s.py[i] = s.ry[i]
-                s.pz[i] = s.rz[i]
-                s.vx[i] = 0.0
-                s.vy[i] = 0.0
-                s.vz[i] = 0.0
-                s.vspeed[i] = 0.0
-                s.wbank[i] = 0.0
-                s.wstate[i] = STATE_PERCHED
-                s.rtimer[i] = rng_range(mut s, 3.0, 9.0)
-                p_cnt += 1u32
-                sum_x += s.rx[i]
-                sum_y += s.ry[i]
-                sum_z += s.rz[i]
-                continue
-            }
-            let pull = if (rd < 5.0) { 16.5 } else { 11.5 }
-            ax += (rdx / rd) * pull - vxi * 0.95
-            ay += (rdy / rd) * pull - vyi * 0.95
-            az += (rdz / rd) * pull - vzi * 0.95
-        } else {
-            // Divergence-free 3D curl-noise breeze stretches the flock into sweeping ribbons
-            let cw = curl_wind(xi, yi, zi, t)
-            ax += cw.0 * CURL_STRENGTH
-            ay += cw.1 * CURL_STRENGTH * 0.72
-            az += cw.2 * CURL_STRENGTH
-
-            // Gentle horizontal circulation around the island keeps display fluid & scenic
-            let r_xz = max_f32(std.f32.sqrt(xi * xi + zi * zi), 1.5)
-            ax += (-zi / r_xz) * 0.75
-            az += (xi / r_xz) * 0.75
-
-            // Optional user pointer attractor (softened near core to prevent meatball collapse)
-            if (s.ext_attr_active) {
-                let tdx = s.ext_attr_x - xi
-                let tdy = s.ext_attr_y - yi
-                let tdz = s.ext_attr_z - zi
-                let td = max_f32(std.f32.sqrt(tdx * tdx + tdy * tdy + tdz * tdz), 0.1)
-                let pull = if (td < 2.8) { 0.0 } else { clamp_f32((td - 2.8) * 1.4, 0.0, 6.2) }
-                ax += (tdx / td) * pull
-                ay += (tdy / td) * pull
-                az += (tdz / td) * pull
-            }
-        }
-
-        // Predator hawk evasion carves dramatic cavities through the murmuration
-        let hawk_evade = false
-        if (s.hawk_active) {
-            let hdx = xi - s.hawk_x
-            let hdy = yi - s.hawk_y
-            let hdz = zi - s.hawk_z
-            let hd2 = hdx * hdx + hdy * hdy + hdz * hdz
-            if (hd2 < 9.5 * 9.5 && hd2 > 0.01) {
-                hawk_evade = true
-                let hd = std.f32.sqrt(hd2)
-                let flee = (1.0 - hd / 9.5) * 36.0
-                ax += (hdx / hd) * flee
-                ay += (hdy / hd) * flee + 3.5
-                az += (hdz / hd) * flee
-            }
-        }
-
-        // Smooth ellipsoid roost-volume boundary steering over island & lake
-        let ex = xi / ROOST_RX
-        let ey = (yi - ROOST_CY) / ROOST_RY
-        let ez = zi / ROOST_RZ
-        let er2 = ex * ex + ey * ey + ez * ez
-        if (er2 > 0.6084) {
-            let er = std.f32.sqrt(er2)
-            let gx = ex / ROOST_RX
-            let gy = ey / ROOST_RY
-            let gz = ez / ROOST_RZ
-            let gn = max_f32(std.f32.sqrt(gx * gx + gy * gy + gz * gz), 0.001)
-            let b_scale: f32 = if (scattering) { 0.45 } else { 1.0 }
-            let turn_str = (if (er > 1.0) { 6.5 + (er - 1.0) * 19.0 } else { (er - 0.78) * 20.0 }) * b_scale
-            ax -= (gx / gn) * turn_str
-            ay -= (gy / gn) * turn_str * 1.15
-            az -= (gz / gn) * turn_str
-        }
-
-        // Soft terrain/water floor repulsion
-        let floor_y = max_f32(2.2, island_height(xi, zi) + 1.6)
-        if (yi < floor_y + 2.2) {
-            ay += (floor_y + 2.2 - yi) * 8.5
-        }
-
-        // StarDisplay fixed-wing aerodynamics: bank-induced turning + cruise/gravity coupling
-        let raw_right = normalize3(-cur_fwd.2, 0.0, cur_fwd.0, 1.0, 0.0, 0.0)
-        let up_x = -raw_right.2 * cur_fwd.1
-        let up_y = raw_right.2 * cur_fwd.0 - raw_right.0 * cur_fwd.2
-        let up_z = raw_right.0 * cur_fwd.1
-
-        let s_fwd = ax * cur_fwd.0 + ay * cur_fwd.1 + az * cur_fwd.2
-        let s_lat = ax * raw_right.0 + ay * raw_right.1 + az * raw_right.2
-        let s_up = ax * up_x + ay * up_y + az * up_z
-
-        // Roll smoothly toward target bank angle from desired lateral acceleration
-        let target_bank = clamp_f32(std.f32.atan2(s_lat, GRAVITY), -MAX_BANK, MAX_BANK)
-        let bank_rate: f32 = if (state == STATE_BURST || hawk_evade) { 6.5 } else { 4.8 }
-        let new_bank = s.wbank[i] + (target_bank - s.wbank[i]) * clamp_f32(dt * bank_rate, 0.0, 1.0)
-        s.wbank[i] = new_bank
-
-        // Real centripetal turning acceleration proportional to sin(bank) perpendicular to velocity
-        let bank_turn = 14.5 * std.f32.sin(new_bank) * clamp_f32(cur_spd / V_CRUISE, 0.65, 1.35)
-        let lat_acc_final: f32 = if (roosting) {
-            s_lat * 0.92 + bank_turn * 0.22
-        } else if (scattering || hawk_evade) {
-            s_lat * 0.68 + bank_turn * 0.55
-        } else {
-            s_lat * 0.35 + bank_turn * 0.85
-        }
-
-        // Cruise speed restoration + pitch/gravity coupling (climbing slows, diving accelerates)
-        let target_cruise: f32 = if (roosting) {
-            clamp_f32(2.6 + roost_dist * 1.4, 2.6, 12.2)
-        } else if (state == STATE_BURST) {
-            13.2
-        } else {
-            V_CRUISE
-        }
-        let thrust = (target_cruise - cur_spd) * 2.8
-        let grav_acc = -GRAVITY * 0.42 * cur_fwd.1
-        let fwd_acc_final = thrust + grav_acc + s_fwd * (if (roosting) { 0.80 } else { 0.28 })
-        let up_acc_final = s_up * (if (roosting) { 1.0 } else { 0.86 })
-
-        let acc_x = cur_fwd.0 * fwd_acc_final + raw_right.0 * lat_acc_final + up_x * up_acc_final
-        let acc_y = cur_fwd.1 * fwd_acc_final + raw_right.1 * lat_acc_final + up_y * up_acc_final
-        let acc_z = cur_fwd.2 * fwd_acc_final + raw_right.2 * lat_acc_final + up_z * up_acc_final
-
-        // Integrate velocity & clamp to starling flight envelope
-        let nvx = vxi + acc_x * dt
-        let nvy = vyi + acc_y * dt
-        let nvz = vzi + acc_z * dt
-        let spd = std.f32.sqrt(nvx * nvx + nvy * nvy + nvz * nvz)
-        let target_max = if (state == STATE_BURST || hawk_evade) { 15.8 } else { MAX_SPEED }
-        let target_min = if (roosting) { 2.0 } else { MIN_SPEED }
-        let cspd = clamp_f32(spd, target_min, target_max)
-        let inv_s = if (spd > 0.001) { cspd / spd } else { 1.0 }
-        let vx_f = nvx * inv_s
-        let vy_f = nvy * inv_s
-        let vz_f = nvz * inv_s
-
-        let nx = xi + vx_f * dt
-        let ny = max_f32(yi + vy_f * dt, floor_y)
-        let nz = zi + vz_f * dt
-
-        let fwd = normalize3(vx_f, vy_f, vz_f, cur_fwd.0, cur_fwd.1, cur_fwd.2)
-
-        // Flap faster when climbing/bursting, pause into intermittent gliding when diving
-        let diving = fwd.1 < -0.15
-        let glide_wave = std.f32.sin(t * 0.9 + s.tint[i] * 18.849556)
-        let gliding = state == STATE_FLYING && (diving || (glide_wave > 0.62 && fwd.1 < 0.08))
-        let climb_boost: f32 = if (gliding) {
-            0.16
-        } else {
-            clamp_f32(fwd.1 * 0.85 + 0.72, 0.35, 1.42)
-        }
-        let burst_boost: f32 = if (state == STATE_BURST) { 1.32 } else { 1.0 }
-        let next_phase = s.wphase[i] + s.wfreq[i] * climb_boost * burst_boost * dt
-        s.wphase[i] = if (next_phase > 628.3185) { next_phase - 628.3185 } else { next_phase }
-
-        // Smoothly transition burst back to steady murmuration flight
-        if (state == STATE_BURST) {
-            s.rtimer[i] -= dt
-            if (s.rtimer[i] <= 0.0 && !scattering) {
-                s.wstate[i] = STATE_FLYING
-                s.rtimer[i] = rng_range(mut s, 3.0, 12.0)
-                s.wfreq[i] = rng_range(mut s, 9.5, 13.8)
-                f_cnt += 1u32
-            } else {
-                b_cnt += 1u32
-            }
-        } else {
-            f_cnt += 1u32
-        }
-
-        s.px[i] = nx
-        s.py[i] = ny
-        s.pz[i] = nz
-        s.vx[i] = vx_f
-        s.vy[i] = vy_f
-        s.vz[i] = vz_f
-        s.vspeed[i] = cspd
-        s.fx[i] += (fwd.0 - s.fx[i]) * clamp_f32(dt * 9.0, 0.0, 1.0)
-        s.fy[i] += (fwd.1 - s.fy[i]) * clamp_f32(dt * 9.0, 0.0, 1.0)
-        s.fz[i] += (fwd.2 - s.fz[i]) * clamp_f32(dt * 9.0, 0.0, 1.0)
-        let sm_f = normalize3(s.fx[i], s.fy[i], s.fz[i], fwd.0, fwd.1, fwd.2)
-        s.fx[i] = sm_f.0
-        s.fy[i] = sm_f.1
-        s.fz[i] = sm_f.2
-
-        sum_x += nx
-        sum_y += ny
-        sum_z += nz
-    }
-
-    s.flying_count = f_cnt
-    s.perched_count = p_cnt
-    s.burst_count = b_cnt
-    let inv_n = 1.0 / max_f32(n.to_f32(), 1.0)
-    s.flock_cx = sum_x * inv_n
-    s.flock_cy = sum_y * inv_n
-    s.flock_cz = sum_z * inv_n
-
-    sync_scratch_to_world(mut s)?
-    step_fishing(mut s, dt)
+    step_fishing(mut s, dt)?
     s.w.tick += 1u64
     run_scripts_step(mut s)?
 }
 
 pub fn FlockSim.bird_count(s: FlockSim) -> u32 {
-    s.bird_count
+    query_total_len(s.w, s.q_birds).to_u32()
 }
 
 pub fn FlockSim.tree_seg_count(s: FlockSim) -> u32 {
@@ -2671,36 +3558,57 @@ pub fn FlockSim.roost_point_count(s: FlockSim) -> u32 {
     (s.roost_pts.len() / 3u64).to_u32()
 }
 
-/// Packs birds, static tree branch segments, and telemetry into flat f32 planes for WebGPU.
+/// Packs birds, static tree branch segments, telemetry, fish/bread, and fisher directly from `cells.World`.
 pub fn FlockSim.pack_planes(s: FlockSim, mut planes: FlockPlanes) {
-    let n = s.bird_count.to_u64()
     planes.birds.clear()
-    for i in 0..n {
-        let st = s.wstate[i]
-        let diving = s.fy[i] < -0.15
-        let glide_wave = std.f32.sin(s.sim_time * 0.9 + s.tint[i] * 18.849556)
-        let gliding = st == STATE_FLYING && (diving || (glide_wave > 0.62 && s.fy[i] < 0.08))
-        let amp: f32 = if (st == STATE_PERCHED) {
-            0.0
-        } else if (st == STATE_BURST) {
-            1.15
-        } else if (gliding) {
-            clamp_f32(0.22 + (s.fy[i] + 0.15) * 0.35, 0.12, 0.28)
-        } else {
-            clamp_f32(0.62 + s.fy[i] * 0.55 + (s.vspeed[i] - V_CRUISE) * 0.03, 0.42, 1.10)
+    let b_archs = s.w.query_matched_archetypes(s.q_birds) catch { err => { let _ = err; return } }
+    let bird_total: u64 = 0u64
+    for ai in 0..b_archs.len() {
+        let arch = b_archs[ai]
+        let n = s.w.archetype_len(arch) catch { err => { let _ = err; 0u64 } }
+        bird_total += n
+        if (n == 0u64) {
+            continue
         }
-        planes.birds.push(s.px[i])
-        planes.birds.push(s.py[i])
-        planes.birds.push(s.pz[i])
-        planes.birds.push(s.pscale[i])
-        planes.birds.push(s.fx[i])
-        planes.birds.push(s.fy[i])
-        planes.birds.push(s.fz[i])
-        planes.birds.push(s.wbank[i])
-        planes.birds.push(s.wphase[i])
-        planes.birds.push(amp)
-        planes.birds.push(st)
-        planes.birds.push(s.tint[i])
+        let px = s.w.archetype_float_lane_view(arch, s.c_pos, 0u64) catch { err => { let _ = err; continue } }
+        let py = s.w.archetype_float_lane_view(arch, s.c_pos, 1u64) catch { err => { let _ = err; continue } }
+        let pz = s.w.archetype_float_lane_view(arch, s.c_pos, 2u64) catch { err => { let _ = err; continue } }
+        let pscale = s.w.archetype_float_lane_view(arch, s.c_pos, 3u64) catch { err => { let _ = err; continue } }
+        let vspeed = s.w.archetype_float_lane_view(arch, s.c_vel, 3u64) catch { err => { let _ = err; continue } }
+        let wphase = s.w.archetype_float_lane_view(arch, s.c_wing, 0u64) catch { err => { let _ = err; continue } }
+        let wbank = s.w.archetype_float_lane_view(arch, s.c_wing, 2u64) catch { err => { let _ = err; continue } }
+        let wstate = s.w.archetype_float_lane_view(arch, s.c_wing, 3u64) catch { err => { let _ = err; continue } }
+        let fx = s.w.archetype_float_lane_view(arch, s.c_meta, 0u64) catch { err => { let _ = err; continue } }
+        let fy = s.w.archetype_float_lane_view(arch, s.c_meta, 1u64) catch { err => { let _ = err; continue } }
+        let fz = s.w.archetype_float_lane_view(arch, s.c_meta, 2u64) catch { err => { let _ = err; continue } }
+        let tint = s.w.archetype_float_lane_view(arch, s.c_meta, 3u64) catch { err => { let _ = err; continue } }
+        for i in 0..n {
+            let st = wstate[i]
+            let diving = fy[i] < -0.15
+            let glide_wave = std.f32.sin(s.sim_time * 0.9 + tint[i] * 18.849556)
+            let gliding = st == STATE_FLYING && (diving || (glide_wave > 0.62 && fy[i] < 0.08))
+            let amp: f32 = if (st == STATE_PERCHED) {
+                0.0
+            } else if (st == STATE_BURST) {
+                1.15
+            } else if (gliding) {
+                clamp_f32(0.22 + (fy[i] + 0.15) * 0.35, 0.12, 0.28)
+            } else {
+                clamp_f32(0.62 + fy[i] * 0.55 + (vspeed[i] - V_CRUISE) * 0.03, 0.42, 1.10)
+            }
+            planes.birds.push(px[i])
+            planes.birds.push(py[i])
+            planes.birds.push(pz[i])
+            planes.birds.push(pscale[i])
+            planes.birds.push(fx[i])
+            planes.birds.push(fy[i])
+            planes.birds.push(fz[i])
+            planes.birds.push(wbank[i])
+            planes.birds.push(wphase[i])
+            planes.birds.push(amp)
+            planes.birds.push(st)
+            planes.birds.push(tint[i])
+        }
     }
 
     if (planes.trees.len() != s.tree_segs.len()) {
@@ -2710,79 +3618,141 @@ pub fn FlockSim.pack_planes(s: FlockSim, mut planes: FlockPlanes) {
         }
     }
 
+    let flying_cnt = s.w.get_float_lane(s.flock_entity, s.c_flock_counts, 1u64) catch { err => { let _ = err; 0.0 } }
+    let perched_cnt = s.w.get_float_lane(s.flock_entity, s.c_flock_counts, 2u64) catch { err => { let _ = err; 0.0 } }
+    let burst_cnt = s.w.get_float_lane(s.flock_entity, s.c_flock_counts, 3u64) catch { err => { let _ = err; 0.0 } }
+    let cx = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 0u64) catch { err => { let _ = err; 0.0 } }
+    let cy = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 1u64) catch { err => { let _ = err; 11.5 } }
+    let cz = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 2u64) catch { err => { let _ = err; 0.0 } }
+    let h_active = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_ACTIVE) catch { err => { let _ = err; 0.0 } }
+    let h_x = s.w.get_float_lane(s.hawk_entity, s.c_pos, 0u64) catch { err => { let _ = err; 0.0 } }
+    let h_y = s.w.get_float_lane(s.hawk_entity, s.c_pos, 1u64) catch { err => { let _ = err; 0.0 } }
+    let h_z = s.w.get_float_lane(s.hawk_entity, s.c_pos, 2u64) catch { err => { let _ = err; 0.0 } }
+    let h_vx = s.w.get_float_lane(s.hawk_entity, s.c_vel, 0u64) catch { err => { let _ = err; 0.0 } }
+    let h_vy = s.w.get_float_lane(s.hawk_entity, s.c_vel, 1u64) catch { err => { let _ = err; 0.0 } }
+    let h_vz = s.w.get_float_lane(s.hawk_entity, s.c_vel, 2u64) catch { err => { let _ = err; 0.0 } }
+
     planes.telemetry.clear()
     planes.telemetry.push(s.w.tick.to_f32())
-    planes.telemetry.push(s.bird_count.to_f32())
-    planes.telemetry.push(s.flying_count.to_f32())
-    planes.telemetry.push(s.perched_count.to_f32())
-    planes.telemetry.push(s.burst_count.to_f32())
+    planes.telemetry.push(bird_total.to_f32())
+    planes.telemetry.push(flying_cnt)
+    planes.telemetry.push(perched_cnt)
+    planes.telemetry.push(burst_cnt)
     planes.telemetry.push(s.mode.to_f32())
-    planes.telemetry.push(if (s.hawk_active) { 1.0 } else { 0.0 })
-    planes.telemetry.push(s.hawk_x)
-    planes.telemetry.push(s.hawk_y)
-    planes.telemetry.push(s.hawk_z)
-    planes.telemetry.push(s.hawk_vx)
-    planes.telemetry.push(s.hawk_vy)
-    planes.telemetry.push(s.hawk_vz)
-    planes.telemetry.push(s.flock_cx)
-    planes.telemetry.push(s.flock_cy)
-    planes.telemetry.push(s.flock_cz)
+    planes.telemetry.push(if (h_active > 0.5) { 1.0 } else { 0.0 })
+    planes.telemetry.push(h_x)
+    planes.telemetry.push(h_y)
+    planes.telemetry.push(h_z)
+    planes.telemetry.push(h_vx)
+    planes.telemetry.push(h_vy)
+    planes.telemetry.push(h_vz)
+    planes.telemetry.push(cx)
+    planes.telemetry.push(cy)
+    planes.telemetry.push(cz)
 
     planes.fish.clear()
-    for i in 0..FISH_COUNT {
-        let vx = s.fish_vx[i]
-        let vz = s.fish_vz[i]
-        let l = max_f32(std.f32.sqrt(vx * vx + vz * vz), 0.001)
-        planes.fish.push(s.fish_x[i])
-        planes.fish.push(s.fish_y[i])
-        planes.fish.push(s.fish_z[i])
-        planes.fish.push(s.fish_scale[i])
-        planes.fish.push(vx / l)
-        planes.fish.push(vz / l)
-        planes.fish.push(s.fish_phase[i])
-        planes.fish.push(s.fish_state[i])
-    }
-    for i in 0..MAX_BREAD {
-        if (!s.bread_active[i]) {
+    let f_archs = s.w.query_matched_archetypes(s.q_fish) catch { err => { let _ = err; return } }
+    for ai in 0..f_archs.len() {
+        let arch = f_archs[ai]
+        let n = s.w.archetype_len(arch) catch { err => { let _ = err; 0u64 } }
+        if (n == 0u64) {
             continue
         }
-        planes.fish.push(s.bread_x[i])
-        planes.fish.push(s.bread_y[i])
-        planes.fish.push(s.bread_z[i])
-        planes.fish.push(0.11)
-        planes.fish.push(1.0)
-        planes.fish.push(0.0)
-        planes.fish.push(s.sim_time * 2.0 + i.to_f32())
-        planes.fish.push(FISH_KIND_BREAD)
+        let fx = s.w.archetype_float_lane_view(arch, s.c_pos, 0u64) catch { err => { let _ = err; continue } }
+        let fy = s.w.archetype_float_lane_view(arch, s.c_pos, 1u64) catch { err => { let _ = err; continue } }
+        let fz = s.w.archetype_float_lane_view(arch, s.c_pos, 2u64) catch { err => { let _ = err; continue } }
+        let fsc = s.w.archetype_float_lane_view(arch, s.c_pos, 3u64) catch { err => { let _ = err; continue } }
+        let fvx = s.w.archetype_float_lane_view(arch, s.c_vel, 0u64) catch { err => { let _ = err; continue } }
+        let fvz = s.w.archetype_float_lane_view(arch, s.c_vel, 2u64) catch { err => { let _ = err; continue } }
+        let fph = s.w.archetype_float_lane_view(arch, s.c_fish_state, FISH_ST_PHASE) catch { err => { let _ = err; continue } }
+        let fst = s.w.archetype_float_lane_view(arch, s.c_fish_state, FISH_ST_STATE) catch { err => { let _ = err; continue } }
+        for i in 0..n {
+            let l = max_f32(std.f32.sqrt(fvx[i] * fvx[i] + fvz[i] * fvz[i]), 0.001)
+            planes.fish.push(fx[i])
+            planes.fish.push(fy[i])
+            planes.fish.push(fz[i])
+            planes.fish.push(fsc[i])
+            planes.fish.push(fvx[i] / l)
+            planes.fish.push(fvz[i] / l)
+            planes.fish.push(fph[i])
+            planes.fish.push(fst[i])
+        }
+    }
+    let br_archs = s.w.query_matched_archetypes(s.q_bread) catch { err => { let _ = err; return } }
+    let bi_global: u64 = 0u64
+    for ai in 0..br_archs.len() {
+        let arch = br_archs[ai]
+        let n = s.w.archetype_len(arch) catch { err => { let _ = err; 0u64 } }
+        if (n == 0u64) {
+            continue
+        }
+        let bx = s.w.archetype_float_lane_view(arch, s.c_pos, 0u64) catch { err => { let _ = err; continue } }
+        let by = s.w.archetype_float_lane_view(arch, s.c_pos, 1u64) catch { err => { let _ = err; continue } }
+        let bz = s.w.archetype_float_lane_view(arch, s.c_pos, 2u64) catch { err => { let _ = err; continue } }
+        let bsc = s.w.archetype_float_lane_view(arch, s.c_pos, 3u64) catch { err => { let _ = err; continue } }
+        let bact = s.w.archetype_float_lane_view(arch, s.c_bread_state, BREAD_ST_ACTIVE) catch { err => { let _ = err; continue } }
+        for i in 0..n {
+            if (bact[i] > 0.5) {
+                planes.fish.push(bx[i])
+                planes.fish.push(by[i])
+                planes.fish.push(bz[i])
+                planes.fish.push(bsc[i])
+                planes.fish.push(1.0)
+                planes.fish.push(0.0)
+                planes.fish.push(s.sim_time * 2.0 + (bi_global + i).to_f32())
+                planes.fish.push(FISH_KIND_BREAD)
+            }
+        }
+        bi_global += n
     }
 
     planes.fisher.clear()
-    planes.fisher.push(s.fisher_state)
-    planes.fisher.push(s.fisher_timer)
-    planes.fisher.push(s.fisher_rod_bend)
-    planes.fisher.push(s.fisher_bobber_x)
-    planes.fisher.push(s.fisher_bobber_y)
-    planes.fisher.push(s.fisher_bobber_z)
-    planes.fisher.push(s.fisher_caught.to_f32())
-    planes.fisher.push(s.fisher_arm_pose)
-    planes.fisher.push(s.fisher_splash_pulse)
-    planes.fisher.push(s.fisher_splash_x)
-    planes.fisher.push(s.fisher_splash_z)
-    planes.fisher.push(s.fisher_bait_active)
+    let fs_st = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_STATE) catch { err => { let _ = err; 0.0 } }
+    let fs_tm = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_TIMER) catch { err => { let _ = err; 0.0 } }
+    let fs_rb = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_ROD_BEND) catch { err => { let _ = err; 0.0 } }
+    let fs_bx = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_BOBBER_X) catch { err => { let _ = err; BOBBER_BASE_X } }
+    let fs_by = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_BOBBER_Y) catch { err => { let _ = err; 0.02 } }
+    let fs_bz = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_BOBBER_Z) catch { err => { let _ = err; BOBBER_BASE_Z } }
+    let fs_ct = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_CAUGHT) catch { err => { let _ = err; 0.0 } }
+    let fs_ap = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_ARM_POSE) catch { err => { let _ = err; 0.0 } }
+    let fs_sp = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_SPLASH_PULSE) catch { err => { let _ = err; 0.0 } }
+    let fs_sx = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_SPLASH_X) catch { err => { let _ = err; BOBBER_BASE_X } }
+    let fs_sz = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_SPLASH_Z) catch { err => { let _ = err; BOBBER_BASE_Z } }
+    let fs_ba = s.w.get_float_lane(s.fisher_entity, s.c_fisher_state, FS_BAIT_ACTIVE) catch { err => { let _ = err; 0.0 } }
+    planes.fisher.push(fs_st)
+    planes.fisher.push(fs_tm)
+    planes.fisher.push(fs_rb)
+    planes.fisher.push(fs_bx)
+    planes.fisher.push(fs_by)
+    planes.fisher.push(fs_bz)
+    planes.fisher.push(fs_ct)
+    planes.fisher.push(fs_ap)
+    planes.fisher.push(fs_sp)
+    planes.fisher.push(fs_sx)
+    planes.fisher.push(fs_sz)
+    planes.fisher.push(fs_ba)
 }
 
-/// Synchronizes FlockSim's mirrored SoA scratch arrays & singleton tuning after a live World Tree edit.
+/// Keeps `flock_center[3]` and `hawk_flight[0]` consistent after live ECS Explorer edits.
+/// No mirror arrays exist — all entity edits apply directly inside `cells.World`.
 pub fn FlockSim.sync_after_world_edit(mut s: FlockSim, entity_raw: u64, comp_raw: u32) fails { cells.Error } {
-    let _ = entity_raw
-    let _ = comp_raw
-    if (s.w.is_alive(s.flock_entity)) {
-        sync_sim_tuning_from_entity(mut s)?
-        s.hawk_active = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 3u64)? > 0.5
+    if (s.w.is_alive(s.flock_entity) && s.w.is_alive(s.hawk_entity)) {
+        if (entity_raw == s.hawk_entity.raw && comp_raw == s.c_hawk_flight.raw) {
+            let h_on = s.w.get_float_lane(s.hawk_entity, s.c_hawk_flight, HF_ACTIVE)? > 0.5
+            set_entity_float_lane(mut s.w, s.flock_entity, s.c_flock_center, 3u64, if (h_on) { 1.0 } else { 0.0 })?
+        } else if (entity_raw == s.flock_entity.raw && comp_raw == s.c_flock_center.raw) {
+            let f_on = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 3u64)? > 0.5
+            set_entity_float_lane(mut s.w, s.hawk_entity, s.c_hawk_flight, HF_ACTIVE, if (f_on) { 1.0 } else { 0.0 })?
+        }
+        let sep = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 0u64)?, 0.2, 5.0)
+        let ali = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 1u64)?, 0.1, 4.0)
+        let coh = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 2u64)?, 0.1, 4.0)
+        let spd = clamp_f32(s.w.get_float_lane(s.flock_entity, s.c_flock_tuning, 3u64)?, 0.35, 2.2)
+        s.w.set_floats(s.flock_entity, s.c_flock_tuning, [sep, ali, coh, spd])?
     }
-    sync_world_to_scratch(mut s)?
 }
 
-/// Protects fixed-count SoA bird/tree/fish/singleton entities from despawn via inspector.
+/// Protects fixed-count SoA bird/tree/fish/bread/hawk/fisher/singleton entities from despawn via inspector.
 pub fn FlockSim.can_inspect_despawn(s: FlockSim, entity_raw: u64) -> bool {
     let _ = s
     let _ = entity_raw
