@@ -1782,6 +1782,7 @@ fn cs_step_sph(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 export class ArteryWebGPURenderer {
   constructor(canvas) {
+    this.backend = 'webgpu';
     this.canvas = canvas;
     this.device = null;
     this.ctx = null;

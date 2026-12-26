@@ -412,7 +412,7 @@ function createPopupDom(popupEl) {
 }
 
 async function boot() {
-  const canvas = /** @type {HTMLCanvasElement|null} */ (document.getElementById('artery-canvas'));
+  let canvas = /** @type {HTMLCanvasElement|null} */ (document.getElementById('artery-canvas'));
   const leaderSvg = document.getElementById('cell-leader');
   const leaderLine = document.getElementById('leader-line');
   const leaderDotCell = document.getElementById('leader-dot-cell');
@@ -425,6 +425,7 @@ async function boot() {
   const hdCellsEl = document.getElementById('hd-cells');
   const hdBpmEl = document.getElementById('hd-bpm');
   const hdMmhgEl = document.getElementById('hd-mmhg');
+  const hdBackendEl = document.getElementById('hd-backend');
   const zoomBadge = document.getElementById('zoom-badge');
   const debugShell = document.getElementById('debug-shell');
   const heroTextEls = Array.from(document.querySelectorAll('.hero-lockup, .hero-lead, .hero-desc'));
@@ -1363,13 +1364,53 @@ async function boot() {
   syncAudioButton();
   syncZoomBadge();
 
-  try {
-    renderer = new ArteryWebGPURenderer(canvas);
-    await renderer.init();
-    renderer.setView(zoom, panX, panY, domainScale);
-  } catch (err) {
-    showFallback(`WebGPU unavailable: ${err && err.message ? err.message : err}`);
-    return;
+  const urlParams = new URLSearchParams(window.location.search);
+  const forceWebGL = urlParams.get('renderer') === 'webgl' || urlParams.get('renderer') === 'webgl2';
+
+  const initWebGLFallback = async () => {
+    const { ArteryWebGLRenderer } = await import('./artery_webgl.js');
+    try {
+      const glRenderer = new ArteryWebGLRenderer(canvas);
+      await glRenderer.init();
+      return glRenderer;
+    } catch {
+      const replacement = /** @type {HTMLCanvasElement} */ (canvas.cloneNode(false));
+      canvas.replaceWith(replacement);
+      canvas = replacement;
+      const glRenderer = new ArteryWebGLRenderer(canvas);
+      await glRenderer.init();
+      return glRenderer;
+    }
+  };
+
+  let webgpuErr = null;
+  if (!forceWebGL) {
+    try {
+      renderer = new ArteryWebGPURenderer(canvas);
+      await renderer.init();
+    } catch (err) {
+      webgpuErr = err;
+      if (renderer) {
+        try { renderer.dispose(); } catch {}
+      }
+      renderer = null;
+    }
+  }
+
+  if (!renderer) {
+    try {
+      renderer = await initWebGLFallback();
+    } catch (glErr) {
+      const wgMsg = webgpuErr && webgpuErr.message ? webgpuErr.message : webgpuErr;
+      const glMsg = glErr && glErr.message ? glErr.message : glErr;
+      showFallback(`Graphics unavailable (WebGPU: ${wgMsg || 'skipped'}; WebGL2: ${glMsg})`);
+      return;
+    }
+  }
+
+  renderer.setView(zoom, panX, panY, domainScale);
+  if (hdBackendEl) {
+    hdBackendEl.textContent = renderer.backend === 'webgl2' ? 'WebGL2' : 'WebGPU';
   }
 
   try {
