@@ -14,6 +14,30 @@ function fmt(v, d = 2) {
   return Number.isFinite(n) ? n.toFixed(d) : '0.00';
 }
 
+function fmtCells(n) {
+  const v = Math.round(Number(n) || 0);
+  if (v >= 1000000) return `${(v / 1000000).toFixed(1)}M`;
+  if (v >= 10000) return `${Math.round(v / 1000)}K`;
+  return v.toLocaleString('en-US');
+}
+
+function clampCellCount(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 50000;
+  return n < 200 ? 200 : n > 1000000 ? 1000000 : n;
+}
+
+const LOG_CELL_SPAN = Math.log(1000000 / 200);
+
+function sliderToCellCount(t) {
+  const u = Math.max(0, Math.min(1000, Number(t) || 0)) / 1000;
+  return Math.round(200 * Math.pow(1000000 / 200, u));
+}
+
+function cellCountToSlider(v) {
+  return Math.round(1000 * Math.log(clampCellCount(v) / 200) / LOG_CELL_SPAN);
+}
+
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -420,11 +444,19 @@ function injectStylesOnce() {
 const SLIDER_DEFS = [
   { key: 'bpm', label: 'Heart Rate', min: 30, max: 180, step: 1, unit: ' BPM', digits: 0 },
   { key: 'pulseStrength', label: 'Pulse Strength', min: 0.2, max: 3.0, step: 0.05, unit: 'x', digits: 2 },
-  { key: 'cellCount', label: 'Cell Count', min: 200, max: 20000, step: 100, unit: '', digits: 0 },
+  { key: 'cellCount', label: 'Cell Count', min: 0, max: 1000, step: 1, unit: '', digits: 0, logCells: true },
   { key: 'viscosity', label: 'Viscosity', min: 0.0, max: 1.5, step: 0.02, unit: '', digits: 2 },
   { key: 'stiffness', label: 'Stiffness', min: 0.2, max: 2.5, step: 0.05, unit: '', digits: 2 },
   { key: 'flowSpeed', label: 'Flow Speed', min: 0.2, max: 2.5, step: 0.05, unit: 'x', digits: 2 },
-  { key: 'zoom', label: 'Zoom', min: 1.0, max: 5.0, step: 0.05, unit: 'x', digits: 2 },
+  { key: 'zoom', label: 'Zoom', min: 1.0, max: 16.0, step: 0.05, unit: 'x', digits: 2 },
+];
+
+const CELL_PRESETS = [
+  { label: '5K', count: 5000 },
+  { label: '50K', count: 50000 },
+  { label: '250K', count: 250000 },
+  { label: '500K', count: 500000 },
+  { label: '1M', count: 1000000 },
 ];
 
 const ANGLE_PRESETS = [0, 90, 180, 270];
@@ -479,6 +511,7 @@ export class ArteryDebugPanel {
     this._lastScriptStatusPoll = 0;
     this._logs = [];
     this._sliderEls = {};
+    this._cellPresetBtns = [];
     this._anglePresetBtns = [];
     this._telEls = {};
 
@@ -566,11 +599,21 @@ export class ArteryDebugPanel {
       input.min = String(def.min);
       input.max = String(def.max);
       input.step = String(def.step);
-      input.value = String(this.params[def.key] ?? def.min);
+      input.value = def.logCells
+        ? String(cellCountToSlider(this.params[def.key] ?? 50000))
+        : String(this.params[def.key] ?? def.min);
       input.addEventListener('input', () => {
-        const nextVal = Number(input.value);
+        const rawSlider = Number(input.value);
+        const nextVal = def.logCells ? sliderToCellCount(rawSlider) : rawSlider;
         this.params[def.key] = nextVal;
-        val.textContent = `${def.digits === 0 ? Math.round(nextVal) : nextVal.toFixed(def.digits)}${def.unit}`;
+        if (def.logCells) {
+          val.textContent = fmtCells(nextVal);
+          for (const item of this._cellPresetBtns) {
+            item.btn.classList.toggle('is-on', Math.abs(item.count - nextVal) < 1);
+          }
+        } else {
+          val.textContent = `${def.digits === 0 ? Math.round(nextVal) : nextVal.toFixed(def.key === 'zoom' && nextVal >= 10 ? 1 : def.digits)}${def.unit}`;
+        }
         if (def.key === 'zoom') {
           if (this.onZoomChange) this.onZoomChange(nextVal);
         } else if (this.onParamsChange) {
@@ -584,6 +627,20 @@ export class ArteryDebugPanel {
       this._sliderEls[def.key] = { input, val, def };
     }
     streamPane.appendChild(grid);
+
+    const cellPresetRow = el('div', 'adp-flow-presets');
+    for (const preset of CELL_PRESETS) {
+      const cBtn = el('button', 'adp-preset-btn', preset.label);
+      cBtn.type = 'button';
+      cBtn.addEventListener('click', () => {
+        this.params.cellCount = preset.count;
+        this._syncSlidersFromParams();
+        if (this.onParamsChange) this.onParamsChange({ ...this.params });
+      });
+      cellPresetRow.appendChild(cBtn);
+      this._cellPresetBtns.push({ count: preset.count, btn: cBtn });
+    }
+    streamPane.appendChild(cellPresetRow);
 
     const flowRow = el('div', 'adp-flow-row');
     const flowWrap = el('label', 'adp-slider-row');
@@ -850,8 +907,17 @@ export class ArteryDebugPanel {
       if (!entry) continue;
       const v = this.params[def.key];
       if (v === undefined) continue;
-      entry.input.value = String(v);
-      entry.val.textContent = `${def.digits === 0 ? Math.round(v) : Number(v).toFixed(def.digits)}${def.unit}`;
+      if (def.logCells) {
+        entry.input.value = String(cellCountToSlider(v));
+        entry.val.textContent = fmtCells(v);
+      } else {
+        entry.input.value = String(v);
+        entry.val.textContent = `${def.digits === 0 ? Math.round(v) : Number(v).toFixed(def.key === 'zoom' && Number(v) >= 10 ? 1 : def.digits)}${def.unit}`;
+      }
+    }
+    const cellCnt = Math.round(Number(this.params.cellCount) || 0);
+    for (const item of this._cellPresetBtns) {
+      item.btn.classList.toggle('is-on', Math.abs(item.count - cellCnt) < 1);
     }
     if (this._flowInput && this._flowVal) {
       const deg = ((Math.round(Number(this.params.flowAngleDeg) || 0) % 360) + 360) % 360;
@@ -860,6 +926,26 @@ export class ArteryDebugPanel {
       for (const item of this._anglePresetBtns) {
         item.btn.classList.toggle('is-on', item.deg === deg);
       }
+    }
+  }
+
+  setZoomBounds(minZ, maxZ, currentZ) {
+    const entry = this._sliderEls.zoom;
+    if (!entry) return;
+    const lo = Number.isFinite(minZ) ? minZ : 1.0;
+    const hi = Number.isFinite(maxZ) ? Math.max(lo + 0.1, maxZ) : 5.0;
+    const step = hi >= 30 ? 0.25 : hi >= 12 ? 0.1 : 0.05;
+    entry.input.min = String(lo);
+    entry.input.max = String(hi);
+    entry.input.step = String(step);
+    entry.def.min = lo;
+    entry.def.max = hi;
+    entry.def.step = step;
+    if (currentZ !== undefined) {
+      const clamped = Math.max(lo, Math.min(hi, Number(currentZ) || lo));
+      this.params.zoom = clamped;
+      entry.input.value = String(clamped);
+      entry.val.textContent = `${clamped.toFixed(clamped >= 10 ? 1 : 2)}x`;
     }
   }
 

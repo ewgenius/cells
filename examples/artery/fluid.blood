@@ -5,10 +5,6 @@ pub const GRID_H: u64 = 48u64
 pub const LAYER_STRIDE: u64 = 3840u64
 pub const GRID_CELLS: u64 = 11520u64
 
-priv const GRID_MIN_X: f32 = -1.52f32
-priv const GRID_MAX_X: f32 = 1.52f32
-priv const GRID_MIN_Y: f32 = -0.88f32
-priv const GRID_MAX_Y: f32 = 0.88f32
 priv const SPH_H: f32 = 0.056f32
 priv const SPH_H2: f32 = 0.056f32 * 0.056f32
 priv const MAX_NEIGHBORS: u32 = 10u32
@@ -213,17 +209,19 @@ pub fn FluidScratch.remove_swap_back(mut sc: FluidScratch, idx: u64) {
     sc.count = last
 }
 
-priv fn cell_gx(x: f32) -> u64 {
-    let t = clamp_f32((x - GRID_MIN_X) / (GRID_MAX_X - GRID_MIN_X), 0.0f32, 0.9999f32)
+priv fn cell_gx(x: f32, bound_hx: f32) -> u64 {
+    let safe_hx = max_f32(bound_hx, 0.2f32)
+    let t = clamp_f32((x + safe_hx) / (2.0f32 * safe_hx), 0.0f32, 0.9999f32)
     (t * GRID_W.to_f32()).to_u64()
 }
 
-priv fn cell_gy(y: f32) -> u64 {
-    let t = clamp_f32((y - GRID_MIN_Y) / (GRID_MAX_Y - GRID_MIN_Y), 0.0f32, 0.9999f32)
+priv fn cell_gy(y: f32, bound_hy: f32) -> u64 {
+    let safe_hy = max_f32(bound_hy, 0.2f32)
+    let t = clamp_f32((y + safe_hy) / (2.0f32 * safe_hy), 0.0f32, 0.9999f32)
     (t * GRID_H.to_f32()).to_u64()
 }
 
-priv fn build_grid(mut sc: FluidScratch) {
+priv fn build_grid(mut sc: FluidScratch, bound_hx: f32, bound_hy: f32) {
     for b in 0..GRID_CELLS {
         sc.head[b] = -1i32
     }
@@ -231,8 +229,8 @@ priv fn build_grid(mut sc: FluidScratch) {
     for i in 0..n {
         let lay = sc.layer[i].to_u64()
         let safe_lay = if (lay < NUM_LAYERS) { lay } else { NUM_LAYERS - 1u64 }
-        let gx = cell_gx(sc.px[i])
-        let gy = cell_gy(sc.py[i])
+        let gx = cell_gx(sc.px[i], bound_hx)
+        let gy = cell_gy(sc.py[i], bound_hy)
         let b = safe_lay * LAYER_STRIDE + gy * GRID_W + gx
         sc.next[i] = sc.head[b]
         sc.head[b] = i.to_i32()
@@ -264,7 +262,13 @@ pub fn step_fluid(
         }
     }
 
-    build_grid(mut sc)
+    let scale = domain_scale_for_cells(params.target_cells)
+    let vein_hx = DOMAIN_HALF_X * scale
+    let vein_hy = DOMAIN_HALF_Y * scale
+    let grid_hx = vein_hx + 0.14f32
+    let grid_hy = vein_hy + 0.14f32
+
+    build_grid(mut sc, grid_hx, grid_hy)
 
     for i in 0..n {
         if (sc.role[i] > 2.5f32 && sc.pathogen_slots.len() < MAX_TRACKED_PATHOGENS) {
@@ -280,8 +284,8 @@ pub fn step_fluid(
         let lay = sc.layer[i].to_u64()
         let safe_lay = if (lay < NUM_LAYERS) { lay } else { NUM_LAYERS - 1u64 }
         let row_base = safe_lay * LAYER_STRIDE
-        let gx = cell_gx(xi)
-        let gy = cell_gy(yi)
+        let gx = cell_gx(xi, grid_hx)
+        let gy = cell_gy(yi, grid_hy)
         let x0 = if (gx > 0u64) { gx - 1u64 } else { 0u64 }
         let x1 = if (gx + 1u64 < GRID_W) { gx + 1u64 } else { GRID_W - 1u64 }
         let y0 = if (gy > 0u64) { gy - 1u64 } else { 0u64 }
@@ -338,8 +342,8 @@ pub fn step_fluid(
         let lay = sc.layer[i].to_u64()
         let safe_lay = if (lay < NUM_LAYERS) { lay } else { NUM_LAYERS - 1u64 }
         let row_base = safe_lay * LAYER_STRIDE
-        let gx = cell_gx(xi)
-        let gy = cell_gy(yi)
+        let gx = cell_gx(xi, grid_hx)
+        let gy = cell_gy(yi, grid_hy)
         let x0 = if (gx > 0u64) { gx - 1u64 } else { 0u64 }
         let x1 = if (gx + 1u64 < GRID_W) { gx + 1u64 } else { GRID_W - 1u64 }
         let y0 = if (gy > 0u64) { gy - 1u64 } else { 0u64 }
@@ -573,9 +577,10 @@ pub fn step_fluid(
     let dir_y = std.f32.sin(angle_rad)
     let perp_x = -dir_y
     let perp_y = dir_x
-    let inv_half_lat = 1.0f32 / max_f32(DOMAIN_HALF_Y, 0.2f32)
-    let wave_along = -1.45f32 + 2.90f32 * heart.phase
-    let inv_wave_w2 = 1.0f32 / (0.48f32 * 0.48f32)
+    let inv_half_lat = 1.0f32 / max_f32(vein_hy, 0.2f32)
+    let wave_w = 0.48f32 * scale
+    let wave_along = -(vein_hx + 0.10f32) + (2.0f32 * vein_hx + 0.20f32) * heart.phase
+    let inv_wave_w2 = 1.0f32 / (wave_w * wave_w)
     let drag = 2.4f32 + params.viscosity * 0.85f32
 
     let ery_c: u32 = 0u32
@@ -728,8 +733,8 @@ pub fn step_fluid(
         let next_age = sc.age[i] + dt
 
         // Seamless 360-degree toroidal domain wrapping so every angle remains densely packed.
-        let bound_x = DOMAIN_HALF_X + r + 0.05f32
-        let bound_y = DOMAIN_HALF_Y + r + 0.05f32
+        let bound_x = vein_hx + r + 0.05f32
+        let bound_y = vein_hy + r + 0.05f32
         let wrapped_cell = false
         if (nx > bound_x) {
             nx = -bound_x + rng.range(0.0f32, 0.04f32)
@@ -793,12 +798,13 @@ pub fn step_fluid(
     }
 }
 
-pub fn apply_fluid_stir(mut sc: FluidScratch, wx: f32, wy: f32, svx: f32, svy: f32) {
+pub fn apply_fluid_stir(mut sc: FluidScratch, wx: f32, wy: f32, svx: f32, svy: f32, scale: f32) {
     let sx = finite_or(wx, 0.0f32)
     let sy = finite_or(wy, 0.0f32)
     let ivx = clamp_f32(finite_or(svx, 0.0f32), -4.0f32, 4.0f32)
     let ivy = clamp_f32(finite_or(svy, 0.0f32), -4.0f32, 4.0f32)
-    let radius = 0.42f32
+    let safe_scale = max_f32(finite_or(scale, 1.0f32), 1.0f32)
+    let radius = 0.42f32 * min_f32(safe_scale, 3.0f32)
     let r2 = radius * radius
     let n = sc.count
     for i in 0..n {

@@ -91,6 +91,7 @@ pub struct ArterySim {
     priv bacteria_count: u32
     priv avg_speed: f32
     priv avg_density: f32
+    priv current_scale: f32
 }
 
 priv fn setup_scripts(
@@ -270,6 +271,17 @@ priv fn sync_cells_to_ecs(
     }
 }
 
+priv fn rescale_cells(mut sc: FluidScratch, old_scale: f32, new_scale: f32) {
+    if (old_scale > 0.001f32 && abs_f32(new_scale - old_scale) > 0.001f32) {
+        let ratio = new_scale / old_scale
+        let n = sc.count
+        for i in 0..n {
+            sc.px[i] = sc.px[i] * ratio
+            sc.py[i] = sc.py[i] * ratio
+        }
+    }
+}
+
 priv fn min_u64(a: u64, b: u64) -> u64 {
     if (a < b) { a } else { b }
 }
@@ -299,10 +311,15 @@ pub fn ArterySim.new(seed: u64) -> ArterySim fails { cells.Error } {
     let scratch = FluidScratch.new()
     let cell_entities: Vec<cells.EntityId> = []
 
-    for _ in 0..params.target_cells {
-        let sx = rng.range(-DOMAIN_HALF_X, DOMAIN_HALF_X)
-        let sy = rng.range(-DOMAIN_HALF_Y + 0.06f32, DOMAIN_HALF_Y - 0.06f32)
-        spawn_cell_entity(mut w, comps, mut rng, sx, sy, params.flow_angle_deg, mut scratch, mut cell_entities)?
+    let scale = domain_scale_for_cells(params.target_cells)
+    let ecs_count = ecs_target_for_cells(params.target_cells)
+    let vein_hx = DOMAIN_HALF_X * scale
+    let vein_hy = DOMAIN_HALF_Y * scale
+
+    for _ in 0..ecs_count {
+        let sx = rng.range(-vein_hx, vein_hx)
+        let sy = rng.range(-vein_hy + 0.06f32, vein_hy - 0.06f32)
+        spawn_cell_entity(mut w, comps, mut rng, sx, sy, params.flow_angle_deg, scale, mut scratch, mut cell_entities)?
     }
 
     let stats = compute_stats(scratch)
@@ -331,6 +348,7 @@ pub fn ArterySim.new(seed: u64) -> ArterySim fails { cells.Error } {
         bacteria_count: stats.bacteria_count,
         avg_speed: stats.avg_speed,
         avg_density: stats.avg_density,
+        current_scale: scale,
     }
 }
 
@@ -353,6 +371,10 @@ pub fn ArterySim.step(mut s: ArterySim, dt: f32) fails { cells.Error } {
         read_params_from_world(s.w, s.ctrl_entity, s.comps, mut s.params)?
         read_cardiac_from_world(s.w, s.ctrl_entity, s.comps, mut s.heart)?
     }
+
+    let next_scale = domain_scale_for_cells(s.params.target_cells)
+    rescale_cells(mut s.scratch, s.current_scale, next_scale)
+    s.current_scale = next_scale
 
     step_cardiac(mut s.heart, s.params.bpm, s.params.pulse_strength, safe_dt, mut s.audio_cues)
     reconcile_cell_population(
@@ -522,7 +544,7 @@ pub fn ArterySim.pack_planes(s: ArterySim, mut planes: ArteryPlanes) {
     planes.telemetry[3] = s.heart.phase
     planes.telemetry[4] = s.heart.systole_wave
     planes.telemetry[5] = s.heart.pressure_mmhg
-    planes.telemetry[6] = n.to_f32()
+    planes.telemetry[6] = s.params.target_cells.to_f32()
     planes.telemetry[7] = s.ery_count.to_f32()
     planes.telemetry[8] = s.leu_count.to_f32()
     planes.telemetry[9] = s.plt_count.to_f32()
@@ -551,6 +573,9 @@ pub fn ArterySim.set_params(
     s.params.stiffness = stiffness
     s.params.flow_speed = flow_speed
     s.params.clamp_in_place()
+    let next_scale = domain_scale_for_cells(s.params.target_cells)
+    rescale_cells(mut s.scratch, s.current_scale, next_scale)
+    s.current_scale = next_scale
     write_params_to_world(mut s.w, s.ctrl_entity, s.comps, s.params)?
 }
 
@@ -764,7 +789,7 @@ pub fn ArterySim.sync_entity_by_raw(mut s: ArterySim, entity_raw: u64) fails { c
 }
 
 pub fn ArterySim.stir(mut s: ArterySim, wx: f32, wy: f32, vx: f32, vy: f32) {
-    apply_fluid_stir(mut s.scratch, wx, wy, vx, vy)
+    apply_fluid_stir(mut s.scratch, wx, wy, vx, vy, s.current_scale)
 }
 
 pub fn ArterySim.pick_cell(s: ArterySim, wx: f32, wy: f32) -> i32 {
@@ -796,6 +821,9 @@ pub fn ArterySim.pick_cell(s: ArterySim, wx: f32, wy: f32) -> i32 {
 pub fn ArterySim.sync_after_world_edit(mut s: ArterySim, entity_raw: u64, comp_raw: u32) fails { cells.Error } {
     let _ = comp_raw
     read_params_from_world(s.w, s.ctrl_entity, s.comps, mut s.params)?
+    let next_scale = domain_scale_for_cells(s.params.target_cells)
+    rescale_cells(mut s.scratch, s.current_scale, next_scale)
+    s.current_scale = next_scale
     read_cardiac_from_world(s.w, s.ctrl_entity, s.comps, mut s.heart)?
 
     // Remove any entities despawned via the inspector while keeping scratch slots aligned.
@@ -886,6 +914,10 @@ pub fn ArterySim.tick_count(s: ArterySim) -> u32 {
 
 pub fn ArterySim.cell_count(s: ArterySim) -> u32 {
     min_u64(s.cell_entities.len(), s.scratch.count).to_u32()
+}
+
+pub fn ArterySim.domain_scale(s: ArterySim) -> f32 {
+    s.current_scale
 }
 
 pub fn ArterySim.peek_audio_cue_count(s: ArterySim) -> u32 {

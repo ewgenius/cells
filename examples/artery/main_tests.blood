@@ -8,11 +8,13 @@ priv fn assert_all_finite(vals: [f32]) {
 
 test "artery: default population flows leftward and recycles cleanly with zero NaNs" {
     let sim = ArterySim.new(DEFAULT_SEED)?
-    assert sim.cell_count() == DEFAULT_TARGET_CELLS
+    let expected_ecs = ecs_target_for_cells(DEFAULT_TARGET_CELLS)
+    assert sim.cell_count() == expected_ecs
     assert abs_f32(sim.params.flow_angle_deg - 180.0f32) < 0.01f32
     let planes = ArteryPlanes.new()
     sim.pack_planes(mut planes)
-    assert planes.cells.len() == DEFAULT_TARGET_CELLS.to_u64() * CELL_STRIDE
+    assert planes.cells.len() == expected_ecs.to_u64() * CELL_STRIDE
+    assert planes.telemetry[6] == DEFAULT_TARGET_CELLS.to_f32()
     assert planes.telemetry[7] > 3500.0f32
     assert planes.telemetry[8] >= 50.0f32
     assert planes.telemetry[9] >= 200.0f32
@@ -77,6 +79,7 @@ test "artery: SPH density stays positive and overlapping same-layer cells repel 
 
 test "artery: dynamic target_cells scaling adjusts live ECS population" {
     let sim = ArterySim.new(DEFAULT_SEED)?
+    let planes = ArteryPlanes.new()
     let dt = 1.0f32 / 60.0f32
 
     sim.set_params(72.0f32, 1.0f32, 1000u32, 0.34f32, 1.85f32, 1.05f32)?
@@ -84,28 +87,66 @@ test "artery: dynamic target_cells scaling adjusts live ECS population" {
         sim.step(dt)?
     }
     assert sim.cell_count() == 1000u32
+    assert abs_f32(sim.domain_scale() - 1.0f32) < 0.01f32
+    sim.pack_planes(mut planes)
+    assert planes.telemetry[6] == 1000.0f32
+    assert_all_finite(planes.cells.view_of())
+    assert_all_finite(planes.telemetry.view_of())
 
     sim.set_params(72.0f32, 1.0f32, 6000u32, 0.34f32, 1.85f32, 1.05f32)?
     for _ in 0..25u32 {
         sim.step(dt)?
     }
     assert sim.cell_count() == 6000u32
+    assert abs_f32(sim.domain_scale() - std.f32.sqrt(1.2f32)) < 0.02f32
+    sim.pack_planes(mut planes)
+    assert planes.telemetry[6] == 6000.0f32
+    assert_all_finite(planes.cells.view_of())
+    assert_all_finite(planes.telemetry.view_of())
+
+    sim.set_params(72.0f32, 1.0f32, 50000u32, 0.34f32, 1.85f32, 1.05f32)?
+    for _ in 0..10u32 {
+        sim.step(dt)?
+    }
+    assert sim.cell_count() == ECS_HYBRID_CAP
+    assert abs_f32(sim.domain_scale() - std.f32.sqrt(10.0f32)) < 0.02f32
+    sim.pack_planes(mut planes)
+    assert planes.telemetry[6] == 50000.0f32
+    assert_all_finite(planes.cells.view_of())
+    assert_all_finite(planes.telemetry.view_of())
+
+    sim.set_params(72.0f32, 1.0f32, 1000000u32, 0.34f32, 1.85f32, 1.05f32)?
+    for _ in 0..10u32 {
+        sim.step(dt)?
+    }
+    assert sim.cell_count() == ECS_HYBRID_CAP
+    assert abs_f32(sim.domain_scale() - std.f32.sqrt(200.0f32)) < 0.05f32
+    sim.pack_planes(mut planes)
+    assert planes.telemetry[6] == 1000000.0f32
+    assert_all_finite(planes.cells.view_of())
+    assert_all_finite(planes.telemetry.view_of())
 
     sim.set_params(72.0f32, 1.0f32, 1500u32, 0.34f32, 1.85f32, 1.05f32)?
     for _ in 0..25u32 {
         sim.step(dt)?
     }
     assert sim.cell_count() == 1500u32
+    assert abs_f32(sim.domain_scale() - 1.0f32) < 0.01f32
+    sim.pack_planes(mut planes)
+    assert planes.telemetry[6] == 1500.0f32
+    assert_all_finite(planes.cells.view_of())
+    assert_all_finite(planes.telemetry.view_of())
 }
 
 test "artery: pick, stir, plasmascript toggle, and WASM ABI round-trip" {
     let h = art_init(DEFAULT_SEED)
     assert h != 0u64
-    assert art_cell_count(h) == DEFAULT_TARGET_CELLS
+    assert art_cell_count(h) == ECS_HYBRID_CAP
+    assert art_domain_scale(h) > 3.0f32
     assert art_step(h, 1.0f32 / 60.0f32) == 1u32
 
     let empty_f32: [f32; 0] = []
-    assert art_read_cells(h, mut empty_f32) == DEFAULT_TARGET_CELLS * CELL_STRIDE.to_u32()
+    assert art_read_cells(h, mut empty_f32) == ECS_HYBRID_CAP * CELL_STRIDE.to_u32()
 
     let cells_buf: [f32; 1200] = [0.0f32; 1200]
     let read_n = art_read_cells(h, mut cells_buf)

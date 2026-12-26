@@ -5,12 +5,18 @@
 import {
   ArteryWebGPURenderer,
   CELL_STRIDE,
+  DEFAULT_CELL_COUNT,
   DEFAULT_ZOOM,
   DOMAIN_HALF_X,
   DOMAIN_HALF_Y,
   MAX_CELL_CAPACITY,
+  MAX_TOTAL_CELLS,
+  MIN_ZOOM,
   clampPan,
   clampZoom,
+  computeDomainScale,
+  defaultZoomForScale,
+  maxZoomForScale,
 } from './artery_webgpu.js';
 import { ArteryAudioEngine, AUDIO_CUE_STRIDE } from './artery_audio.js';
 import { ArteryDebugPanel } from './artery_debug_panel.js';
@@ -23,7 +29,7 @@ const ROLE_LABELS = ['ERYTHROCYTE', 'PLATELET', 'LEUKOCYTE', 'VIRUS', 'BACTERIUM
 const DEFAULT_PARAMS = {
   bpm: 68,
   pulseStrength: 1.35,
-  cellCount: 5000,
+  cellCount: DEFAULT_CELL_COUNT,
   viscosity: 0.42,
   stiffness: 1.0,
   flowSpeed: 1.0,
@@ -164,6 +170,14 @@ class ArteryWasm {
   getPinned() {
     if (this.handle === 0n || typeof this.e.art_get_pinned !== 'function') return -1;
     return this.e.art_get_pinned(this.handle) | 0;
+  }
+
+  getDomainScale(fallbackCells = DEFAULT_CELL_COUNT) {
+    if (this.handle !== 0n && typeof this.e.art_domain_scale === 'function') {
+      const s = Number(this.e.art_domain_scale(this.handle));
+      if (Number.isFinite(s) && s >= 1.0) return s;
+    }
+    return computeDomainScale(fallbackCells);
   }
 
   setPaused(paused) {
@@ -411,7 +425,6 @@ async function boot() {
   const hdCellsEl = document.getElementById('hd-cells');
   const hdBpmEl = document.getElementById('hd-bpm');
   const hdMmhgEl = document.getElementById('hd-mmhg');
-  const hdFlowEl = document.getElementById('hd-flow');
   const zoomBadge = document.getElementById('zoom-badge');
   const debugShell = document.getElementById('debug-shell');
   const heroInnerEl = document.querySelector('.hero-inner');
@@ -460,7 +473,8 @@ async function boot() {
   let popupPosInitialized = false;
   let popupHiddenAtMs = 0;
   let hoverSide = 1;
-  let zoom = DEFAULT_ZOOM;
+  let domainScale = computeDomainScale(DEFAULT_CELL_COUNT);
+  let zoom = defaultZoomForScale(domainScale);
   let panX = 0;
   let panY = 0;
 
@@ -495,20 +509,21 @@ async function boot() {
 
   const syncZoomBadge = () => {
     if (!zoomBadge) return;
-    const changed = Math.abs(zoom - DEFAULT_ZOOM) > 0.02 || Math.hypot(panX, panY) > 0.01;
-    zoomBadge.textContent = `${zoom.toFixed(zoom >= 2 ? 1 : 2)}x`;
+    const defaultZ = defaultZoomForScale(domainScale);
+    const changed = Math.abs(zoom - defaultZ) > 0.02 || Math.hypot(panX, panY) > 0.01;
+    zoomBadge.textContent = `${zoom.toFixed(zoom >= 10 ? 0 : zoom >= 2 ? 1 : 2)}x`;
     zoomBadge.classList.toggle('is-visible', changed);
   };
 
   const applyView = (nextZoom, nextPanX, nextPanY, syncPanel = true) => {
-    zoom = clampZoom(nextZoom);
+    zoom = clampZoom(nextZoom, domainScale);
     const w = renderer ? renderer.cssW : window.innerWidth || 1;
     const h = renderer ? renderer.cssH : window.innerHeight || 1;
-    const clamped = clampPan(nextPanX, nextPanY, w, h, zoom);
+    const clamped = clampPan(nextPanX, nextPanY, w, h, zoom, domainScale);
     panX = clamped.x;
     panY = clamped.y;
     params.zoom = zoom;
-    if (renderer) renderer.setView(zoom, panX, panY);
+    if (renderer) renderer.setView(zoom, panX, panY, domainScale);
     syncZoomBadge();
     if (syncPanel && debugPanel) {
       debugPanel.setParams({ zoom });
@@ -516,7 +531,7 @@ async function boot() {
   };
 
   const setZoomAnchored = (nextZoom, anchorSx, anchorSy, syncPanel = true) => {
-    const zTarget = clampZoom(nextZoom);
+    const zTarget = clampZoom(nextZoom, domainScale);
     if (!renderer) {
       applyView(zTarget, panX, panY, syncPanel);
       return;
@@ -535,7 +550,7 @@ async function boot() {
   };
 
   const resetView = () => {
-    applyView(DEFAULT_ZOOM, 0, 0, true);
+    applyView(defaultZoomForScale(domainScale), 0, 0, true);
   };
 
   const hideLeader = () => {
@@ -583,7 +598,18 @@ async function boot() {
     params,
     onParamsChange: (next) => {
       Object.assign(params, next);
+      params.cellCount = clamp(Math.round(Number(params.cellCount) || DEFAULT_CELL_COUNT), 200, MAX_TOTAL_CELLS);
       if (sim) sim.setParams(params);
+      const nextScale = computeDomainScale(params.cellCount);
+      if (Math.abs(nextScale - domainScale) > 0.001) {
+        const ratio = nextScale / domainScale;
+        zoom = clampZoom(zoom * ratio, nextScale);
+        panX *= ratio;
+        panY *= ratio;
+        domainScale = nextScale;
+        debugPanel.setZoomBounds(MIN_ZOOM, maxZoomForScale(domainScale), zoom);
+        applyView(zoom, panX, panY, false);
+      }
     },
     onFlowAngleChange: (deg) => {
       const wrapped = ((Number(deg) % 360) + 360) % 360;
@@ -630,6 +656,7 @@ async function boot() {
       if (sim) sim.pullFrame();
     },
   });
+  debugPanel.setZoomBounds(MIN_ZOOM, maxZoomForScale(domainScale), zoom);
 
   if (audioBtn) {
     audioBtn.addEventListener('click', async () => {
@@ -701,7 +728,7 @@ async function boot() {
     params.flowAngleDeg = 180;
     sim.setFlowAngle(180);
     debugPanel.setParams({ flowAngleDeg: 180 });
-    applyView(1.45, 0, 0, true);
+    applyView(1.45 * domainScale, 0, 0, true);
     setPinnedCell(-1);
     hoveredEntityIdx = -1;
     hideCellOverlay();
@@ -721,7 +748,7 @@ async function boot() {
     gameInputMask = 0;
     pendingPropelTap = 0;
     document.body.classList.remove('game-active');
-    applyView(DEFAULT_ZOOM, 0, 0, true);
+    applyView(defaultZoomForScale(domainScale), 0, 0, true);
     updateGameHud();
   };
 
@@ -851,7 +878,7 @@ async function boot() {
     const vt = renderer.getViewTransform();
     const wx = vt.panX + ((sx / vt.width) * 2.0 - 1.0) * vt.halfX;
     const wy = vt.panY + (1.0 - (sy / vt.height) * 2.0) * vt.halfY;
-    if (Math.abs(wx) > DOMAIN_HALF_X * 1.08 || Math.abs(wy) > DOMAIN_HALF_Y * 1.08) {
+    if (Math.abs(wx) > DOMAIN_HALF_X * domainScale * 1.08 || Math.abs(wy) > DOMAIN_HALF_Y * domainScale * 1.08) {
       return -1;
     }
 
@@ -1076,7 +1103,7 @@ async function boot() {
     // Pinned mode: close immediately if cell leaves viewport or wraps/cycles across the domain.
     const wrappedWorld =
       lastPinnedWorldX > -9000 &&
-      (Math.abs(cx - lastPinnedWorldX) > DOMAIN_HALF_X || Math.abs(cy - lastPinnedWorldY) > DOMAIN_HALF_Y);
+      (Math.abs(cx - lastPinnedWorldX) > DOMAIN_HALF_X * domainScale || Math.abs(cy - lastPinnedWorldY) > DOMAIN_HALF_Y * domainScale);
     const wrappedScreen =
       lastPinnedScreenX > -9000 &&
       Math.hypot(sc.x - lastPinnedScreenX, sc.y - lastPinnedScreenY) > 220;
@@ -1220,7 +1247,10 @@ async function boot() {
       } else if (sim) {
         const wp = vt.screenToWorld(e.clientX, e.clientY);
         const invScale = 1.0 / Math.max(vt.scale, 1);
-        sim.stir(wp.x, wp.y, dx * invScale * 26.0, -dy * invScale * 26.0);
+        const svx = dx * invScale * 26.0;
+        const svy = -dy * invScale * 26.0;
+        sim.stir(wp.x, wp.y, svx, svy);
+        renderer.queueStir(wp.x, wp.y, svx, svy);
       }
     }
 
@@ -1329,7 +1359,7 @@ async function boot() {
   try {
     renderer = new ArteryWebGPURenderer(canvas);
     await renderer.init();
-    renderer.setView(zoom, panX, panY);
+    renderer.setView(zoom, panX, panY, domainScale);
   } catch (err) {
     showFallback(`WebGPU unavailable: ${err && err.message ? err.message : err}`);
     return;
@@ -1340,6 +1370,10 @@ async function boot() {
     sim.init(DEFAULT_SEED);
     sim.setParams(params);
     sim.setFlowAngle(params.flowAngleDeg);
+    domainScale = sim.getDomainScale(params.cellCount);
+    zoom = defaultZoomForScale(domainScale);
+    debugPanel.setZoomBounds(MIN_ZOOM, maxZoomForScale(domainScale), zoom);
+    applyView(zoom, 0, 0, false);
     debugPanel.setSim(sim);
   } catch (err) {
     showFallback(`Simulation module unavailable (/artery.wasm): ${err && err.message ? err.message : err}`);
@@ -1393,6 +1427,8 @@ async function boot() {
     renderer.render({
       cells: sim.cells,
       cellCount: count,
+      totalCellCount: params.cellCount,
+      domainScale,
       simTime: tel[1] || 0,
       systoleWave: tel[4] || 0,
       heartPhase: tel[3] || 0,
@@ -1400,6 +1436,9 @@ async function boot() {
       avgSpeed: tel[10] || 0,
       pulseStrength: tel[14] || params.pulseStrength,
       flowAngleRad: (params.flowAngleDeg || 0) * (Math.PI / 180),
+      flowSpeed: params.flowSpeed,
+      viscosity: params.viscosity,
+      stiffness: params.stiffness,
       zoom,
       panX,
       panY,
@@ -1415,10 +1454,9 @@ async function boot() {
 
     if (nowMs - lastTelemetryDomMs > 90) {
       lastTelemetryDomMs = nowMs;
-      if (hdCellsEl) hdCellsEl.textContent = Math.round(tel[6] || count).toLocaleString('en-US');
+      if (hdCellsEl) hdCellsEl.textContent = Math.round(tel[6] || params.cellCount).toLocaleString('en-US');
       if (hdBpmEl) hdBpmEl.textContent = String(Math.round(tel[2] || params.bpm));
       if (hdMmhgEl) hdMmhgEl.textContent = String(Math.round(tel[5] || 110));
-      if (hdFlowEl) hdFlowEl.textContent = `${Math.round(((params.flowAngleDeg % 360) + 360) % 360)}°`;
       debugPanel.updateTelemetry(tel, {
         fps: fpsSmoothed,
         ecsMs: ecsMsSmoothed,

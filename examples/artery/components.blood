@@ -29,9 +29,30 @@ pub const DOMAIN_HALF_X: f32 = 1.38f32
 pub const DOMAIN_HALF_Y: f32 = 0.78f32
 
 pub const MAX_CELLS: u64 = 20000u64
-pub const DEFAULT_TARGET_CELLS: u32 = 5000u32
+pub const MAX_TARGET_CELLS: u32 = 1000000u32
+pub const ECS_HYBRID_CAP: u32 = 5000u32
+pub const DEFAULT_TARGET_CELLS: u32 = 50000u32
 pub const MIN_CELLS: u32 = 200u32
 pub const NUM_LAYERS: u64 = 3u64
+
+pub fn domain_scale_for_cells(target_cells: u32) -> f32 {
+    if (target_cells <= 5000u32) {
+        1.0f32
+    } else {
+        std.f32.sqrt(target_cells.to_f32() / 5000.0f32)
+    }
+}
+
+pub fn ecs_target_for_cells(target_cells: u32) -> u32 {
+    let tc = if (target_cells < MIN_CELLS) {
+        MIN_CELLS
+    } else if (target_cells > MAX_TARGET_CELLS) {
+        MAX_TARGET_CELLS
+    } else {
+        target_cells
+    }
+    if (tc <= 10000u32) { tc } else { ECS_HYBRID_CAP }
+}
 
 pub const PI: f32 = 3.1415927f32
 pub const TWO_PI: f32 = 6.2831853f32
@@ -195,8 +216,8 @@ pub fn ArteryParams.clamp_in_place(mut p: ArteryParams) {
     let tc = p.target_cells
     if (tc < MIN_CELLS) {
         p.target_cells = MIN_CELLS
-    } else if (tc > MAX_CELLS.to_u32()) {
-        p.target_cells = MAX_CELLS.to_u32()
+    } else if (tc > MAX_TARGET_CELLS) {
+        p.target_cells = MAX_TARGET_CELLS
     }
     p.viscosity = clamp_f32(finite_or(p.viscosity, 0.34f32), 0.02f32, 1.6f32)
     p.stiffness = clamp_f32(finite_or(p.stiffness, 1.85f32), 0.2f32, 6.0f32)

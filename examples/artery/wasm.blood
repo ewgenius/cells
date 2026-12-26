@@ -264,6 +264,18 @@ pub fn art_cell_count(handle: u64) -> u32 {
     (app.planes.cells.len() / CELL_STRIDE).to_u32()
 }
 
+@export("art_domain_scale")
+pub fn art_domain_scale(handle: u64) -> f32 {
+    if (handle == 0u64) {
+        return 1.0f32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 1.0f32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.domain_scale()
+}
+
 @export("art_read_cells")
 pub fn art_read_cells(handle: u64, mut out: [f32]) -> u32 {
     if (handle == 0u64) {

@@ -257,6 +257,7 @@ pub fn spawn_cell_entity(
     x: f32,
     y: f32,
     flow_angle_deg: f32,
+    domain_scale: f32,
     mut scratch: FluidScratch,
     mut cell_entities: Vec<cells.EntityId>,
 ) fails { cells.Error } {
@@ -334,7 +335,7 @@ pub fn spawn_cell_entity(
     let perp_x = -dir_y
     let perp_y = dir_x
     let lat = x * perp_x + y * perp_y
-    let lat_norm = clamp_f32(abs_f32(lat) / max_f32(DOMAIN_HALF_Y, 0.2f32), 0.0f32, 1.0f32)
+    let lat_norm = clamp_f32(abs_f32(lat) / max_f32(DOMAIN_HALF_Y * domain_scale, 0.2f32), 0.0f32, 1.0f32)
     let t_lat = max_f32(0.0f32, 1.0f32 - 0.86f32 * lat_norm * lat_norm)
     let profile = max_f32(0.14f32, t_lat * std.f32.sqrt(t_lat))
     let speed0 = 0.24f32 * profile * layer_speed
@@ -360,14 +361,11 @@ pub fn reconcile_cell_population(
     mut scratch: FluidScratch,
     mut cell_entities: Vec<cells.EntityId>,
 ) fails { cells.Error } {
-    let want = target_cells.to_u64()
-    let capped = if (want > MAX_CELLS) {
-        MAX_CELLS
-    } else if (want < MIN_CELLS.to_u64()) {
-        MIN_CELLS.to_u64()
-    } else {
-        want
-    }
+    let ecs_want = ecs_target_for_cells(target_cells)
+    let scale = domain_scale_for_cells(target_cells)
+    let vein_hx = DOMAIN_HALF_X * scale
+    let vein_hy = DOMAIN_HALF_Y * scale
+    let capped = ecs_want.to_u64()
 
     let rad_a = wrap_angle_deg(flow_angle_deg) * (PI / 180.0f32)
     let dir_x = std.f32.cos(rad_a)
@@ -377,22 +375,22 @@ pub fn reconcile_cell_population(
     let spawn_budget: u64 = 256u64
     let spawned: u64 = 0u64
     while (scratch.count < capped && spawned < spawn_budget) {
-        let sx = rng.range(-DOMAIN_HALF_X, DOMAIN_HALF_X)
-        let sy = rng.range(-DOMAIN_HALF_Y + 0.06f32, DOMAIN_HALF_Y - 0.06f32)
+        let sx = rng.range(-vein_hx, vein_hx)
+        let sy = rng.range(-vein_hy + 0.06f32, vein_hy - 0.06f32)
         if (abs_f32(dir_x) >= abs_f32(dir_y)) {
             if (dir_x >= 0.0f32) {
-                sx = rng.range(-DOMAIN_HALF_X - 0.08f32, -DOMAIN_HALF_X + 0.14f32)
+                sx = rng.range(-vein_hx - 0.08f32, -vein_hx + 0.14f32)
             } else {
-                sx = rng.range(DOMAIN_HALF_X - 0.14f32, DOMAIN_HALF_X + 0.08f32)
+                sx = rng.range(vein_hx - 0.14f32, vein_hx + 0.08f32)
             }
         } else {
             if (dir_y >= 0.0f32) {
-                sy = rng.range(-DOMAIN_HALF_Y - 0.06f32, -DOMAIN_HALF_Y + 0.12f32)
+                sy = rng.range(-vein_hy - 0.06f32, -vein_hy + 0.12f32)
             } else {
-                sy = rng.range(DOMAIN_HALF_Y - 0.12f32, DOMAIN_HALF_Y + 0.06f32)
+                sy = rng.range(vein_hy - 0.12f32, vein_hy + 0.06f32)
             }
         }
-        spawn_cell_entity(mut w, comps, mut rng, sx, sy, flow_angle_deg, mut scratch, mut cell_entities)?
+        spawn_cell_entity(mut w, comps, mut rng, sx, sy, flow_angle_deg, scale, mut scratch, mut cell_entities)?
         spawned = spawned + 1u64
     }
 

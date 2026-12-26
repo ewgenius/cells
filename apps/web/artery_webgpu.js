@@ -5,22 +5,51 @@
 
 export const DOMAIN_HALF_X = 1.38;
 export const DOMAIN_HALF_Y = 0.78;
-const SAFE_HALF_X = DOMAIN_HALF_X * 0.94;
-const SAFE_HALF_Y = DOMAIN_HALF_Y * 0.92;
 export const CELL_STRIDE = 12;
-export const DEFAULT_ZOOM = 1.65;
-export const MIN_ZOOM = 1.0;
-export const MAX_ZOOM = 5.0;
+export const MAX_TOTAL_CELLS = 1000000;
+export const DEFAULT_CELL_COUNT = 50000;
 export const MAX_CELL_CAPACITY = 20000;
+export const MIN_ZOOM = 1.0;
 
 /**
- * Clamp camera zoom to supported bounds (1.0..5.0).
- * @param {number} zoom
+ * Compute proportional domain scale factor for total cell count.
+ * @param {number} totalCells
  */
-export function clampZoom(zoom) {
+export function computeDomainScale(totalCells) {
+  const n = Number(totalCells) || 5000;
+  return n <= 5000 ? 1.0 : Math.sqrt(n / 5000);
+}
+
+/**
+ * Compute comfortable default zoom for a given domain scale.
+ * @param {number} [scale=1.0]
+ */
+export function defaultZoomForScale(scale = 1.0) {
+  return 1.65 * Math.max(1.0, Number(scale) || 1.0);
+}
+
+/**
+ * Compute maximum zoom for a given domain scale.
+ * @param {number} [scale=1.0]
+ */
+export function maxZoomForScale(scale = 1.0) {
+  return 5.0 * Math.max(1.0, Number(scale) || 1.0);
+}
+
+export const DEFAULT_ZOOM = defaultZoomForScale(computeDomainScale(DEFAULT_CELL_COUNT));
+export const MAX_ZOOM = maxZoomForScale(computeDomainScale(MAX_TOTAL_CELLS));
+
+/**
+ * Clamp camera zoom to supported bounds for the current domain scale.
+ * @param {number} zoom
+ * @param {number} [domainScale=1.0]
+ */
+export function clampZoom(zoom, domainScale = 1.0) {
+  const s = Math.max(1.0, Number(domainScale) || 1.0);
+  const maxZ = maxZoomForScale(s);
   const z = Number(zoom);
-  if (!Number.isFinite(z)) return DEFAULT_ZOOM;
-  return z < MIN_ZOOM ? MIN_ZOOM : z > MAX_ZOOM ? MAX_ZOOM : z;
+  if (!Number.isFinite(z)) return defaultZoomForScale(s);
+  return z < MIN_ZOOM ? MIN_ZOOM : z > maxZ ? maxZ : z;
 }
 
 /**
@@ -29,12 +58,14 @@ export function clampZoom(zoom) {
  * @param {number} panY
  * @param {number} width
  * @param {number} height
- * @param {number} zoom
+ * @param {number} [zoom=DEFAULT_ZOOM]
+ * @param {number} [domainScale=1.0]
  */
-export function clampPan(panX, panY, width, height, zoom = DEFAULT_ZOOM) {
-  const vt = computeViewTransform(width, height, zoom, 0, 0);
-  const maxX = Math.max(0, SAFE_HALF_X - vt.halfX);
-  const maxY = Math.max(0, SAFE_HALF_Y - vt.halfY);
+export function clampPan(panX, panY, width, height, zoom = DEFAULT_ZOOM, domainScale = 1.0) {
+  const s = Math.max(1.0, Number(domainScale) || 1.0);
+  const vt = computeViewTransform(width, height, zoom, 0, 0, s);
+  const maxX = Math.max(0, DOMAIN_HALF_X * s * 0.94 - vt.halfX);
+  const maxY = Math.max(0, DOMAIN_HALF_Y * s * 0.92 - vt.halfY);
   const x = Number.isFinite(panX) ? panX : 0;
   const y = Number.isFinite(panY) ? panY : 0;
   return {
@@ -45,31 +76,35 @@ export function clampPan(panX, panY, width, height, zoom = DEFAULT_ZOOM) {
 
 /**
  * Compute exact world <-> screen transform matching the WGSL shader clip space.
- * Zoom (1.0..5.0) and pan (panX, panY) are identical across bg, cell, pick, and reticle.
- * At zoom = 1.0, both halfX <= SAFE_HALF_X and halfY <= SAFE_HALF_Y at every aspect ratio.
+ * Zoom and pan (panX, panY) are identical across bg, cell, pick, and reticle.
+ * At zoom = 1.0, both halfX <= safeHalfX and halfY <= safeHalfY at every aspect ratio.
  * @param {number} width  CSS pixel width
  * @param {number} height CSS pixel height
- * @param {number} [zoom=1.65] Camera zoom multiplier
+ * @param {number} [zoom=DEFAULT_ZOOM] Camera zoom multiplier
  * @param {number} [panX=0] Camera center X in world space
  * @param {number} [panY=0] Camera center Y in world space
+ * @param {number} [domainScale=1.0] Domain scale multiplier
  */
-export function computeViewTransform(width, height, zoom = DEFAULT_ZOOM, panX = 0, panY = 0) {
+export function computeViewTransform(width, height, zoom = DEFAULT_ZOOM, panX = 0, panY = 0, domainScale = 1.0) {
   const w = Math.max(1, Number(width) || 1);
   const h = Math.max(1, Number(height) || 1);
+  const s = Math.max(1.0, Number(domainScale) || 1.0);
+  const safeHalfX = DOMAIN_HALF_X * s * 0.94;
+  const safeHalfY = DOMAIN_HALF_Y * s * 0.92;
   const aspect = w / h;
-  const safeAspect = SAFE_HALF_X / SAFE_HALF_Y;
+  const safeAspect = safeHalfX / safeHalfY;
 
   let baseHalfX;
   let baseHalfY;
   if (aspect >= safeAspect) {
-    baseHalfX = SAFE_HALF_X;
+    baseHalfX = safeHalfX;
     baseHalfY = baseHalfX / aspect;
   } else {
-    baseHalfY = SAFE_HALF_Y;
+    baseHalfY = safeHalfY;
     baseHalfX = baseHalfY * aspect;
   }
 
-  const z = clampZoom(zoom);
+  const z = clampZoom(zoom, s);
   const halfX = baseHalfX / z;
   const halfY = baseHalfY / z;
   const cx = Number.isFinite(panX) ? panX : 0;
@@ -86,6 +121,7 @@ export function computeViewTransform(width, height, zoom = DEFAULT_ZOOM, panX = 
     zoom: z,
     panX: cx,
     panY: cy,
+    domainScale: s,
     scale: pxPerWorld,
     worldToScreen(wx, wy) {
       const ndcX = (wx - cx) / halfX;
@@ -168,10 +204,12 @@ fn fs_bg(frag: BgVert) -> @location(0) vec4<f32> {
   let flowShift = simTime * flowRate;
 
   // Undulating endothelial lateral walls aligned to rotated flow direction
+  let vScale = max(domHalfY / 0.78, 1.0);
+  let invWaveSpread = 1.0 / (vScale * vScale);
   let pulseExpand = 1.0 + 0.032 * sysWave * clamp(pulseStr * 0.65, 0.3, 1.35);
   let wallRippleA = sin(flowU * 3.1 - flowShift * 2.2) * 0.024;
   let wallRippleB = cos(flowU * 7.4 - flowShift * 3.9 + 1.3) * 0.010;
-  let spanRef = mix(domHalfY, 1.06, abs(angSin) * 0.55);
+  let spanRef = mix(domHalfY, 1.06 * vScale, abs(angSin) * 0.55);
   let topWall = spanRef * pulseExpand + wallRippleA + wallRippleB - 0.055;
   let botWall = -spanRef * pulseExpand + wallRippleA * 0.85 - wallRippleB + 0.055;
 
@@ -192,19 +230,19 @@ fn fs_bg(frag: BgVert) -> @location(0) vec4<f32> {
   baseBg = mix(baseBg, corePlasma, axisGlow * (0.28 + 0.32 * sysWave));
 
   // Clearly visible traveling systolic surge wave pulsing across center lumen
-  let waveCenter = mix(-1.95, 1.95, fract(heartPhase));
+  let waveCenter = mix(-1.95 * vScale, 1.95 * vScale, fract(heartPhase));
   let waveDx = flowU - waveCenter;
-  let waveTight = exp(-(waveDx * waveDx) * 3.4);
-  let waveHalo = exp(-(waveDx * waveDx) * 0.92);
+  let waveTight = exp(-(waveDx * waveDx) * 3.4 * invWaveSpread);
+  let waveHalo = exp(-(waveDx * waveDx) * 0.92 * invWaveSpread);
   let waveDrive = (0.34 + 0.66 * clamp(sysWave, 0.0, 1.35)) * clamp(pulseStr * 0.75, 0.35, 1.45);
   let centerWeight = 0.24 + 0.76 * axisGlow;
   let waveBand = (waveTight * 0.85 + waveHalo * 0.30) * waveDrive * centerWeight;
   baseBg = baseBg + vec3<f32>(0.21, 0.011, 0.024) * waveBand;
 
   // Faint secondary diastolic echo trailing the main crest
-  let echoCenter = mix(-1.95, 1.95, fract(heartPhase - 0.32));
+  let echoCenter = mix(-1.95 * vScale, 1.95 * vScale, fract(heartPhase - 0.32));
   let echoDx = flowU - echoCenter;
-  let echoBand = exp(-(echoDx * echoDx) * 2.2) * centerWeight * 0.26 * waveDrive;
+  let echoBand = exp(-(echoDx * echoDx) * 2.2 * invWaveSpread) * centerWeight * 0.26 * waveDrive;
   baseBg = baseBg + vec3<f32>(0.11, 0.006, 0.014) * echoBand;
 
   // Layered plasma streamline ribbons rotated with flowU / flowV
@@ -287,9 +325,11 @@ fn vs_cell(
   let halfY = cellU.u0.y;
   let simTime = cellU.u0.z;
   let hoveredEid = cellU.u1.x;
+  let viewH = max(cellU.u1.z, 1.0);
   let panX = cellU.u2.x;
   let panY = cellU.u2.y;
   let pinnedEid = cellU.u2.z;
+  let pxPerWorld = viewH / max(halfY * 2.0, 0.001);
 
   let qPt = quadPts[vid];
   let cx = cellA.x;
@@ -318,12 +358,28 @@ fn vs_cell(
     drawRad = drawRad * (1.0 + 0.08 * sin(simTime * 14.0) * smoothstep(0.93, 0.99, cellOxy));
   }
 
+  let cullX = halfX + drawRad * 1.25;
+  let cullY = halfY + drawRad * 1.25;
+  if (abs(cx - panX) > cullX || abs(cy - panY) > cullY) {
+    var culled: CellVert;
+    culled.clipPt = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    culled.localUv = vec2<f32>(0.0, 0.0);
+    culled.cellAngZRO = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    culled.cellPhys = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    culled.cellMisc = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+    return culled;
+  }
+
+  let rawPxRad = drawRad * pxPerWorld;
+  let minDrawRad = 1.25 / max(pxPerWorld, 1.0);
+  let finalDrawRad = max(drawRad, minDrawRad);
+
   // Tumble foreshortening for 3D biconcave RBCs and platelets
   let tumbleWave = sin(cellAng * 0.85 + cellZ * 4.7 + simTime * 0.28);
   let squashAmt = mix(0.56, 0.98, abs(tumbleWave) * 0.82 + 0.18);
   let stretchAmt = 1.0 + clamp(spd * 0.055, 0.0, 0.14);
 
-  let worldPt = vec2<f32>(cx, cy) + qPt * drawRad;
+  let worldPt = vec2<f32>(cx, cy) + qPt * finalDrawRad;
   let ndcPt = vec2<f32>((worldPt.x - panX) / halfX, (worldPt.y - panY) / halfY);
 
   var vRes: CellVert;
@@ -331,7 +387,7 @@ fn vs_cell(
   vRes.localUv = qPt * expandFactor;
   vRes.cellAngZRO = vec4<f32>(cellAng, cellZ, cellRole, cellOxy);
   vRes.cellPhys = vec4<f32>(cellC.x, cellC.y, cellEid, stretchAmt);
-  vRes.cellMisc = vec4<f32>(cellRad, squashAmt, hoverHit, pinHit);
+  vRes.cellMisc = vec4<f32>(rawPxRad, squashAmt, hoverHit, pinHit);
   return vRes;
 }
 
@@ -370,6 +426,16 @@ fn fs_cell(frag: CellVert) -> @location(0) vec4<f32> {
     dofInner = 0.93;
     dofSpec = 1.00;
     dofAlpha = 0.98;
+  }
+
+  let pxRad = frag.cellMisc.x;
+  if (pxRad < 4.5 && hoverHit < 0.5 && pinHit < 0.5 && cellRole < 1.5) {
+    let rFast = length(frag.localUv);
+    if (rFast > 1.08) { discard; }
+    let mFast = 1.0 - smoothstep(0.68, 1.06, rFast);
+    let dimple = mix(0.65, 1.0, smoothstep(0.08, 0.58, rFast));
+    let baseC = mix(vec3<f32>(0.24, 0.012, 0.024), vec3<f32>(0.54, 0.034, 0.058), cellOxy) * dimple * dofShade;
+    return vec4<f32>(clamp(baseC, vec3<f32>(0.0), vec3<f32>(1.0)), mFast * dofAlpha);
   }
 
   let rotCos = cos(cellAng);
@@ -1223,6 +1289,367 @@ fn fs_game(frag: GameVert) -> @location(0) vec4<f32> {
 }
 `;
 
+const COMP_GRID_W = 192;
+const COMP_GRID_H = 108;
+const COMP_LAYERS = 3;
+const COMP_LAYER_CELLS = COMP_GRID_W * COMP_GRID_H; // 20736
+const COMP_TOTAL_BUCKETS = COMP_LAYER_CELLS * COMP_LAYERS; // 62208
+const COMP_GRID_BYTES = COMP_TOTAL_BUCKETS * 3 * 4; // 746496
+
+const ARTERY_COMPUTE_WGSL = /* wgsl */ `
+const COMP_GRID_W: u32 = 192u;
+const COMP_GRID_H: u32 = 108u;
+const COMP_LAYERS: u32 = 3u;
+const COMP_LAYER_CELLS: u32 = 20736u;
+const COMP_TOTAL_BUCKETS: u32 = 62208u;
+
+struct CompUniforms {
+  c0: vec4<f32>, // gpuCount, dt, simTime, domainScale
+  c1: vec4<f32>, // veinHalfX, veinHalfY, flowAngleRad, flowSpeed
+  c2: vec4<f32>, // heartPhase, systoleWave, flowFlux, viscosity
+  c3: vec4<f32>, // stiffness, turbulence, prevScale, pausedFlag
+  c4: vec4<f32>, // stirX, stirY, stirVx, stirVy
+  c5: vec4<f32>, // scrollDx, valveActive, valveX, valveGap
+  c6: vec4<f32>, // playerActive, playerX, playerY, 0.0
+  c7: vec4<f32>, // 0.0, 0.0, 0.0, 0.0
+};
+
+@group(0) @binding(0) var<uniform> compU: CompUniforms;
+@group(0) @binding(1) var<storage, read_write> gpuCells: array<f32>;
+@group(0) @binding(2) var<storage, read_write> gpuGrid: array<atomic<i32>>;
+
+fn compHashU32(val: u32) -> u32 {
+  var x = val;
+  x = x ^ (x >> 16u);
+  x = x * 0x7feb352du;
+  x = x ^ (x >> 15u);
+  x = x * 0x846ca68bu;
+  x = x ^ (x >> 16u);
+  return x;
+}
+
+fn compRand(seed: u32) -> f32 {
+  return f32(compHashU32(seed) & 0x00ffffffu) / 16777216.0;
+}
+
+@compute @workgroup_size(256)
+fn cs_init_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.x;
+  let gpuTotal = u32(max(compU.c0.x, 0.0));
+  if (idx >= gpuTotal) { return; }
+
+  let veinHalfX = max(compU.c1.x, 0.2);
+  let veinHalfY = max(compU.c1.y, 0.2);
+  let flowAngleRad = compU.c1.z;
+  let flowSpeed = compU.c1.w;
+
+  let l0End = u32(f32(gpuTotal) * 0.38);
+  let l1End = u32(f32(gpuTotal) * 0.74);
+
+  let s0 = idx * 7u + 131u;
+  let r0 = compRand(s0);
+  let r1 = compRand(s0 + 1u);
+  let r2 = compRand(s0 + 2u);
+  let r3 = compRand(s0 + 3u);
+  let r4 = compRand(s0 + 4u);
+  let r5 = compRand(s0 + 5u);
+  let r6 = compRand(s0 + 6u);
+
+  var zDepth = 0.50;
+  var radScale = 0.98;
+  var layerSpeed = 1.00;
+  if (idx < l0End) {
+    zDepth = mix(0.06, 0.24, r2);
+    radScale = 0.78;
+    layerSpeed = 0.68;
+  } else if (idx >= l1End) {
+    zDepth = mix(0.78, 0.96, r2);
+    radScale = 1.22;
+    layerSpeed = 1.18;
+  } else {
+    zDepth = mix(0.42, 0.60, r2);
+    radScale = 0.98;
+    layerSpeed = 1.00;
+  }
+
+  let ySpan = max(veinHalfY - 0.06, 0.12);
+  let x = mix(-veinHalfX, veinHalfX, r0);
+  let y = mix(-ySpan, ySpan, r1);
+
+  let isPlt = r3 >= 0.90;
+  let role = select(0.0, 1.0, isPlt);
+  let baseR = select(mix(0.018, 0.024, r4), mix(0.008, 0.011, r4), isPlt);
+  let rad = baseR * radScale;
+  let ang = r5 * 6.2831853;
+
+  let angCos = cos(flowAngleRad);
+  let angSin = sin(flowAngleRad);
+  let flowV = -x * angSin + y * angCos;
+  let normV = clamp(abs(flowV) / max(veinHalfY, 0.1), 0.0, 1.0);
+  let pois = max(0.28, 1.0 - 0.72 * normV * normV);
+  let spd = mix(0.32, 0.52, r6) * flowSpeed * pois * layerSpeed;
+
+  let vx = angCos * spd;
+  let vy = angSin * spd;
+  let oxy = select(mix(0.56, 0.98, r6), mix(0.44, 0.84, r6), isPlt);
+
+  let base = idx * 12u;
+  gpuCells[base + 0u] = x;
+  gpuCells[base + 1u] = y;
+  gpuCells[base + 2u] = vx;
+  gpuCells[base + 3u] = vy;
+  gpuCells[base + 4u] = rad;
+  gpuCells[base + 5u] = ang;
+  gpuCells[base + 6u] = zDepth;
+  gpuCells[base + 7u] = role;
+  gpuCells[base + 8u] = 1.0;
+  gpuCells[base + 9u] = 0.0;
+  gpuCells[base + 10u] = oxy;
+  gpuCells[base + 11u] = 1000000.0 + f32(idx);
+}
+
+@compute @workgroup_size(256)
+fn cs_clear_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let bIdx = gid.x;
+  if (bIdx >= COMP_TOTAL_BUCKETS) { return; }
+  let baseB = bIdx * 3u;
+  atomicStore(&gpuGrid[baseB + 0u], 0i);
+  atomicStore(&gpuGrid[baseB + 1u], 0i);
+  atomicStore(&gpuGrid[baseB + 2u], 0i);
+}
+
+@compute @workgroup_size(256)
+fn cs_splat_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.x;
+  let gpuTotal = u32(max(compU.c0.x, 0.0));
+  if (idx >= gpuTotal) { return; }
+
+  let base = idx * 12u;
+  let x = gpuCells[base + 0u];
+  let y = gpuCells[base + 1u];
+  let vx = gpuCells[base + 2u];
+  let vy = gpuCells[base + 3u];
+  let zDepth = gpuCells[base + 6u];
+
+  let extX = max(compU.c1.x + 0.14, 0.3);
+  let extY = max(compU.c1.y + 0.14, 0.3);
+
+  let u = clamp((x + extX) / (extX * 2.0), 0.0, 0.9999);
+  let v = clamp((y + extY) / (extY * 2.0), 0.0, 0.9999);
+  let gx = u32(u * f32(COMP_GRID_W));
+  let gy = u32(v * f32(COMP_GRID_H));
+  let lay = select(select(0u, 1u, zDepth >= 0.33), 2u, zDepth >= 0.67);
+
+  let baseB = (lay * COMP_LAYER_CELLS + gy * COMP_GRID_W + gx) * 3u;
+  atomicAdd(&gpuGrid[baseB + 0u], 1i);
+  atomicAdd(&gpuGrid[baseB + 1u], i32(clamp(vx, -5.0, 5.0) * 256.0));
+  atomicAdd(&gpuGrid[baseB + 2u], i32(clamp(vy, -5.0, 5.0) * 256.0));
+}
+
+@compute @workgroup_size(256)
+fn cs_step_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.x;
+  let gpuTotal = u32(max(compU.c0.x, 0.0));
+  if (idx >= gpuTotal) { return; }
+  if (compU.c3.w > 0.5) { return; }
+
+  let dt = clamp(compU.c0.y, 0.0005, 0.05);
+  let simTime = compU.c0.z;
+  let domScale = max(compU.c0.w, 1.0);
+  let veinHalfX = max(compU.c1.x, 0.2);
+  let veinHalfY = max(compU.c1.y, 0.2);
+  let flowAngleRad = compU.c1.z;
+  let flowSpeed = compU.c1.w;
+
+  let heartPhase = compU.c2.x;
+  let sysWave = compU.c2.y;
+  let flowFlux = compU.c2.z;
+  let viscosity = compU.c2.w;
+
+  let stiffness = compU.c3.x;
+  let turbulence = compU.c3.y;
+  let prevScale = compU.c3.z;
+
+  let stirX = compU.c4.x;
+  let stirY = compU.c4.y;
+  let stirVx = compU.c4.z;
+  let stirVy = compU.c4.w;
+
+  let scrollDx = compU.c5.x;
+  let valveFlag = compU.c5.y;
+  let valveX = compU.c5.z;
+  let valveGap = compU.c5.w;
+
+  let playerFlag = compU.c6.x;
+  let playerX = compU.c6.y;
+  let playerY = compU.c6.z;
+
+  let base = idx * 12u;
+  var x = gpuCells[base + 0u];
+  var y = gpuCells[base + 1u];
+  var vx = gpuCells[base + 2u];
+  var vy = gpuCells[base + 3u];
+  let rad = gpuCells[base + 4u];
+  var ang = gpuCells[base + 5u];
+  let zDepth = gpuCells[base + 6u];
+  let role = gpuCells[base + 7u];
+  var rho = gpuCells[base + 8u];
+  var press = gpuCells[base + 9u];
+  let oxy = gpuCells[base + 10u];
+  let cid = gpuCells[base + 11u];
+
+  if (abs(domScale - prevScale) > 0.0005 && prevScale > 0.001) {
+    let sRatio = domScale / prevScale;
+    x = x * sRatio;
+    y = y * sRatio;
+  }
+
+  let extX = max(veinHalfX + 0.14, 0.3);
+  let extY = max(veinHalfY + 0.14, 0.3);
+  let u = clamp((x + extX) / (extX * 2.0), 0.0, 0.9999);
+  let v = clamp((y + extY) / (extY * 2.0), 0.0, 0.9999);
+  let gx = i32(u * f32(COMP_GRID_W));
+  let gy = i32(v * f32(COMP_GRID_H));
+  let lay = select(select(0u, 1u, zDepth >= 0.33), 2u, zDepth >= 0.67);
+  let layerOff = lay * COMP_LAYER_CELLS;
+
+  var cntL = 0.0;
+  var cntR = 0.0;
+  var cntD = 0.0;
+  var cntU = 0.0;
+  var nCnt = 0.0;
+  var nVx = 0.0;
+  var nVy = 0.0;
+
+  for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+    let ny = clamp(gy + oy, 0, i32(COMP_GRID_H) - 1);
+    for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+      let nx = clamp(gx + ox, 0, i32(COMP_GRID_W) - 1);
+      let b = (layerOff + u32(ny) * COMP_GRID_W + u32(nx)) * 3u;
+      let cVal = f32(atomicLoad(&gpuGrid[b + 0u]));
+      nCnt = nCnt + cVal;
+      nVx = nVx + f32(atomicLoad(&gpuGrid[b + 1u]));
+      nVy = nVy + f32(atomicLoad(&gpuGrid[b + 2u]));
+      if (ox < 0) { cntL = cntL + cVal; }
+      if (ox > 0) { cntR = cntR + cVal; }
+      if (oy < 0) { cntD = cntD + cVal; }
+      if (oy > 0) { cntU = cntU + cVal; }
+    }
+  }
+
+  var fx = (cntL - cntR) * stiffness * 0.18;
+  var fy = (cntD - cntU) * stiffness * 0.18;
+
+  if (nCnt > 1.0) {
+    let meanVx = nVx / (nCnt * 256.0);
+    let meanVy = nVy / (nCnt * 256.0);
+    let viscK = clamp(viscosity * 1.8 * dt, 0.0, 0.35);
+    vx = mix(vx, meanVx, viscK);
+    vy = mix(vy, meanVy, viscK);
+  }
+
+  rho = clamp(nCnt * 0.09, 0.2, 4.0);
+  press = clamp(max(rho - 1.0, 0.0) * stiffness, 0.0, 2.0);
+
+  let angCos = cos(flowAngleRad);
+  let angSin = sin(flowAngleRad);
+  let flowU = x * angCos + y * angSin;
+  let flowV = -x * angSin + y * angCos;
+  let normV = clamp(abs(flowV) / max(veinHalfY, 0.1), 0.0, 1.15);
+  let pois = max(0.24, 1.0 - 0.72 * normV * normV);
+  let layerSpeed = select(select(0.68, 1.00, zDepth >= 0.33), 1.18, zDepth >= 0.67);
+
+  let waveCenter = mix(-1.95 * domScale, 1.95 * domScale, fract(heartPhase));
+  let waveW = max(0.48 * domScale, 0.1);
+  let waveDx = (flowU - waveCenter) / waveW;
+  let waveBoost = exp(-(waveDx * waveDx)) * sysWave;
+  let targetSpd = (0.34 + 0.36 * waveBoost + 0.22 * sysWave) * flowSpeed * pois * layerSpeed * (0.85 + 0.30 * flowFlux);
+
+  let driveK = clamp(dt * 2.2, 0.0, 0.25);
+  vx = vx + (angCos * targetSpd - vx) * driveK;
+  vy = vy + (angSin * targetSpd - vy) * driveK;
+
+  let tPhase = f32(idx) * 0.017 + simTime * 2.1;
+  let turbAmp = (0.08 + 0.14 * turbulence) * (0.4 + 0.6 * layerSpeed);
+  fx = fx + sin(tPhase + flowU * 4.0) * turbAmp;
+  fy = fy + cos(tPhase * 1.17 + flowV * 5.0) * turbAmp;
+
+  if (stirVx * stirVx + stirVy * stirVy > 0.0001) {
+    let stirRad = 0.42 * min(domScale, 3.0);
+    let dsx = x - stirX;
+    let dsy = y - stirY;
+    let ds2 = dsx * dsx + dsy * dsy;
+    if (ds2 < stirRad * stirRad) {
+      let falloff = 1.0 - sqrt(ds2) / stirRad;
+      let imp = falloff * falloff * 0.45;
+      vx = vx + stirVx * imp;
+      vy = vy + stirVy * imp;
+    }
+  }
+
+  vx = vx + fx * dt;
+  vy = vy + fy * dt;
+
+  let spdSq = vx * vx + vy * vy;
+  let maxSpd = 2.8 * max(flowSpeed, 0.5);
+  if (spdSq > maxSpd * maxSpd) {
+    let k = maxSpd / sqrt(spdSq);
+    vx = vx * k;
+    vy = vy * k;
+  }
+
+  x = x + vx * dt + scrollDx;
+  y = y + vy * dt;
+
+  if (valveFlag > 0.5 && abs(y) > valveGap && abs(x - valveX) < 0.095) {
+    let side = select(-1.0, 1.0, x >= valveX);
+    x = valveX + side * 0.095;
+    vx = vx * -0.25;
+  }
+
+  if (playerFlag > 0.5 && lay == 2u) {
+    let dpx = x - playerX;
+    let dpy = y - playerY;
+    let dp2 = dpx * dpx + dpy * dpy;
+    let partR = 0.145;
+    if (dp2 < partR * partR && dp2 > 0.0000001) {
+      let dp = sqrt(dp2);
+      let nx = dpx / dp;
+      let ny = dpy / dp;
+      let push = partR - dp;
+      x = x + nx * push * 0.65;
+      y = y + ny * push * 0.65;
+      vx = vx + nx * push * 14.0;
+      vy = vy + ny * push * 14.0;
+    }
+  }
+
+  let wrapX = veinHalfX + rad + 0.05;
+  let wrapY = veinHalfY + rad + 0.05;
+  if (x > wrapX) { x = x - wrapX * 2.0; }
+  if (x < -wrapX) { x = x + wrapX * 2.0; }
+  if (y > wrapY) { y = y - wrapY * 2.0; }
+  if (y < -wrapY) { y = y + wrapY * 2.0; }
+
+  let spdNow = sqrt(vx * vx + vy * vy);
+  let spinDir = select(-1.0, 1.0, (idx & 1u) == 0u);
+  ang = ang + (0.45 + spdNow * 1.15) * dt * spinDir;
+
+  gpuCells[base + 0u] = x;
+  gpuCells[base + 1u] = y;
+  gpuCells[base + 2u] = vx;
+  gpuCells[base + 3u] = vy;
+  gpuCells[base + 4u] = rad;
+  gpuCells[base + 5u] = ang;
+  gpuCells[base + 6u] = zDepth;
+  gpuCells[base + 7u] = role;
+  gpuCells[base + 8u] = rho;
+  gpuCells[base + 9u] = press;
+  gpuCells[base + 10u] = oxy;
+  gpuCells[base + 11u] = cid;
+}
+`;
+
 export class ArteryWebGPURenderer {
   constructor(canvas) {
     this.canvas = canvas;
@@ -1243,10 +1670,24 @@ export class ArteryWebGPURenderer {
     this.gamePipeline = null;
     this.postPipeline = null;
 
+    this.compInitPipeline = null;
+    this.compClearPipeline = null;
+    this.compSplatPipeline = null;
+    this.compStepPipeline = null;
+    this.compBindGroupLayout = null;
+    this.compBindGroup = null;
+
     this.bgUniformBuf = null;
     this.cellUniformBuf = null;
     this.gameUniformBuf = null;
     this.postUniformBuf = null;
+    this.compUniformBuf = null;
+
+    this.gpuCellBuf = null;
+    this.gpuGridBuf = null;
+    this.gpuCapacity = 0;
+    this.gpuCount = 0;
+    this.maxGpuCells = MAX_TOTAL_CELLS;
 
     this.bgBindGroup = null;
     this.cellBindGroup = null;
@@ -1260,13 +1701,22 @@ export class ArteryWebGPURenderer {
     this.cellUniformData = new Float32Array(12);
     this.gameUniformData = new Float32Array(32);
     this.postUniformData = new Float32Array(8);
+    this.compUniformData = new Float32Array(32);
+
+    this.pendingStirX = 0;
+    this.pendingStirY = 0;
+    this.pendingStirVx = 0;
+    this.pendingStirVy = 0;
+    this.lastRenderMs = 0;
 
     this.pixelW = 1;
     this.pixelH = 1;
     this.cssW = 1;
     this.cssH = 1;
     this.dpr = 1;
-    this.zoom = DEFAULT_ZOOM;
+    this.domainScale = computeDomainScale(DEFAULT_CELL_COUNT);
+    this.prevDomainScale = this.domainScale;
+    this.zoom = defaultZoomForScale(this.domainScale);
     this.panX = 0;
     this.panY = 0;
     this.disposed = false;
@@ -1322,6 +1772,20 @@ export class ArteryWebGPURenderer {
       size: 8 * 4,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.compUniformBuf = this.device.createBuffer({
+      size: 32 * 4,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.gpuGridBuf = this.device.createBuffer({
+      size: COMP_GRID_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+
+    const maxBindBytes = Math.min(
+      this.device.limits.maxStorageBufferBindingSize || 134217728,
+      this.device.limits.maxBufferSize || 268435456,
+    );
+    this.maxGpuCells = Math.min(MAX_TOTAL_CELLS, Math.floor(maxBindBytes / (CELL_STRIDE * 4)));
 
     this.sceneSampler = this.device.createSampler({
       magFilter: 'linear',
@@ -1334,6 +1798,34 @@ export class ArteryWebGPURenderer {
     const cellMod = this.device.createShaderModule({ code: ARTERY_CELL_WGSL });
     const gameMod = this.device.createShaderModule({ code: ARTERY_GAME_WGSL });
     const postMod = this.device.createShaderModule({ code: ARTERY_POST_WGSL });
+    const compMod = this.device.createShaderModule({ code: ARTERY_COMPUTE_WGSL });
+
+    this.compBindGroupLayout = this.device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+    const compPipeLayout = this.device.createPipelineLayout({
+      bindGroupLayouts: [this.compBindGroupLayout],
+    });
+    this.compInitPipeline = this.device.createComputePipeline({
+      layout: compPipeLayout,
+      compute: { module: compMod, entryPoint: 'cs_init_cells' },
+    });
+    this.compClearPipeline = this.device.createComputePipeline({
+      layout: compPipeLayout,
+      compute: { module: compMod, entryPoint: 'cs_clear_grid' },
+    });
+    this.compSplatPipeline = this.device.createComputePipeline({
+      layout: compPipeLayout,
+      compute: { module: compMod, entryPoint: 'cs_splat_grid' },
+    });
+    this.compStepPipeline = this.device.createComputePipeline({
+      layout: compPipeLayout,
+      compute: { module: compMod, entryPoint: 'cs_step_cells' },
+    });
 
     this.postPipeline = this.device.createRenderPipeline({
       layout: 'auto',
@@ -1566,21 +2058,64 @@ export class ArteryWebGPURenderer {
     this._rebuildTargets();
   }
 
-  setView(zoom, panX, panY) {
-    this.zoom = clampZoom(zoom);
-    const clamped = clampPan(panX, panY, this.cssW, this.cssH, this.zoom);
+  _ensureGpuCellCapacity(count) {
+    if (!this.device || count <= 0) return;
+    if (this.gpuCellBuf && count <= this.gpuCapacity && this.compBindGroup) return;
+    const nextCap = Math.min(
+      this.maxGpuCells,
+      Math.max(count, this.gpuCapacity ? this.gpuCapacity * 2 : 65536),
+    );
+    if (this.gpuCellBuf) {
+      this.gpuCellBuf.destroy();
+    }
+    this.gpuCellBuf = this.device.createBuffer({
+      size: nextCap * CELL_STRIDE * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    this.gpuCapacity = nextCap;
+    this.gpuCount = 0;
+    this.compBindGroup = this.device.createBindGroup({
+      layout: this.compBindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: this.compUniformBuf } },
+        { binding: 1, resource: { buffer: this.gpuCellBuf } },
+        { binding: 2, resource: { buffer: this.gpuGridBuf } },
+      ],
+    });
+  }
+
+  queueStir(wx, wy, vx, vy) {
+    if (!Number.isFinite(wx) || !Number.isFinite(wy)) return;
+    this.pendingStirX = wx;
+    this.pendingStirY = wy;
+    this.pendingStirVx += Number.isFinite(vx) ? vx : 0;
+    this.pendingStirVy += Number.isFinite(vy) ? vy : 0;
+  }
+
+  setDomainScale(scale) {
+    this.domainScale = Math.max(1.0, Number(scale) || 1.0);
+  }
+
+  setView(zoom, panX, panY, domainScale) {
+    if (domainScale !== undefined) {
+      this.domainScale = Math.max(1.0, Number(domainScale) || 1.0);
+    }
+    this.zoom = clampZoom(zoom, this.domainScale);
+    const clamped = clampPan(panX, panY, this.cssW, this.cssH, this.zoom, this.domainScale);
     this.panX = clamped.x;
     this.panY = clamped.y;
   }
 
   getViewTransform() {
-    return computeViewTransform(this.cssW, this.cssH, this.zoom, this.panX, this.panY);
+    return computeViewTransform(this.cssW, this.cssH, this.zoom, this.panX, this.panY, this.domainScale);
   }
 
   /**
    * @param {{
    *   cells: Float32Array,
    *   cellCount: number,
+   *   totalCellCount?: number,
+   *   domainScale?: number,
    *   simTime: number,
    *   systoleWave: number,
    *   heartPhase: number,
@@ -1588,6 +2123,11 @@ export class ArteryWebGPURenderer {
    *   avgSpeed: number,
    *   pulseStrength: number,
    *   flowAngleRad?: number,
+   *   flowSpeed?: number,
+   *   viscosity?: number,
+   *   stiffness?: number,
+   *   turbulence?: number,
+   *   scrollDx?: number,
    *   zoom?: number,
    *   panX?: number,
    *   panY?: number,
@@ -1611,15 +2151,28 @@ export class ArteryWebGPURenderer {
       return;
     }
 
-    const z = state.zoom !== undefined ? clampZoom(state.zoom) : this.zoom;
+    const domScale = state.domainScale !== undefined
+      ? Math.max(1.0, Number(state.domainScale) || 1.0)
+      : this.domainScale;
+    this.domainScale = domScale;
+
+    const z = state.zoom !== undefined ? clampZoom(state.zoom, domScale) : clampZoom(this.zoom, domScale);
     const px = state.panX !== undefined ? state.panX : this.panX;
     const py = state.panY !== undefined ? state.panY : this.panY;
     this.zoom = z;
     this.panX = Number.isFinite(px) ? px : 0;
     this.panY = Number.isFinite(py) ? py : 0;
 
+    const veinHalfX = DOMAIN_HALF_X * domScale;
+    const veinHalfY = DOMAIN_HALF_Y * domScale;
     const flowAngleRad = Number.isFinite(state.flowAngleRad) ? Number(state.flowAngleRad) : 0;
-    const vt = computeViewTransform(this.cssW, this.cssH, this.zoom, this.panX, this.panY);
+    const vt = computeViewTransform(this.cssW, this.cssH, this.zoom, this.panX, this.panY, domScale);
+
+    const nowMs = performance.now();
+    const dt = this.lastRenderMs > 0
+      ? Math.max(0.0005, Math.min(0.05, (nowMs - this.lastRenderMs) * 0.001))
+      : 1 / 60;
+    this.lastRenderMs = nowMs;
 
     const bgU = this.bgUniformData;
     bgU[0] = vt.halfX;
@@ -1633,7 +2186,7 @@ export class ArteryWebGPURenderer {
     bgU[8] = this.pixelH;
     bgU[9] = state.pulseStrength ?? 1.35;
     bgU[10] = state.paused ? 1.0 : 0.0;
-    bgU[11] = DOMAIN_HALF_Y;
+    bgU[11] = veinHalfY;
     bgU[12] = this.panX;
     bgU[13] = this.panY;
     bgU[14] = flowAngleRad;
@@ -1651,7 +2204,7 @@ export class ArteryWebGPURenderer {
     cellU[4] = hoveredEid;
     cellU[5] = this.pixelW;
     cellU[6] = this.pixelH;
-    cellU[7] = DOMAIN_HALF_Y;
+    cellU[7] = veinHalfY;
     cellU[8] = this.panX;
     cellU[9] = this.panY;
     cellU[10] = pinnedEid;
@@ -1711,14 +2264,14 @@ export class ArteryWebGPURenderer {
       // g7: viewW, viewH, domainHalfY, progressRatio
       gU[28] = this.pixelW;
       gU[29] = this.pixelH;
-      gU[30] = DOMAIN_HALF_Y;
+      gU[30] = veinHalfY;
       gU[31] = gs[30] || 0;
       this.device.queue.writeBuffer(this.gameUniformBuf, 0, gU);
     }
 
-    const count = Math.max(0, state.cellCount | 0);
-    if (count > 0 && state.cells && state.cells.length >= count * CELL_STRIDE) {
-      const byteLen = count * CELL_STRIDE * 4;
+    const ecsCount = Math.max(0, state.cellCount | 0);
+    if (ecsCount > 0 && state.cells && state.cells.length >= ecsCount * CELL_STRIDE) {
+      const byteLen = ecsCount * CELL_STRIDE * 4;
       this._ensureInstanceCapacity(byteLen);
       this.device.queue.writeBuffer(
         this.instanceBuf,
@@ -1728,6 +2281,110 @@ export class ArteryWebGPURenderer {
         byteLen,
       );
     }
+
+    const totalWanted = state.totalCellCount !== undefined ? Math.round(Number(state.totalCellCount) || 0) : ecsCount;
+    const gpuTarget = totalWanted > ecsCount
+      ? Math.min(this.maxGpuCells, totalWanted - ecsCount)
+      : 0;
+    let needsInit = false;
+    if (gpuTarget > 0) {
+      this._ensureGpuCellCapacity(gpuTarget);
+      if (gpuTarget !== this.gpuCount) {
+        this.gpuCount = gpuTarget;
+        needsInit = true;
+      }
+    } else {
+      this.gpuCount = 0;
+    }
+
+    const encoder = this.device.createCommandEncoder();
+
+    if (this.gpuCount > 0 && this.gpuCellBuf && this.compBindGroup) {
+      const cU = this.compUniformData;
+      const gPhase = gs ? (gs[0] || 0) : 0;
+      const playerActive = gPhase > 1.5 && gPhase < 3.5 ? 1.0 : 0.0;
+      let valveActive = 0.0;
+      let valveX = 99.0;
+      let valveGap = 0.34;
+      if (gs && gPhase > 1.5 && gPhase < 3.5) {
+        const v0x = gs[24] ?? 99;
+        const v1x = gs[26] ?? 99;
+        if (Math.abs(v0x) < veinHalfX + 0.3) {
+          valveActive = 1.0;
+          valveX = v0x;
+          valveGap = (gs[25] || 0) * 0.34;
+        } else if (Math.abs(v1x) < veinHalfX + 0.3) {
+          valveActive = 1.0;
+          valveX = v1x;
+          valveGap = (gs[27] || 0) * 0.34;
+        }
+      }
+
+      // c0: gpuCount, dt, simTime, domainScale
+      cU[0] = this.gpuCount;
+      cU[1] = dt;
+      cU[2] = state.simTime || 0;
+      cU[3] = domScale;
+      // c1: veinHalfX, veinHalfY, flowAngleRad, flowSpeed
+      cU[4] = veinHalfX;
+      cU[5] = veinHalfY;
+      cU[6] = flowAngleRad;
+      cU[7] = state.flowSpeed ?? 1.0;
+      // c2: heartPhase, systoleWave, flowFlux, viscosity
+      cU[8] = state.heartPhase || 0;
+      cU[9] = state.systoleWave || 0;
+      cU[10] = state.pulseStrength ?? 1.0;
+      cU[11] = state.viscosity ?? 0.42;
+      // c3: stiffness, turbulence, prevScale, pausedFlag
+      cU[12] = state.stiffness ?? 1.0;
+      cU[13] = state.turbulence ?? 0.25;
+      cU[14] = needsInit ? domScale : this.prevDomainScale;
+      cU[15] = state.paused ? 1.0 : 0.0;
+      // c4: stirX, stirY, stirVx, stirVy
+      cU[16] = this.pendingStirX;
+      cU[17] = this.pendingStirY;
+      cU[18] = this.pendingStirVx;
+      cU[19] = this.pendingStirVy;
+      // c5: scrollDx, valveActive, valveX, valveGap
+      cU[20] = state.scrollDx || 0;
+      cU[21] = valveActive;
+      cU[22] = valveX;
+      cU[23] = valveGap;
+      // c6: playerActive, playerX, playerY, 0.0
+      cU[24] = playerActive;
+      cU[25] = gs ? (gs[3] || 0) : 0;
+      cU[26] = gs ? (gs[4] || 0) : 0;
+      cU[27] = 0.0;
+      // c7: reserved
+      cU[28] = 0.0;
+      cU[29] = 0.0;
+      cU[30] = 0.0;
+      cU[31] = 0.0;
+      this.device.queue.writeBuffer(this.compUniformBuf, 0, cU);
+
+      this.pendingStirVx = 0;
+      this.pendingStirVy = 0;
+
+      const cellGroups = Math.ceil(this.gpuCount / 256);
+      const gridGroups = Math.ceil(COMP_TOTAL_BUCKETS / 256);
+
+      const compPass = encoder.beginComputePass();
+      compPass.setBindGroup(0, this.compBindGroup);
+      if (needsInit) {
+        compPass.setPipeline(this.compInitPipeline);
+        compPass.dispatchWorkgroups(cellGroups);
+      }
+      if (!state.paused) {
+        compPass.setPipeline(this.compClearPipeline);
+        compPass.dispatchWorkgroups(gridGroups);
+        compPass.setPipeline(this.compSplatPipeline);
+        compPass.dispatchWorkgroups(cellGroups);
+        compPass.setPipeline(this.compStepPipeline);
+        compPass.dispatchWorkgroups(cellGroups);
+      }
+      compPass.end();
+    }
+    this.prevDomainScale = domScale;
 
     const sceneAttach = this.sampleCount > 1 && this.msaaView
       ? {
@@ -1744,20 +2401,69 @@ export class ArteryWebGPURenderer {
           storeOp: 'store',
         };
 
-    const encoder = this.device.createCommandEncoder();
-
     // Pass 1 + Pass 2 -> offscreen rgba8unorm sceneTex
     const scenePass = encoder.beginRenderPass({ colorAttachments: [sceneAttach] });
     scenePass.setPipeline(this.bgPipeline);
     scenePass.setBindGroup(0, this.bgBindGroup);
     scenePass.draw(3);
 
-    if (count > 0 && this.instanceBuf) {
+    if (this.gpuCount > 0 && this.gpuCellBuf) {
+      const gpuL0End = Math.floor(this.gpuCount * 0.38);
+      const gpuL1End = Math.floor(this.gpuCount * 0.74);
+
+      const findLayerSplit = (threshold) => {
+        if (ecsCount <= 0 || !state.cells) return 0;
+        let lo = 0;
+        let hi = ecsCount;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (state.cells[mid * CELL_STRIDE + 6] < threshold) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo;
+      };
+      const ecsL0End = findLayerSplit(0.33);
+      const ecsL1End = findLayerSplit(0.67);
+
+      scenePass.setPipeline(this.cellPipeline);
+      scenePass.setBindGroup(0, this.cellBindGroup);
+
+      // Layer 0 (deep)
+      if (gpuL0End > 0) {
+        scenePass.setVertexBuffer(0, this.gpuCellBuf);
+        scenePass.draw(6, gpuL0End, 0, 0);
+      }
+      if (ecsL0End > 0 && this.instanceBuf) {
+        scenePass.setVertexBuffer(0, this.instanceBuf);
+        scenePass.draw(6, ecsL0End, 0, 0);
+      }
+
+      // Layer 1 (mid)
+      if (gpuL1End > gpuL0End) {
+        scenePass.setVertexBuffer(0, this.gpuCellBuf);
+        scenePass.draw(6, gpuL1End - gpuL0End, 0, gpuL0End);
+      }
+      if (ecsL1End > ecsL0End && this.instanceBuf) {
+        scenePass.setVertexBuffer(0, this.instanceBuf);
+        scenePass.draw(6, ecsL1End - ecsL0End, 0, ecsL0End);
+      }
+
+      // Layer 2 (fore)
+      if (this.gpuCount > gpuL1End) {
+        scenePass.setVertexBuffer(0, this.gpuCellBuf);
+        scenePass.draw(6, this.gpuCount - gpuL1End, 0, gpuL1End);
+      }
+      if (ecsCount > ecsL1End && this.instanceBuf) {
+        scenePass.setVertexBuffer(0, this.instanceBuf);
+        scenePass.draw(6, ecsCount - ecsL1End, 0, ecsL1End);
+      }
+    } else if (ecsCount > 0 && this.instanceBuf) {
       scenePass.setPipeline(this.cellPipeline);
       scenePass.setBindGroup(0, this.cellBindGroup);
       scenePass.setVertexBuffer(0, this.instanceBuf);
-      scenePass.draw(6, count);
+      scenePass.draw(6, ecsCount);
     }
+
     if (drawGame) {
       // Draw player ship, valves, heart & laser in the top cell layer (layer-2 cells physically part around the ship).
       scenePass.setPipeline(this.gamePipeline);
@@ -1802,6 +2508,18 @@ export class ArteryWebGPURenderer {
       this.instanceBuf.destroy();
       this.instanceBuf = null;
     }
+    if (this.gpuCellBuf) {
+      this.gpuCellBuf.destroy();
+      this.gpuCellBuf = null;
+    }
+    if (this.gpuGridBuf) {
+      this.gpuGridBuf.destroy();
+      this.gpuGridBuf = null;
+    }
+    if (this.compUniformBuf) {
+      this.compUniformBuf.destroy();
+      this.compUniformBuf = null;
+    }
     if (this.bgUniformBuf) {
       this.bgUniformBuf.destroy();
       this.bgUniformBuf = null;
@@ -1818,6 +2536,12 @@ export class ArteryWebGPURenderer {
       this.postUniformBuf.destroy();
       this.postUniformBuf = null;
     }
+    this.compBindGroup = null;
+    this.compBindGroupLayout = null;
+    this.compInitPipeline = null;
+    this.compClearPipeline = null;
+    this.compSplatPipeline = null;
+    this.compStepPipeline = null;
     this.postBindGroup = null;
     this.bgBindGroup = null;
     this.cellBindGroup = null;
