@@ -1,5 +1,6 @@
 Package {
     name: "cells.derive"
+    version: "0.0.1"
     caps: []
     deps: [
         Dep { name: "cells", source: .Path { path: "../cells" } }

@@ -1,5 +1,6 @@
 Package {
     name: "cells.sched"
+    version: "0.0.1"
     caps: [.Scheduler]
     deps: [
         Dep { name: "cells", source: .Path { path: "../cells" } }

@@ -22,6 +22,23 @@ Entity Component System written in Blood.
 | `cells.physics` | `pkg/cells-physics` | 3D and 4D XPBD rigid-body and articulated physics engine. |
 | `plasmascript` | `pkg/plasmascript` | Embedded scripting VM with ECS hooks and coroutines. |
 
+## Install
+
+Add `cells` to your Blood project:
+
+```sh
+blood pkg add github:ewgenius/cells@v0.0.1 --path=pkg/cells
+blood pkg lock
+```
+
+Add optional packages the same way:
+
+```sh
+blood pkg add github:ewgenius/cells@v0.0.1 --path=pkg/cells-physics
+blood pkg add github:ewgenius/cells@v0.0.1 --path=pkg/cells-spatial
+blood pkg add github:ewgenius/cells@v0.0.1 --path=pkg/cells-sched --caps=Scheduler
+```
+
 ## Quickstart
 
 Install [Blood](https://github.com/anomalyco/blood), lock dependencies, and run the tests:
