@@ -44,6 +44,9 @@ const AUDIO_CUE_SCREAM = 2;
 const AUDIO_CUE_WHIMPER = 3;
 const AUDIO_CUE_GASP = 4;
 const AUDIO_CUE_GROAN = 5;
+const AUDIO_CUE_ARTIFACT = 6;
+const AUDIO_CUE_VICTORY = 7;
+const AUDIO_CUE_CYST_POP = 8;
 
 function makeVocalDriveCurve(samples = 256) {
   const curve = new Float32Array(samples);
@@ -813,6 +816,12 @@ export class BioAudioEngine {
         this._playParamGasp({ worldX, intensity, pitch, muffle, gainMul, dur });
       } else if (kind === AUDIO_CUE_GROAN) {
         this._playParamGroan({ worldX, intensity, pitch, rasp, muffle, gainMul, dur, vib, trem });
+      } else if (kind === AUDIO_CUE_ARTIFACT) {
+        this.playArtifact(cues[b + 2] || 720);
+      } else if (kind === AUDIO_CUE_VICTORY) {
+        this.playVictory();
+      } else if (kind === AUDIO_CUE_CYST_POP) {
+        this.playCystPop(cues[b + 2] || 720);
       }
     }
   }
@@ -1875,5 +1884,90 @@ export class BioAudioEngine {
       tremoloHz: Math.max(0, trem),
       tremoloDepth: trem > 0.5 ? 0.28 : 0,
     });
+  }
+
+  playArtifact(worldX = 720) {
+    if (!this._canPlay() || !this._rateOk('artifact', 180)) return;
+    const ctx = this._ctx;
+    const now = this._now();
+    const dest = this._makePanDest(panFromWorldX(worldX));
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    for (let i = 0; i < notes.length; i++) {
+      const t0 = now + i * 0.055;
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      this._setAt(osc.frequency, notes[i], t0);
+      const g = ctx.createGain();
+      this._setAt(g.gain, 0.0001, t0);
+      this._linRamp(g.gain, 0.14 - i * 0.015, t0 + 0.018);
+      this._expRamp(g.gain, 0.0001, t0 + 0.34);
+      osc.connect(g);
+      g.connect(dest);
+      osc.start(t0);
+      this._safeStop(osc, t0 + 0.38);
+    }
+  }
+
+  playVictory() {
+    if (!this._canPlay() || !this._rateOk('victory', 800)) return;
+    const ctx = this._ctx;
+    const now = this._now();
+    const dest = this._makePanDest(0);
+    const chord = [261.63, 329.63, 392.0, 523.25, 659.25];
+    for (let i = 0; i < chord.length; i++) {
+      const t0 = now + i * 0.085;
+      const osc = ctx.createOscillator();
+      osc.type = i < 2 ? 'sine' : 'triangle';
+      this._setAt(osc.frequency, chord[i], t0);
+      const g = ctx.createGain();
+      this._setAt(g.gain, 0.0001, t0);
+      this._linRamp(g.gain, 0.12, t0 + 0.04);
+      this._expRamp(g.gain, 0.0001, t0 + 1.15);
+      osc.connect(g);
+      g.connect(dest);
+      osc.start(t0);
+      this._safeStop(osc, t0 + 1.2);
+    }
+  }
+
+  playCystPop(worldX = 720) {
+    if (!this._canPlay() || !this._rateOk('cyst_pop', 220)) return;
+    const ctx = this._ctx;
+    const now = this._now();
+    const dest = this._makePanDest(panFromWorldX(worldX));
+    const osc = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    this._setAt(osc.frequency, 220, now);
+    this._expRamp(osc.frequency, 52, now + 0.19);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    this._setAt(lp.frequency, 1400, now);
+    this._expRamp(lp.frequency, 260, now + 0.22);
+    const g = ctx.createGain();
+    this._setAt(g.gain, 0.0001, now);
+    this._linRamp(g.gain, 0.24, now + 0.012);
+    this._expRamp(g.gain, 0.0001, now + 0.24);
+    osc.connect(lp);
+    lp.connect(g);
+    g.connect(dest);
+    osc.start(now);
+    this._safeStop(osc, now + 0.26);
+
+    if (this._pinkBuf && typeof ctx.createBufferSource === 'function') {
+      const src = ctx.createBufferSource();
+      src.buffer = this._pinkBuf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      this._setAt(bp.frequency, 900, now);
+      this._expRamp(bp.frequency, 320, now + 0.26);
+      const ng = ctx.createGain();
+      this._setAt(ng.gain, 0.22, now);
+      this._expRamp(ng.gain, 0.0001, now + 0.28);
+      src.connect(bp);
+      bp.connect(ng);
+      ng.connect(dest);
+      src.start(now);
+      this._safeStop(src, now + 0.3);
+    }
   }
 }

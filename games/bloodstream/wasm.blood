@@ -1,0 +1,318 @@
+namespace games.bloodstream
+
+const MAX_STEP_BATCH: u32 = 512u32
+
+struct WasmApp {
+    sim: BloodSim
+    planes: RenderPlanes
+}
+
+priv fn copy_f32_slice(src: [f32], mut dst: [f32]) -> u32 {
+    std.slice.copy_from<f32>(mut dst, src).to_u32()
+}
+
+@export("bgame_open")
+pub fn bgame_open(seed: u64, level_id: u32) -> u64 {
+    let sim = BloodSim.new(seed, level_id) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let planes = RenderPlanes.new()
+    sim.pack_planes(mut planes) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let app = WasmApp { sim: move sim, planes: move planes }
+    std.hot.box_new<WasmApp>(move app)
+}
+
+@export("bgame_close")
+pub fn bgame_close(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    if (std.hot.try_box_drop<WasmApp>(handle)) { 1u32 } else { 0u32 }
+}
+
+@export("bgame_reset")
+pub fn bgame_reset(handle: u64, level_id: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    app.sim.reset(level_id) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("bgame_start_level")
+pub fn bgame_start_level(handle: u64, level_id: u32) -> u32 {
+    bgame_reset(handle, level_id)
+}
+
+@export("bgame_step")
+pub fn bgame_step(handle: u64, steps: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    let count = if (steps > MAX_STEP_BATCH) { MAX_STEP_BATCH } else { steps }
+    for _ in 0..count.to_u64() {
+        app.sim.step() catch {
+            err => {
+                let _ = err
+                return 0u32
+            },
+        }
+    }
+    1u32
+}
+
+@export("bgame_set_cursor")
+pub fn bgame_set_cursor(handle: u64, wx: f32, wy: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    app.sim.set_cursor(wx, wy)
+    1u32
+}
+
+@export("bgame_set_graft_type")
+pub fn bgame_set_graft_type(handle: u64, lobe_type: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    app.sim.set_graft_type(lobe_type.to_u8())
+    1u32
+}
+
+@export("bgame_preview_graft")
+pub fn bgame_preview_graft(handle: u64, wx: f32, wy: f32, lobe_type: u32, mut out: [f32]) -> u32 {
+    if (handle == 0u64 || out.len() < 10u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    let prev = app.sim.preview_graft(wx, wy, lobe_type.to_u8()) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    let cap = out.len()
+    copy_f32_slice(prev.view_of(), mut out[0u64..cap])
+}
+
+@export("bgame_graft_lobe")
+pub fn bgame_graft_lobe(handle: u64, wx: f32, wy: f32, lobe_type: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    app.sim.graft_lobe_at(wx, wy, lobe_type.to_u8()) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+}
+
+@export("bgame_apply_tool")
+pub fn bgame_apply_tool(handle: u64, tool: u32, wx: f32, wy: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    app.sim.apply_tool(tool, wx, wy) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+}
+
+@export("bgame_apply_cut_segment")
+pub fn bgame_apply_cut_segment(handle: u64, x0: f32, y0: f32, x1: f32, y1: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    let ok = app.sim.apply_cut_segment(x0, y0, x1, y1) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    if (ok) { 1u32 } else { 0u32 }
+}
+
+@export("bgame_remove_cube")
+pub fn bgame_remove_cube(handle: u64, wx: f32, wy: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    app.sim.remove_cube_at(wx, wy) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+}
+
+@export("bgame_frame_counts")
+pub fn bgame_frame_counts(handle: u64, mut out_counts: [u32]) -> u32 {
+    if (handle == 0u64 || out_counts.len() < 8u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    out_counts[0] = app.planes.lobes.len().to_u32()
+    out_counts[1] = app.planes.vessels.len().to_u32()
+    out_counts[2] = app.planes.organs.len().to_u32()
+    out_counts[3] = app.planes.cells.len().to_u32()
+    out_counts[4] = app.planes.links.len().to_u32()
+    out_counts[5] = app.planes.hazards.len().to_u32()
+    out_counts[6] = app.planes.grid_items.len().to_u32()
+    out_counts[7] = app.planes.telemetry.len().to_u32()
+    8u32
+}
+
+@export("bgame_read_lobes")
+pub fn bgame_read_lobes(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    let cap = out.len()
+    copy_f32_slice(app.planes.lobes.view_of(), mut out[0u64..cap])
+}
+
+@export("bgame_read_vessels")
+pub fn bgame_read_vessels(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    let cap = out.len()
+    copy_f32_slice(app.planes.vessels.view_of(), mut out[0u64..cap])
+}
+
+@export("bgame_read_organs")
+pub fn bgame_read_organs(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    let cap = out.len()
+    copy_f32_slice(app.planes.organs.view_of(), mut out[0u64..cap])
+}
+
+@export("bgame_read_cells")
+pub fn bgame_read_cells(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    let cap = out.len()
+    copy_f32_slice(app.planes.cells.view_of(), mut out[0u64..cap])
+}
+
+@export("bgame_read_links")
+pub fn bgame_read_links(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    let cap = out.len()
+    copy_f32_slice(app.planes.links.view_of(), mut out[0u64..cap])
+}
+
+@export("bgame_read_hazards")
+pub fn bgame_read_hazards(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    let cap = out.len()
+    copy_f32_slice(app.planes.hazards.view_of(), mut out[0u64..cap])
+}
+
+@export("bgame_read_grid_items")
+pub fn bgame_read_grid_items(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    let cap = out.len()
+    copy_f32_slice(app.planes.grid_items.view_of(), mut out[0u64..cap])
+}
+
+@export("bgame_read_telemetry")
+pub fn bgame_read_telemetry(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    let cap = out.len()
+    copy_f32_slice(app.planes.telemetry.view_of(), mut out[0u64..cap])
+}
+
+@export("bgame_drain_audio_cues")
+pub fn bgame_drain_audio_cues(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    if (out.len() == 0u64) {
+        return app.sim.peek_audio_cue_len()
+    }
+    let cues = app.sim.drain_audio_cues()
+    let cap = out.len()
+    let n = if (cues.len() < cap) { cues.len() } else { cap }
+    for i in 0..n {
+        out[i] = cues[i]
+    }
+    n.to_u32()
+}

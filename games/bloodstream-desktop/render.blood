@@ -1,0 +1,531 @@
+namespace games.bloodstream_desktop
+
+const TWO_PI: f32 = 6.2831853
+
+@derive(Copy)
+pub struct CamView {
+    pub cam_x: f32
+    pub cam_y: f32
+    pub cam_zoom: f32
+    pub view_w: f32
+    pub view_h: f32
+}
+
+pub fn eff_scale(cam: CamView) -> f32 {
+    let sx = if (cam.view_w > 1.0) { cam.view_w / games.bloodstream.WORLD_W } else { 1.0 }
+    let sy = if (cam.view_h > 1.0) { cam.view_h / games.bloodstream.WORLD_H } else { 1.0 }
+    let base = if (sx < sy) { sx } else { sy }
+    let z = if (cam.cam_zoom > 0.1) { cam.cam_zoom } else { 0.1 }
+    base * z
+}
+
+pub fn world_to_pt(cam: CamView, wx: f32, wy: f32) -> ui.canvas.Pt {
+    let s = eff_scale(cam)
+    ui.canvas.Pt.new(
+        cam.view_w * 0.5 + (wx - cam.cam_x) * s,
+        cam.view_h * 0.5 + (wy - cam.cam_y) * s,
+    )
+}
+
+pub fn screen_to_world(cam: CamView, sx: f32, sy: f32) -> (f32, f32) {
+    let s = eff_scale(cam)
+    let inv = if (s > 0.0001) { 1.0 / s } else { 1.0 }
+    (
+        cam.cam_x + (sx - cam.view_w * 0.5) * inv,
+        cam.cam_y + (sy - cam.view_h * 0.5) * inv,
+    )
+}
+
+priv fn plain_stroke(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle {
+        width,
+        ink,
+        s0: 0.0,
+        s1: 1.0,
+        tail_feather_px: 0.0,
+        dash_period: 0.0,
+        dash_duty: 1.0,
+        caps: 0u32,
+        drift: ui.canvas.Drift.Still,
+    }
+}
+
+priv fn dashed_stroke(ink: ui.Color, width: f32, period: f32, duty: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle {
+        width,
+        ink,
+        s0: 0.0,
+        s1: 1.0,
+        tail_feather_px: 0.0,
+        dash_period: period,
+        dash_duty: duty,
+        caps: 0u32,
+        drift: ui.canvas.Drift.Still,
+    }
+}
+
+priv fn fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, col: ui.Color) {
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(p0, p1, p2, col, 0u32)
+    c.tri_solid(p0, p2, p3, col, 0u32)
+}
+
+priv fn fill_oct_disc(mut c: ui.canvas.Ctx, cx: f32, cy: f32, rx: f32, ry: f32, col: ui.Color) {
+    let ctr = ui.canvas.Pt.new(cx, cy)
+    let segs: u32 = 8u32
+    for i in 0..segs {
+        let a0 = (i.to_f32() / segs.to_f32()) * TWO_PI
+        let a1 = ((i + 1u32).to_f32() / segs.to_f32()) * TWO_PI
+        let p0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * rx, cy + std.f32.sin(a0) * ry)
+        let p1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * rx, cy + std.f32.sin(a1) * ry)
+        c.tri_solid(ctr, p0, p1, col, 0u32)
+    }
+}
+
+/// Layer 1: Abyssal capillary roots & 4x4 grid items (slots, Start, Goal, Relics).
+pub fn paint_backdrop_and_grid(mut c: ui.canvas.Ctx, planes: games.bloodstream.RenderPlanes, cam: CamView) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    fill_rect(mut c, 0.0, 0.0, w, h, ui.Color.srgb(7u8, 2u8, 3u8, 1.0))
+
+    // Ambient radiating background veins
+    let vein_col = ui.Color.srgb(198u8, 66u8, 42u8, 0.22)
+    let mid = ui.canvas.Pt.new(w * 0.5, h * 0.5)
+    for k in 0..8u32 {
+        let ang = k.to_f32() * (TWO_PI / 8.0) + 0.25
+        let end = ui.canvas.Pt.new(
+            mid.x + std.f32.cos(ang) * w * 0.58,
+            mid.y + std.f32.sin(ang) * h * 0.58,
+        )
+        let ctrl = ui.canvas.Pt.new(
+            mid.x + std.f32.cos(ang + 0.32) * w * 0.26,
+            mid.y + std.f32.sin(ang + 0.32) * h * 0.26,
+        )
+        c.quad_bezier(mid, ctrl, end, plain_stroke(vein_col, 2.0))
+    }
+
+    let s = eff_scale(cam)
+    let gi: u64 = 0u64
+    let g_len = planes.grid_items.len()
+    while (gi + games.bloodstream.GRID_ITEM_STRIDE <= g_len && c.len() < 220u64) {
+        let wx = planes.grid_items[gi]
+        let wy = planes.grid_items[gi + 1u64]
+        let kind = (planes.grid_items[gi + 4u64] + 0.5).to_i32()
+        let sub = (planes.grid_items[gi + 5u64] + 0.5).to_i32()
+        let st = planes.grid_items[gi + 6u64]
+        let prog = planes.grid_items[gi + 7u64]
+        let pt = world_to_pt(cam, wx, wy)
+
+        if (kind == games.bloodstream.ITEM_SLOT.to_i32() && st < 1.5) {
+            let r = 82.0 * s
+            let col = if (st > 0.5) {
+                ui.Color.srgb(242u8, 142u8, 112u8, 0.36)
+            } else {
+                ui.Color.srgb(190u8, 88u8, 80u8, 0.14)
+            }
+            let p0 = ui.canvas.Pt.new(pt.x - r, pt.y - r)
+            let p1 = ui.canvas.Pt.new(pt.x + r, pt.y - r)
+            let p2 = ui.canvas.Pt.new(pt.x + r, pt.y + r)
+            let p3 = ui.canvas.Pt.new(pt.x - r, pt.y + r)
+            let ds = dashed_stroke(col, 1.5, 10.0, 0.55)
+            c.line(p0, p1, ds)
+            c.line(p1, p2, ds)
+            c.line(p2, p3, ds)
+            c.line(p3, p0, ds)
+        } else if (kind == games.bloodstream.ITEM_ANCHOR.to_i32()) {
+            c.ring(pt, 98.0 * s, 0.0, TWO_PI, 1.0, plain_stroke(ui.Color.srgb(247u8, 202u8, 90u8, 0.8), 3.0))
+        } else if (kind == games.bloodstream.ITEM_BEACON.to_i32()) {
+            let mint = ui.Color.srgb(71u8, 240u8, 168u8, 0.65)
+            c.ring(pt, 94.0 * s, 0.0, TWO_PI, 1.0, dashed_stroke(mint, 2.5, 12.0, 0.65))
+            c.ring(pt, 42.0 * s, 0.0, TWO_PI, 1.0, plain_stroke(mint, 2.0))
+            if (prog > 0.01) {
+                let sweep = prog * TWO_PI
+                c.arc(pt, 94.0 * s, -1.5707963, -1.5707963 + sweep, plain_stroke(ui.Color.srgb(140u8, 255u8, 206u8, 0.95), 5.0))
+            }
+        } else if (kind == games.bloodstream.ITEM_ARTIFACT.to_i32() && c.tri_len() + 16u64 < 128u64) {
+            let acol = if (sub == games.bloodstream.ART_BIOMASS.to_i32()) {
+                ui.Color.srgb(247u8, 202u8, 90u8, 0.92)
+            } else if (sub == games.bloodstream.ART_HEMO_COIL.to_i32()) {
+                ui.Color.srgb(92u8, 225u8, 250u8, 0.92)
+            } else if (sub == games.bloodstream.ART_RAPID_CAP.to_i32()) {
+                ui.Color.srgb(255u8, 240u8, 110u8, 0.92)
+            } else if (sub == games.bloodstream.ART_COOLANT.to_i32()) {
+                ui.Color.srgb(122u8, 198u8, 255u8, 0.92)
+            } else if (sub == games.bloodstream.ART_FREE_GRAFT.to_i32()) {
+                ui.Color.srgb(255u8, 152u8, 214u8, 0.92)
+            } else {
+                ui.Color.srgb(96u8, 245u8, 158u8, 0.92)
+            }
+            fill_oct_disc(mut c, pt.x, pt.y, 18.0 * s, 18.0 * s, acol)
+            c.ring(pt, 28.0 * s, 0.0, TWO_PI, 1.0, plain_stroke(acol, 2.0))
+        }
+        gi += games.bloodstream.GRID_ITEM_STRIDE
+    }
+}
+
+/// Layer 2: Vascular network (walls + oxygenated lumens).
+pub fn paint_vessels(mut c: ui.canvas.Ctx, planes: games.bloodstream.RenderPlanes, cam: CamView) {
+    let s = eff_scale(cam)
+    let v_len = planes.vessels.len()
+    let stride_step: u64 = if (v_len / games.bloodstream.VESSEL_STRIDE > 110u64) { 2u64 } else { 1u64 }
+    let vi: u64 = 0u64
+    while (vi + games.bloodstream.VESSEL_STRIDE <= v_len && c.len() + 2u64 < 252u64) {
+        let p0 = world_to_pt(cam, planes.vessels[vi], planes.vessels[vi + 1u64])
+        let p1 = world_to_pt(cam, planes.vessels[vi + 2u64], planes.vessels[vi + 3u64])
+        let rad = planes.vessels[vi + 4u64] * s
+        let o2 = planes.vessels[vi + 5u64]
+        let sev = planes.vessels[vi + 11u64]
+        let wall_w = if (rad * 2.1 < 2.2) { 2.2 } else { rad * 2.1 }
+        let lum_w = if (rad * 1.15 < 1.2) { 1.2 } else { rad * 1.15 }
+        let wall_c = if (sev > 0.5) {
+            ui.Color.srgb(96u8, 42u8, 56u8, 0.52)
+        } else {
+            ui.Color.srgb(92u8, 16u8, 22u8, 0.85)
+        }
+        let lum_r = (115.0 + o2 * 130.0).to_u8()
+        let lum_g = (22.0 + o2 * 38.0).to_u8()
+        let lum_b = (42.0 - o2 * 14.0).to_u8()
+        let lum_c = ui.Color.srgb(lum_r, lum_g, lum_b, if (sev > 0.5) { 0.3 } else { 0.72 })
+        c.line(p0, p1, plain_stroke(wall_c, wall_w))
+        c.line(p0, p1, plain_stroke(lum_c, lum_w))
+        vi += games.bloodstream.VESSEL_STRIDE * stride_step
+    }
+}
+
+/// Layer 3: Translucent glossy lobes + organs (hearts, lungs, wounds, mouths, eyes).
+pub fn paint_lobes_and_organs(mut c: ui.canvas.Ctx, planes: games.bloodstream.RenderPlanes, cam: CamView, skin_opacity: f32) {
+    let s = eff_scale(cam)
+    let l_len = planes.lobes.len()
+    let li: u64 = 0u64
+    while (li + games.bloodstream.LOBE_STRIDE <= l_len && c.tri_len() + 12u64 < 128u64) {
+        let wx = planes.lobes[li]
+        let wy = planes.lobes[li + 1u64]
+        let hw = planes.lobes[li + 2u64]
+        let hh = planes.lobes[li + 3u64]
+        let o2 = planes.lobes[li + 4u64]
+        let bp = planes.lobes[li + 8u64]
+        let dc = planes.lobes[li + 15u64]
+        let lt = (planes.lobes[li + 18u64] + 0.5).to_i32()
+        let gf = (planes.lobes[li + 19u64] + 0.5).to_u32()
+
+        let breath = 1.0 + std.f32.sin(bp * TWO_PI) * 0.042
+        let pt = world_to_pt(cam, wx, wy)
+        let rx = hw * 0.96 * s * breath
+        let ry = hh * 0.96 * s * breath
+
+        let body_col = if (dc > 0.5) {
+            ui.Color.srgb(74u8, 60u8, 76u8, 0.85)
+        } else if (lt == games.bloodstream.LOBE_ALVEOLAR.to_i32()) {
+            ui.Color.srgb(122u8, 92u8, 128u8, skin_opacity * 0.92 + 0.22)
+        } else if (lt == games.bloodstream.LOBE_MARROW.to_i32()) {
+            ui.Color.srgb(184u8, 92u8, 56u8, skin_opacity * 0.92 + 0.22)
+        } else if (lt == games.bloodstream.LOBE_RESERVOIR.to_i32()) {
+            ui.Color.srgb(176u8, 32u8, 52u8, skin_opacity * 0.92 + 0.22)
+        } else {
+            let rr = (128.0 + o2 * 56.0).to_u8()
+            let gg = (26.0 + o2 * 16.0).to_u8()
+            let bb = (46.0 - o2 * 16.0).to_u8()
+            ui.Color.srgb(rr, gg, bb, skin_opacity * 0.92 + 0.22)
+        }
+        fill_oct_disc(mut c, pt.x, pt.y, rx, ry, body_col)
+        // Wet specular highlight
+        let hi_c = ui.Color.srgb(255u8, 212u8, 198u8, 0.28 * skin_opacity + 0.08)
+        c.arc(pt, rx * 0.72, -2.55, -1.65, plain_stroke(hi_c, 6.0 * s + 1.5))
+
+        if ((gf & games.bloodstream.GAME_FLAG_DETACHED) != 0u32) {
+            c.ring(pt, rx * 1.02, 0.0, TWO_PI, 1.0, dashed_stroke(ui.Color.srgb(220u8, 80u8, 224u8, 0.9), 3.0, 10.0, 0.5))
+        } else if ((gf & games.bloodstream.GAME_FLAG_BEACON) != 0u32) {
+            c.ring(pt, rx * 1.02, 0.0, TWO_PI, 1.0, plain_stroke(ui.Color.srgb(71u8, 240u8, 168u8, 0.85), 3.0))
+        } else if ((gf & games.bloodstream.GAME_FLAG_ANCHOR) != 0u32) {
+            c.ring(pt, rx * 1.02, 0.0, TWO_PI, 1.0, plain_stroke(ui.Color.srgb(247u8, 202u8, 90u8, 0.65), 2.2))
+        }
+        li += games.bloodstream.LOBE_STRIDE
+    }
+
+    // Organs & wounds
+    let o_len = planes.organs.len()
+    let oi: u64 = 0u64
+    while (oi + games.bloodstream.ORGAN_STRIDE <= o_len && c.len() + 4u64 < 252u64) {
+        let ox = planes.organs[oi]
+        let oy = planes.organs[oi + 1u64]
+        let rad = planes.organs[oi + 2u64] * s
+        let kind = (planes.organs[oi + 3u64] + 0.5).to_i32()
+        let val0 = planes.organs[oi + 6u64]
+        let look = planes.organs[oi + 7u64]
+        let val1 = planes.organs[oi + 8u64]
+        let pt = world_to_pt(cam, ox, oy)
+
+        if (kind == games.bloodstream.KIND_HEART.to_i32()) {
+            let beat = 1.0 + val1 * 0.22
+            c.ring(pt, rad * beat * 0.85, 0.0, TWO_PI, 1.0, plain_stroke(ui.Color.srgb(255u8, 62u8, 88u8, 0.9), rad * 0.55 + 1.5))
+        } else if (kind == games.bloodstream.KIND_LUNG.to_i32()) {
+            let lung_c = if (val1 > 0.5) {
+                ui.Color.srgb(92u8, 225u8, 250u8, 0.95)
+            } else {
+                ui.Color.srgb(42u8, 12u8, 18u8, 0.85)
+            }
+            c.ring(pt, rad * 0.88, 0.0, TWO_PI, 1.0, plain_stroke(lung_c, 3.0))
+            if (val1 > 0.5) {
+                let d = rad * 0.5
+                c.line(ui.canvas.Pt.new(pt.x - d, pt.y - d), ui.canvas.Pt.new(pt.x + d, pt.y + d), plain_stroke(lung_c, 2.2))
+                c.line(ui.canvas.Pt.new(pt.x + d, pt.y - d), ui.canvas.Pt.new(pt.x - d, pt.y + d), plain_stroke(lung_c, 2.2))
+            }
+        } else if (kind == games.bloodstream.KIND_WOUND.to_i32()) {
+            let ang = planes.organs[oi + 10u64]
+            let hl = planes.organs[oi + 11u64] * s
+            let ca = std.f32.cos(ang) * hl
+            let sa = std.f32.sin(ang) * hl
+            let wc = ui.Color.srgb(255u8, 42u8, 64u8, 0.95)
+            c.line(ui.canvas.Pt.new(pt.x - ca, pt.y - sa), ui.canvas.Pt.new(pt.x + ca, pt.y + sa), plain_stroke(wc, 4.0 * s + 1.5))
+        } else if (kind == games.bloodstream.KIND_EYE.to_i32()) {
+            let eye_r = if (rad < 3.0) { 3.0 } else { rad }
+            c.ring(pt, eye_r * 0.78, 0.0, TWO_PI, 1.0, plain_stroke(ui.Color.srgb(248u8, 240u8, 232u8, 0.92), eye_r * 0.45))
+            let px = pt.x + std.f32.cos(look) * eye_r * 0.34
+            let py = pt.y + std.f32.sin(look) * eye_r * 0.34
+            c.ring(ui.canvas.Pt.new(px, py), eye_r * 0.22, 0.0, TWO_PI, 1.0, plain_stroke(ui.Color.srgb(18u8, 8u8, 10u8, 0.95), eye_r * 0.32))
+        } else if (kind == games.bloodstream.KIND_MOUTH.to_i32()) {
+            let mw = rad * 0.9
+            let curve = val0 * rad * 0.48
+            let p0 = ui.canvas.Pt.new(pt.x - mw, pt.y)
+            let p1 = ui.canvas.Pt.new(pt.x + mw, pt.y)
+            let ctrl = ui.canvas.Pt.new(pt.x, pt.y + curve)
+            c.quad_bezier(p0, ctrl, p1, plain_stroke(ui.Color.srgb(42u8, 6u8, 12u8, 0.92), 3.0 + val1 * 5.0 * s))
+        }
+        oi += games.bloodstream.ORGAN_STRIDE
+    }
+}
+
+/// Layer 4: Sampled blood cells, bacteria, droplets & gas puffs + active hazards & reticles.
+pub fn paint_cells_and_hazards(
+    mut c: ui.canvas.Ctx,
+    planes: games.bloodstream.RenderPlanes,
+    cam: CamView,
+    active_tool: u32,
+    is_shock: bool,
+    hover_wx: f32,
+    hover_wy: f32,
+    preview: [f32],
+) {
+    let s = eff_scale(cam)
+    let c_len = planes.cells.len()
+    let total_cells = c_len / games.bloodstream.CELL_STRIDE
+    let step: u64 = if (total_cells > 160u64) { total_cells / 140u64 } else { 1u64 }
+    let ci: u64 = 0u64
+    while (ci + games.bloodstream.CELL_STRIDE <= c_len && c.len() + 2u64 < 180u64) {
+        let wx = planes.cells[ci]
+        let wy = planes.cells[ci + 1u64]
+        let rad = planes.cells[ci + 2u64] * s
+        let kind = (planes.cells[ci + 4u64] + 0.5).to_i32()
+        let pt = world_to_pt(cam, wx, wy)
+        let col = if (kind == games.bloodstream.KIND_ERYTHROCYTE.to_i32()) {
+            ui.Color.srgb(232u8, 48u8, 60u8, 0.85)
+        } else if (kind == games.bloodstream.KIND_THROMBOCYTE.to_i32()) {
+            ui.Color.srgb(255u8, 214u8, 92u8, 0.92)
+        } else if (kind == games.bloodstream.KIND_LEUKOCYTE.to_i32()) {
+            ui.Color.srgb(236u8, 240u8, 255u8, 0.90)
+        } else if (kind == games.bloodstream.KIND_BACTERIA.to_i32()) {
+            ui.Color.srgb(98u8, 242u8, 72u8, 0.95)
+        } else {
+            ui.Color.srgb(255u8, 128u8, 108u8, 0.55)
+        }
+        let rr = if (rad < 1.8) { 1.8 } else { rad }
+        c.ring(pt, rr, 0.0, TWO_PI, 1.0, plain_stroke(col, rr * 1.15))
+        ci += games.bloodstream.CELL_STRIDE * step
+    }
+
+    // Hazards (drawn crisp on top)
+    let h_len = planes.hazards.len()
+    let hi: u64 = 0u64
+    while (hi + games.bloodstream.HAZARD_STRIDE <= h_len && c.len() + 4u64 < 238u64) {
+        let hx = planes.hazards[hi]
+        let hy = planes.hazards[hi + 1u64]
+        let tx = planes.hazards[hi + 2u64]
+        let ty = planes.hazards[hi + 3u64]
+        let kind = (planes.hazards[hi + 4u64] + 0.5).to_i32()
+        let timer = planes.hazards[hi + 5u64]
+        let max_t = if (planes.hazards[hi + 6u64] > 0.001) { planes.hazards[hi + 6u64] } else { 1.0 }
+        let rad = planes.hazards[hi + 7u64] * s
+        let frac = timer / max_t
+        let hp = world_to_pt(cam, hx, hy)
+        let tp = world_to_pt(cam, tx, ty)
+
+        if (kind == games.bloodstream.HAZ_SPORE_CLOUD.to_i32()) {
+            let gc = ui.Color.srgb(92u8, 242u8, 68u8, 0.85)
+            c.line(hp, tp, dashed_stroke(gc, 1.5, 8.0, 0.5))
+            c.ring(hp, rad * 0.72, 0.0, TWO_PI, 1.0, plain_stroke(gc, rad * 0.48))
+        } else if (kind == games.bloodstream.HAZ_LACERATOR.to_i32()) {
+            let rc = ui.Color.srgb(255u8, 64u8, 72u8, 0.92)
+            c.line(hp, tp, dashed_stroke(rc, 2.4, 8.0, 0.5))
+            c.ring(tp, (22.0 + frac * 18.0) * s, 0.0, TWO_PI, 1.0, plain_stroke(rc, 2.4))
+            c.ring(hp, rad * 0.5, 0.0, TWO_PI, 1.0, plain_stroke(ui.Color.srgb(255u8, 224u8, 108u8, 0.95), rad * 0.5))
+        } else if (kind == games.bloodstream.HAZ_CYST.to_i32()) {
+            let pc = ui.Color.srgb(198u8, 62u8, 168u8, 0.9)
+            c.ring(hp, rad * 0.65, 0.0, TWO_PI, 1.0, plain_stroke(pc, rad * 0.55))
+            c.arc(hp, rad + 6.0 * s, -1.5707963, -1.5707963 + frac * TWO_PI, plain_stroke(ui.Color.srgb(255u8, 92u8, 72u8, 0.95), 3.2))
+        }
+        hi += games.bloodstream.HAZARD_STRIDE
+    }
+
+    // Active tool reticle & Grow preview
+    if (active_tool == 3u32 || (active_tool == 5u32 && is_shock) || active_tool == 1u32) {
+        let rw: f32 = if (active_tool == 3u32) { 64.0 } else if (active_tool == 5u32) { 85.0 } else { 56.0 }
+        let rcol = if (active_tool == 3u32) {
+            ui.Color.srgb(255u8, 132u8, 62u8, 0.62)
+        } else if (active_tool == 5u32) {
+            ui.Color.srgb(71u8, 240u8, 168u8, 0.62)
+        } else {
+            ui.Color.srgb(247u8, 228u8, 221u8, 0.25)
+        }
+        let cp = world_to_pt(cam, hover_wx, hover_wy)
+        c.ring(cp, rw * s, 0.0, TWO_PI, 1.0, dashed_stroke(rcol, 1.6, 8.0, 0.55))
+    }
+
+    if (active_tool == 4u32 && preview.len() >= 10u64 && preview[3] > 1.0) {
+        let valid = preview[0] > 0.5
+        let tp = world_to_pt(cam, preview[3], preview[4])
+        let r = 84.0 * s
+        let pcol = if (valid) {
+            ui.Color.srgb(71u8, 240u8, 168u8, 0.88)
+        } else {
+            ui.Color.srgb(254u8, 47u8, 70u8, 0.88)
+        }
+        if (preview[5] > 0.5) {
+            let hp = world_to_pt(cam, preview[6], preview[7])
+            c.line(hp, tp, dashed_stroke(ui.Color.srgb(255u8, 198u8, 112u8, 0.9), 2.0, 8.0, 0.55))
+        }
+        let p0 = ui.canvas.Pt.new(tp.x - r, tp.y - r)
+        let p1 = ui.canvas.Pt.new(tp.x + r, tp.y - r)
+        let p2 = ui.canvas.Pt.new(tp.x + r, tp.y + r)
+        let p3 = ui.canvas.Pt.new(tp.x - r, tp.y + r)
+        let st = plain_stroke(pcol, 2.2)
+        c.line(p0, p1, st)
+        c.line(p1, p2, st)
+        c.line(p2, p3, st)
+        c.line(p3, p0, st)
+    }
+}
+
+/// Lightweight transparent overlay drawn on top of the native Metal shader frame:
+/// active tool radius reticle and Grow placement preview only (<10 strokes).
+pub fn paint_reticle_and_preview(
+    mut c: ui.canvas.Ctx,
+    cam: CamView,
+    active_tool: u32,
+    is_shock: bool,
+    hover_wx: f32,
+    hover_wy: f32,
+    preview: [f32],
+) {
+    let s = eff_scale(cam)
+    if (active_tool == 3u32 || (active_tool == 5u32 && is_shock) || active_tool == 1u32) {
+        let rw: f32 = if (active_tool == 3u32) { 64.0 } else if (active_tool == 5u32) { 85.0 } else { 56.0 }
+        let rcol = if (active_tool == 3u32) {
+            ui.Color.srgb(255u8, 132u8, 62u8, 0.62)
+        } else if (active_tool == 5u32) {
+            ui.Color.srgb(71u8, 240u8, 168u8, 0.62)
+        } else {
+            ui.Color.srgb(247u8, 228u8, 221u8, 0.25)
+        }
+        let cp = world_to_pt(cam, hover_wx, hover_wy)
+        c.ring(cp, rw * s, 0.0, TWO_PI, 1.0, dashed_stroke(rcol, 1.6, 8.0, 0.55))
+    }
+
+    if (active_tool == 4u32 && preview.len() >= 10u64 && preview[3] > 1.0) {
+        let valid = preview[0] > 0.5
+        let tp = world_to_pt(cam, preview[3], preview[4])
+        let r = 84.0 * s
+        let pcol = if (valid) {
+            ui.Color.srgb(71u8, 240u8, 168u8, 0.88)
+        } else {
+            ui.Color.srgb(254u8, 47u8, 70u8, 0.88)
+        }
+        if (preview[5] > 0.5) {
+            let hp = world_to_pt(cam, preview[6], preview[7])
+            c.line(hp, tp, dashed_stroke(ui.Color.srgb(255u8, 198u8, 112u8, 0.9), 2.0, 8.0, 0.55))
+        }
+        let p0 = ui.canvas.Pt.new(tp.x - r, tp.y - r)
+        let p1 = ui.canvas.Pt.new(tp.x + r, tp.y - r)
+        let p2 = ui.canvas.Pt.new(tp.x + r, tp.y + r)
+        let p3 = ui.canvas.Pt.new(tp.x - r, tp.y + r)
+        let st = plain_stroke(pcol, 2.2)
+        c.line(p0, p1, st)
+        c.line(p1, p2, st)
+        c.line(p2, p3, st)
+        c.line(p3, p0, st)
+    }
+}
+
+@derive(Copy)
+pub struct ToolIconOpts {
+    pub is_shock: bool
+    pub dim: bool
+}
+
+/// Crisp recognizable procedural icons inside each dock button.
+pub fn paint_tool_icon(mut c: ui.canvas.Ctx, tool_idx: u32, opts: ToolIconOpts) {
+    let alpha: f32 = if (opts.dim) { 0.34 } else { 0.96 }
+    let cx = c.bounds.w * 0.5
+    let cy = c.bounds.h * 0.5
+    if (tool_idx == 0u32) {
+        // Lungs (Hold)
+        let cyan = ui.Color.srgb(92u8, 225u8, 250u8, alpha)
+        let bone = ui.Color.srgb(208u8, 246u8, 255u8, alpha)
+        fill_oct_disc(mut c, cx - 5.2, cy + 1.8, 4.4, 6.2, cyan)
+        fill_oct_disc(mut c, cx + 5.2, cy + 1.8, 4.4, 6.2, cyan)
+        c.line(ui.canvas.Pt.new(cx, cy - 8.5), ui.canvas.Pt.new(cx, cy - 1.5), plain_stroke(bone, 2.2))
+        c.line(ui.canvas.Pt.new(cx, cy - 1.5), ui.canvas.Pt.new(cx - 4.0, cy + 1.0), plain_stroke(bone, 1.8))
+        c.line(ui.canvas.Pt.new(cx, cy - 1.5), ui.canvas.Pt.new(cx + 4.0, cy + 1.0), plain_stroke(bone, 1.8))
+    } else if (tool_idx == 1u32) {
+        // Scalpel (Slice)
+        let handle = ui.Color.srgb(184u8, 196u8, 206u8, alpha)
+        let blade = ui.Color.srgb(245u8, 248u8, 252u8, alpha)
+        let edge = ui.Color.srgb(254u8, 47u8, 70u8, alpha)
+        c.line(ui.canvas.Pt.new(cx + 1.5, cy - 1.5), ui.canvas.Pt.new(cx + 8.5, cy - 8.5), plain_stroke(handle, 3.0))
+        c.line(ui.canvas.Pt.new(cx - 8.0, cy + 8.0), ui.canvas.Pt.new(cx + 2.0, cy - 2.0), plain_stroke(blade, 4.0))
+        c.line(ui.canvas.Pt.new(cx - 8.0, cy + 8.0), ui.canvas.Pt.new(cx + 0.5, cy + 0.5), plain_stroke(edge, 1.6))
+    } else if (tool_idx == 2u32) {
+        // Split Lobes (Chop)
+        let r1 = ui.Color.srgb(226u8, 88u8, 101u8, alpha)
+        let r2 = ui.Color.srgb(154u8, 58u8, 74u8, alpha * 0.8)
+        fill_rect(mut c, cx - 9.5, cy - 5.5, 7.5, 11.0, r1)
+        fill_rect(mut c, cx + 2.0, cy - 5.5, 7.5, 11.0, r2)
+        c.line(ui.canvas.Pt.new(cx, cy - 9.0), ui.canvas.Pt.new(cx, cy + 9.0), dashed_stroke(ui.Color.srgb(255u8, 240u8, 232u8, alpha), 2.0, 5.0, 0.55))
+    } else if (tool_idx == 3u32) {
+        // Two-Tone Flame (Burn)
+        let outer = ui.Color.srgb(255u8, 107u8, 43u8, alpha)
+        let inner = ui.Color.srgb(255u8, 225u8, 105u8, alpha)
+        fill_oct_disc(mut c, cx, cy + 1.8, 6.2, 7.2, outer)
+        fill_oct_disc(mut c, cx + 0.4, cy - 3.5, 3.2, 4.2, outer)
+        fill_oct_disc(mut c, cx, cy + 3.2, 3.2, 4.0, inner)
+    } else if (tool_idx == 4u32) {
+        // Budding Lobe + "+" (Grow)
+        let solid = ui.Color.srgb(217u8, 68u8, 86u8, alpha)
+        let mint = ui.Color.srgb(71u8, 240u8, 168u8, alpha)
+        fill_rect(mut c, cx - 9.5, cy - 6.0, 8.5, 12.0, solid)
+        c.line(ui.canvas.Pt.new(cx + 5.2, cy - 3.6), ui.canvas.Pt.new(cx + 5.2, cy + 3.6), plain_stroke(mint, 2.2))
+        c.line(ui.canvas.Pt.new(cx + 1.6, cy), ui.canvas.Pt.new(cx + 8.8, cy), plain_stroke(mint, 2.2))
+    } else if (opts.is_shock) {
+        // Defib Bolt Ring (Shock)
+        let mint = ui.Color.srgb(71u8, 240u8, 168u8, alpha)
+        let gold = ui.Color.srgb(255u8, 225u8, 105u8, alpha)
+        c.ring(ui.canvas.Pt.new(cx, cy), 8.2, 0.0, TWO_PI, 1.0, plain_stroke(mint, 2.0))
+        c.line(ui.canvas.Pt.new(cx + 1.5, cy - 5.5), ui.canvas.Pt.new(cx - 3.0, cy + 0.6), plain_stroke(gold, 2.2))
+        c.line(ui.canvas.Pt.new(cx - 3.0, cy + 0.6), ui.canvas.Pt.new(cx + 3.0, cy - 0.6), plain_stroke(gold, 2.2))
+        c.line(ui.canvas.Pt.new(cx + 3.0, cy - 0.6), ui.canvas.Pt.new(cx - 1.5, cy + 5.8), plain_stroke(gold, 2.2))
+    } else {
+        // Heart-ECG (Boost)
+        let red = ui.Color.srgb(254u8, 47u8, 70u8, alpha)
+        let white = ui.Color.srgb(255u8, 244u8, 238u8, alpha)
+        fill_oct_disc(mut c, cx - 3.2, cy - 2.0, 4.0, 4.0, red)
+        fill_oct_disc(mut c, cx + 3.2, cy - 2.0, 4.0, 4.0, red)
+        c.tri_solid(ui.canvas.Pt.new(cx - 6.8, cy - 0.6), ui.canvas.Pt.new(cx + 6.8, cy - 0.6), ui.canvas.Pt.new(cx, cy + 7.4), red, 0u32)
+        c.line(ui.canvas.Pt.new(cx - 6.5, cy + 0.5), ui.canvas.Pt.new(cx - 2.5, cy + 0.5), plain_stroke(white, 1.6))
+        c.line(ui.canvas.Pt.new(cx - 2.5, cy + 0.5), ui.canvas.Pt.new(cx - 0.5, cy - 3.5), plain_stroke(white, 1.6))
+        c.line(ui.canvas.Pt.new(cx - 0.5, cy - 3.5), ui.canvas.Pt.new(cx + 1.5, cy + 4.0), plain_stroke(white, 1.6))
+        c.line(ui.canvas.Pt.new(cx + 1.5, cy + 4.0), ui.canvas.Pt.new(cx + 3.5, cy + 0.5), plain_stroke(white, 1.6))
+        c.line(ui.canvas.Pt.new(cx + 3.5, cy + 0.5), ui.canvas.Pt.new(cx + 6.5, cy + 0.5), plain_stroke(white, 1.6))
+    }
+}

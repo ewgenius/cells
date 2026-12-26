@@ -1,0 +1,708 @@
+namespace games.bloodstream_desktop
+
+const DEFAULT_SEED: u64 = 0xB100_D643_1520u64
+
+priv extern service ArenaGpuHost {
+    fn open() -> u64 = "bgame_arena_open"
+    fn render(
+        handle: u64,
+        w_px: u32,
+        h_px: u32,
+        uniforms: [f32],
+        lobes: [f32],
+        vessels: [f32],
+        organs: [f32],
+        cells: [f32],
+        links: [f32],
+        hazards: [f32],
+        grid_items: [f32],
+    ) -> u64 = "bgame_arena_render"
+    fn close(handle: u64) = "bgame_arena_close"
+}
+
+@derive(Copy, Eq)
+pub enum WinId {
+    Main
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Tick
+    OpenMenu
+    ShowLevels
+    ShowMainMenu
+    StartLevel { id: u32 }
+    Retry
+    NextLevel
+    SelectTool { idx: u32 }
+    SelectGraftType { lobe_type: u8 }
+    TogglePulseMode
+    ArenaInput { kind: u8, x: f32, y: f32, w: f32, h: f32, btn: u8 }
+    SkinStep { delta: f32 }
+    Quit
+}
+
+pub struct DesktopState {
+    pub sim: games.bloodstream.BloodSim
+    pub planes: games.bloodstream.RenderPlanes
+    pub in_menu: bool
+    pub show_levels: bool
+    pub level_id: u32
+    pub active_tool: u32
+    pub graft_type: u8
+    pub pulse_is_shock: bool
+    pub skin_opacity: f32
+    pub cam_x: f32
+    pub cam_y: f32
+    pub cam_zoom: f32
+    pub view_w: f32
+    pub view_h: f32
+    pub hover_wx: f32
+    pub hover_wy: f32
+    pub down_x: f32
+    pub down_y: f32
+    pub last_x: f32
+    pub last_y: f32
+    pub dragging: bool
+    pub moved_far: bool
+    pub preview: Vec<f32>
+    pub toast: str
+    pub toast_ticks: u32
+    pub has_gpu_tex: bool
+    pub frame_count: u64
+    pub should_quit: bool
+    pub arena_slot: ui.ExternalSlot
+}
+
+pub fn DesktopState.new(seed: u64, start_level: Option<u32>) -> DesktopState fails { cells.Error } {
+    let init_lvl = match start_level {
+        .Some(l) => l,
+        .None => games.bloodstream.LEVEL_MENU,
+    }
+    let sim = games.bloodstream.BloodSim.new(seed, init_lvl)?
+    let planes = games.bloodstream.RenderPlanes.new()
+    sim.pack_planes(mut planes)?
+    let menu = start_level is .None
+    DesktopState {
+        sim,
+        planes,
+        in_menu: menu,
+        show_levels: false,
+        level_id: match start_level { .Some(l) => l, .None => 1u32 },
+        active_tool: 0u32,
+        graft_type: games.bloodstream.LOBE_CORE,
+        pulse_is_shock: false,
+        skin_opacity: if (menu) { 0.56 } else { 0.48 },
+        cam_x: games.bloodstream.WORLD_W * 0.5,
+        cam_y: if (menu) { games.bloodstream.WORLD_H * 0.5 + 18.0 } else { games.bloodstream.WORLD_H * 0.5 },
+        cam_zoom: if (menu) { 1.65 } else { 1.0 },
+        view_w: 1280.0,
+        view_h: 820.0,
+        hover_wx: games.bloodstream.WORLD_W * 0.5,
+        hover_wy: games.bloodstream.WORLD_H * 0.5,
+        down_x: 0.0,
+        down_y: 0.0,
+        last_x: 0.0,
+        last_y: 0.0,
+        dragging: false,
+        moved_far: false,
+        preview: [],
+        toast: "",
+        toast_ticks: 0u32,
+        has_gpu_tex: false,
+        frame_count: 0u64,
+        should_quit: false,
+        arena_slot: ui.ExternalSlot { raw: 1u32 },
+    }
+}
+
+priv fn pack_uniforms(s: DesktopState, w_px: u32, h_px: u32, mut out: Vec<f32>) {
+    out.clear()
+    let tel = s.planes.telemetry.view_of()
+    let has_tel = tel.len() >= 48u64
+    let n_lobes = (s.planes.lobes.len() / games.bloodstream.LOBE_STRIDE).to_f32()
+    let n_vessels = (s.planes.vessels.len() / games.bloodstream.VESSEL_STRIDE).to_f32()
+    let n_organs = (s.planes.organs.len() / games.bloodstream.ORGAN_STRIDE).to_f32()
+    let n_cells = (s.planes.cells.len() / games.bloodstream.CELL_STRIDE).to_f32()
+    let n_links = (s.planes.links.len() / games.bloodstream.LINK_STRIDE).to_f32()
+    let n_hazards = (s.planes.hazards.len() / games.bloodstream.HAZARD_STRIDE).to_f32()
+    let n_grid = (s.planes.grid_items.len() / games.bloodstream.GRID_ITEM_STRIDE).to_f32()
+
+    let avg_o2: f32 = if (has_tel) { tel[2] } else { 0.85 }
+    let avg_vol: f32 = if (has_tel) { tel[3] } else { 1.0 }
+    let avg_infl: f32 = if (has_tel) { tel[4] } else { 0.0 }
+    let avg_temp: f32 = if (has_tel && tel[25] > 1.0) { tel[25] } else { 37.0 }
+    let org_dead: f32 = if (has_tel && tel[29] > 0.0) { 1.0 } else { 0.0 }
+    let time_sec: f32 = s.frame_count.to_f32() / 60.0
+    let fw: f32 = if (w_px > 0u32) { w_px.to_f32() } else { 1280.0 }
+    let fh: f32 = if (h_px > 0u32) { h_px.to_f32() } else { 820.0 }
+
+    out.push(games.bloodstream.WORLD_W)
+    out.push(games.bloodstream.WORLD_H)
+    out.push(time_sec)
+    out.push(s.skin_opacity)
+    out.push(n_lobes)
+    out.push(n_vessels)
+    out.push(n_organs)
+    out.push(n_cells)
+    out.push(n_links)
+    out.push(avg_o2)
+    out.push(avg_vol)
+    out.push(avg_infl)
+    out.push(avg_temp)
+    out.push(org_dead)
+    out.push(fw)
+    out.push(fh)
+    out.push(s.cam_x)
+    out.push(s.cam_y)
+    out.push(s.cam_zoom)
+    out.push(n_hazards)
+    out.push(n_grid)
+    out.push(0.0)
+    out.push(0.0)
+    out.push(0.0)
+}
+
+priv fn cam_of(s: DesktopState) -> CamView {
+    CamView {
+        cam_x: s.cam_x,
+        cam_y: s.cam_y,
+        cam_zoom: s.cam_zoom,
+        view_w: s.view_w,
+        view_h: s.view_h,
+    }
+}
+
+priv fn fmt_secs(v: f32) -> str {
+    let tenths = (v * 10.0 + 0.5).to_i64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.${frac}s"
+}
+
+priv fn fmt_pct(v: f32) -> str {
+    let p = (v * 100.0 + 0.5).to_i64()
+    "$p%"
+}
+
+priv fn apply_action(mut s: DesktopState, wx: f32, wy: f32) {
+    if (s.active_tool == 0u32) {
+        let r = s.sim.apply_tool(games.bloodstream.TOOL_BREATH, wx, wy) catch { err => { let _ = err; games.bloodstream.TOOL_RES_FAIL } }
+        if (r == games.bloodstream.TOOL_RES_BLOCKED) { s.toast = "Breath held"; s.toast_ticks = 90u32 }
+    } else if (s.active_tool == 1u32) {
+        let _ = s.sim.apply_tool(games.bloodstream.TOOL_SCALPEL, wx, wy) catch { err => { let _ = err; games.bloodstream.TOOL_RES_FAIL } }
+    } else if (s.active_tool == 2u32) {
+        let r = s.sim.remove_cube_at(wx, wy) catch { err => { let _ = err; games.bloodstream.TOOL_RES_FAIL } }
+        if (r == games.bloodstream.TOOL_RES_OK) { s.toast = "Chopped!"; s.toast_ticks = 90u32 }
+        else if (r == games.bloodstream.TOOL_RES_BLOCKED) { s.toast = "Can't chop Start!"; s.toast_ticks = 90u32 }
+    } else if (s.active_tool == 3u32) {
+        let r = s.sim.apply_tool(games.bloodstream.TOOL_CAUTERIZE, wx, wy) catch { err => { let _ = err; games.bloodstream.TOOL_RES_FAIL } }
+        if (r == games.bloodstream.TOOL_RES_BLOCKED) { s.toast = "Recharging!"; s.toast_ticks = 90u32 }
+    } else if (s.active_tool == 4u32) {
+        let r = s.sim.graft_lobe_at(wx, wy, s.graft_type) catch { err => { let _ = err; games.bloodstream.TOOL_RES_FAIL } }
+        if (r == games.bloodstream.TOOL_RES_BLOCKED) { s.toast = "Need Meat or adjacent slot"; s.toast_ticks = 90u32 }
+    } else if (s.active_tool == 5u32) {
+        let tid = if (s.pulse_is_shock) { games.bloodstream.TOOL_DEFIB } else { games.bloodstream.TOOL_SURGE }
+        let r = s.sim.apply_tool(tid, wx, wy) catch { err => { let _ = err; games.bloodstream.TOOL_RES_FAIL } }
+        if (r == games.bloodstream.TOOL_RES_BLOCKED) { s.toast = "Recharging!"; s.toast_ticks = 90u32 }
+    }
+    s.sim.pack_planes(mut s.planes) catch { err => { let _ = err } }
+}
+
+pub fn update_state(mut s: DesktopState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        Msg.Tick => {
+            s.frame_count += 1u64
+            s.sim.step() catch { err => { let _ = err } }
+            s.sim.pack_planes(mut s.planes) catch { err => { let _ = err } }
+            if (s.toast_ticks > 0u32) {
+                s.toast_ticks -= 1u32
+                if (s.toast_ticks == 0u32) { s.toast = "" }
+            }
+            if (!s.in_menu && s.active_tool == 4u32) {
+                s.preview = s.sim.preview_graft(s.hover_wx, s.hover_wy, s.graft_type) catch {
+                    err => { let _ = err; [] },
+                }
+            }
+        },
+        Msg.OpenMenu => {
+            s.in_menu = true
+            s.show_levels = false
+            s.skin_opacity = 0.56
+            s.cam_x = games.bloodstream.WORLD_W * 0.5
+            s.cam_y = games.bloodstream.WORLD_H * 0.5 + 18.0
+            s.cam_zoom = 1.65
+            s.sim.start_level(games.bloodstream.LEVEL_MENU) catch { err => { let _ = err } }
+            s.sim.pack_planes(mut s.planes) catch { err => { let _ = err } }
+        },
+        Msg.ShowLevels => { s.show_levels = true },
+        Msg.ShowMainMenu => { s.show_levels = false },
+        Msg.StartLevel { id } => {
+            s.in_menu = false
+            s.show_levels = false
+            s.level_id = id
+            s.skin_opacity = 0.48
+            s.cam_x = games.bloodstream.WORLD_W * 0.5
+            s.cam_y = games.bloodstream.WORLD_H * 0.5
+            s.cam_zoom = 1.0
+            s.sim.start_level(id) catch { err => { let _ = err } }
+            s.sim.set_graft_type(s.graft_type)
+            s.sim.pack_planes(mut s.planes) catch { err => { let _ = err } }
+            s.toast = if (id == games.bloodstream.LEVEL_ENDLESS) { "Endless" } else { "Level $id" }
+            s.toast_ticks = 90u32
+        },
+        Msg.Retry => {
+            let id = s.level_id
+            s.sim.start_level(id) catch { err => { let _ = err } }
+            s.sim.set_graft_type(s.graft_type)
+            s.sim.pack_planes(mut s.planes) catch { err => { let _ = err } }
+        },
+        Msg.NextLevel => {
+            let next_id = if (s.level_id >= 1u32 && s.level_id < 5u32) { s.level_id + 1u32 } else { games.bloodstream.LEVEL_ENDLESS }
+            s.level_id = next_id
+            s.sim.start_level(next_id) catch { err => { let _ = err } }
+            s.sim.set_graft_type(s.graft_type)
+            s.sim.pack_planes(mut s.planes) catch { err => { let _ = err } }
+        },
+        Msg.SelectTool { idx } => {
+            s.active_tool = if (idx <= 5u32) { idx } else { 0u32 }
+        },
+        Msg.SelectGraftType { lobe_type } => {
+            s.graft_type = if (lobe_type <= 3u8) { lobe_type } else { 0u8 }
+            s.sim.set_graft_type(s.graft_type)
+        },
+        Msg.TogglePulseMode => {
+            s.pulse_is_shock = !s.pulse_is_shock
+        },
+        Msg.SkinStep { delta } => {
+            let n = s.skin_opacity + delta
+            s.skin_opacity = if (n < 0.08) { 0.08 } else if (n > 0.96) { 0.96 } else { n }
+        },
+        Msg.ArenaInput { kind, x, y, w, h, btn } => {
+            s.view_w = if (w > 1.0) { w } else { s.view_w }
+            s.view_h = if (h > 1.0) { h } else { s.view_h }
+            let cam = cam_of(s)
+            let (wx, wy) = screen_to_world(cam, x, y)
+            s.hover_wx = wx
+            s.hover_wy = wy
+            s.sim.set_cursor(wx, wy)
+
+            if (s.in_menu) {
+                return
+            }
+
+            if (kind == 1u8) {
+                // Down
+                s.down_x = x
+                s.down_y = y
+                s.last_x = x
+                s.last_y = y
+                s.moved_far = false
+                if (btn == 1u8 || btn == 2u8 || s.active_tool == 0u32) {
+                    s.dragging = true
+                } else if (s.active_tool == 1u32) {
+                    let haz_before = s.planes.hazards.len()
+                    apply_action(mut s, wx, wy)
+                    s.dragging = s.planes.hazards.len() >= haz_before
+                } else {
+                    apply_action(mut s, wx, wy)
+                }
+            } else if (kind == 2u8) {
+                // Move
+                let dx = x - s.last_x
+                let dy = y - s.last_y
+                if (s.dragging) {
+                    let dist_sq = (x - s.down_x) * (x - s.down_x) + (y - s.down_y) * (y - s.down_y)
+                    if (dist_sq >= 64.0) { s.moved_far = true }
+                    if (s.active_tool == 1u32) {
+                        let (lwx, lwy) = screen_to_world(cam, s.last_x, s.last_y)
+                        let _ = s.sim.apply_cut_segment(lwx, lwy, wx, wy) catch { err => { let _ = err; false } }
+                        s.sim.pack_planes(mut s.planes) catch { err => { let _ = err } }
+                    } else {
+                        let inv = 1.0 / eff_scale(cam)
+                        s.cam_x -= dx * inv
+                        s.cam_y -= dy * inv
+                    }
+                    s.last_x = x
+                    s.last_y = y
+                }
+            } else if (kind == 3u8) {
+                // Up
+                if (s.active_tool == 0u32 && !s.moved_far && btn == 0u8) {
+                    apply_action(mut s, wx, wy)
+                }
+                s.dragging = false
+            } else if (kind == 4u8) {
+                // Wheel zoom (x = dy)
+                let factor: f32 = if (x > 0.0) { 1.12 } else { 0.89 }
+                let next_z = s.cam_zoom * factor
+                s.cam_zoom = if (next_z < 0.65) { 0.65 } else if (next_z > 2.8) { 2.8 } else { next_z }
+            }
+        },
+        Msg.Quit => {
+            s.should_quit = true
+            cmds.quit()
+        },
+    }
+}
+
+priv fn draw_tool_button(
+    mut v: ui.View<Msg>,
+    key_name: str,
+    idx: u32,
+    label: str,
+    active: bool,
+    is_shock: bool,
+    cooling: bool,
+    cd_label: str,
+) {
+    let bg = if (active) {
+        ui.Color.srgb(92u8, 18u8, 28u8, 0.92)
+    } else {
+        ui.Color.srgb(24u8, 8u8, 12u8, 0.82)
+    }
+    let bcol = if (active) {
+        ui.Color.srgb(255u8, 126u8, 116u8, 0.90)
+    } else {
+        ui.Color.srgb(255u8, 150u8, 136u8, 0.18)
+    }
+    let st = v.style(ui.Style.plain().with_bg(bg).with_border(1.5, bcol).with_radius(13.0).with_pad_all(5.0))
+    let lbl_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(247u8, 228u8, 221u8, if (cooling) { 0.55 } else { 0.95 })).with_font(ui.Font { size_pt: 10.0, ..ui.Font {} }))
+    let cd_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(255u8, 232u8, 158u8, 0.98)).with_font(ui.Font { size_pt: 9.5, ..ui.Font {} }))
+
+    v.col(key_name, ui.Box.fixed(66.0, 62.0).with_style(st).with_align(ui.Align.Center).with_justify(ui.Justify.Center).with_gap(2.0)) { mut v =>
+        v.canvas_static(key_name, ui.Size { w: 28.0, h: 24.0 }) { mut c =>
+            paint_tool_icon(mut c, idx, ToolIconOpts { is_shock, dim: cooling })
+        }
+        v.text(key_name, if (cooling) { cd_label } else { label }, if (cooling) { cd_st } else { lbl_st })
+    }
+    v.on_click(Msg.SelectTool { idx })
+}
+
+pub fn draw_app(s: DesktopState, mut v: ui.View<Msg>) {
+    let tel = s.planes.telemetry.view_of()
+    let has_tel = tel.len() >= 48u64
+    let level_id = if (has_tel) { (tel[30] + 0.5).to_u32() } else { s.level_id }
+    let game_state = if (has_tel) { (tel[31] + 0.5).to_u8() } else { games.bloodstream.GAME_PLAYING }
+    let meat = if (has_tel) { tel[32].to_i64() } else { 75 }
+    let cap = if (has_tel) { tel[33] } else { 3.0 }
+    let hold_t = if (has_tel) { tel[35] } else { 0.0 }
+    let hold_max = if (has_tel) { tel[36] } else { 6.5 }
+    let bpm = if (has_tel) { (tel[5] + 0.5).to_i64() } else { 74 }
+    let blood = if (has_tel) { tel[3] } else { 1.0 }
+    let air = if (has_tel) { tel[2] } else { 0.9 }
+    let alive = if (has_tel) { (tel[27] + 0.5).to_i64() } else { 1 }
+    let free_graft = has_tel && tel[44] > 0.5
+    let cap_rate = if (has_tel && tel[46] > 0.05) { tel[46] } else { 0.333 }
+
+    let planes_a = s.planes
+    let cam = cam_of(s)
+    let skin_op = s.skin_opacity
+    let active_tool = s.active_tool
+    let is_shock = s.pulse_is_shock
+    let hover_wx = s.hover_wx
+    let hover_wy = s.hover_wy
+    let preview = s.preview
+
+    let pill_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(18u8, 5u8, 8u8, 0.84)).with_border(1.0, ui.Color.srgb(255u8, 130u8, 118u8, 0.28)).with_radius(14.0).with_pad_xy(12.0, 7.0))
+    let play_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(218u8, 28u8, 54u8, 0.96)).with_border(2.0, ui.Color.srgb(255u8, 190u8, 174u8, 0.78)).with_radius(28.0).with_pad_xy(38.0, 14.0).with_color(ui.Color.srgb(255u8, 245u8, 240u8, 1.0)).with_font(ui.Font { size_pt: 20.0, ..ui.Font {} }))
+    let sub_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(28u8, 6u8, 10u8, 0.82)).with_border(1.0, ui.Color.srgb(255u8, 150u8, 136u8, 0.38)).with_radius(18.0).with_pad_xy(18.0, 9.0).with_color(ui.Color.srgb(247u8, 228u8, 221u8, 0.96)).with_font(ui.Font { size_pt: 13.0, ..ui.Font {} }))
+    let txt_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(247u8, 228u8, 221u8, 0.95)).with_font(ui.Font { size_pt: 12.0, ..ui.Font {} }))
+    let title_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(255u8, 128u8, 116u8, 0.98)).with_font(ui.Font { size_pt: 44.0, ..ui.Font {} }))
+
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let vp_raw = v.vp()
+        let vp = ui.Size {
+            w: if (vp_raw.w > 1.0) { vp_raw.w } else { s.view_w },
+            h: if (vp_raw.h > 1.0) { vp_raw.h } else { s.view_h },
+        }
+        v.stack("arena_hit", ui.Box.fill()) { mut v =>
+            if (s.has_gpu_tex) {
+                v.image("arena_gpu", vp, ui.ImageId.external(s.arena_slot))
+                if (!s.in_menu) {
+                    v.canvas_static("arena_reticle", vp) { mut c =>
+                        paint_reticle_and_preview(mut c, cam, active_tool, is_shock, hover_wx, hover_wy, preview.view_of())
+                    }
+                }
+            } else {
+                // Fallback layered pure-Blood vector canvases (Linux/headless/VM tests)
+                v.canvas_static("arena_bg", vp) { mut c =>
+                    paint_backdrop_and_grid(mut c, planes_a, cam)
+                }
+                v.canvas_static("arena_vessels", vp) { mut c =>
+                    paint_vessels(mut c, planes_a, cam)
+                }
+                v.canvas_static("arena_body", vp) { mut c =>
+                    paint_lobes_and_organs(mut c, planes_a, cam, skin_op)
+                }
+                v.canvas_static("arena_fx", vp) { mut c =>
+                    paint_cells_and_hazards(mut c, planes_a, cam, active_tool, is_shock, hover_wx, hover_wy, preview.view_of())
+                }
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                ui.InputKind.Down { button, clicks: _ } => {
+                    let b: u8 = match button {
+                        ui.Button.Left => 0u8,
+                        ui.Button.Middle => 1u8,
+                        ui.Button.Right => 2u8,
+                    }
+                    ui.Reply.Send(Msg.ArenaInput { kind: 1u8, x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h, btn: b })
+                },
+                ui.InputKind.Move => ui.Reply.Send(Msg.ArenaInput { kind: 2u8, x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h, btn: 0u8 }),
+                ui.InputKind.Up { button } => {
+                    let b: u8 = match button {
+                        ui.Button.Left => 0u8,
+                        ui.Button.Middle => 1u8,
+                        ui.Button.Right => 2u8,
+                    }
+                    ui.Reply.Send(Msg.ArenaInput { kind: 3u8, x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h, btn: b })
+                },
+                ui.InputKind.Wheel { dx: _, dy, precise: _ } => ui.Reply.Send(Msg.ArenaInput { kind: 4u8, x: dy, y: 0.0, w: ev.rect.w, h: ev.rect.h, btn: 0u8 }),
+                ui.InputKind.Key { key, repeat: _ } => match key {
+                    ui.KeyIn.Char { ch } => {
+                        if (ch == 49u32) { ui.Reply.Send(Msg.SelectTool { idx: 0u32 }) }
+                        else if (ch == 50u32) { ui.Reply.Send(Msg.SelectTool { idx: 1u32 }) }
+                        else if (ch == 51u32) { ui.Reply.Send(Msg.SelectTool { idx: 2u32 }) }
+                        else if (ch == 52u32) { ui.Reply.Send(Msg.SelectTool { idx: 3u32 }) }
+                        else if (ch == 53u32) { ui.Reply.Send(Msg.SelectTool { idx: 4u32 }) }
+                        else if (ch == 54u32) { ui.Reply.Send(Msg.SelectTool { idx: 5u32 }) }
+                        else if (ch == 114u32) { ui.Reply.Send(Msg.Retry) }
+                        else { ui.Reply.Pass }
+                    },
+                    ui.KeyIn.Tab => ui.Reply.Send(Msg.TogglePulseMode),
+                    ui.KeyIn.Escape => ui.Reply.Send(Msg.OpenMenu),
+                    ui.KeyIn.Enter => ui.Reply.Send(Msg.StartLevel { id: 1u32 }),
+                    _ => ui.Reply.Pass,
+                },
+                _ => ui.Reply.Pass,
+            }
+        }
+
+        if (s.in_menu) {
+            let menu_pad = ui.Insets { left: 24.0, top: 52.0, right: 24.0, bottom: 48.0 }
+            v.col("menu_layer", ui.Box.fill().with_align(ui.Align.Center).with_justify(ui.Justify.SpaceBetween).with_pad(menu_pad)) { mut v =>
+                v.text("title", "BLOODSTREAM", title_st)
+                if (!s.show_levels) {
+                    v.col("menu_btns", ui.Box.hug().with_align(ui.Align.Center).with_gap(12.0)) { mut v =>
+                        v.button_styled("btn_play", "PLAY", play_st, Msg.StartLevel { id: 1u32 })
+                        v.row("menu_sub", ui.Box.hug().with_gap(10.0)) { mut v =>
+                            v.button_styled("btn_levels", "LEVELS", sub_st, Msg.ShowLevels)
+                            v.button_styled("btn_endless", "ENDLESS", sub_st, Msg.StartLevel { id: games.bloodstream.LEVEL_ENDLESS })
+                        }
+                    }
+                } else {
+                    v.col("lvl_sel", ui.Box.hug().with_align(ui.Align.Center).with_gap(12.0)) { mut v =>
+                        v.row("lvl_row", ui.Box.hug().with_gap(10.0)) { mut v =>
+                            v.button_styled("lv1", "1", sub_st, Msg.StartLevel { id: 1u32 })
+                            v.button_styled("lv2", "2", sub_st, Msg.StartLevel { id: 2u32 })
+                            v.button_styled("lv3", "3", sub_st, Msg.StartLevel { id: 3u32 })
+                            v.button_styled("lv4", "4", sub_st, Msg.StartLevel { id: 4u32 })
+                            v.button_styled("lv5", "5", sub_st, Msg.StartLevel { id: 5u32 })
+                        }
+                        v.button_styled("btn_back", "Back", sub_st, Msg.ShowMainMenu)
+                    }
+                }
+            }
+        } else {
+            let hud_pad = ui.Insets { left: 16.0, top: 38.0, right: 16.0, bottom: 14.0 }
+            v.col("hud_layer", ui.Box.fill().with_justify(ui.Justify.SpaceBetween).with_pad(hud_pad)) { mut v =>
+                // Top HUD bar
+                v.row("top_bar", ui.Box.fill().with_h(ui.Sizing.hug()).with_justify(ui.Justify.SpaceBetween).with_gap(10.0)) { mut v =>
+                    let obj_str = if (level_id == games.bloodstream.LEVEL_ENDLESS) { "Endless" } else { "Level $level_id  ${fmt_secs(hold_t)} / ${fmt_secs(hold_max)}" }
+                    v.row("pill_obj", ui.Box.hug().with_style(pill_st).with_gap(12.0)) { mut v =>
+                        v.text("obj_txt", obj_str, txt_st)
+                        v.text("meat_txt", "MEAT $meat", txt_st)
+                    }
+                    v.row("pill_vit", ui.Box.hug().with_style(pill_st).with_gap(12.0)) { mut v =>
+                        v.text("v_bpm", "BPM $bpm", txt_st)
+                        v.text("v_bld", "BLOOD ${fmt_pct(blood)}", txt_st)
+                        v.text("v_air", "AIR ${fmt_pct(air)}", txt_st)
+                        v.text("v_cub", "CUBES $alive", txt_st)
+                    }
+                    v.button_styled("btn_menu", "Menu", sub_st, Msg.OpenMenu)
+                }
+
+                // Result banner when won or lost
+                if (game_state != games.bloodstream.GAME_PLAYING) {
+                    let res_lbl = if (game_state == games.bloodstream.GAME_VICTORY) { "You Won!" } else { "Flatlined!" }
+                    v.col("result_box", ui.Box.hug().with_style(pill_st).with_align(ui.Align.Center).with_gap(12.0)) { mut v =>
+                        v.text("res_txt", res_lbl, title_st)
+                        v.row("res_btns", ui.Box.hug().with_gap(10.0)) { mut v =>
+                            if (game_state == games.bloodstream.GAME_VICTORY) {
+                                v.button_styled("btn_next", "NEXT", play_st, Msg.NextLevel)
+                            }
+                            v.button_styled("btn_retry", "Retry", sub_st, Msg.Retry)
+                            v.button_styled("btn_rmenu", "Menu", sub_st, Msg.OpenMenu)
+                        }
+                    }
+                }
+
+                // Bottom Tool Dock + 3-charge bar
+                v.col("dock_area", ui.Box.fill().with_h(ui.Sizing.hug()).with_align(ui.Align.Center).with_gap(8.0)) { mut v =>
+                    if (s.active_tool == 4u32) {
+                        v.row("grow_picker", ui.Box.hug().with_style(pill_st).with_gap(6.0)) { mut v =>
+                            v.button_styled("g0", "Heart 45", sub_st, Msg.SelectGraftType { lobe_type: 0u8 })
+                            v.button_styled("g1", "Lung 45", sub_st, Msg.SelectGraftType { lobe_type: 1u8 })
+                            v.button_styled("g2", "Guard 60", sub_st, Msg.SelectGraftType { lobe_type: 2u8 })
+                            v.button_styled("g3", "Tank 60", sub_st, Msg.SelectGraftType { lobe_type: 3u8 })
+                        }
+                    } else if (s.active_tool == 5u32) {
+                        v.row("pulse_picker", ui.Box.hug().with_style(pill_st).with_gap(6.0)) { mut v =>
+                            v.button_styled("p_toggle", if (s.pulse_is_shock) { "Mode: Shock (2)" } else { "Mode: Boost (1)" }, sub_st, Msg.TogglePulseMode)
+                        }
+                    }
+
+                    // 3-charge pip bar right above dock
+                    let cap_bar_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(16u8, 4u8, 8u8, 0.88)).with_border(1.0, ui.Color.srgb(255u8, 224u8, 140u8, 0.30)).with_radius(99.0).with_pad_xy(10.0, 5.0))
+                    v.row("cap_bar", ui.Box.hug().with_style(cap_bar_st).with_gap(6.0)) { mut v =>
+                        for pi in 0..3u32 {
+                            let f = cap - pi.to_f32()
+                            let c = if (f >= 0.999) {
+                                ui.Color.srgb(255u8, 212u8, 92u8, 1.0)
+                            } else if (f > 0.05) {
+                                ui.Color.srgb(255u8, 184u8, 62u8, 0.45)
+                            } else {
+                                ui.Color.srgb(255u8, 255u8, 255u8, 0.12)
+                            }
+                            let ps = v.style(ui.Style.plain().with_bg(c).with_radius(99.0))
+                            v.rect("pip", ui.Box.fixed(36.0, 7.0).with_style(ps))
+                        }
+                    }
+
+                    let burn_cool = cap < 0.999
+                    let burn_cd = if (burn_cool) { fmt_secs((1.0 - cap) / cap_rate) } else { "" }
+                    let p_cost: f32 = if (s.pulse_is_shock) { 2.0 } else { 1.0 }
+                    let p_cool = cap < p_cost - 0.001
+                    let p_cd = if (p_cool) { fmt_secs((p_cost - cap) / cap_rate) } else { "" }
+                    let g_cost: f32 = if (free_graft) { 0.0 } else { games.bloodstream.lobe_cost_for_type(s.graft_type) }
+                    let g_cool = meat.to_f32() + 0.001 < g_cost
+
+                    let dock_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(12u8, 3u8, 6u8, 0.90)).with_border(1.0, ui.Color.srgb(255u8, 130u8, 118u8, 0.25)).with_radius(18.0).with_pad_all(6.0))
+                    v.row("dock", ui.Box.hug().with_style(dock_st).with_gap(6.0)) { mut v =>
+                        draw_tool_button(mut v, "t0", 0u32, "Hold", s.active_tool == 0u32, false, false, "")
+                        draw_tool_button(mut v, "t1", 1u32, "Slice", s.active_tool == 1u32, false, false, "")
+                        draw_tool_button(mut v, "t2", 2u32, "Chop", s.active_tool == 2u32, false, false, "")
+                        draw_tool_button(mut v, "t3", 3u32, "Burn", s.active_tool == 3u32, false, burn_cool, burn_cd)
+                        draw_tool_button(mut v, "t4", 4u32, "Grow", s.active_tool == 4u32, false, g_cool, "${g_cost.to_i64()}")
+                        draw_tool_button(mut v, "t5", 5u32, if (s.pulse_is_shock) { "Shock" } else { "Boost" }, s.active_tool == 5u32, s.pulse_is_shock, p_cool, p_cd)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_smoke() -> u8 fails { cells.Error } {
+    let state = DesktopState.new(DEFAULT_SEED, .Some(1u32))?
+    let cmds = ui.Cmds.new<Msg>()
+    for _ in 0..30 {
+        update_state(mut state, Msg.Tick, mut cmds)
+    }
+    let bounds = ui.Rect { x: 0.0, y: 0.0, w: 1280.0, h: 820.0 }
+    let cam = cam_of(state)
+    let c_bg = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_backdrop_and_grid(mut c_bg, state.planes, cam)
+    let c_ves = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_vessels(mut c_ves, state.planes, cam)
+    let c_body = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_lobes_and_organs(mut c_body, state.planes, cam, state.skin_opacity)
+    let c_fx = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_cells_and_hazards(mut c_fx, state.planes, cam, state.active_tool, state.pulse_is_shock, state.hover_wx, state.hover_wy, state.preview.view_of())
+    assert c_bg.len() > 0u64 && c_body.tri_len() > 0u64
+    0u8
+}
+
+priv fn on_msg(mut s: DesktopState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update_state(mut s, move msg, mut cmds)
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if (args.len() >= 1u64 && args[0] == "--smoke") {
+            let rc = run_smoke() catch {
+                err => {
+                    std.sys.Stdio.eprintln("smoke error: ${std.text.show(err)}")
+                    return 1u8
+                },
+            }
+            std.sys.Stdio.write_out("bloodstream-desktop pure-Blood UI smoke ok\n") catch {
+                err => {
+                    std.sys.Stdio.eprintln("stdout error: ${std.text.show(err)}")
+                    return 1u8
+                },
+            }
+            return rc
+        }
+    }
+    let state = DesktopState.new(DEFAULT_SEED, .None) catch {
+        err => {
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("init error: ${std.text.show(err)}")
+            }
+            return 1u8
+        },
+    }
+    provide { ui.WindowHost, ui.MacUnsafeHost, ArenaGpuHost } {
+        let mode = ui.SurfaceMode.Standard { min_w_pt: 760.0, min_h_pt: 540.0 }
+        let sh = ui.Window.open(1280.0, 820.0, "Bloodstream", ui.tokens.Theme.Dark, mode)
+        if (!sh.is_open()) {
+            return 2u8
+        }
+        defer sh.close()
+
+        let arena = ArenaGpuHost.open()
+        defer if (arena != 0u64) { ArenaGpuHost.close(arena) }
+
+        let scene = ui.Scene.open<Msg>(256u64, 1280.0, 820.0)
+        let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+        let uniforms: Vec<f32> = Vec.with_capacity<f32>(24u64)
+        let text = ui.OutlineText {}
+
+        while (sh.is_open() && !state.should_quit) {
+            let alive = {
+                let ev_slice = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+                sh.poll_inputs_with(12u64, mut ev_slice, mut scene, mut state, text, draw_app, on_msg)
+            }
+            if (!alive || state.should_quit) {
+                break
+            }
+            let tick_cmds = ui.Cmds.new<Msg>()
+            update_state(mut state, Msg.Tick, mut tick_cmds)
+
+            let psz = sh.pixel_size()
+            let pw: u32 = if (psz.w > 0u32) { psz.w } else { 1280u32 }
+            let ph: u32 = if (psz.h > 0u32) { psz.h } else { 820u32 }
+
+            if (arena != 0u64) {
+                pack_uniforms(state, pw, ph, mut uniforms)
+                let tex = ArenaGpuHost.render(
+                    arena,
+                    pw,
+                    ph,
+                    uniforms.view_of(),
+                    state.planes.lobes.view_of(),
+                    state.planes.vessels.view_of(),
+                    state.planes.organs.view_of(),
+                    state.planes.cells.view_of(),
+                    state.planes.links.view_of(),
+                    state.planes.hazards.view_of(),
+                    state.planes.grid_items.view_of(),
+                )
+                if (tex != 0u64) {
+                    let ok = sh.bind_external(state.arena_slot, ui.ExternalSource.MetalTexture, tex, false)
+                    state.has_gpu_tex = ok
+                }
+            }
+
+            scene.invalidate()
+            let kind = scene.step_host_with(state, mut sh, draw_app)
+            let _ = sh.present(mut scene, kind, true)
+        }
+        0u8
+    }
+}

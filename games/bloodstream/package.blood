@@ -1,0 +1,14 @@
+Package {
+    name: "bloodstream-game"
+    entry: "games.bloodstream.main"
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+        Dep { name: "cells.spatial", source: .Path { path: "../../pkg/cells-spatial" } }
+        Dep { name: "cells.net", source: .Path { path: "../../pkg/cells-net" } }
+        Dep { name: "plasmascript", source: .Path { path: "../../pkg/plasmascript" } }
+        Dep { name: "bitmap", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["bgame_*"]
+    }
+}

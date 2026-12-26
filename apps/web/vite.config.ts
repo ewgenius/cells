@@ -1,6 +1,22 @@
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { defineConfig } from "vite";
 
+const rootDir = fileURLToPath(new URL(".", import.meta.url));
+
 export default defineConfig({
 	plugins: [cloudflare()],
+	environments: {
+		client: {
+			build: {
+				rollupOptions: {
+					input: {
+						main: resolve(rootDir, "index.html"),
+						game: resolve(rootDir, "game/index.html"),
+					},
+				},
+			},
+		},
+	},
 });

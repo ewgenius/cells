@@ -1,0 +1,27 @@
+namespace games.bloodstream_desktop
+
+test "pure-Blood desktop app boots in menu and paints GPU canvas layers" {
+    let s = DesktopState.new(0xC311_2026u64, .None)?
+    assert s.in_menu
+    let bounds = ui.Rect { x: 0.0, y: 0.0, w: 1280.0, h: 820.0 }
+    let cam = cam_of(s)
+    let c_bg = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_backdrop_and_grid(mut c_bg, s.planes, cam)
+    let c_body = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_lobes_and_organs(mut c_body, s.planes, cam, s.skin_opacity)
+    assert c_bg.len() > 0u64
+    assert c_body.tri_len() > 0u64
+}
+
+test "desktop update loop starts level, ticks, switches tools, and returns to menu" {
+    let s = DesktopState.new(0xC311_2026u64, .Some(1u32))?
+    let cmds = ui.Cmds.new<Msg>()
+    assert !s.in_menu
+    assert s.level_id == 1u32
+    update_state(mut s, Msg.SelectTool { idx: 4u32 }, mut cmds)
+    assert s.active_tool == 4u32
+    update_state(mut s, Msg.SelectGraftType { lobe_type: 1u8 }, mut cmds)
+    assert s.graft_type == 1u8
+    update_state(mut s, Msg.Tick, mut cmds)
+    assert s.planes.telemetry.len() == 48u64
+}

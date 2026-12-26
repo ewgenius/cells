@@ -264,7 +264,7 @@ class BloodstreamWasm {
     this.nLinks = 0;
   }
 
-  static async load(url = './bloodstream.wasm') {
+  static async load(url = '/bloodstream.wasm') {
     const res = await fetch(url, { cache: 'no-cache' });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} loading ${url}`);
@@ -4606,7 +4606,7 @@ function bootBrowser() {
 
   async function boot() {
     try {
-      sim = await BloodstreamWasm.load('./bloodstream.wasm');
+      sim = await BloodstreamWasm.load('/bloodstream.wasm');
       sim.open(0x7468656dn, state.creatureCount);
       sim.setCursor(state.cursorX, state.cursorY);
       sim.pullFrame();

@@ -122,7 +122,7 @@ export async function createWebGpuRenderer(canvas, options = {}) {
 
   let wgslSource = options.shaderSource;
   if (typeof wgslSource !== 'string' || wgslSource.length === 0) {
-    const shaderUrl = options.shaderUrl || './shaders.wgsl';
+    const shaderUrl = options.shaderUrl || '/shaders.wgsl';
     try {
       const res = await fetch(shaderUrl, { cache: 'no-cache' });
       if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${shaderUrl}`);

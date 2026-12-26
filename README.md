@@ -1,6 +1,6 @@
 # cells
 
-> General-purpose, pure-Blood (`0.0.19+`), zero-`unsafe`, `caps: []` Entity Component System.
+> General-purpose, pure-Blood (`0.0.21+`), zero-`unsafe`, `caps: []` Entity Component System.
 
 `cells` is a general-purpose, high-performance, flexible pure-Blood ECS core with opt-in modular layers (`cells.derive`, `cells.spatial`, `cells.net`, `cells.tx`, `cells.sched`) built on one cohesive, zero-`unsafe` architecture.
 
@@ -22,7 +22,7 @@
 
 ## Quickstart
 
-Install Blood `0.0.19+` from [anomalyco/blood](https://github.com/anomalyco/blood), link the bundled skill, lock dependencies, and run the checks:
+Install Blood `0.0.21+` from [anomalyco/blood](https://github.com/anomalyco/blood), link the bundled skill, lock dependencies, and run the checks:
 
 ```sh
 mkdir -p .agents/skills

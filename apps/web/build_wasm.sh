@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUT_WASM="$SCRIPT_DIR/public/bloodstream.wasm"
+OUT_GAME_WASM="$SCRIPT_DIR/public/bloodstream-game.wasm"
 
 SERVE=0
 
@@ -66,22 +67,25 @@ EOF
 fi
 
 echo "Using BLOOD_WASM_LD=$BLOOD_WASM_LD"
-echo "Building bloodstream WASM module -> $OUT_WASM"
+echo "Building bloodstream WASM modules -> $OUT_WASM, $OUT_GAME_WASM"
 
 mkdir -p "$SCRIPT_DIR/public"
 
 (
     cd "$REPO_ROOT"
     blood build example-bloodstream --target wasm32-unknown-unknown --emit cdylib --release -o "$OUT_WASM"
+    blood build bloodstream-game --target wasm32-unknown-unknown --emit cdylib --release -o "$OUT_GAME_WASM"
 )
 
-if [[ -f "$OUT_WASM" ]]; then
-    SIZE="$(wc -c < "$OUT_WASM" | tr -d ' ')"
-    echo "Built $OUT_WASM ($SIZE bytes)"
-else
-    echo "error: expected output not found at $OUT_WASM" >&2
-    exit 1
-fi
+for target_wasm in "$OUT_WASM" "$OUT_GAME_WASM"; do
+    if [[ -f "$target_wasm" ]]; then
+        SIZE="$(wc -c < "$target_wasm" | tr -d ' ')"
+        echo "Built $target_wasm ($SIZE bytes)"
+    else
+        echo "error: expected output not found at $target_wasm" >&2
+        exit 1
+    fi
+done
 
 if [[ "$SERVE" -eq 1 ]]; then
     (cd "$SCRIPT_DIR" && exec cf dev)

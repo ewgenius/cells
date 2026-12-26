@@ -1,0 +1,185 @@
+namespace games.bloodstream
+
+const TEST_SEED: u64 = 0xC311_5643_2026u64
+
+test "all levels initialize and pack ABI v3 planes" {
+    let planes = RenderPlanes.new()
+    for lvl in 0..6 {
+        let sim = BloodSim.new(TEST_SEED, lvl.to_u32())?
+        let tel = sim.telemetry()?
+        assert tel.level_id == lvl.to_u32()
+        assert tel.game_state == GAME_PLAYING
+        assert tel.alive_lobes == 1u32
+        assert tel.biomass >= 64.0
+        assert tel.cap_energy >= 2.99
+        sim.pack_planes(mut planes)?
+        assert planes.lobes.len() == LOBE_STRIDE
+        assert planes.telemetry.len() == TELEMETRY_LEN
+        assert planes.grid_items.len() >= 16u64 * GRID_ITEM_STRIDE
+        sim.step()?
+    }
+}
+
+test "graft preview, deterministic heart sharing, and artifact claim" {
+    let sim = BloodSim.new(TEST_SEED, 1u32)?
+    let (ax, ay) = grid_to_world(sim.origin_x, sim.origin_y, 1, 1)
+    let prev_core = sim.preview_graft(ax, ay, LOBE_CORE)?
+    assert prev_core[0] == 1.0
+    assert prev_core[1] == 1.0 && prev_core[2] == 1.0
+    assert prev_core[5] == 0.0
+    assert prev_core[9] == ART_BIOMASS.to_f32()
+
+    let prev_alv = sim.preview_graft(ax, ay, LOBE_ALVEOLAR)?
+    assert prev_alv[0] == 1.0
+    assert prev_alv[5] == 1.0
+
+    let res = sim.graft_lobe_at(ax, ay, LOBE_ALVEOLAR)?
+    assert res == TOOL_RES_OK
+    let tel = sim.telemetry()?
+    assert tel.alive_lobes == 2u32
+    assert tel.artifacts_claimed == 1u32
+    // Start 75 - 45 Alveolar + 55 Biomass artifact = 85
+    assert tel.biomass >= 84.0 && tel.biomass <= 86.0
+}
+
+test "bridge amputation detaches distal lobe and stops beacon hold" {
+    let sim = BloodSim.new(TEST_SEED, 1u32)?
+    let (bx, by) = grid_to_world(sim.origin_x, sim.origin_y, 1, 1)
+    let (cx, cy) = grid_to_world(sim.origin_x, sim.origin_y, 2, 1)
+    assert sim.graft_lobe_at(bx, by, LOBE_CORE)? == TOOL_RES_OK
+    assert sim.graft_lobe_at(cx, cy, LOBE_CORE)? == TOOL_RES_OK
+    let tel_pre = sim.telemetry()?
+    assert tel_pre.alive_lobes == 3u32
+    assert tel_pre.detached_lobes == 0u32
+    assert tel_pre.beacon_holding
+
+    let (ax, ay) = grid_to_world(sim.origin_x, sim.origin_y, 0, 1)
+    assert sim.remove_cube_at(ax, ay)? == TOOL_RES_BLOCKED
+
+    assert sim.remove_cube_at(bx, by)? == TOOL_RES_OK
+    let tel_post = sim.telemetry()?
+    assert tel_post.alive_lobes == 2u32
+    assert tel_post.detached_lobes == 1u32
+    assert !tel_post.beacon_holding
+
+    let pre_bv = sim.w.get_float_lane(sim.lobe_ids[1], sim.c_phys, 1u64)?
+    for _ in 0..30 {
+        sim.step()?
+    }
+    let post_bv = sim.w.get_float_lane(sim.lobe_ids[1], sim.c_phys, 1u64)?
+    assert post_bv < pre_bv
+}
+
+test "spore cloud blocked by pinched lung hole awards biomass" {
+    let sim = BloodSim.new(TEST_SEED, 2u32)?
+    let start_bio = sim.biomass
+    spawn_hazard_kind(mut sim, HAZ_SPORE_CLOUD)?
+    assert sim.hazards.len() == 1u64
+    let tx = sim.hazards[0].tx
+    let ty = sim.hazards[0].ty
+    assert sim.apply_tool(TOOL_BREATH, tx, ty)? == TOOL_RES_OK
+    sim.hazards[0] = Hazard {
+        kind: HAZ_SPORE_CLOUD, flags: 0u8, lobe_idx: sim.hazards[0].lobe_idx, _pad: 0u8,
+        x: tx, y: ty, tx: tx, ty: ty, timer: 0.01, max_timer: 1.0, radius: 34.0, target_eid: sim.hazards[0].target_eid,
+    }
+    sim.step()?
+    let tel_blocked = sim.telemetry()?
+    assert tel_blocked.bacteria == 0u32
+    assert tel_blocked.threats_cleared == 1u32
+    assert sim.biomass >= start_bio + 9.9
+}
+
+test "cyst free scalpel lance awards biomass and sear spends capacitor" {
+    let sim = BloodSim.new(TEST_SEED, 1u32)?
+    let start_bio = sim.biomass
+    spawn_hazard_kind(mut sim, HAZ_CYST)?
+    let cx = sim.hazards[0].x
+    let cy = sim.hazards[0].y
+    assert sim.apply_tool(TOOL_SCALPEL, cx, cy)? == TOOL_RES_OK
+    assert sim.hazards.is_empty()
+    assert sim.biomass >= start_bio + 14.9
+    assert sim.threats_cleared == 1u32
+
+    let (ax, ay) = grid_to_world(sim.origin_x, sim.origin_y, 0, 1)
+    assert sim.apply_tool(TOOL_CAUTERIZE, ax, ay)? == TOOL_RES_OK
+    assert sim.cap_energy < 2.1
+    for _ in 0..120 {
+        sim.step()?
+    }
+    assert sim.cap_energy > 2.3
+}
+
+test "victory on beacon hold and defeat when all lobes die" {
+    let sim = BloodSim.new(TEST_SEED, 1u32)?
+    let (bx, by) = grid_to_world(sim.origin_x, sim.origin_y, 1, 1)
+    let (cx, cy) = grid_to_world(sim.origin_x, sim.origin_y, 2, 1)
+    assert sim.graft_lobe_at(bx, by, LOBE_CORE)? == TOOL_RES_OK
+    assert sim.graft_lobe_at(cx, cy, LOBE_CORE)? == TOOL_RES_OK
+    sim.hazards.clear()
+    for _ in 0..420 {
+        if (sim.game_state != GAME_PLAYING) { break }
+        sim.hazards.clear()
+        sim.step()?
+    }
+    assert sim.game_state == GAME_VICTORY
+
+    let sim2 = BloodSim.new(TEST_SEED, 1u32)?
+    let le = sim2.lobe_ids[0]
+    let m = read_meta(sim2.w, le, sim2.c_meta)?
+    write_meta(mut sim2.w, le, sim2.c_meta, Meta {
+        kind: m.kind, lobe_idx: m.lobe_idx, state: m.state, flags: m.flags,
+        aux_u32: set_lobe_death_aux(m.aux_u32, DEATH_EXSANGUINATION),
+    })?
+    sim2.step()?
+    assert sim2.game_state == GAME_DEFEAT
+}
+
+test "external lacerator sear skips lobe heat and defib rejects low vol without spending pips" {
+    let sim = BloodSim.new(TEST_SEED, 1u32)?
+    let le = sim.lobe_ids[0]
+    let temp_before = sim.w.get_float_lane(le, sim.c_vitals, 1u64)?
+    sim.hazards.push(Hazard {
+        kind: HAZ_LACERATOR, flags: 0u8, lobe_idx: 0u8, _pad: 0u8,
+        x: 120.0, y: 120.0, tx: 400.0, ty: 450.0,
+        timer: 2.5, max_timer: 2.5, radius: 26.0, target_eid: le.index(),
+    })
+    assert sim.apply_tool(TOOL_CAUTERIZE, 120.0, 120.0)? == TOOL_RES_OK
+    let temp_after = sim.w.get_float_lane(le, sim.c_vitals, 1u64)?
+    assert temp_after <= temp_before + 0.001
+    assert sim.hazards.is_empty()
+
+    let sim2 = BloodSim.new(TEST_SEED, 1u32)?
+    let le2 = sim2.lobe_ids[0]
+    let m = read_meta(sim2.w, le2, sim2.c_meta)?
+    write_meta(mut sim2.w, le2, sim2.c_meta, Meta {
+        kind: m.kind, lobe_idx: m.lobe_idx, state: m.state, flags: m.flags,
+        aux_u32: set_lobe_death_aux(m.aux_u32, DEATH_EXSANGUINATION),
+    })?
+    let o2 = sim2.w.get_float_lane(le2, sim2.c_phys, 0u64)?
+    let inf = sim2.w.get_float_lane(le2, sim2.c_phys, 2u64)?
+    let hp = sim2.w.get_float_lane(le2, sim2.c_phys, 3u64)?
+    sim2.w.set_floats(le2, sim2.c_phys, [o2, 0.05, inf, hp])?
+    let (ax, ay) = grid_to_world(sim2.origin_x, sim2.origin_y, 0, 1)
+    let cap_before = sim2.cap_energy
+    assert sim2.apply_tool(TOOL_DEFIB, ax, ay)? == TOOL_RES_BLOCKED
+    assert sim2.cap_energy >= cap_before - 0.001
+}
+
+test "amputation removes and compacts hazard lobe indices" {
+    let sim = BloodSim.new(TEST_SEED, 1u32)?
+    let (bx, by) = grid_to_world(sim.origin_x, sim.origin_y, 1, 1)
+    let (cx, cy) = grid_to_world(sim.origin_x, sim.origin_y, 2, 1)
+    assert sim.graft_lobe_at(bx, by, LOBE_CORE)? == TOOL_RES_OK
+    assert sim.graft_lobe_at(cx, cy, LOBE_CORE)? == TOOL_RES_OK
+    sim.hazards.push(Hazard {
+        kind: HAZ_CYST, flags: 1u8, lobe_idx: 1u8, _pad: 0u8,
+        x: bx, y: by, tx: bx, ty: by, timer: 5.0, max_timer: 5.0, radius: 26.0, target_eid: 0u32,
+    })
+    sim.hazards.push(Hazard {
+        kind: HAZ_CYST, flags: 1u8, lobe_idx: 2u8, _pad: 0u8,
+        x: cx, y: cy, tx: cx, ty: cy, timer: 5.0, max_timer: 5.0, radius: 26.0, target_eid: 0u32,
+    })
+    assert sim.remove_cube_at(bx, by)? == TOOL_RES_OK
+    assert sim.hazards.len() == 1u64
+    assert sim.hazards[0].lobe_idx == 1u8
+}
