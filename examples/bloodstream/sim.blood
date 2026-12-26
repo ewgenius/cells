@@ -6735,3 +6735,31 @@ pub fn BloodSim.pack_planes(s: BloodSim, mut p: RenderPlanes) fails { cells.Erro
     p.telemetry.push(tel.dead_lobes.to_f32())
     p.telemetry.push(tel.organism_death_cause.to_f32())
 }
+
+/// Hook invoked after a live World Tree inspector edit (BloodSim reads directly from `s.w`).
+pub fn BloodSim.sync_after_world_edit(mut s: BloodSim, entity_raw: u64, comp_raw: u32) {
+    let _ = s
+    let _ = entity_raw
+    let _ = comp_raw
+}
+
+/// Protects structural anatomy entities (lobes, organs, vessels) from unsafe despawn.
+pub fn BloodSim.can_inspect_despawn(s: BloodSim, entity_raw: u64) -> bool {
+    let idx = (entity_raw & cells.INDEX_MASK).to_u32()
+    for i in 0..s.lobe_ids.len() {
+        if (s.lobe_ids[i].index() == idx) {
+            return false
+        }
+    }
+    for i in 0..s.organ_ids.len() {
+        if (s.organ_ids[i].index() == idx) {
+            return false
+        }
+    }
+    for i in 0..s.vessel_ids.len() {
+        if (s.vessel_ids[i].index() == idx) {
+            return false
+        }
+    }
+    true
+}

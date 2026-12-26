@@ -1,6 +1,8 @@
 // Bloodstream ("Them") — Live ECS Debug Panel & World-Space Overlays
 // Matches examples/bloodstream/sim.blood ABI_VERSION = 2 float strides byte-for-byte.
 
+import { EcsWorldExplorer } from './ecs_explorer.js';
+
 export const WORLD_W = 1280;
 export const WORLD_H = 800;
 
@@ -1136,8 +1138,16 @@ function injectStylesOnce() {
       overflow: hidden;
     }
     .edp-root.is-hidden,
+    .edp-tree-root.is-hidden,
     .edp-ps-root.is-hidden {
       display: none !important;
+    }
+    .edp-tree-root {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
     }
     .edp-ps-root {
       display: grid;
@@ -1873,6 +1883,7 @@ export class EcsDebugPanel {
       onApplyScript,
       onReadScriptSource,
       onReadScriptStatus,
+      ecsBridge = null,
     } = {},
   ) {
     this.containerEl = containerEl;
@@ -1883,6 +1894,9 @@ export class EcsDebugPanel {
     this.onApplyScript = typeof onApplyScript === 'function' ? onApplyScript : null;
     this.onReadScriptSource = typeof onReadScriptSource === 'function' ? onReadScriptSource : null;
     this.onReadScriptStatus = typeof onReadScriptStatus === 'function' ? onReadScriptStatus : null;
+    this.ecsBridge = ecsBridge || null;
+    this._panelOpen = false;
+    this._explorer = null;
 
     this._lastUpdateMs = 0;
     this._lastScriptPollMs = 0;
@@ -1916,18 +1930,30 @@ export class EcsDebugPanel {
   }
 
   setViewMode(mode) {
-    const next = mode === 'script' ? 'script' : 'ecs';
+    const next = mode === 'script' ? 'script' : mode === 'tree' ? 'tree' : 'ecs';
     this._viewMode = next;
     const isScript = next === 'script';
-    if (this._modeEcsBtn) this._modeEcsBtn.classList.toggle('active', !isScript);
+    const isTree = next === 'tree';
+    const isEcs = next === 'ecs';
+    if (this._modeEcsBtn) this._modeEcsBtn.classList.toggle('active', isEcs);
+    if (this._modeTreeBtn) this._modeTreeBtn.classList.toggle('active', isTree);
     if (this._modePsBtn) this._modePsBtn.classList.toggle('active', isScript);
-    if (this._ecsRoot) this._ecsRoot.classList.toggle('is-hidden', isScript);
+    if (this._ecsRoot) this._ecsRoot.classList.toggle('is-hidden', !isEcs);
+    if (this._treeRoot) this._treeRoot.classList.toggle('is-hidden', !isTree);
     if (this._psRoot) this._psRoot.classList.toggle('is-hidden', !isScript);
+    if (this._explorer) this._explorer.setActive(this._panelOpen && isTree);
     if (isScript) {
       this._lastScriptPollMs = 0;
       this.pollScripts(true);
-    } else {
+    } else if (isEcs) {
       this._lastUpdateMs = 0;
+    }
+  }
+
+  setTreeActive(open) {
+    this._panelOpen = Boolean(open);
+    if (this._explorer) {
+      this._explorer.setActive(this._panelOpen && this._viewMode === 'tree');
     }
   }
 
@@ -1953,6 +1979,10 @@ export class EcsDebugPanel {
     this._modeEcsBtn.type = 'button';
     this._modeEcsBtn.addEventListener('click', () => this.setViewMode('ecs'));
 
+    this._modeTreeBtn = el('button', 'edp-mode-btn', 'World Tree');
+    this._modeTreeBtn.type = 'button';
+    this._modeTreeBtn.addEventListener('click', () => this.setViewMode('tree'));
+
     this._modePsBtn = el('button', 'edp-mode-btn ps');
     this._modePsBtn.type = 'button';
     this._modePsBtn.appendChild(el('span', '', 'PlasmaScript'));
@@ -1966,6 +1996,7 @@ export class EcsDebugPanel {
 
     this._modeMeta = el('span', 'edp-mode-meta', '');
     modebar.appendChild(this._modeEcsBtn);
+    modebar.appendChild(this._modeTreeBtn);
     modebar.appendChild(this._modePsBtn);
     modebar.appendChild(this._modeMeta);
     shell.appendChild(modebar);
@@ -2250,7 +2281,17 @@ export class EcsDebugPanel {
     psRoot.appendChild(psColCenter);
     psRoot.appendChild(psColRight);
 
+    this._treeRoot = el('div', 'edp-tree-root is-hidden');
+    if (this.ecsBridge) {
+      this._explorer = new EcsWorldExplorer({
+        containerEl: this._treeRoot,
+        bridge: this.ecsBridge,
+        accent: '#ff6b6b',
+      });
+    }
+
     shell.appendChild(root);
+    shell.appendChild(this._treeRoot);
     shell.appendChild(psRoot);
 
     this.containerEl.innerHTML = '';
@@ -2752,6 +2793,10 @@ export class EcsDebugPanel {
   }
 
   destroy() {
+    if (this._explorer) {
+      try { this._explorer.dispose(); } catch {}
+      this._explorer = null;
+    }
     if (this.root && this.root.parentNode) {
       this.root.parentNode.removeChild(this.root);
     }

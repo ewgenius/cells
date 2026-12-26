@@ -2,6 +2,7 @@
 // Live 8x8 chunk streamer map, layer offload badges, audio cue log, entity explorer, and PlasmaScript editor.
 
 import * as NC from './neoncity_constants.js';
+import { EcsWorldExplorer } from './ecs_explorer.js';
 import {
   CHUNK_GRID,
   CHUNK_SIZE,
@@ -341,8 +342,16 @@ function injectStylesOnce() {
       grid-template-columns: 1.18fr 1.04fr 0.96fr;
       overflow: hidden;
     }
-    .ndp-grid.is-hidden {
+    .ndp-grid.is-hidden,
+    .ndp-tree-root.is-hidden {
       display: none;
+    }
+    .ndp-tree-root {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
     }
     .ndp-ps-grid {
       flex: 1 1 auto;
@@ -855,6 +864,7 @@ export class NeonDebugPanel {
     onSelectionChange = null,
     onClose = null,
     onResize = null,
+    ecsBridge = null,
   } = {}) {
     this.containerEl = containerEl || (typeof document !== 'undefined' ? document.body : null);
     this.onScriptToggle = typeof onScriptToggle === 'function' ? onScriptToggle : null;
@@ -864,6 +874,8 @@ export class NeonDebugPanel {
     this.onSelectionChange = typeof onSelectionChange === 'function' ? onSelectionChange : null;
     this.onClose = typeof onClose === 'function' ? onClose : null;
     this.onResize = typeof onResize === 'function' ? onResize : null;
+    this.ecsBridge = ecsBridge || null;
+    this._explorer = null;
 
     this._open = false;
     this._viewMode = 'ecs'; // 'ecs' | 'script'
@@ -926,6 +938,10 @@ export class NeonDebugPanel {
     this._modeEcsBtn.type = 'button';
     this._modeEcsBtn.addEventListener('click', () => this.setViewMode('ecs'));
 
+    this._modeTreeBtn = el('button', 'ndp-mode-btn', 'World Tree');
+    this._modeTreeBtn.type = 'button';
+    this._modeTreeBtn.addEventListener('click', () => this.setViewMode('tree'));
+
     this._modePsBtn = el('button', 'ndp-mode-btn');
     this._modePsBtn.type = 'button';
     this._modePsBtn.appendChild(el('span', '', 'PlasmaScript'));
@@ -947,6 +963,7 @@ export class NeonDebugPanel {
     });
 
     modebar.appendChild(this._modeEcsBtn);
+    modebar.appendChild(this._modeTreeBtn);
     modebar.appendChild(this._modePsBtn);
     modebar.appendChild(this._modeMeta);
     modebar.appendChild(closeBtn);
@@ -1219,6 +1236,15 @@ export class NeonDebugPanel {
     psGrid.appendChild(psLeft);
     psGrid.appendChild(psCenter);
     psGrid.appendChild(psRight);
+    this._treeRoot = el('div', 'ndp-tree-root is-hidden');
+    if (this.ecsBridge) {
+      this._explorer = new EcsWorldExplorer({
+        containerEl: this._treeRoot,
+        bridge: this.ecsBridge,
+        accent: '#4df0ff',
+      });
+    }
+    shell.appendChild(this._treeRoot);
     shell.appendChild(psGrid);
 
     this.containerEl.appendChild(shell);
@@ -1329,6 +1355,9 @@ export class NeonDebugPanel {
     if (this._shell) {
       this._shell.classList.toggle('is-hidden', !this._open);
     }
+    if (this._explorer) {
+      this._explorer.setActive(this._open && this._viewMode === 'tree');
+    }
     if (this._open && this._viewMode === 'script' && this.onRequestStatus) {
       const nextStatus = this.onRequestStatus();
       if (nextStatus) this.updateScriptStatus(nextStatus);
@@ -1340,13 +1369,18 @@ export class NeonDebugPanel {
   }
 
   setViewMode(mode) {
-    const next = mode === 'script' ? 'script' : 'ecs';
+    const next = mode === 'script' ? 'script' : mode === 'tree' ? 'tree' : 'ecs';
     this._viewMode = next;
     const isScript = next === 'script';
-    if (this._modeEcsBtn) this._modeEcsBtn.classList.toggle('active', !isScript);
+    const isTree = next === 'tree';
+    const isEcs = next === 'ecs';
+    if (this._modeEcsBtn) this._modeEcsBtn.classList.toggle('active', isEcs);
+    if (this._modeTreeBtn) this._modeTreeBtn.classList.toggle('active', isTree);
     if (this._modePsBtn) this._modePsBtn.classList.toggle('active', isScript);
-    if (this._ecsGrid) this._ecsGrid.classList.toggle('is-hidden', isScript);
+    if (this._ecsGrid) this._ecsGrid.classList.toggle('is-hidden', !isEcs);
+    if (this._treeRoot) this._treeRoot.classList.toggle('is-hidden', !isTree);
     if (this._psGrid) this._psGrid.classList.toggle('is-hidden', !isScript);
+    if (this._explorer) this._explorer.setActive(this._open && isTree);
     if (isScript && this.onRequestStatus) {
       const nextStatus = this.onRequestStatus();
       if (nextStatus) this.updateScriptStatus(nextStatus);
@@ -2057,6 +2091,10 @@ export class NeonDebugPanel {
   }
 
   dispose() {
+    if (this._explorer) {
+      try { this._explorer.dispose(); } catch {}
+      this._explorer = null;
+    }
     this._handleResizeEnd();
     if (this._shell && this._shell.parentNode) {
       this._shell.parentNode.removeChild(this._shell);

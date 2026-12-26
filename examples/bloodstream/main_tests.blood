@@ -1226,3 +1226,14 @@ test "cuts drive lobe vocal distress into crying and screaming mouth expressions
     }
     assert max_cry >= 0.45
 }
+
+test "bloodstream ecs inspector FFI round-trip" {
+    let h = bloodstream_open(0xBEEF_0001u64, 2u32)
+    assert h != 0u64
+    let empty_u8: [u8; 0] = []
+    assert bloodstream_ecs_summary(h, mut empty_u8) > 0u32
+    assert bloodstream_ecs_archetype(h, 1u32, 0u32, 8u32, mut empty_u8) > 0u32
+    assert bloodstream_ecs_entity(h, 0u64, mut empty_u8) > 0u32
+    assert bloodstream_ecs_despawn(h, 999999u64) == 0u32
+    assert bloodstream_close(h) == 1u32
+}

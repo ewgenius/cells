@@ -3,6 +3,7 @@
 import { BIRD_STRIDE, TREE_SEG_STRIDE, TELEMETRY_LEN, FISH_STRIDE, FISHER_LEN, BOAT_POS, BOAT_YAW, islandHeight, FlockWebGPURenderer } from './flock_webgpu.js';
 import { FlockAudioEngine } from './flock_audio.js';
 import { FlockDebugPanel } from './flock_debug_panel.js';
+import { createWasmEcsBridge } from './ecs_explorer.js';
 
 const MODE_MURMURATION = 0;
 const MODE_ROOST = 1;
@@ -638,9 +639,19 @@ async function boot() {
   const debugResizer = document.getElementById('debug-resizer');
   let cachedStatus = sim.scriptReadStatus();
 
+  const ecsBridge = createWasmEcsBridge({
+    exports: sim.e,
+    getHandle: () => sim.handle,
+    prefix: 'flock_',
+    onMutated: () => {
+      try { sim.pullFrame(false); } catch {}
+    },
+  });
+
   const debugPanel = debugPanelEl
     ? new FlockDebugPanel({
         containerEl: debugPanelEl,
+        ecsBridge,
         onScriptToggle: (slotId, enabled) => {
           const ok = sim.scriptSetEnabled(slotId, enabled);
           cachedStatus = sim.scriptReadStatus();

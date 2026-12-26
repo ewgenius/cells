@@ -28,7 +28,7 @@ python3 games/bloodstream-desktop/native/wgsl_to_msl.py
 
 - **macOS (Apple Silicon, macOS 15+, Xcode CLT 16.3+):** Runs the full 14-pass procedural shaders natively on Metal into a 3-slot `BGRA8Unorm` ring with zero-copy `BGRA8Unorm_sRGB` views composited under the `pkg/ui` HUD.
 - **Linux / Windows:** Uses `native/stub_arena.c` and falls back to the built-in `ui.canvas` vector layers until native shader hosts are wired for those platforms.
-- **Upstream Blood `0.0.21` Linux note:** When Wayland/XCB headers are present, `blood build` / `blood test --release` currently fails compiling `pkg/ui`'s external `linux/shell_linux.c` because Blood passes `-fno-gnu-inline-asm` against `UI_LINUX_DEP_LIB` (`__asm__`) in `pkg/ui/linux/ui_linux.h:75`. Until upstream fixes that, Linux verification uses `blood check`, `blood lint`, and `blood test games/bloodstream-desktop --engine vm`.
+- **Upstream Blood `0.0.21`–`0.0.23` Linux note:** When Wayland/XCB headers are present, `blood build` / `blood test --release` currently fails compiling `pkg/ui`'s external `linux/shell_linux.c` because Blood passes `-fno-gnu-inline-asm` against `UI_LINUX_DEP_LIB` (`__asm__`) in `pkg/ui/linux/ui_linux.h:75`. Until upstream fixes that, Linux verification uses `blood check`, `blood lint`, and `blood test games/bloodstream-desktop --engine vm`.
 
 ## Controls
 

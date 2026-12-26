@@ -1,0 +1,128 @@
+namespace cells
+
+test "inspect summary, archetype pagination, entity json, and index lookup" {
+    let w = World.new()
+    let en = ComponentFlags.from_bits(COMP_FLAG_ENABLEABLE)
+    let c_tag = w.register_component(ComponentSpec {
+        key: "marker", storage: StorageMode.Tag, layout: ColumnKind.Tag, flags: en,
+    })?
+    let c_pos = w.register_component(ComponentSpec {
+        key: "pos", storage: StorageMode.Table, layout: ColumnKind.Floats { lanes: 3u32 }, flags: ComponentFlags.none(),
+    })?
+    let c_score = w.register_component(ComponentSpec {
+        key: "score", storage: StorageMode.Sparse, layout: ColumnKind.Words, flags: en,
+    })?
+    let c_meta = w.register_component(ComponentSpec {
+        key: "meta", storage: StorageMode.Table, layout: ColumnKind.Bytes { stride: 4u32, align: 4u32 }, flags: ComponentFlags.none(),
+    })?
+    let c_blob = w.register_component(ComponentSpec {
+        key: "label", storage: StorageMode.Table, layout: ColumnKind.Blobs, flags: ComponentFlags.none(),
+    })?
+
+    let parent = w.spawn_with([c_pos])?
+    w.set_floats(parent, c_pos, [1.5, -2.25, 0.0])?
+
+    let child = w.spawn_with([c_tag, c_pos, c_meta, c_blob])?
+    w.set_floats(child, c_pos, [10.0, 20.5, -3.125])?
+    w.set_word(child, c_score, 42u64)?
+    let meta_bytes: [u8; 4] = [1u8, 2u8, 3u8, 255u8]
+    w.set_bytes(child, c_meta, meta_bytes)?
+    let blob_bytes: [u8; 2] = [65u8, 66u8]
+    w.set_blob(child, c_blob, blob_bytes)?
+    let _ = w.link(child, RelationId.new(REL_CHILD_OF), parent)?
+
+    let summary = w.inspect_summary_json()
+    assert summary.contains("\"liveCount\":2")
+    assert summary.contains("\"edgeCount\":1")
+    assert summary.contains("\"key\":\"marker\"")
+    assert summary.contains("\"key\":\"pos\"")
+    assert summary.contains("\"key\":\"score\"")
+    assert summary.contains("\"key\":\"cells.ChildOf\"")
+
+    let child_arch = w.entity_archetype(child)?
+    let page = w.inspect_archetype_entities_json(child_arch.raw, 0u64, 10u64)
+    assert page.contains("\"total\":1")
+    assert page.contains("\"index\":1")
+    assert page.contains("\"gen\":1")
+
+    let oob_page = w.inspect_archetype_entities_json(999u32, 0u64, 10u64)
+    assert oob_page.contains("\"total\":0")
+
+    // Lookup by full raw handle
+    let ej = w.inspect_entity_json(child.raw)
+    assert ej.contains("\"alive\":true")
+    assert ej.contains("\"key\":\"pos\"")
+    assert ej.contains("\"values\":[10,20.5,-3.125]")
+    assert ej.contains("\"word\":\"42\"")
+    assert ej.contains("\"bytes\":[1,2,3,255]")
+    assert ej.contains("\"bytes\":[65,66]")
+    assert ej.contains("\"relKey\":\"cells.ChildOf\"")
+    assert ej.contains("\"dstIndex\":0")
+
+    // Lookup by bare entity index (gen == 0)
+    let ej_idx = w.inspect_entity_json(child.index().to_u64())
+    assert ej_idx.contains("\"alive\":true")
+    assert ej_idx.contains("\"gen\":1")
+
+    // Invalid / out-of-range entity
+    assert w.inspect_entity_json(99999u64) == "{\"alive\":false}"
+}
+
+test "inspect live mutations: floats, word, bytes, enabled, toggle, and despawn" {
+    let w = World.new()
+    let en = ComponentFlags.from_bits(COMP_FLAG_ENABLEABLE)
+    let c_tag = w.register_component(ComponentSpec {
+        key: "active", storage: StorageMode.Tag, layout: ColumnKind.Tag, flags: en,
+    })?
+    let c_pos = w.register_component(ComponentSpec {
+        key: "pos", storage: StorageMode.Table, layout: ColumnKind.Floats { lanes: 2u32 }, flags: ComponentFlags.none(),
+    })?
+    let c_word = w.register_component(ComponentSpec {
+        key: "flags", storage: StorageMode.Table, layout: ColumnKind.Words, flags: ComponentFlags.none(),
+    })?
+    let c_bytes = w.register_component(ComponentSpec {
+        key: "raw", storage: StorageMode.Table, layout: ColumnKind.Bytes { stride: 3u32, align: 1u32 }, flags: ComponentFlags.none(),
+    })?
+    let c_blob = w.register_component(ComponentSpec {
+        key: "blob", storage: StorageMode.Table, layout: ColumnKind.Blobs, flags: ComponentFlags.none(),
+    })?
+
+    let e = w.spawn_with([c_pos])?
+    assert w.inspect_set_floats(e.raw, c_pos.raw, [3.25, -7.5])
+    assert w.get_float_lane(e, c_pos, 0u64)? == 3.25
+    assert w.get_float_lane(e, c_pos, 1u64)? == -7.5
+
+    // Toggle-add each component kind
+    assert w.inspect_toggle_component(e.raw, c_tag.raw, true)
+    assert w.has_component(e, c_tag)
+    assert w.inspect_set_enabled(e.raw, c_tag.raw, false)
+    assert !w.is_enabled(e, c_tag)?
+
+    assert w.inspect_toggle_component(e.raw, c_word.raw, true)
+    assert w.inspect_set_word(e.raw, c_word.raw, 0xCAFEu64)
+    assert w.get_word(e, c_word)? == 0xCAFEu64
+
+    assert w.inspect_toggle_component(e.raw, c_bytes.raw, true)
+    let nb: [u8; 3] = [9u8, 8u8, 7u8]
+    assert w.inspect_set_bytes(e.raw, c_bytes.raw, nb)
+    assert w.get_bytes(e, c_bytes)?[2] == 7u8
+
+    assert w.inspect_toggle_component(e.raw, c_blob.raw, true)
+    let nblob: [u8; 4] = [10u8, 20u8, 30u8, 40u8]
+    assert w.inspect_set_bytes(e.raw, c_blob.raw, nblob)
+    assert w.get_blob(e, c_blob)?[3] == 40u8
+
+    // Wrong kind for set_bytes fails cleanly
+    assert !w.inspect_set_bytes(e.raw, c_pos.raw, nb)
+
+    // Remove tag
+    assert w.inspect_toggle_component(e.raw, c_tag.raw, false)
+    assert !w.has_component(e, c_tag)
+
+    // Despawn and verify dead entity rejection
+    assert w.inspect_despawn(e.raw)
+    assert !w.is_alive(e)
+    assert !w.inspect_despawn(e.raw)
+    assert !w.inspect_set_floats(e.raw, c_pos.raw, [1.0, 2.0])
+    assert w.inspect_entity_json(e.raw) == "{\"alive\":false}"
+}

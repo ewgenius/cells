@@ -3,6 +3,7 @@
 
 import { createWebGpuRenderer } from './renderer_webgpu.js';
 import { BioAudioEngine } from './audio.js';
+import { createWasmEcsBridge } from './ecs_explorer.js';
 import {
   EcsDebugPanel,
   drawEcsDebugOverlays,
@@ -3871,9 +3872,22 @@ function bootBrowser() {
     syncZoomButton();
   }
 
+  let sim = null;
+
   const debugMount = ui.debugEcsMount || ui.debugPanelEl;
+  const ecsBridge = createWasmEcsBridge({
+    getExports: () => (sim ? sim.e : null),
+    getHandle: () => (sim ? sim.handle : 0n),
+    prefix: 'bloodstream_',
+    onMutated: () => {
+      if (sim) {
+        try { sim.pullFrame(); } catch {}
+      }
+    },
+  });
   const debugPanel = debugMount
     ? new EcsDebugPanel(debugMount, {
+      ecsBridge,
       onToggleLayer: (layerKey) => {
         if (Object.prototype.hasOwnProperty.call(state.debugLayers, layerKey)) {
           state.debugLayers[layerKey] = !state.debugLayers[layerKey];
@@ -3910,6 +3924,9 @@ function bootBrowser() {
     }
     if (ui.btnDebug) {
       ui.btnDebug.classList.toggle('debug-on', open);
+    }
+    if (debugPanel && typeof debugPanel.setTreeActive === 'function') {
+      debugPanel.setTreeActive(open);
     }
     syncResize();
   }
@@ -3982,8 +3999,6 @@ function bootBrowser() {
     ? new ResizeObserver(() => syncResize())
     : null;
   if (resizeObserver) resizeObserver.observe(ui.viewportWrap);
-
-  let sim = null;
 
   function setActiveTool(t) {
     state.tool = t;
@@ -4758,6 +4773,7 @@ function bootBrowser() {
     if (debugPanel) {
       try { debugPanel.destroy(); } catch {}
     }
+    try { ecsBridge.dispose(); } catch {}
     if (webgpu) {
       try { webgpu.destroy(); } catch {}
     }

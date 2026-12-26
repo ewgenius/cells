@@ -405,3 +405,174 @@ pub fn bloodstream_drain_audio_cues(handle: u64, mut out: [f32]) -> u32 {
     }
     n.to_u32()
 }
+
+@export("bloodstream_ecs_summary")
+pub fn bloodstream_ecs_summary(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_summary_json(), mut out)
+}
+
+@export("bloodstream_ecs_archetype")
+pub fn bloodstream_ecs_archetype(handle: u64, arch_id: u32, offset: u32, limit: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_archetype_entities_json(arch_id, offset.to_u64(), limit.to_u64()), mut out)
+}
+
+@export("bloodstream_ecs_entity")
+pub fn bloodstream_ecs_entity(handle: u64, entity_raw: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_entity_json(entity_raw), mut out)
+}
+
+@export("bloodstream_ecs_set_floats")
+pub fn bloodstream_ecs_set_floats(handle: u64, entity_raw: u64, comp_raw: u32, vals: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_floats(entity_raw, comp_raw, vals)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("bloodstream_ecs_set_word")
+pub fn bloodstream_ecs_set_word(handle: u64, entity_raw: u64, comp_raw: u32, value: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_word(entity_raw, comp_raw, value)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("bloodstream_ecs_set_bytes")
+pub fn bloodstream_ecs_set_bytes(handle: u64, entity_raw: u64, comp_raw: u32, bytes: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_bytes(entity_raw, comp_raw, bytes)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("bloodstream_ecs_set_enabled")
+pub fn bloodstream_ecs_set_enabled(handle: u64, entity_raw: u64, comp_raw: u32, enabled: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_enabled(entity_raw, comp_raw, enabled != 0u32)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("bloodstream_ecs_toggle_component")
+pub fn bloodstream_ecs_toggle_component(handle: u64, entity_raw: u64, comp_raw: u32, add: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    if (!app.sim.w.inspect_toggle_component(entity_raw, comp_raw, add != 0u32)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("bloodstream_ecs_despawn")
+pub fn bloodstream_ecs_despawn(handle: u64, entity_raw: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    if (!app.sim.can_inspect_despawn(entity_raw)) {
+        return 0u32
+    }
+    if (!app.sim.w.inspect_despawn(entity_raw)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, 0u32)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}

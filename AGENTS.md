@@ -1,6 +1,6 @@
 # cells
 
-General-purpose, pure-Blood (`0.0.21+`), zero-`unsafe`, `caps: []` Entity Component System.
+General-purpose, pure-Blood (`0.0.23+`), zero-`unsafe`, `caps: []` Entity Component System.
 
 ## Context Pointers
 

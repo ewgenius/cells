@@ -2770,3 +2770,21 @@ pub fn FlockSim.pack_planes(s: FlockSim, mut planes: FlockPlanes) {
     planes.fisher.push(s.fisher_splash_z)
     planes.fisher.push(s.fisher_bait_active)
 }
+
+/// Synchronizes FlockSim's mirrored SoA scratch arrays & singleton tuning after a live World Tree edit.
+pub fn FlockSim.sync_after_world_edit(mut s: FlockSim, entity_raw: u64, comp_raw: u32) fails { cells.Error } {
+    let _ = entity_raw
+    let _ = comp_raw
+    if (s.w.is_alive(s.flock_entity)) {
+        sync_sim_tuning_from_entity(mut s)?
+        s.hawk_active = s.w.get_float_lane(s.flock_entity, s.c_flock_center, 3u64)? > 0.5
+    }
+    sync_world_to_scratch(mut s)?
+}
+
+/// Protects fixed-count SoA bird/tree/fish/singleton entities from despawn via inspector.
+pub fn FlockSim.can_inspect_despawn(s: FlockSim, entity_raw: u64) -> bool {
+    let _ = s
+    let _ = entity_raw
+    false
+}

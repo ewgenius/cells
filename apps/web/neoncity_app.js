@@ -22,6 +22,7 @@ import {
 import { NeonCityWebGPURenderer } from './neoncity_webgpu.js';
 import { NeonAudioEngine } from './neoncity_audio.js';
 import { NeonDebugPanel } from './neoncity_debug_panel.js';
+import { createWasmEcsBridge } from './ecs_explorer.js';
 
 const DEFAULT_SEED = 0x4E454F4E20260001n;
 const PAN_LIMIT = 780.0;
@@ -933,9 +934,27 @@ async function boot() {
 
   let cachedStatus = sim.scriptReadStatus();
 
+  const ecsBridge = createWasmEcsBridge({
+    exports: sim.e,
+    getHandle: () => sim.handle,
+    prefix: 'neon_',
+    onMutated: () => {
+      try {
+        sim.pullFrame(true);
+        state.rainOn = sim.telemetry[12] > 0.5;
+        state.rushHour = sim.telemetry[19] > 0.5;
+        if (sim.telemetry[20] < 0.5 && Number.isFinite(sim.telemetry[13])) {
+          state.neonIntensity = sim.telemetry[13];
+        }
+        syncButtons();
+      } catch {}
+    },
+  });
+
   const debugPanel = debugPanelEl
     ? new NeonDebugPanel({
         containerEl: debugPanelEl,
+        ecsBridge,
         onScriptToggle: (slotId, enabled) => {
           const ok = sim.scriptSetEnabled(slotId, enabled);
           cachedStatus = sim.scriptReadStatus();

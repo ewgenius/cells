@@ -1,0 +1,657 @@
+namespace cells
+
+priv fn inspect_hex_digit(n: u8) -> u8 {
+    let v = n & 0xFu8
+    if (v < 10u8) { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn inspect_push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34u8)
+    let bytes = std.bytes.of_str(s)
+    for ch in bytes {
+        if (ch == 34u8) {
+            b.push_str("\\\"")
+        } else if (ch == 92u8) {
+            b.push_str("\\\\")
+        } else if (ch == 10u8) {
+            b.push_str("\\n")
+        } else if (ch == 13u8) {
+            b.push_str("\\r")
+        } else if (ch == 9u8) {
+            b.push_str("\\t")
+        } else if (ch < 32u8) {
+            b.push_str("\\u00")
+            b.push_byte(inspect_hex_digit(ch >> 4u8))
+            b.push_byte(inspect_hex_digit(ch & 0xFu8))
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(34u8)
+}
+
+priv fn inspect_push_json_f32(mut b: std.bytes.Bytes, v: f32) {
+    if (v != v || (v - v) != 0.0) {
+        b.push_byte(48u8)
+        return
+    }
+    let neg = v < 0.0
+    let av = if (neg) { -v } else { v }
+    if (av < 0.00005) {
+        b.push_byte(48u8)
+        return
+    }
+    if (av >= 1.0e14) {
+        if (neg) {
+            b.push_byte(45u8)
+        }
+        b.push_str("100000000000000")
+        return
+    }
+    let scaled = (av.to_f64() * 10000.0 + 0.5).to_u64()
+    if (scaled == 0u64) {
+        b.push_byte(48u8)
+        return
+    }
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    if (neg) {
+        b.push_byte(45u8)
+    }
+    b.push_u64(whole)
+    if (frac == 0u64) {
+        return
+    }
+    b.push_byte(46u8)
+    let d0 = (frac / 1000u64).to_u8()
+    let d1 = ((frac / 100u64) % 10u64).to_u8()
+    let d2 = ((frac / 10u64) % 10u64).to_u8()
+    let d3 = (frac % 10u64).to_u8()
+    b.push_byte(48u8 + d0)
+    if (d1 != 0u8 || d2 != 0u8 || d3 != 0u8) {
+        b.push_byte(48u8 + d1)
+    }
+    if (d2 != 0u8 || d3 != 0u8) {
+        b.push_byte(48u8 + d2)
+    }
+    if (d3 != 0u8) {
+        b.push_byte(48u8 + d3)
+    }
+}
+
+priv fn inspect_push_u64_str(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte(34u8)
+    b.push_u64(v)
+    b.push_byte(34u8)
+}
+
+priv fn storage_mode_str(s: StorageMode) -> str {
+    match s {
+        StorageMode.Table => "Table",
+        StorageMode.Sparse => "Sparse",
+        StorageMode.Tag => "Tag",
+    }
+}
+
+priv fn column_kind_str(k: ColumnKind) -> str {
+    match k {
+        ColumnKind.Tag => "Tag",
+        ColumnKind.Words => "Words",
+        ColumnKind.Bytes { .. } => "Bytes",
+        ColumnKind.Blobs => "Blobs",
+        ColumnKind.Floats { .. } => "Floats",
+    }
+}
+
+priv fn column_kind_lanes(k: ColumnKind) -> u32 {
+    match k {
+        ColumnKind.Floats { lanes } => lanes,
+        _ => 0u32,
+    }
+}
+
+priv fn column_kind_stride(k: ColumnKind) -> u32 {
+    match k {
+        ColumnKind.Bytes { stride, .. } => stride,
+        _ => 0u32,
+    }
+}
+
+/// Resolves a raw entity handle or bare index (`gen == 0`) to a live `EntityId`.
+priv fn resolve_entity_id(w: World, entity_raw: u64) -> EntityId {
+    if ((entity_raw >> GEN_SHIFT) == 0u64) {
+        let idx = entity_raw & INDEX_MASK
+        if (idx >= w.entities.len()) {
+            return EntityId.null()
+        }
+        let meta = w.entities[idx]
+        if (!meta.alive) {
+            return EntityId.null()
+        }
+        EntityId.from_parts(idx.to_u32(), meta.gen)
+    } else {
+        EntityId.from_raw(entity_raw)
+    }
+}
+
+priv fn push_relation_entry(mut b: std.bytes.Bytes, id: RelationId, key: str) {
+    b.push_str("{\"id\":")
+    b.push_u64(id.raw.to_u64())
+    b.push_str(",\"key\":")
+    inspect_push_json_str(mut b, key)
+    b.push_byte(125u8)
+}
+
+/// Emits a JSON summary of the world's tick, counts, component schema,
+/// non-empty archetypes, and registered relations.
+pub fn World.inspect_summary_json(w: World) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"tick\":")
+    b.push_u64(w.tick)
+    b.push_str(",\"liveCount\":")
+    b.push_u64(w.live_count)
+    b.push_str(",\"archetypeCount\":")
+    b.push_u64(w.archetypes.len())
+    b.push_str(",\"edgeCount\":")
+    b.push_u64(w.edge_count())
+
+    b.push_str(",\"components\":[")
+    let nc = w.registry.component_count()
+    let wrote_comp = false
+    for i in 0..nc {
+        let cid = ComponentId.new(BUILTIN_ID_LIMIT + i.to_u32())
+        if (w.registry.component(cid) is .Some(desc)) {
+            if (wrote_comp) {
+                b.push_byte(44u8)
+            }
+            wrote_comp = true
+            b.push_str("{\"id\":")
+            b.push_u64(cid.raw.to_u64())
+            b.push_str(",\"key\":")
+            inspect_push_json_str(mut b, desc.key)
+            b.push_str(",\"storage\":")
+            inspect_push_json_str(mut b, storage_mode_str(desc.storage))
+            b.push_str(",\"kind\":")
+            inspect_push_json_str(mut b, column_kind_str(desc.layout))
+            b.push_str(",\"lanes\":")
+            b.push_u64(column_kind_lanes(desc.layout).to_u64())
+            b.push_str(",\"stride\":")
+            b.push_u64(column_kind_stride(desc.layout).to_u64())
+            b.push_str(",\"enableable\":")
+            b.push_str(if (desc.flags.is_enableable()) { "true" } else { "false" })
+            b.push_byte(125u8)
+        }
+    }
+
+    b.push_str("],\"archetypes\":[")
+    let na = w.archetypes.len()
+    let wrote_arch = false
+    for ai in 0..na {
+        let cnt = w.archetypes[ai].len
+        if (cnt == 0u64) {
+            continue
+        }
+        if (wrote_arch) {
+            b.push_byte(44u8)
+        }
+        wrote_arch = true
+        b.push_str("{\"id\":")
+        b.push_u64(ai)
+        b.push_str(",\"count\":")
+        b.push_u64(cnt)
+        b.push_str(",\"components\":[")
+        let a_nc = w.archetypes[ai].components.len()
+        for ci in 0..a_nc {
+            if (ci > 0u64) {
+                b.push_byte(44u8)
+            }
+            b.push_u64(w.archetypes[ai].components[ci].raw.to_u64())
+        }
+        b.push_str("]}")
+    }
+
+    b.push_str("],\"relations\":[")
+    let wrote_rel = false
+    for rraw in 1u32..4u32 {
+        let rid = RelationId.new(rraw)
+        if (w.registry.relation(rid) is .Some(rdesc)) {
+            if (wrote_rel) {
+                b.push_byte(44u8)
+            }
+            wrote_rel = true
+            push_relation_entry(mut b, rid, rdesc.key)
+        }
+    }
+    let nr = w.registry.relation_count()
+    for ri in 0..nr {
+        let rid = RelationId.new(BUILTIN_ID_LIMIT + ri.to_u32())
+        if (w.registry.relation(rid) is .Some(rdesc)) {
+            if (wrote_rel) {
+                b.push_byte(44u8)
+            }
+            wrote_rel = true
+            push_relation_entry(mut b, rid, rdesc.key)
+        }
+    }
+    b.push_str("]}")
+    b.to_str() catch {
+        std.Malformed { .. } => "{}",
+    }
+}
+
+/// Emits a paginated JSON slice of live entities belonging to `arch_id`.
+pub fn World.inspect_archetype_entities_json(
+    w: World,
+    arch_id: u32,
+    offset: u64,
+    limit: u64,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    let ai = arch_id.to_u64()
+    if (ai >= w.archetypes.len()) {
+        b.push_str("{\"archId\":")
+        b.push_u64(ai)
+        b.push_str(",\"total\":0,\"offset\":0,\"entities\":[]}")
+        return b.to_str() catch {
+            std.Malformed { .. } => "{\"archId\":0,\"total\":0,\"offset\":0,\"entities\":[]}",
+        }
+    }
+    let total = w.archetypes[ai].len
+    let clamped_lim = if (limit == 0u64) {
+        1u64
+    } else if (limit > 256u64) {
+        256u64
+    } else {
+        limit
+    }
+    let start = if (offset >= total) { total } else { offset }
+    let end = if (start + clamped_lim > total) { total } else { start + clamped_lim }
+
+    b.push_str("{\"archId\":")
+    b.push_u64(ai)
+    b.push_str(",\"total\":")
+    b.push_u64(total)
+    b.push_str(",\"offset\":")
+    b.push_u64(start)
+    b.push_str(",\"entities\":[")
+    let ents = w.archetypes[ai].entities_view()
+    let wrote = false
+    for row in start..end {
+        let e_idx = ents[row]
+        let gen = w.entities[e_idx.to_u64()].gen
+        let eid = EntityId.from_parts(e_idx, gen)
+        if (wrote) {
+            b.push_byte(44u8)
+        }
+        wrote = true
+        b.push_str("{\"raw\":")
+        inspect_push_u64_str(mut b, eid.raw)
+        b.push_str(",\"index\":")
+        b.push_u64(e_idx.to_u64())
+        b.push_str(",\"gen\":")
+        b.push_u64(gen.to_u64())
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    b.to_str() catch {
+        std.Malformed { .. } => "{\"archId\":0,\"total\":0,\"offset\":0,\"entities\":[]}",
+    }
+}
+
+/// Emits a JSON snapshot of a live entity's components, metadata, payloads, and outgoing relations.
+/// Passing a value with `gen == 0` resolves by live entity index.
+pub fn World.inspect_entity_json(w: World, entity_raw: u64) -> str {
+    let eid = resolve_entity_id(w, entity_raw)
+    if (!w.is_alive(eid)) {
+        return "{\"alive\":false}"
+    }
+    let meta = w.entities[eid.index().to_u64()]
+    let comps = w.entity_components(eid) catch {
+        err => {
+            let _ = err
+            return "{\"alive\":false}"
+        },
+    }
+    let edges = w.entity_edges(eid) catch {
+        err => {
+            let _ = err
+            []
+        },
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"alive\":true,\"raw\":")
+    inspect_push_u64_str(mut b, eid.raw)
+    b.push_str(",\"index\":")
+    b.push_u64(eid.index().to_u64())
+    b.push_str(",\"gen\":")
+    b.push_u64(eid.gen().to_u64())
+    b.push_str(",\"archetypeId\":")
+    b.push_u64(meta.archetype_id.to_u64())
+    b.push_str(",\"tick\":")
+    b.push_u64(w.tick)
+    b.push_str(",\"components\":[")
+
+    for i in 0..comps.len() {
+        if (i > 0u64) {
+            b.push_byte(44u8)
+        }
+        let cid = comps[i].id
+        let enabled = comps[i].enabled
+        let key = match w.registry.component(cid) {
+            .Some(d) => d.key,
+            .None => "",
+        }
+        let cmeta = w.registry.component_meta(cid)
+        let storage_s = match cmeta {
+            .Some(m) => storage_mode_str(m.storage),
+            .None => "Table",
+        }
+        let kind_s = match cmeta {
+            .Some(m) => column_kind_str(m.layout),
+            .None => "Tag",
+        }
+        let lanes: u32 = match cmeta {
+            .Some(m) => column_kind_lanes(m.layout),
+            .None => 0u32,
+        }
+        let stride: u32 = match cmeta {
+            .Some(m) => column_kind_stride(m.layout),
+            .None => 0u32,
+        }
+        let enableable = match cmeta {
+            .Some(m) => m.flags.is_enableable(),
+            .None => false,
+        }
+        let changed_tick = w.component_changed_tick(eid, cid) catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+
+        b.push_str("{\"id\":")
+        b.push_u64(cid.raw.to_u64())
+        b.push_str(",\"key\":")
+        inspect_push_json_str(mut b, key)
+        b.push_str(",\"storage\":")
+        inspect_push_json_str(mut b, storage_s)
+        b.push_str(",\"kind\":")
+        inspect_push_json_str(mut b, kind_s)
+        b.push_str(",\"lanes\":")
+        b.push_u64(lanes.to_u64())
+        b.push_str(",\"stride\":")
+        b.push_u64(stride.to_u64())
+        b.push_str(",\"enabled\":")
+        b.push_str(if (enabled) { "true" } else { "false" })
+        b.push_str(",\"enableable\":")
+        b.push_str(if (enableable) { "true" } else { "false" })
+        b.push_str(",\"changedTick\":")
+        b.push_u64(changed_tick)
+
+        match comps[i].payload {
+            SnapshotPayload.Tag => {},
+            SnapshotPayload.Word { value } => {
+                b.push_str(",\"word\":")
+                inspect_push_u64_str(mut b, value)
+            },
+            SnapshotPayload.Floats { data } => {
+                b.push_str(",\"values\":[")
+                for k in 0..data.len() {
+                    if (k > 0u64) {
+                        b.push_byte(44u8)
+                    }
+                    inspect_push_json_f32(mut b, data[k])
+                }
+                b.push_byte(93u8)
+            },
+            SnapshotPayload.Bytes { data } => {
+                b.push_str(",\"bytes\":[")
+                for k in 0..data.len() {
+                    if (k > 0u64) {
+                        b.push_byte(44u8)
+                    }
+                    b.push_u64(data[k].to_u64())
+                }
+                b.push_byte(93u8)
+            },
+            SnapshotPayload.Blob { data } => {
+                b.push_str(",\"bytes\":[")
+                for k in 0..data.len() {
+                    if (k > 0u64) {
+                        b.push_byte(44u8)
+                    }
+                    b.push_u64(data[k].to_u64())
+                }
+                b.push_byte(93u8)
+            },
+        }
+        b.push_byte(125u8)
+    }
+
+    b.push_str("],\"relations\":[")
+    let wrote_edge = false
+    for ei in 0..edges.len() {
+        let edge = edges[ei]
+        if (edge.src != eid) {
+            continue
+        }
+        if (wrote_edge) {
+            b.push_byte(44u8)
+        }
+        wrote_edge = true
+        let rkey = match w.registry.relation(edge.rel) {
+            .Some(d) => d.key,
+            .None => "",
+        }
+        b.push_str("{\"relId\":")
+        b.push_u64(edge.rel.raw.to_u64())
+        b.push_str(",\"relKey\":")
+        inspect_push_json_str(mut b, rkey)
+        b.push_str(",\"dstRaw\":")
+        inspect_push_u64_str(mut b, edge.dst.raw)
+        b.push_str(",\"dstIndex\":")
+        b.push_u64(edge.dst.index().to_u64())
+        b.push_str(",\"dstGen\":")
+        b.push_u64(edge.dst.gen().to_u64())
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    b.to_str() catch {
+        std.Malformed { .. } => "{\"alive\":false}",
+    }
+}
+
+/// Live-edits a `Floats` component on the resolved entity.
+pub fn World.inspect_set_floats(
+    mut w: World,
+    entity_raw: u64,
+    comp_raw: u32,
+    vals: [f32],
+) -> bool {
+    let eid = resolve_entity_id(w, entity_raw)
+    if (!w.is_alive(eid)) {
+        return false
+    }
+    w.set_floats(eid, ComponentId.new(comp_raw), vals) catch {
+        err => {
+            let _ = err
+            return false
+        },
+    }
+    true
+}
+
+/// Live-edits a `Words` component on the resolved entity.
+pub fn World.inspect_set_word(
+    mut w: World,
+    entity_raw: u64,
+    comp_raw: u32,
+    value: u64,
+) -> bool {
+    let eid = resolve_entity_id(w, entity_raw)
+    if (!w.is_alive(eid)) {
+        return false
+    }
+    w.set_word(eid, ComponentId.new(comp_raw), value) catch {
+        err => {
+            let _ = err
+            return false
+        },
+    }
+    true
+}
+
+/// Live-edits a `Bytes` or `Blobs` component on the resolved entity.
+pub fn World.inspect_set_bytes(
+    mut w: World,
+    entity_raw: u64,
+    comp_raw: u32,
+    bytes: [u8],
+) -> bool {
+    let eid = resolve_entity_id(w, entity_raw)
+    if (!w.is_alive(eid)) {
+        return false
+    }
+    let cid = ComponentId.new(comp_raw)
+    let .Some(cmeta) = w.registry.component_meta(cid) else {
+        return false
+    }
+    match cmeta.layout {
+        ColumnKind.Bytes { .. } => {
+            w.set_bytes(eid, cid, bytes) catch {
+                err => {
+                    let _ = err
+                    return false
+                },
+            }
+            true
+        },
+        ColumnKind.Blobs => {
+            w.set_blob(eid, cid, bytes) catch {
+                err => {
+                    let _ = err
+                    return false
+                },
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Live-toggles an enableable component's enabled flag on the resolved entity.
+pub fn World.inspect_set_enabled(
+    mut w: World,
+    entity_raw: u64,
+    comp_raw: u32,
+    enabled: bool,
+) -> bool {
+    let eid = resolve_entity_id(w, entity_raw)
+    if (!w.is_alive(eid)) {
+        return false
+    }
+    w.set_enabled(eid, ComponentId.new(comp_raw), enabled) catch {
+        err => {
+            let _ = err
+            return false
+        },
+    }
+    true
+}
+
+/// Adds (zero-initialized) or removes a component on the resolved entity.
+pub fn World.inspect_toggle_component(
+    mut w: World,
+    entity_raw: u64,
+    comp_raw: u32,
+    add: bool,
+) -> bool {
+    let eid = resolve_entity_id(w, entity_raw)
+    if (!w.is_alive(eid)) {
+        return false
+    }
+    let cid = ComponentId.new(comp_raw)
+    if (!add) {
+        return w.remove_component(eid, cid) catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+    }
+    let .Some(cmeta) = w.registry.component_meta(cid) else {
+        return false
+    }
+    match cmeta.layout {
+        ColumnKind.Tag => {
+            w.add_tag(eid, cid) catch {
+                err => {
+                    let _ = err
+                    return false
+                },
+            }
+            true
+        },
+        ColumnKind.Words => {
+            w.set_word(eid, cid, 0u64) catch {
+                err => {
+                    let _ = err
+                    return false
+                },
+            }
+            true
+        },
+        ColumnKind.Floats { lanes } => {
+            let zeros: Vec<f32> = Vec.with_capacity(lanes.to_u64())
+            for _ in 0..lanes.to_u64() {
+                zeros.push(0.0)
+            }
+            w.set_floats(eid, cid, zeros.view_of()) catch {
+                err => {
+                    let _ = err
+                    return false
+                },
+            }
+            true
+        },
+        ColumnKind.Bytes { stride, .. } => {
+            let zeros: Vec<u8> = Vec.with_capacity(stride.to_u64())
+            for _ in 0..stride.to_u64() {
+                zeros.push(0u8)
+            }
+            w.set_bytes(eid, cid, zeros.view_of()) catch {
+                err => {
+                    let _ = err
+                    return false
+                },
+            }
+            true
+        },
+        ColumnKind.Blobs => {
+            let empty: [u8; 0] = []
+            w.set_blob(eid, cid, empty) catch {
+                err => {
+                    let _ = err
+                    return false
+                },
+            }
+            true
+        },
+    }
+}
+
+/// Despawns the resolved entity if alive.
+pub fn World.inspect_despawn(mut w: World, entity_raw: u64) -> bool {
+    let eid = resolve_entity_id(w, entity_raw)
+    if (!w.is_alive(eid)) {
+        return false
+    }
+    w.despawn(eid) catch {
+        err => {
+            let _ = err
+            return false
+        },
+    }
+    true
+}

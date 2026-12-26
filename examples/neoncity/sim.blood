@@ -3263,3 +3263,29 @@ pub fn NeonCitySim.script_status_json(s: NeonCitySim) -> str {
         std.Malformed { .. } => "{}",
     }
 }
+
+/// Synchronizes NeonCitySim flags/intensity/blackout immediately after a live World Tree edit.
+pub fn NeonCitySim.sync_after_world_edit(mut s: NeonCitySim, entity_raw: u64, comp_raw: u32) fails { cells.Error } {
+    let _ = entity_raw
+    let _ = comp_raw
+    if (!s.w.is_alive(s.city_entity)) {
+        return
+    }
+    s.rain_on = s.w.get_float_lane(s.city_entity, s.c_city_params, 0u64)? > 0.5
+    s.rush_hour = s.w.get_float_lane(s.city_entity, s.c_city_params, 1u64)? > 0.5
+    s.neon_intensity = clamp_f32(s.w.get_float_lane(s.city_entity, s.c_city_params, 2u64)?, 0.0, 2.0)
+    s.speed_mul = clamp_f32(s.w.get_float_lane(s.city_entity, s.c_city_params, 3u64)?, 0.25, 2.5)
+    let blk = s.w.get_float_lane(s.city_entity, s.c_city_state, 0u64)? > 0.5
+    if (blk && s.blackout_timer <= 0.0) {
+        s.blackout_timer = 3.0
+    } else if (!blk) {
+        s.blackout_timer = 0.0
+    }
+}
+
+/// Protects parallel SoA city entities and singleton `city_entity` from inspector despawn.
+pub fn NeonCitySim.can_inspect_despawn(s: NeonCitySim, entity_raw: u64) -> bool {
+    let _ = s
+    let _ = entity_raw
+    false
+}

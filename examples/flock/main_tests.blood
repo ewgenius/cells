@@ -322,5 +322,10 @@ test "flock fishing loop tosses bread, emits water cues, catches fish into boat,
         fish_buf.push(0.0)
     }
     assert flock_read_fish(h, mut fish_buf.items.slice_mut(0u64, counts[3].to_u64())) == counts[3]
+    let empty_u8: [u8; 0] = []
+    assert flock_ecs_summary(h, mut empty_u8) > 0u32
+    assert flock_ecs_archetype(h, 1u32, 0u32, 8u32, mut empty_u8) > 0u32
+    assert flock_ecs_entity(h, 0u64, mut empty_u8) > 0u32
+    assert flock_ecs_despawn(h, 0u64) == 0u32
     assert flock_close(h) == 1u32
 }

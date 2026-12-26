@@ -377,6 +377,10 @@ export function onEvent(ctx, topic, val) {
     }
     assert neon_drain_audio_cues(h, mut cue_buf.items.slice_mut(0u64, need_cues.to_u64())) == need_cues
     assert neon_drain_audio_cues(h, mut empty_f32) == 0u32
+    assert neon_ecs_summary(h, mut empty_u8) > 0u32
+    assert neon_ecs_archetype(h, 1u32, 0u32, 8u32, mut empty_u8) > 0u32
+    assert neon_ecs_entity(h, 0u64, mut empty_u8) > 0u32
+    assert neon_ecs_despawn(h, 0u64) == 0u32
     assert neon_reset(h, 0xC177_0006u64) == 1u32
     assert neon_close(h) == 1u32
 }
