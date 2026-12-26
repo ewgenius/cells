@@ -3,7 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-  <title>Cells | Entity Component System in Blood</title>
+  <title>Cells | Entity Component System written in Blood</title>
+  <meta name="description" content="Modular Entity Component System framework written in Blood, with interactive WebGPU demos.">
+  <meta name="theme-color" content="#030001">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Cells">
+  <meta property="og:title" content="Cells | Entity Component System written in Blood">
+  <meta property="og:description" content="Modular Entity Component System framework written in Blood, with interactive WebGPU demos.">
+  <meta property="og:image" content="/og.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Cells ECS framework arterial blood-flow simulation">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Cells | Entity Component System written in Blood">
+  <meta name="twitter:description" content="Modular Entity Component System framework written in Blood, with interactive WebGPU demos.">
+  <meta name="twitter:image" content="/og.png">
+  <meta name="twitter:image:alt" content="Cells ECS framework arterial blood-flow simulation">
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
   <style>
     :root {
@@ -991,8 +1007,34 @@
         justify-content: space-between;
       }
       #hero-overlay {
-        padding: 108px 20px 56px;
-        align-items: flex-start;
+        padding: 104px 20px calc(52px + env(safe-area-inset-bottom));
+        align-items: stretch;
+      }
+      body.debug-open #hero-overlay {
+        padding-bottom: calc(var(--debug-h, 280px) + 18px);
+      }
+      .hero-inner {
+        flex: 1 1 auto;
+        width: 100%;
+        max-width: 100%;
+      }
+      .hero-inner::before {
+        inset: -44px -28px auto -28px;
+        height: 220px;
+      }
+      .hero-desc {
+        position: relative;
+        margin-top: auto;
+        width: 100%;
+        max-width: 100%;
+      }
+      .hero-desc::before {
+        content: "";
+        position: absolute;
+        inset: -28px -20px -52px -20px;
+        z-index: -1;
+        pointer-events: none;
+        background: linear-gradient(to top, rgba(4, 0, 1, 0.74) 0%, rgba(4, 0, 1, 0.42) 62%, rgba(4, 0, 1, 0) 100%);
       }
     }
   </style>
@@ -1056,10 +1098,10 @@
         <img src="/logo.svg" alt="Cells logo" width="64" height="64">
         <h1 class="hero-title" id="hero-heading">Cells</h1>
       </div>
-      <p class="hero-lead">An entity component system written in Blood.</p>
+      <p class="hero-lead">An entity component system framework written in Blood.</p>
       <div class="hero-desc">
         <div class="hero-demo-kicker">Background demo</div>
-        <p class="hero-demo-copy">Bloodstream simulation written in Blood with the Cells ECS engine and rendered with WebGPU.</p>
+        <p class="hero-demo-copy">Bloodstream simulation written in Blood with the Cells ECS framework and rendered with WebGPU.</p>
         <div class="hero-demo-stats"><span id="hd-cells">50,000</span> cells <span class="hd-sep">&middot;</span> <span id="hd-bpm">68</span> BPM <span class="hd-sep">&middot;</span> <span id="hd-mmhg">110</span> mmHg</div>
         <div class="hero-demo-hint">Hover cells to inspect &middot; press [D] or open <button type="button" id="hero-debug-btn">Debug</button> to tune</div>
       </div>

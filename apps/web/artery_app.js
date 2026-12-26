@@ -427,7 +427,7 @@ async function boot() {
   const hdMmhgEl = document.getElementById('hd-mmhg');
   const zoomBadge = document.getElementById('zoom-badge');
   const debugShell = document.getElementById('debug-shell');
-  const heroInnerEl = document.querySelector('.hero-inner');
+  const heroTextEls = Array.from(document.querySelectorAll('.hero-lockup, .hero-lead, .hero-desc'));
   const gameIntroEl = document.getElementById('game-intro');
   const giFillEl = document.getElementById('gi-fill');
   const gameHudEl = document.getElementById('game-hud');
@@ -1166,15 +1166,21 @@ async function boot() {
   };
 
   const isPointOverHeroText = (x, y) => {
-    if (!heroInnerEl) return false;
-    const rect = heroInnerEl.getBoundingClientRect();
+    if (!heroTextEls.length) return false;
     const pad = 16;
-    return (
-      x >= rect.left - pad &&
-      x <= rect.right + pad &&
-      y >= rect.top - pad &&
-      y <= rect.bottom + pad
-    );
+    for (const el of heroTextEls) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      if (
+        x >= rect.left - pad &&
+        x <= rect.right + pad &&
+        y >= rect.top - pad &&
+        y <= rect.bottom + pad
+      ) {
+        return true;
+      }
+    }
+    return false;
   };
 
   // Mouse wheel zooms smoothly anchored on cursor
