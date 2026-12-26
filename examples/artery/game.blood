@@ -1,0 +1,669 @@
+namespace examples.artery
+
+pub const GAME_OFF: u32 = 0u32
+pub const GAME_SYRINGE: u32 = 1u32
+pub const GAME_PLAYING: u32 = 2u32
+pub const GAME_VICTORY: u32 = 3u32
+pub const GAME_LOST_SWEPT: u32 = 4u32
+pub const GAME_LOST_WBC: u32 = 5u32
+
+pub const HEART_DIST: f32 = 26.5f32
+
+priv const VALVE_HALF_THICK: f32 = 0.055f32
+priv const VALVE_MAX_GAP: f32 = 0.34f32
+priv const PLAYER_RADIUS: f32 = 0.022f32
+priv const PLAYER_WBC_RADIUS: f32 = 0.022f32
+priv const PLAYER_MAX_SPEED: f32 = 3.2f32
+priv const LASER_MAX_LEN: f32 = 0.78f32
+
+@derive(Copy)
+pub struct ArteryValve {
+    pub track_x: f32
+    pub phase_offset: f32
+    pub opening: f32
+    pub passed: bool
+}
+
+@derive(Copy)
+pub struct FluidGameEnv {
+    pub active: u32
+    pub player_x: f32
+    pub player_y: f32
+    pub scroll_dx: f32
+    pub valve_active: u32
+    pub valve_x: f32
+    pub valve_gap: f32
+    pub heart_x: f32
+}
+
+pub fn FluidGameEnv.inactive() -> FluidGameEnv {
+    FluidGameEnv {
+        active: 0u32,
+        player_x: 0.0f32,
+        player_y: 0.0f32,
+        scroll_dx: 0.0f32,
+        valve_active: 0u32,
+        valve_x: 99.0f32,
+        valve_gap: 1.0f32,
+        heart_x: HEART_DIST,
+    }
+}
+
+pub struct ArteryGame {
+    pub phase: u32
+    pub syringe_t: f32
+    pub inject_progress: f32
+    pub px: f32
+    pub py: f32
+    pub vx: f32
+    pub vy: f32
+    pub facing: f32
+    pub hp: f32
+    pub invuln_t: f32
+    pub propel_cd: f32
+    pub thrust_fx: f32
+    pub camera_x: f32
+    pub heart_dist: f32
+    pub score: u32
+    pub kills: u32
+    pub combo: u32
+    pub combo_t: f32
+    pub elapsed: f32
+    pub valves_passed: u32
+    pub laser_t: f32
+    pub laser_x0: f32
+    pub laser_y0: f32
+    pub laser_x1: f32
+    pub laser_y1: f32
+    pub laser_hit: f32
+    pub input_mask: u32
+    pub pending_propel: bool
+    pub inject_cue_fired: bool
+    pub valves: Vec<ArteryValve>
+    pub player_entity: cells.EntityId
+    pub pathogen_spawn_cd: f32
+}
+
+priv fn make_default_valves() -> Vec<ArteryValve> {
+    let vs: Vec<ArteryValve> = []
+    vs.push(ArteryValve { track_x: 5.4f32, phase_offset: 0.0f32, opening: 0.0f32, passed: false })
+    vs.push(ArteryValve { track_x: 11.0f32, phase_offset: 1.5f32, opening: 0.0f32, passed: false })
+    vs.push(ArteryValve { track_x: 16.8f32, phase_offset: 3.1f32, opening: 0.0f32, passed: false })
+    vs.push(ArteryValve { track_x: 22.4f32, phase_offset: 4.7f32, opening: 0.0f32, passed: false })
+    vs
+}
+
+priv fn reset_valves(mut valves: Vec<ArteryValve>) {
+    valves.clear()
+    valves.push(ArteryValve { track_x: 5.4f32, phase_offset: 0.0f32, opening: 0.0f32, passed: false })
+    valves.push(ArteryValve { track_x: 11.0f32, phase_offset: 1.5f32, opening: 0.0f32, passed: false })
+    valves.push(ArteryValve { track_x: 16.8f32, phase_offset: 3.1f32, opening: 0.0f32, passed: false })
+    valves.push(ArteryValve { track_x: 22.4f32, phase_offset: 4.7f32, opening: 0.0f32, passed: false })
+}
+
+priv fn valve_gap_from_opening(opening: f32) -> f32 {
+    if (opening < 0.08f32) {
+        0.0f32
+    } else {
+        opening * VALVE_MAX_GAP
+    }
+}
+
+priv fn point_to_seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax
+    let aby = by - ay
+    let len2 = abx * abx + aby * aby
+    if (len2 < 0.000001f32) {
+        let dx = px - ax
+        let dy = py - ay
+        return std.f32.sqrt(dx * dx + dy * dy)
+    }
+    let t = clamp_f32(((px - ax) * abx + (py - ay) * aby) / len2, 0.0f32, 1.0f32)
+    let cx = ax + abx * t
+    let cy = ay + aby * t
+    let dx = px - cx
+    let dy = py - cy
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+priv fn sync_player_entity(
+    mut w: cells.World,
+    comps: ArteryComponents,
+    player_entity: cells.EntityId,
+    px: f32,
+    py: f32,
+    vx: f32,
+    vy: f32,
+) fails { cells.Error } {
+    if (w.is_alive(player_entity)) {
+        w.set_floats(player_entity, comps.c_pos, [px, py])?
+        w.set_floats(player_entity, comps.c_vel, [vx, vy])?
+    }
+}
+
+pub fn ArteryGame.new() -> ArteryGame {
+    ArteryGame {
+        phase: GAME_OFF,
+        syringe_t: 0.0f32,
+        inject_progress: 0.0f32,
+        px: -0.35f32,
+        py: 0.28f32,
+        vx: 0.0f32,
+        vy: 0.0f32,
+        facing: 0.0f32,
+        hp: 100.0f32,
+        invuln_t: 0.0f32,
+        propel_cd: 0.0f32,
+        thrust_fx: 0.0f32,
+        camera_x: 0.0f32,
+        heart_dist: HEART_DIST,
+        score: 0u32,
+        kills: 0u32,
+        combo: 0u32,
+        combo_t: 0.0f32,
+        elapsed: 0.0f32,
+        valves_passed: 0u32,
+        laser_t: 0.0f32,
+        laser_x0: 0.0f32,
+        laser_y0: 0.0f32,
+        laser_x1: 0.0f32,
+        laser_y1: 0.0f32,
+        laser_hit: 0.0f32,
+        input_mask: 0u32,
+        pending_propel: false,
+        inject_cue_fired: false,
+        valves: make_default_valves(),
+        player_entity: cells.EntityId.null(),
+        pathogen_spawn_cd: 0.8f32,
+    }
+}
+
+pub fn ArteryGame.start(
+    mut g: ArteryGame,
+    mut w: cells.World,
+    comps: ArteryComponents,
+) fails { cells.Error } {
+    if (w.is_alive(g.player_entity)) {
+        w.despawn(g.player_entity)?
+    }
+    let e = w.spawn_with([comps.c_pos, comps.c_vel, comps.c_player_tag])?
+    g.player_entity = e
+    reset_valves(mut g.valves)
+
+    g.phase = GAME_SYRINGE
+    g.syringe_t = 0.0f32
+    g.inject_progress = 0.0f32
+    g.inject_cue_fired = false
+    g.px = -0.35f32
+    g.py = 0.28f32
+    g.vx = 0.0f32
+    g.vy = 0.0f32
+    g.facing = 0.0f32
+    g.hp = 100.0f32
+    g.invuln_t = 0.0f32
+    g.propel_cd = 0.0f32
+    g.thrust_fx = 0.0f32
+    g.camera_x = 0.0f32
+    g.heart_dist = HEART_DIST
+    g.score = 0u32
+    g.kills = 0u32
+    g.combo = 0u32
+    g.combo_t = 0.0f32
+    g.elapsed = 0.0f32
+    g.valves_passed = 0u32
+    g.laser_t = 0.0f32
+    g.laser_x0 = 0.0f32
+    g.laser_y0 = 0.0f32
+    g.laser_x1 = 0.0f32
+    g.laser_y1 = 0.0f32
+    g.laser_hit = 0.0f32
+    g.input_mask = 0u32
+    g.pending_propel = false
+    g.pathogen_spawn_cd = 0.8f32
+
+    sync_player_entity(mut w, comps, g.player_entity, g.px, g.py, g.vx, g.vy)?
+}
+
+pub fn ArteryGame.stop(mut g: ArteryGame, mut w: cells.World) fails { cells.Error } {
+    if (w.is_alive(g.player_entity)) {
+        w.despawn(g.player_entity)?
+    }
+    g.player_entity = cells.EntityId.null()
+    g.phase = GAME_OFF
+    g.syringe_t = 0.0f32
+    g.inject_progress = 0.0f32
+    g.inject_cue_fired = false
+    g.laser_t = 0.0f32
+    g.laser_hit = 0.0f32
+    g.input_mask = 0u32
+    g.pending_propel = false
+}
+
+pub fn ArteryGame.set_input(mut g: ArteryGame, mask: u32, propel_tap: u32) {
+    g.input_mask = mask
+    if (propel_tap != 0u32) {
+        g.pending_propel = true
+    }
+}
+
+pub fn ArteryGame.step(
+    mut g: ArteryGame,
+    mut w: cells.World,
+    comps: ArteryComponents,
+    sc: FluidScratch,
+    heart: CardiacState,
+    bpm: f32,
+    dt: f32,
+    mut audio_cues: Vec<f32>,
+) -> FluidGameEnv fails { cells.Error } {
+    g.laser_t = max_f32(0.0f32, g.laser_t - dt)
+    g.combo_t = max_f32(0.0f32, g.combo_t - dt)
+    g.invuln_t = max_f32(0.0f32, g.invuln_t - dt)
+    g.propel_cd = max_f32(0.0f32, g.propel_cd - dt)
+    g.thrust_fx = max_f32(0.0f32, g.thrust_fx - dt * 3.8f32)
+    if (g.combo_t <= 0.0f32) {
+        g.combo = 0u32
+    }
+
+    if (g.phase == GAME_OFF) {
+        return FluidGameEnv.inactive()
+    }
+
+    if (g.phase == GAME_SYRINGE) {
+        g.syringe_t = min_f32(1.0f32, g.syringe_t + dt * 2.2f32)
+        if ((g.input_mask & 16u32) != 0u32 || g.pending_propel) {
+            if (!g.inject_cue_fired) {
+                push_audio_cue(mut audio_cues, CUE_INJECT, 0.95f32, 1.0f32, bpm, heart.phase, heart.flow_flux)
+                g.inject_cue_fired = true
+            }
+            g.inject_progress = g.inject_progress + dt * 1.55f32
+            if (g.pending_propel) {
+                g.inject_progress = g.inject_progress + 0.28f32
+                g.pending_propel = false
+            }
+        }
+        g.inject_progress = clamp_f32(g.inject_progress, 0.0f32, 1.0f32)
+        if (g.inject_progress >= 1.0f32) {
+            g.phase = GAME_PLAYING
+            g.px = -0.32f32
+            g.py = 0.14f32
+            g.vx = 0.55f32
+            g.vy = -0.18f32
+            g.thrust_fx = 1.0f32
+            g.pending_propel = false
+            push_audio_cue(mut audio_cues, CUE_PROPEL, 0.90f32, 1.05f32, bpm, heart.phase, heart.flow_flux)
+        }
+        sync_player_entity(mut w, comps, g.player_entity, g.px, g.py, g.vx, g.vy)?
+        return FluidGameEnv.inactive()
+    }
+
+    if (g.phase != GAME_PLAYING) {
+        g.syringe_t = max_f32(0.0f32, g.syringe_t - dt * 1.6f32)
+        return FluidGameEnv.inactive()
+    }
+
+    // GAME_PLAYING
+    g.elapsed = g.elapsed + dt
+    g.syringe_t = max_f32(0.0f32, g.syringe_t - dt * 1.6f32)
+
+    // Update all valves and select closest in window for FluidGameEnv.
+    let v_len = g.valves.len()
+    let valve_active: u32 = 0u32
+    let valve_x: f32 = 99.0f32
+    let valve_gap: f32 = 1.0f32
+    let best_v_dist: f32 = 9999.0f32
+    for vi in 0..v_len {
+        let v = g.valves[vi]
+        let s = std.f32.sin(g.elapsed * 2.1f32 + v.phase_offset)
+        let opening = clamp_f32((s + 0.22f32) / 0.85f32, 0.0f32, 1.0f32)
+        g.valves[vi] = ArteryValve {
+            track_x: v.track_x,
+            phase_offset: v.phase_offset,
+            opening,
+            passed: v.passed,
+        }
+        let sx = v.track_x - g.camera_x
+        let ad = abs_f32(sx)
+        if (ad < DOMAIN_HALF_X + 0.25f32 && ad < best_v_dist) {
+            best_v_dist = ad
+            valve_active = 1u32
+            valve_x = sx
+            valve_gap = valve_gap_from_opening(opening)
+        }
+    }
+
+    // Player physics under leftward arterial current.
+    let lat_norm = clamp_f32(abs_f32(g.py) / max_f32(DOMAIN_HALF_Y, 0.2f32), 0.0f32, 1.0f32)
+    let profile = 0.55f32 + 0.45f32 * max_f32(0.0f32, 1.0f32 - lat_norm * lat_norm)
+    let stream_pull = -(0.52f32 + 0.62f32 * heart.systole_wave + 0.25f32 * heart.flow_flux) * profile
+
+    let steer_up = (g.input_mask & 1u32) != 0u32
+    let steer_left = (g.input_mask & 2u32) != 0u32
+    let steer_down = (g.input_mask & 4u32) != 0u32
+    let steer_right = (g.input_mask & 8u32) != 0u32
+
+    let ax = stream_pull + (if (steer_right) { 0.65f32 } else { 0.0f32 }) - (if (steer_left) { 1.40f32 } else { 0.0f32 })
+    let ay = (if (steer_up) { 3.40f32 } else { 0.0f32 }) - (if (steer_down) { 3.40f32 } else { 0.0f32 })
+
+    let pvx = g.vx
+    let pvy = g.vy
+    let is_slowed = g.invuln_t > 0.0f32
+    if (g.pending_propel && g.propel_cd <= 0.0f32) {
+        g.pending_propel = false
+        g.propel_cd = 0.095f32
+        g.thrust_fx = if (is_slowed) { 0.65f32 } else { 1.0f32 }
+        pvx = pvx + (if (is_slowed) { 0.64f32 } else { 0.96f32 })
+        if (steer_up) {
+            pvy = pvy + 0.22f32
+        }
+        if (steer_down) {
+            pvy = pvy - 0.22f32
+        }
+        push_audio_cue(mut audio_cues, CUE_PROPEL, 0.85f32, 1.0f32, bpm, heart.phase, heart.flow_flux)
+    }
+
+    let damp_rate_x = if (is_slowed) { 3.15f32 } else { 2.25f32 }
+    let damp_x = max_f32(0.0f32, 1.0f32 - damp_rate_x * dt)
+    let damp_y = max_f32(0.0f32, 1.0f32 - 3.10f32 * dt)
+    let nvx = (pvx + ax * dt) * damp_x
+    let nvy = (pvy + ay * dt) * damp_y
+    let sp2 = nvx * nvx + nvy * nvy
+    if (sp2 > PLAYER_MAX_SPEED * PLAYER_MAX_SPEED) {
+        let inv_s = PLAYER_MAX_SPEED / std.f32.sqrt(sp2)
+        nvx = nvx * inv_s
+        nvy = nvy * inv_s
+    }
+
+    let next_x = g.px + nvx * dt
+    let next_y = clamp_f32(g.py + nvy * dt, -0.66f32, 0.66f32)
+
+    // Strict valve (clapan) collision on player.
+    for vi in 0..v_len {
+        let v = g.valves[vi]
+        let v_screen_x = v.track_x - g.camera_x
+        if (abs_f32(v_screen_x) < DOMAIN_HALF_X + 0.25f32) {
+            let gap_half = valve_gap_from_opening(v.opening)
+            if (abs_f32(next_y) + PLAYER_RADIUS > gap_half) {
+                if (g.px <= v_screen_x && next_x > v_screen_x - VALVE_HALF_THICK - PLAYER_RADIUS) {
+                    next_x = v_screen_x - VALVE_HALF_THICK - PLAYER_RADIUS
+                    nvx = min_f32(nvx, -0.18f32)
+                } else if (g.px > v_screen_x && next_x < v_screen_x + VALVE_HALF_THICK + PLAYER_RADIUS) {
+                    next_x = v_screen_x + VALVE_HALF_THICK + PLAYER_RADIUS
+                    nvx = max_f32(nvx, 0.18f32)
+                }
+            }
+        }
+        if (!v.passed && g.camera_x + next_x > v.track_x + 0.15f32) {
+            g.valves[vi] = ArteryValve {
+                track_x: v.track_x,
+                phase_offset: v.phase_offset,
+                opening: v.opening,
+                passed: true,
+            }
+            g.valves_passed = g.valves_passed + 1u32
+        }
+    }
+
+    // Upstream camera scroll.
+    let scroll_dx: f32 = 0.0f32
+    if (next_x > 0.0f32 && g.camera_x < g.heart_dist) {
+        scroll_dx = min_f32(next_x, g.heart_dist - g.camera_x)
+        g.camera_x = g.camera_x + scroll_dx
+        next_x = next_x - scroll_dx
+    }
+    if (next_x > DOMAIN_HALF_X - 0.08f32) {
+        next_x = DOMAIN_HALF_X - 0.08f32
+    }
+
+    if (abs_f32(nvx) + abs_f32(nvy) > 0.05f32) {
+        g.facing = clamp_f32(nvy * 0.32f32, -0.62f32, 0.62f32)
+    }
+
+    g.px = next_x
+    g.py = next_y
+    g.vx = nvx
+    g.vy = nvy
+
+    // Swept-away loss check (only loss condition: pushed out of left viewport edge).
+    if (g.px < -0.96f32) {
+        g.phase = GAME_LOST_SWEPT
+        push_audio_cue(mut audio_cues, CUE_HIT, 1.0f32, 0.72f32, bpm, heart.phase, heart.flow_flux)
+    }
+
+    // Bloodstream immersion: top-layer (layer 2) RBCs apply bounded gentle viscous drag, active top-layer WBCs slow (never kill).
+    if (g.phase == GAME_PLAYING) {
+        let was_slowed = g.invuln_t > 0.0f32
+        let hit_wbc_now = false
+        let rbc_touch = false
+        let n = sc.count
+        for i in 0..n {
+            let r_i = sc.role[i]
+            if (r_i > 1.5f32 && r_i < 2.5f32 && sc.layer[i] == 2u32 && sc.leu_consumed[i] < sc.leu_capacity[i]) {
+                let dx = g.px - sc.px[i]
+                let dy = g.py - sc.py[i]
+                let hit_r = sc.rad[i] + PLAYER_WBC_RADIUS
+                let d2 = dx * dx + dy * dy
+                if (d2 < hit_r * hit_r) {
+                    if (!hit_wbc_now) {
+                        let kx = -1.0f32
+                        let ky = 0.0f32
+                        if (d2 > 0.000001f32) {
+                            let inv_d = 1.0f32 / std.f32.sqrt(d2)
+                            kx = dx * inv_d
+                            ky = dy * inv_d
+                        }
+                        let dist = std.f32.sqrt(max_f32(d2, 0.0f32))
+                        let push = (hit_r - dist) * 0.45f32
+                        g.px = g.px + kx * push
+                        g.py = clamp_f32(g.py + ky * push, -0.66f32, 0.66f32)
+                        if (!was_slowed) {
+                            g.vx = g.vx * 0.72f32 - 0.10f32
+                            g.vy = g.vy * 0.80f32
+                        } else {
+                            g.vx = g.vx * max_f32(0.0f32, 1.0f32 - dt * 1.4f32)
+                        }
+                    }
+                    g.invuln_t = 0.55f32
+                    hit_wbc_now = true
+                }
+            } else if (!rbc_touch && r_i < 1.5f32 && sc.layer[i] == 2u32) {
+                let dx = g.px - sc.px[i]
+                let dy = g.py - sc.py[i]
+                let bump_r = sc.rad[i] + PLAYER_RADIUS
+                let d2 = dx * dx + dy * dy
+                if (d2 < bump_r * bump_r) {
+                    rbc_touch = true
+                }
+            }
+        }
+        if (rbc_touch) {
+            g.vx = g.vx * max_f32(0.0f32, 1.0f32 - dt * 0.45f32)
+        }
+        g.hp = 100.0f32
+        if (hit_wbc_now && !was_slowed) {
+            push_audio_cue(mut audio_cues, CUE_HIT, 0.78f32, 0.85f32, bpm, heart.phase, heart.flow_flux)
+        }
+    }
+
+    // Heart victory check.
+    let heart_x = g.heart_dist - g.camera_x
+    if (g.phase == GAME_PLAYING && heart_x <= 1.05f32 && g.px >= heart_x - 0.36f32 && abs_f32(g.py) < 0.32f32) {
+        g.phase = GAME_VICTORY
+        g.score = g.score + 1000u32
+        push_audio_cue(mut audio_cues, CUE_WIN, 1.25f32, 1.15f32, bpm, heart.phase, heart.flow_flux)
+    }
+
+    sync_player_entity(mut w, comps, g.player_entity, g.px, g.py, g.vx, g.vy)?
+
+    FluidGameEnv {
+        active: if (g.phase == GAME_PLAYING) { 1u32 } else { 0u32 },
+        player_x: g.px,
+        player_y: g.py,
+        scroll_dx,
+        valve_active,
+        valve_x,
+        valve_gap,
+        heart_x,
+    }
+}
+
+pub fn ArteryGame.fire_laser(
+    mut g: ArteryGame,
+    mut w: cells.World,
+    comps: ArteryComponents,
+    mut sc: FluidScratch,
+    cell_entities: Vec<cells.EntityId>,
+    mut rng: Rng,
+    wx: f32,
+    wy: f32,
+    bpm: f32,
+    heart: CardiacState,
+    mut audio_cues: Vec<f32>,
+) -> u32 fails { cells.Error } {
+    if (g.phase != GAME_PLAYING) {
+        return 0u32
+    }
+
+    let rdx = finite_or(wx, g.px + 0.5f32) - g.px
+    let rdy = finite_or(wy, g.py) - g.py
+    let dist = std.f32.sqrt(rdx * rdx + rdy * rdy)
+    let dir_x = 1.0f32
+    let dir_y = 0.0f32
+    let ray_len = LASER_MAX_LEN
+    if (dist >= 0.001f32) {
+        dir_x = rdx / dist
+        dir_y = rdy / dist
+        ray_len = min_f32(dist, LASER_MAX_LEN)
+    }
+
+    let x0 = g.px
+    let y0 = g.py
+    let x1 = x0 + dir_x * ray_len
+    let y1 = y0 + dir_y * ray_len
+
+    g.laser_t = 0.15f32
+    g.laser_x0 = x0
+    g.laser_y0 = y0
+    g.laser_x1 = x1
+    g.laser_y1 = y1
+    g.laser_hit = 0.0f32
+    push_audio_cue(mut audio_cues, CUE_LASER, 0.85f32, 1.35f32, bpm, heart.phase, heart.flow_flux)
+
+    let max_n = if (cell_entities.len() < sc.count) { cell_entities.len() } else { sc.count }
+    let best_slot: i32 = -1i32
+    let best_score: f32 = 9999.0f32
+    let best_role: f32 = 0.0f32
+    for i in 0..max_n {
+        let role_i = sc.role[i]
+        if (role_i > 2.5f32) {
+            let cx = sc.px[i]
+            let cy = sc.py[i]
+            let seg_d = point_to_seg_dist(cx, cy, x0, y0, x1, y1)
+            let hit_r = sc.rad[i] * 2.2f32 + 0.032f32
+            if (seg_d <= hit_r) {
+                let along = max_f32(0.0f32, (cx - x0) * dir_x + (cy - y0) * dir_y)
+                let layer_pen = if (sc.layer[i] == 0u32) { 0.16f32 } else if (sc.layer[i] == 1u32) { 0.04f32 } else { 0.0f32 }
+                let score = along + layer_pen
+                if (score < best_score) {
+                    best_score = score
+                    best_slot = i.to_i32()
+                    best_role = role_i
+                }
+            }
+        }
+    }
+
+    if (best_slot < 0i32) {
+        return 0u32
+    }
+
+    let slot = best_slot.to_u64()
+    g.laser_x1 = sc.px[slot]
+    g.laser_y1 = sc.py[slot]
+    g.laser_hit = 1.0f32
+
+    let lay = sc.layer[slot]
+    let rad_scale = if (lay == 0u32) { 0.78f32 } else if (lay == 1u32) { 0.98f32 } else { 1.22f32 }
+    let new_rad = rng.range(0.018f32, 0.024f32) * rad_scale
+    let new_oxy = rng.range(0.88f32, 0.98f32)
+    let e = cell_entities[slot]
+    convert_cell_role(mut w, comps, e, mut sc, slot, ROLE_ERY, new_rad, new_oxy)?
+
+    g.kills = g.kills + 1u32
+    g.combo = if (g.combo_t > 0.0f32) { g.combo + 1u32 } else { 1u32 }
+    g.combo_t = 2.6f32
+    let mult = if (g.combo > 5u32) { 5u32 } else { g.combo }
+    let base_pts = if (best_role > 3.5f32) { 100u32 } else { 150u32 }
+    g.score = g.score + base_pts * mult
+    push_audio_cue(mut audio_cues, CUE_KILL, 1.0f32, clamp_f32(1.0f32 + mult.to_f32() * 0.12f32, 1.0f32, 2.0f32), bpm, heart.phase, heart.flow_flux)
+    1u32
+}
+
+pub fn ArteryGame.pack_state(g: ArteryGame, heart: CardiacState, mut out: Vec<f32>) {
+    if (out.len() != GAME_STATE_LEN) {
+        out.clear()
+        for _ in 0..GAME_STATE_LEN {
+            out.push(0.0f32)
+        }
+    }
+
+    let v0_x: f32 = 99.0f32
+    let v0_o: f32 = 0.0f32
+    let v1_x: f32 = 99.0f32
+    let v1_o: f32 = 0.0f32
+    if (g.phase != GAME_OFF) {
+        let d0: f32 = 9999.0f32
+        let d1: f32 = 9999.0f32
+        let v_len = g.valves.len()
+        for vi in 0..v_len {
+            let v = g.valves[vi]
+            let sx = v.track_x - g.camera_x
+            let ad = abs_f32(sx)
+            if (ad < d0) {
+                d1 = d0
+                v1_x = v0_x
+                v1_o = v0_o
+                d0 = ad
+                v0_x = sx
+                v0_o = v.opening
+            } else if (ad < d1) {
+                d1 = ad
+                v1_x = sx
+                v1_o = v.opening
+            }
+        }
+    }
+
+    out[0] = g.phase.to_f32()
+    out[1] = g.syringe_t
+    out[2] = g.inject_progress
+    out[3] = g.px
+    out[4] = g.py
+    out[5] = g.vx
+    out[6] = g.vy
+    out[7] = g.facing
+    out[8] = g.hp
+    out[9] = g.invuln_t
+    out[10] = g.thrust_fx
+    out[11] = g.camera_x
+    out[12] = g.heart_dist
+    out[13] = g.score.to_f32()
+    out[14] = g.kills.to_f32()
+    out[15] = g.combo.to_f32()
+    out[16] = g.elapsed
+    out[17] = g.valves_passed.to_f32()
+    out[18] = g.laser_t
+    out[19] = g.laser_x0
+    out[20] = g.laser_y0
+    out[21] = g.laser_x1
+    out[22] = g.laser_y1
+    out[23] = g.laser_hit
+    out[24] = v0_x
+    out[25] = v0_o
+    out[26] = v1_x
+    out[27] = v1_o
+    out[28] = g.heart_dist - g.camera_x
+    out[29] = heart.systole_wave
+    out[30] = clamp_f32(g.camera_x / max_f32(g.heart_dist, 1.0f32), 0.0f32, 1.0f32)
+    out[31] = 0.0f32
+}

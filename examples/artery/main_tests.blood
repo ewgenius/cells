@@ -1,0 +1,552 @@
+namespace examples.artery
+
+priv fn assert_all_finite(vals: [f32]) {
+    for v in vals {
+        assert std.f32.is_finite(v)
+    }
+}
+
+test "artery: default population flows leftward and recycles cleanly with zero NaNs" {
+    let sim = ArterySim.new(DEFAULT_SEED)?
+    assert sim.cell_count() == DEFAULT_TARGET_CELLS
+    assert abs_f32(sim.params.flow_angle_deg - 180.0f32) < 0.01f32
+    let planes = ArteryPlanes.new()
+    sim.pack_planes(mut planes)
+    assert planes.cells.len() == DEFAULT_TARGET_CELLS.to_u64() * CELL_STRIDE
+    assert planes.telemetry[7] > 3500.0f32
+    assert planes.telemetry[8] >= 50.0f32
+    assert planes.telemetry[9] >= 200.0f32
+
+    let dt = 1.0f32 / 60.0f32
+    let first_x = sim.scratch.px[0]
+    let moved_left = false
+    for _ in 0..180u32 {
+        sim.step(dt)?
+        if (sim.scratch.px[0] < first_x - 0.25f32) {
+            moved_left = true
+        }
+    }
+    assert moved_left
+    sim.pack_planes(mut planes)
+    assert_all_finite(planes.cells.view_of())
+    assert_all_finite(planes.telemetry.view_of())
+    assert planes.telemetry[10] > 0.1f32
+}
+
+test "artery: cardiac pump advances beats and emits both S1 lub and S2 dub cues" {
+    let sim = ArterySim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    let saw_s1 = false
+    let saw_s2 = false
+    for _ in 0..120u32 {
+        sim.step(dt)?
+        let cues = sim.drain_audio_cues()
+        let count = cues.len() / AUDIO_CUE_STRIDE
+        for c in 0..count {
+            let kind = cues[c * AUDIO_CUE_STRIDE]
+            if (kind > 0.5f32 && kind < 1.5f32) { saw_s1 = true }
+            if (kind > 1.5f32 && kind < 2.5f32) { saw_s2 = true }
+        }
+    }
+    assert sim.heart.beat_count >= 1u32
+    assert saw_s1
+    assert saw_s2
+    assert sim.heart.pressure_mmhg >= 55.0f32 && sim.heart.pressure_mmhg <= 200.0f32
+}
+
+test "artery: SPH density stays positive and overlapping same-layer cells repel cleanly" {
+    let sc = FluidScratch.new()
+    sc.push_slot(-0.015f32, 0.0f32, 0.2f32, 0.0f32, 0.024f32, 0.0f32, 0.0f32, 0.5f32, 0.95f32, ROLE_ERY, 1u32)
+    sc.push_slot(0.015f32, 0.0f32, -0.2f32, 0.0f32, 0.024f32, 0.0f32, 0.0f32, 0.5f32, 0.95f32, ROLE_ERY, 1u32)
+    let start_sep = sc.px[1] - sc.px[0]
+    assert start_sep < 0.04f32
+
+    let params = ArteryParams.default()
+    params.turbulence = 0.0f32
+    params.flow_speed = 0.1f32
+    let heart = CardiacState.new()
+    let rng = Rng.new(DEFAULT_SEED)
+    for _ in 0..10u32 {
+        let _ = step_fluid(mut sc, params, heart, FluidGameEnv.inactive(), mut rng, 0.0f32, 1.0f32 / 60.0f32)
+    }
+    assert sc.rho[0] > 0.5f32 && std.f32.is_finite(sc.rho[0])
+    assert sc.rho[1] > 0.5f32 && std.f32.is_finite(sc.rho[1])
+    assert sc.press[0] >= 0.0f32 && std.f32.is_finite(sc.press[0])
+    assert sc.px[1] - sc.px[0] > start_sep
+}
+
+test "artery: dynamic target_cells scaling adjusts live ECS population" {
+    let sim = ArterySim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+
+    sim.set_params(72.0f32, 1.0f32, 1000u32, 0.34f32, 1.85f32, 1.05f32)?
+    for _ in 0..20u32 {
+        sim.step(dt)?
+    }
+    assert sim.cell_count() == 1000u32
+
+    sim.set_params(72.0f32, 1.0f32, 6000u32, 0.34f32, 1.85f32, 1.05f32)?
+    for _ in 0..25u32 {
+        sim.step(dt)?
+    }
+    assert sim.cell_count() == 6000u32
+
+    sim.set_params(72.0f32, 1.0f32, 1500u32, 0.34f32, 1.85f32, 1.05f32)?
+    for _ in 0..25u32 {
+        sim.step(dt)?
+    }
+    assert sim.cell_count() == 1500u32
+}
+
+test "artery: pick, stir, plasmascript toggle, and WASM ABI round-trip" {
+    let h = art_init(DEFAULT_SEED)
+    assert h != 0u64
+    assert art_cell_count(h) == DEFAULT_TARGET_CELLS
+    assert art_step(h, 1.0f32 / 60.0f32) == 1u32
+
+    let empty_f32: [f32; 0] = []
+    assert art_read_cells(h, mut empty_f32) == DEFAULT_TARGET_CELLS * CELL_STRIDE.to_u32()
+
+    let cells_buf: [f32; 1200] = [0.0f32; 1200]
+    let read_n = art_read_cells(h, mut cells_buf)
+    assert read_n == 1200u32
+    assert_all_finite(cells_buf)
+
+    let cx = cells_buf[0]
+    let cy = cells_buf[1]
+    let picked = art_pick_cell(h, cx, cy)
+    assert picked >= 0i32
+    art_set_flow_angle(h, 45.0f32)
+    assert art_get_pinned(h) == -1i32
+    art_set_pinned(h, picked)
+    assert art_get_pinned(h) == picked
+    art_set_pinned(h, -1i32)
+    assert art_get_pinned(h) == -1i32
+
+    art_stir(h, cx, cy, 1.2f32, 0.5f32)
+    assert art_step(h, 1.0f32 / 60.0f32) == 2u32
+
+    let tel: [f32; 16] = [0.0f32; 16]
+    assert art_read_telemetry(h, mut tel) == 16u32
+    assert_all_finite(tel)
+
+    assert art_script_count(h) == 2u32
+    assert art_script_get_enabled(h, 0u32) == 0u32
+    assert art_script_set_enabled(h, 0u32, 1u32) == 1u32
+    assert art_script_get_enabled(h, 0u32) == 1u32
+    for _ in 0..24u32 {
+        let _ = art_step(h, 1.0f32 / 60.0f32)
+    }
+    assert art_script_runs(h, 0u32) >= 1u64
+
+    let empty_u8: [u8; 0] = []
+    assert art_ecs_summary(h, mut empty_u8) > 0u32
+    assert art_script_read_status(h, mut empty_u8) > 0u32
+    assert art_ecs_despawn(h, 0u64) == 0u32
+
+    art_trigger_beat(h)
+    assert art_audio_cue_count(h) >= 1u32
+
+    art_destroy(h)
+}
+
+test "artery: 3 depth layers, 0-360 flow direction, and click-to-pin obstacle physics" {
+    let sim = ArterySim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+
+    // 1. Verify all 3 explicit depth layers are populated and packed back-to-front.
+    let c0: u32 = 0u32
+    let c1: u32 = 0u32
+    let c2: u32 = 0u32
+    let n = sim.scratch.count
+    for i in 0..n {
+        let lay = sim.scratch.layer[i]
+        if (lay == 0u32) {
+            c0 = c0 + 1u32
+        } else if (lay == 1u32) {
+            c1 = c1 + 1u32
+        } else if (lay == 2u32) {
+            c2 = c2 + 1u32
+        }
+    }
+    assert c0 > 500u32
+    assert c1 > 500u32
+    assert c2 > 500u32
+
+    let planes = ArteryPlanes.new()
+    sim.pack_planes(mut planes)
+    assert planes.cells[6] < 0.30f32
+    assert planes.cells[(n - 1u64) * CELL_STRIDE + 6u64] > 0.70f32
+
+    // 2. Verify 0-360 flow direction: 90 deg pushes along +Y, 180 deg pushes along -X.
+    sim.set_flow_angle(90.0f32)?
+    sim.trigger_beat()?
+    for _ in 0..20u32 {
+        sim.step(dt)?
+    }
+    let sum_vx_90: f32 = 0.0f32
+    let sum_vy_90: f32 = 0.0f32
+    for i in 0..n {
+        sum_vx_90 = sum_vx_90 + sim.scratch.vx[i]
+        sum_vy_90 = sum_vy_90 + sim.scratch.vy[i]
+    }
+    let inv_n = 1.0f32 / n.to_f32()
+    assert sum_vy_90 * inv_n > 0.05f32
+    assert abs_f32(sum_vx_90 * inv_n) < abs_f32(sum_vy_90 * inv_n)
+
+    sim.set_flow_angle(180.0f32)?
+    sim.trigger_beat()?
+    for _ in 0..25u32 {
+        sim.step(dt)?
+    }
+    let sum_vx_180: f32 = 0.0f32
+    let sum_vy_180: f32 = 0.0f32
+    for i in 0..n {
+        sum_vx_180 = sum_vx_180 + sim.scratch.vx[i]
+        sum_vy_180 = sum_vy_180 + sim.scratch.vy[i]
+    }
+    assert sum_vx_180 * inv_n < -0.05f32
+    assert abs_f32(sum_vy_180 * inv_n) < abs_f32(sum_vx_180 * inv_n)
+
+    // 3. Verify live tracking marker keeps reporting pinned cell while it continues flowing naturally.
+    sim.set_flow_angle(0.0f32)?
+    let eid = sim.cell_entities[0].index().to_i32()
+    let pin_x = sim.scratch.px[0]
+    let pin_y = sim.scratch.py[0]
+    sim.set_pinned(eid)
+    assert sim.get_pinned() == eid
+    sim.trigger_beat()?
+    for _ in 0..30u32 {
+        sim.step(dt)?
+    }
+    assert sim.get_pinned() == eid
+    assert sim.scratch.px[0] != pin_x || sim.scratch.py[0] != pin_y
+    assert planes.telemetry[10] >= 0.0f32
+
+    let other_speed_sum: f32 = 0.0f32
+    for i in 1..n {
+        let vx = sim.scratch.vx[i]
+        let vy = sim.scratch.vy[i]
+        other_speed_sum = other_speed_sum + std.f32.sqrt(vx * vx + vy * vy)
+    }
+    assert other_speed_sum / (n - 1u64).to_f32() > 0.1f32
+
+    // Clearing the tracking marker resets pinned state.
+    sim.set_pinned(-1i32)
+    assert sim.get_pinned() == -1i32
+}
+
+test "artery: no collision audio cues, pathogen injection/clear, and leukocyte chemotaxis" {
+    // 1. Only S1/S2 heart cues fire across 120 ticks (no CUE_COLLISION >= 2.5).
+    let sim = ArterySim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    let saw_s1 = false
+    let saw_s2 = false
+    let saw_collision = false
+    for _ in 0..120u32 {
+        sim.step(dt)?
+        let cues = sim.drain_audio_cues()
+        let count = cues.len() / AUDIO_CUE_STRIDE
+        for c in 0..count {
+            let kind = cues[c * AUDIO_CUE_STRIDE]
+            if (kind > 0.5f32 && kind < 1.5f32) { saw_s1 = true }
+            if (kind > 1.5f32 && kind < 2.5f32) { saw_s2 = true }
+            if (kind >= 2.5f32) { saw_collision = true }
+        }
+    }
+    assert saw_s1
+    assert saw_s2
+    assert !saw_collision
+
+    // 2. WASM inject/clear/counts round-trip.
+    let h = art_init(DEFAULT_SEED)
+    assert h != 0u64
+    let before = art_pathogen_counts(h)
+    let vir_before = before & 0xFFFFu32
+    let bac_before = (before >> 16u32) & 0xFFFFu32
+
+    let added_v = art_inject_pathogens(h, 3u32, 6u32)
+    let added_b = art_inject_pathogens(h, 4u32, 6u32)
+    assert added_v == 6u32
+    assert added_b == 6u32
+    let after = art_pathogen_counts(h)
+    assert (after & 0xFFFFu32) == vir_before + 6u32
+    assert ((after >> 16u32) & 0xFFFFu32) == bac_before + 6u32
+
+    let cleared = art_clear_pathogens(h)
+    assert cleared == vir_before + bac_before + 12u32
+    assert art_pathogen_counts(h) == 0u32
+    art_destroy(h)
+
+    // 3. Leukocyte chemotaxis converges on and neutralizes a nearby Virus.
+    let sc = FluidScratch.new()
+    sc.push_slot(-0.125f32, 0.0f32, 0.0f32, 0.0f32, 0.030f32, 0.0f32, 0.0f32, 0.5f32, 0.90f32, ROLE_LEU, 1u32)
+    sc.push_slot(0.125f32, 0.0f32, 0.0f32, 0.0f32, 0.020f32, 0.0f32, 0.0f32, 0.5f32, 1.00f32, ROLE_VIRUS, 1u32)
+    let params = ArteryParams.default()
+    params.turbulence = 0.0f32
+    params.flow_speed = 0.1f32
+    let heart = CardiacState.new()
+    let rng = Rng.new(DEFAULT_SEED)
+    let start_dx = abs_f32(sc.px[1] - sc.px[0])
+    assert start_dx > 0.24f32
+
+    let integrity_dropped = false
+    let neutralized = false
+    let sim_t = 0.0f32
+    for _ in 0..240u32 {
+        let _ = step_fluid(mut sc, params, heart, FluidGameEnv.inactive(), mut rng, sim_t, dt)
+        sim_t = sim_t + dt
+        if (sc.oxygen[1] < 0.95f32) {
+            integrity_dropped = true
+        }
+        if (sc.neutralized_slots.len() > 0u64) {
+            neutralized = true
+            break
+        }
+    }
+    assert integrity_dropped
+    assert neutralized
+}
+
+test "artery: hidden game mode syringe, propulsion, valve barrier, laser kill, victory, and stop" {
+    let dt = 1.0f32 / 60.0f32
+
+    // 1. Start enters GAME_SYRINGE, holding inject transitions to GAME_PLAYING.
+    let sim = ArterySim.new(DEFAULT_SEED)?
+    sim.game_start()?
+    assert sim.game.phase == GAME_SYRINGE
+    assert sim.w.is_alive(sim.game.player_entity)
+    assert abs_f32(sim.params.flow_angle_deg - 180.0f32) < 0.01f32
+
+    sim.game_input(16u32, 0u32)
+    for _ in 0..90u32 {
+        sim.step(dt)?
+        if (sim.game.phase == GAME_PLAYING) {
+            break
+        }
+    }
+    assert sim.game.phase == GAME_PLAYING
+    sim.game_input(0u32, 0u32)
+
+    // 2. Space tap propulsion advances upstream camera_x.
+    let cam_before = sim.game.camera_x
+    for _ in 0..30u32 {
+        sim.game_input(8u32, 1u32)
+        sim.step(dt)?
+    }
+    assert sim.game.camera_x > cam_before + 0.1f32
+
+    // 3. Laser kills a virus directly ahead of the player and awards score.
+    let score_before = sim.game.score
+    let target_slot: u64 = 0u64
+    let vx = sim.game.px + 0.35f32
+    let vy = sim.game.py
+    sim.scratch.px[target_slot] = vx
+    sim.scratch.py[target_slot] = vy
+    sim.scratch.layer[target_slot] = 2u32
+    sim.scratch.z_depth[target_slot] = 0.88f32
+    let e0 = sim.cell_entities[target_slot]
+    convert_cell_role(mut sim.w, sim.comps, e0, mut sim.scratch, target_slot, ROLE_VIRUS, 0.022f32, 1.0f32)?
+    let hit = sim.game_fire(vx, vy)?
+    assert hit == 1u32
+    assert sim.game.kills == 1u32
+    assert sim.game.score >= score_before + 150u32
+    assert sim.scratch.role[target_slot] < 0.5f32
+
+    // 4. Swept-away loss when drifting past left boundary without propelling.
+    let swept = ArterySim.new(DEFAULT_SEED)?
+    swept.game_start()?
+    swept.game_input(16u32, 1u32)
+    for _ in 0..80u32 {
+        swept.step(dt)?
+        if (swept.game.phase == GAME_PLAYING) {
+            break
+        }
+    }
+    assert swept.game.phase == GAME_PLAYING
+    swept.game_input(2u32, 0u32)
+    for _ in 0..240u32 {
+        swept.step(dt)?
+        if (swept.game.phase == GAME_LOST_SWEPT) {
+            break
+        }
+    }
+    assert swept.game.phase == GAME_LOST_SWEPT
+
+    // 5. Closed valve blocks both blood cells and the player.
+    let sc = FluidScratch.new()
+    sc.push_slot(0.18f32, 0.0f32, -1.8f32, 0.0f32, 0.022f32, 0.0f32, 0.0f32, 0.5f32, 0.95f32, ROLE_ERY, 1u32)
+    sc.push_slot(0.22f32, 0.16f32, -1.8f32, 0.0f32, 0.022f32, 0.0f32, 0.0f32, 0.5f32, 0.95f32, ROLE_ERY, 1u32)
+    let params = ArteryParams.default()
+    params.turbulence = 0.0f32
+    let heart = CardiacState.new()
+    let rng = Rng.new(DEFAULT_SEED)
+    let closed_env = FluidGameEnv {
+        active: 1u32,
+        player_x: -0.4f32,
+        player_y: 0.0f32,
+        scroll_dx: 0.0f32,
+        valve_active: 1u32,
+        valve_x: 0.0f32,
+        valve_gap: 0.0f32,
+        heart_x: HEART_DIST,
+    }
+    for _ in 0..30u32 {
+        let _ = step_fluid(mut sc, params, heart, closed_env, mut rng, 0.0f32, dt)
+    }
+    assert sc.px[0] >= 0.055f32 + 0.022f32 - 0.001f32
+    assert sc.px[1] >= 0.055f32 + 0.022f32 - 0.001f32
+
+    // Player is also blocked by closed valve right ahead.
+    let vsim = ArterySim.new(DEFAULT_SEED)?
+    vsim.game_start()?
+    vsim.game_input(16u32, 1u32)
+    for _ in 0..80u32 {
+        vsim.step(dt)?
+        if (vsim.game.phase == GAME_PLAYING) {
+            break
+        }
+    }
+    assert vsim.game.phase == GAME_PLAYING
+    vsim.game.valves[0] = ArteryValve { track_x: 0.2f32, phase_offset: -1.6f32, opening: 0.0f32, passed: false }
+    vsim.game.camera_x = 0.0f32
+    vsim.game.elapsed = 0.0f32
+    vsim.game.px = 0.05f32
+    vsim.game.py = 0.0f32
+    vsim.game.vx = 1.6f32
+    vsim.game_input(8u32, 1u32)
+    vsim.step(dt)?
+    assert vsim.game.camera_x + vsim.game.px <= 0.2f32 - 0.055f32 - 0.022f32 + 0.001f32
+
+    // 5b. Active leukocyte slows player without killing it.
+    vsim.game.valves[0] = ArteryValve { track_x: 99.0f32, phase_offset: 0.0f32, opening: 1.0f32, passed: false }
+    vsim.game.phase = GAME_PLAYING
+    vsim.game.camera_x = 0.0f32
+    vsim.game.px = 0.0f32
+    vsim.game.py = 0.0f32
+    vsim.game.vx = 0.6f32
+    vsim.game.invuln_t = 0.0f32
+    let wbc_slot: i32 = -1i32
+    for i in 0..vsim.scratch.count {
+        if (vsim.scratch.role[i] > 1.5f32 && vsim.scratch.role[i] < 2.5f32 && vsim.scratch.leu_consumed[i] < vsim.scratch.leu_capacity[i]) {
+            wbc_slot = i.to_i32()
+            break
+        }
+    }
+    if (wbc_slot >= 0i32) {
+        let ws = wbc_slot.to_u64()
+        vsim.scratch.px[ws] = 0.0f32
+        vsim.scratch.py[ws] = 0.0f32
+        vsim.scratch.z_depth[ws] = 0.86f32
+        vsim.scratch.layer[ws] = 2u32
+        vsim.step(dt)?
+        assert vsim.game.phase == GAME_PLAYING
+        assert vsim.game.invuln_t > 0.0f32
+        assert vsim.game.hp >= 99.0f32
+    }
+
+    // 6. Reaching the heart triggers GAME_VICTORY.
+    sim.game.camera_x = HEART_DIST - 0.4f32
+    sim.game.px = 0.25f32
+    sim.game.py = 0.0f32
+    sim.game.vx = 0.8f32
+    sim.game.invuln_t = 1.0f32
+    sim.game_input(8u32, 0u32)
+    let win_score_before = sim.game.score
+    sim.step(dt)?
+    assert sim.game.phase == GAME_VICTORY
+    assert sim.game.score >= win_score_before + 1000u32
+
+    // 7. WASM ABI round-trip and clean stop.
+    let h = art_init(DEFAULT_SEED)
+    assert h != 0u64
+    assert art_game_start(h) == 1u32
+    art_game_input(h, 16u32, 1u32)
+    let _ = art_step(h, dt)
+    let gbuf: [f32; 32] = [0.0f32; 32]
+    assert art_read_game(h, mut gbuf) == GAME_STATE_LEN.to_u32()
+    assert_all_finite(gbuf)
+    assert gbuf[0] >= 1.0f32
+    assert art_game_stop(h) == 1u32
+    let _ = art_step(h, dt)
+    assert art_read_game(h, mut gbuf) == GAME_STATE_LEN.to_u32()
+    assert gbuf[0] < 0.5f32
+    art_destroy(h)
+}
+
+test "artery: leukocyte size-based capacity (1 vs 2) and inactive white transition" {
+    let dt = 1.0f32 / 60.0f32
+    let params = ArteryParams.default()
+    params.turbulence = 0.0f32
+    params.flow_speed = 0.05f32
+    let heart = CardiacState.new()
+    let rng = Rng.new(DEFAULT_SEED)
+
+    // 1. Smaller leukocyte (base_r = 0.024 -> cap 1) consumes 1 virus, turns white/inactive, ignores 2nd virus.
+    let sc = FluidScratch.new()
+    sc.push_slot(-0.02f32, 0.0f32, 0.0f32, 0.0f32, 0.024f32 * 0.98f32, 0.0f32, 0.0f32, 0.5f32, 0.78f32, ROLE_LEU, 1u32)
+    sc.push_slot(0.02f32, 0.0f32, 0.0f32, 0.0f32, 0.020f32, 0.0f32, 0.0f32, 0.5f32, 1.0f32, ROLE_VIRUS, 1u32)
+    assert sc.leu_capacity[0] == 1u32
+    assert sc.leu_consumed[0] == 0u32
+
+    let sim_t = 0.0f32
+    for _ in 0..120u32 {
+        let _ = step_fluid(mut sc, params, heart, FluidGameEnv.inactive(), mut rng, sim_t, dt)
+        sim_t = sim_t + dt
+        if (sc.leu_consumed[0] == 1u32) {
+            break
+        }
+    }
+    assert sc.leu_consumed[0] == 1u32
+    assert sc.oxygen[0] == 0.0f32
+    assert sc.oxygen[1] == 0.0f32
+
+    sc.push_slot(sc.px[0] + 0.025f32, sc.py[0], 0.0f32, 0.0f32, 0.020f32, 0.0f32, 0.0f32, 0.5f32, 1.0f32, ROLE_VIRUS, 1u32)
+    for _ in 0..90u32 {
+        let _ = step_fluid(mut sc, params, heart, FluidGameEnv.inactive(), mut rng, sim_t, dt)
+        sim_t = sim_t + dt
+    }
+    assert sc.leu_consumed[0] == 1u32
+    assert sc.oxygen[0] == 0.0f32
+    assert sc.oxygen[2] == 1.0f32
+
+    // 2. Bigger leukocyte (base_r = 0.035 -> cap 2) consumes 1st (still active/pale), 2nd (white/inactive), ignores 3rd.
+    let sc2 = FluidScratch.new()
+    sc2.push_slot(-0.02f32, 0.0f32, 0.0f32, 0.0f32, 0.035f32 * 0.98f32, 0.0f32, 0.0f32, 0.5f32, 0.78f32, ROLE_LEU, 1u32)
+    sc2.push_slot(0.02f32, 0.0f32, 0.0f32, 0.0f32, 0.020f32, 0.0f32, 0.0f32, 0.5f32, 1.0f32, ROLE_VIRUS, 1u32)
+    assert sc2.leu_capacity[0] == 2u32
+    assert sc2.leu_consumed[0] == 0u32
+
+    let sim_t2 = 0.0f32
+    for _ in 0..120u32 {
+        let _ = step_fluid(mut sc2, params, heart, FluidGameEnv.inactive(), mut rng, sim_t2, dt)
+        sim_t2 = sim_t2 + dt
+        if (sc2.leu_consumed[0] == 1u32) {
+            break
+        }
+    }
+    assert sc2.leu_consumed[0] == 1u32
+    assert sc2.oxygen[0] > 0.15f32
+    assert sc2.oxygen[1] == 0.0f32
+
+    sc2.push_slot(sc2.px[0] + 0.025f32, sc2.py[0], 0.0f32, 0.0f32, 0.020f32, 0.0f32, 0.0f32, 0.5f32, 1.0f32, ROLE_VIRUS, 1u32)
+    for _ in 0..120u32 {
+        let _ = step_fluid(mut sc2, params, heart, FluidGameEnv.inactive(), mut rng, sim_t2, dt)
+        sim_t2 = sim_t2 + dt
+        if (sc2.leu_consumed[0] == 2u32) {
+            break
+        }
+    }
+    assert sc2.leu_consumed[0] == 2u32
+    assert sc2.oxygen[0] == 0.0f32
+    assert sc2.oxygen[2] == 0.0f32
+
+    sc2.push_slot(sc2.px[0] + 0.025f32, sc2.py[0], 0.0f32, 0.0f32, 0.020f32, 0.0f32, 0.0f32, 0.5f32, 1.0f32, ROLE_VIRUS, 1u32)
+    for _ in 0..90u32 {
+        let _ = step_fluid(mut sc2, params, heart, FluidGameEnv.inactive(), mut rng, sim_t2, dt)
+        sim_t2 = sim_t2 + dt
+    }
+    assert sc2.leu_consumed[0] == 2u32
+    assert sc2.oxygen[0] == 0.0f32
+    assert sc2.oxygen[3] == 1.0f32
+}

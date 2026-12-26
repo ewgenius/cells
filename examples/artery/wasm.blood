@@ -1,0 +1,683 @@
+namespace examples.artery
+
+struct WasmArteryApp {
+    sim: ArterySim
+    planes: ArteryPlanes
+}
+
+priv fn copy_f32_slice(src: [f32], mut dst: [f32]) -> u32 {
+    if (dst.len() == 0u64) {
+        return src.len().to_u32()
+    }
+    let n = if (src.len() < dst.len()) { src.len() } else { dst.len() }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    n.to_u32()
+}
+
+priv fn copy_str_to_slice(src: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(src)
+    let total = bytes.len()
+    if (out.len() == 0u64) {
+        return total.to_u32()
+    }
+    let n = if (total < out.len()) { total } else { out.len() }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_u32()
+}
+
+@export("art_init")
+pub fn art_init(seed: u64) -> u64 {
+    let sim = ArterySim.new(seed) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let planes = ArteryPlanes.new()
+    sim.pack_planes(mut planes)
+    let app = WasmArteryApp { sim: move sim, planes: move planes }
+    std.hot.box_new<WasmArteryApp>(move app)
+}
+
+@export("art_destroy")
+pub fn art_destroy(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let _ = std.hot.try_box_drop<WasmArteryApp>(handle)
+}
+
+@export("art_reset")
+pub fn art_reset(handle: u64, seed: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.reset(seed) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}
+
+@export("art_step")
+pub fn art_step(handle: u64, dt: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.step(dt) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    app.sim.tick_count()
+}
+
+@export("art_set_params")
+pub fn art_set_params(
+    handle: u64,
+    bpm: f32,
+    pulse_strength: f32,
+    target_cells: u32,
+    viscosity: f32,
+    stiffness: f32,
+    flow_speed: f32,
+) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.set_params(bpm, pulse_strength, target_cells, viscosity, stiffness, flow_speed) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("art_set_paused")
+pub fn art_set_paused(handle: u64, paused: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.set_paused(paused != 0u32) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("art_set_flow_angle")
+pub fn art_set_flow_angle(handle: u64, angle_deg: f32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.set_flow_angle(angle_deg) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("art_set_pinned")
+pub fn art_set_pinned(handle: u64, entity_idx: i32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.set_pinned(entity_idx)
+}
+
+@export("art_get_pinned")
+pub fn art_get_pinned(handle: u64) -> i32 {
+    if (handle == 0u64) {
+        return -1i32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return -1i32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.get_pinned()
+}
+
+@export("art_inject_pathogens")
+pub fn art_inject_pathogens(handle: u64, role: u32, count: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    let added = app.sim.inject_pathogens(role, count) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    added
+}
+
+@export("art_clear_pathogens")
+pub fn art_clear_pathogens(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    let cleared = app.sim.clear_pathogens() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    cleared
+}
+
+@export("art_pathogen_counts")
+pub fn art_pathogen_counts(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.pathogen_counts_packed()
+}
+
+@export("art_trigger_beat")
+pub fn art_trigger_beat(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.trigger_beat() catch {
+        err => { let _ = err },
+    }
+    app.sim.pack_planes(mut app.planes)
+}
+
+@export("art_stir")
+pub fn art_stir(handle: u64, wx: f32, wy: f32, vx: f32, vy: f32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.stir(wx, wy, vx, vy)
+}
+
+@export("art_pick_cell")
+pub fn art_pick_cell(handle: u64, wx: f32, wy: f32) -> i32 {
+    if (handle == 0u64) {
+        return -1i32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return -1i32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.pick_cell(wx, wy)
+}
+
+@export("art_cell_count")
+pub fn art_cell_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    (app.planes.cells.len() / CELL_STRIDE).to_u32()
+}
+
+@export("art_read_cells")
+pub fn art_read_cells(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    copy_f32_slice(app.planes.cells.view_of(), mut out)
+}
+
+@export("art_read_telemetry")
+pub fn art_read_telemetry(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    copy_f32_slice(app.planes.telemetry.view_of(), mut out)
+}
+
+@export("art_game_start")
+pub fn art_game_start(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.game_start() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}
+
+@export("art_game_stop")
+pub fn art_game_stop(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.game_stop() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}
+
+@export("art_game_input")
+pub fn art_game_input(handle: u64, mask: u32, propel_tap: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.game_input(mask, propel_tap)
+}
+
+@export("art_game_fire")
+pub fn art_game_fire(handle: u64, wx: f32, wy: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    let hit = app.sim.game_fire(wx, wy) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    hit
+}
+
+@export("art_read_game")
+pub fn art_read_game(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    copy_f32_slice(app.planes.game.view_of(), mut out)
+}
+
+@export("art_audio_cue_count")
+pub fn art_audio_cue_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.peek_audio_cue_count()
+}
+
+@export("art_read_audio_cues")
+pub fn art_read_audio_cues(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    if (out.len() == 0u64) {
+        return app.sim.peek_audio_cue_len()
+    }
+    let cues = app.sim.drain_audio_cues()
+    copy_f32_slice(cues.view_of(), mut out)
+}
+
+@export("art_script_count")
+pub fn art_script_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.script_count()
+}
+
+@export("art_script_get_enabled")
+pub fn art_script_get_enabled(handle: u64, slot_id: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    if (app.sim.script_get_enabled(slot_id)) { 1u32 } else { 0u32 }
+}
+
+@export("art_script_set_enabled")
+pub fn art_script_set_enabled(handle: u64, slot_id: u32, enabled: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    if (app.sim.script_set_enabled(slot_id, enabled != 0u32)) { 1u32 } else { 0u32 }
+}
+
+@export("art_script_get_name")
+pub fn art_script_get_name(handle: u64, slot_id: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_read_name(slot_id), mut out)
+}
+
+@export("art_script_get_source")
+pub fn art_script_get_source(handle: u64, slot_id: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_read_source(slot_id), mut out)
+}
+
+@export("art_script_set_source")
+pub fn art_script_set_source(handle: u64, slot_id: u32, enabled: u32, src: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let text = std.text.from_utf8_slice(src) catch {
+        std.Malformed { .. } => return 0u32,
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    if (app.sim.script_upsert(slot_id, enabled != 0u32, text)) { 1u32 } else { 0u32 }
+}
+
+@export("art_script_get_error")
+pub fn art_script_get_error(handle: u64, slot_id: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_read_error(slot_id), mut out)
+}
+
+@export("art_script_runs")
+pub fn art_script_runs(handle: u64, slot_id: u32) -> u64 {
+    if (handle == 0u64) {
+        return 0u64
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u64
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.script_runs(slot_id)
+}
+
+@export("art_script_read_status")
+pub fn art_script_read_status(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_status_json(), mut out)
+}
+
+@export("art_ecs_summary")
+pub fn art_ecs_summary(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_summary_json(), mut out)
+}
+
+@export("art_ecs_archetype")
+pub fn art_ecs_archetype(handle: u64, arch_id: u32, offset: u32, limit: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_archetype_entities_json(arch_id, offset.to_u64(), limit.to_u64()), mut out)
+}
+
+@export("art_ecs_entity")
+pub fn art_ecs_entity(handle: u64, entity_raw: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.sync_entity_by_raw(entity_raw) catch {
+        err => { let _ = err },
+    }
+    copy_str_to_slice(app.sim.w.inspect_entity_json(entity_raw), mut out)
+}
+
+@export("art_ecs_set_floats")
+pub fn art_ecs_set_floats(handle: u64, entity_raw: u64, comp_raw: u32, vals: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_floats(entity_raw, comp_raw, vals)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}
+
+@export("art_ecs_set_word")
+pub fn art_ecs_set_word(handle: u64, entity_raw: u64, comp_raw: u32, value: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_word(entity_raw, comp_raw, value)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}
+
+@export("art_ecs_set_bytes")
+pub fn art_ecs_set_bytes(handle: u64, entity_raw: u64, comp_raw: u32, bytes: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_bytes(entity_raw, comp_raw, bytes)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}
+
+@export("art_ecs_toggle_component")
+pub fn art_ecs_toggle_component(handle: u64, entity_raw: u64, comp_raw: u32, add: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    if (!app.sim.w.inspect_toggle_component(entity_raw, comp_raw, add != 0u32)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}
+
+@export("art_ecs_set_enabled")
+pub fn art_ecs_set_enabled(handle: u64, entity_raw: u64, comp_raw: u32, enabled: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_enabled(entity_raw, comp_raw, enabled != 0u32)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}
+
+@export("art_ecs_despawn")
+pub fn art_ecs_despawn(handle: u64, entity_raw: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    if (!app.sim.can_inspect_despawn(entity_raw)) {
+        return 0u32
+    }
+    if (!app.sim.w.inspect_despawn(entity_raw)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, 0u32) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}

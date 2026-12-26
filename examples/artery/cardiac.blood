@@ -1,0 +1,418 @@
+namespace examples.artery
+
+@derive(Copy)
+pub struct CardiacState {
+    pub phase: f32
+    pub systole_wave: f32
+    pub diastole_wave: f32
+    pub pressure_mmhg: f32
+    pub beat_count: u32
+    pub flow_flux: f32
+    pub pending_beat: f32
+    pub last_flux: f32
+}
+
+pub fn CardiacState.new() -> CardiacState {
+    CardiacState {
+        phase: 0.0f32,
+        systole_wave: 0.0f32,
+        diastole_wave: 1.0f32,
+        pressure_mmhg: 78.0f32,
+        beat_count: 0u32,
+        flow_flux: 0.08f32,
+        pending_beat: 0.0f32,
+        last_flux: 0.08f32,
+    }
+}
+
+pub fn write_cardiac_to_world(
+    mut w: cells.World,
+    ctrl_entity: cells.EntityId,
+    comps: ArteryComponents,
+    heart: CardiacState,
+) fails { cells.Error } {
+    w.set_floats(ctrl_entity, comps.c_heart, [
+        heart.phase,
+        heart.systole_wave,
+        heart.diastole_wave,
+        heart.pressure_mmhg,
+        heart.beat_count.to_f32(),
+        heart.flow_flux,
+    ])?
+}
+
+pub fn read_cardiac_from_world(
+    w: cells.World,
+    ctrl_entity: cells.EntityId,
+    comps: ArteryComponents,
+    mut heart: CardiacState,
+) fails { cells.Error } {
+    if (!w.is_alive(ctrl_entity) || !w.has_component(ctrl_entity, comps.c_heart)) {
+        return
+    }
+    heart.phase = clamp_f32(finite_or(w.get_float_lane(ctrl_entity, comps.c_heart, 0u64)?, heart.phase), 0.0f32, 0.9999f32)
+    heart.systole_wave = clamp_f32(finite_or(w.get_float_lane(ctrl_entity, comps.c_heart, 1u64)?, heart.systole_wave), 0.0f32, 2.0f32)
+    heart.diastole_wave = clamp_f32(finite_or(w.get_float_lane(ctrl_entity, comps.c_heart, 2u64)?, heart.diastole_wave), 0.0f32, 2.0f32)
+    heart.pressure_mmhg = clamp_f32(finite_or(w.get_float_lane(ctrl_entity, comps.c_heart, 3u64)?, heart.pressure_mmhg), 40.0f32, 220.0f32)
+    let bc = finite_or(w.get_float_lane(ctrl_entity, comps.c_heart, 4u64)?, heart.beat_count.to_f32())
+    if (bc >= 0.0f32) {
+        heart.beat_count = (bc + 0.5f32).to_u32()
+    }
+    heart.flow_flux = clamp_f32(finite_or(w.get_float_lane(ctrl_entity, comps.c_heart, 5u64)?, heart.flow_flux), 0.0f32, 4.0f32)
+}
+
+pub fn step_cardiac(
+    mut heart: CardiacState,
+    bpm: f32,
+    pulse_strength: f32,
+    dt: f32,
+    mut audio_cues: Vec<f32>,
+) {
+    let safe_bpm = clamp_f32(finite_or(bpm, 72.0f32), 36.0f32, 180.0f32)
+    let safe_pulse = clamp_f32(finite_or(pulse_strength, 1.0f32), 0.1f32, 2.2f32)
+    let prev_phase = heart.phase
+    let next_phase = prev_phase + (safe_bpm / 60.0f32) * dt
+
+    let wrapped = next_phase >= 1.0f32
+    let p = next_phase
+    while (p >= 1.0f32) {
+        p = p - 1.0f32
+    }
+    if (p < 0.0f32) {
+        p = 0.0f32
+    }
+    heart.phase = p
+
+    // Smooth Windkessel-inspired pulsatile arterial wave:
+    // sharp systolic peak [0.04, 0.34], dicrotic closure notch around 0.38, gentle diastolic runoff.
+    let sys = 0.0f32
+    if (p >= 0.04f32 && p <= 0.34f32) {
+        let t = (p - 0.04f32) / 0.30f32
+        let s = std.f32.sin(t * PI)
+        sys = s * s * (0.72f32 + 0.28f32 * std.f32.sin(t * PI * 0.5f32))
+    }
+
+    let dicrotic = 0.0f32
+    if (p >= 0.34f32 && p <= 0.54f32) {
+        let td = (p - 0.34f32) / 0.20f32
+        let sd = std.f32.sin(td * PI)
+        dicrotic = 0.24f32 * sd * sd
+    }
+
+    let runoff = 0.0f32
+    if (p > 0.34f32) {
+        let tr = (p - 0.34f32) / 0.66f32
+        let inv = 1.0f32 - tr
+        runoff = inv * inv * inv * 0.16f32
+    } else if (p < 0.04f32) {
+        runoff = 0.01f32
+    }
+
+    // Decay manual beat overdrive smoothly across systolic pulse.
+    heart.pending_beat = max_f32(0.0f32, heart.pending_beat - dt * 2.2f32)
+    let boost = heart.pending_beat * 0.65f32
+
+    // Low inter-beat baseline (~0.08) so each systolic ejection surges dramatically (~5x-6x baseline).
+    let wave = clamp_f32(sys + dicrotic + runoff + boost, 0.0f32, 2.0f32)
+    heart.systole_wave = clamp_f32(sys + dicrotic * 0.55f32 + boost, 0.0f32, 2.0f32)
+    heart.diastole_wave = clamp_f32(1.0f32 - sys * 0.90f32, 0.0f32, 1.0f32)
+
+    heart.last_flux = heart.flow_flux
+    let raw_flux = 0.08f32 + (1.68f32 * wave) * safe_pulse
+    heart.flow_flux = clamp_f32(raw_flux, 0.08f32, 3.4f32)
+
+    // Arterial pressure oscillates ~78..134 mmHg at pulse_strength = 1.0.
+    let diastolic_base = 78.0f32
+    let pulse_mmhg = 56.0f32 * safe_pulse
+    heart.pressure_mmhg = clamp_f32(diastolic_base + pulse_mmhg * clamp_f32(wave, 0.0f32, 1.5f32), 55.0f32, 200.0f32)
+
+    // Emit S1 ("lub") crossing phase 0.06 and S2 ("dub") crossing phase 0.38.
+    let crossed_s1 = (!wrapped && prev_phase < 0.06f32 && p >= 0.06f32)
+        || (wrapped && (prev_phase < 0.06f32 || p >= 0.06f32))
+    if (crossed_s1) {
+        heart.beat_count = heart.beat_count + 1u32
+        push_audio_cue(
+            mut audio_cues,
+            CUE_S1_LUB,
+            clamp_f32(0.72f32 + 0.38f32 * safe_pulse, 0.2f32, 1.8f32),
+            clamp_f32(0.92f32 + (safe_bpm - 72.0f32) * 0.0025f32, 0.7f32, 1.4f32),
+            safe_bpm,
+            p,
+            heart.flow_flux,
+        )
+    }
+
+    let crossed_s2 = (!wrapped && prev_phase < 0.38f32 && p >= 0.38f32)
+        || (wrapped && (prev_phase < 0.38f32 || p >= 0.38f32))
+    if (crossed_s2) {
+        push_audio_cue(
+            mut audio_cues,
+            CUE_S2_DUB,
+            clamp_f32(0.50f32 + 0.28f32 * safe_pulse, 0.15f32, 1.5f32),
+            clamp_f32(1.12f32 + (safe_bpm - 72.0f32) * 0.0025f32, 0.8f32, 1.6f32),
+            safe_bpm,
+            p,
+            heart.flow_flux,
+        )
+    }
+}
+
+pub fn trigger_manual_beat(
+    mut heart: CardiacState,
+    bpm: f32,
+    pulse_strength: f32,
+    mut audio_cues: Vec<f32>,
+) {
+    let safe_bpm = clamp_f32(finite_or(bpm, 72.0f32), 36.0f32, 180.0f32)
+    let safe_pulse = clamp_f32(finite_or(pulse_strength, 1.0f32), 0.1f32, 2.2f32)
+    heart.phase = 0.065f32
+    heart.pending_beat = 1.0f32
+    heart.systole_wave = clamp_f32(1.15f32 + 0.45f32 * safe_pulse, 0.5f32, 2.0f32)
+    heart.diastole_wave = 0.08f32
+    heart.beat_count = heart.beat_count + 1u32
+    heart.flow_flux = clamp_f32(0.45f32 + 1.85f32 * safe_pulse, 0.4f32, 3.4f32)
+    heart.pressure_mmhg = clamp_f32(82.0f32 + 64.0f32 * safe_pulse, 65.0f32, 200.0f32)
+    push_audio_cue(
+        mut audio_cues,
+        CUE_S1_LUB,
+        clamp_f32(0.95f32 + 0.45f32 * safe_pulse, 0.3f32, 1.9f32),
+        1.0f32,
+        safe_bpm,
+        heart.phase,
+        heart.flow_flux,
+    )
+}
+
+pub fn role_tag_component(comps: ArteryComponents, role: f32) -> cells.ComponentId {
+    if (role > 3.5f32) {
+        comps.c_bacteria
+    } else if (role > 2.5f32) {
+        comps.c_virus
+    } else if (role > 1.5f32) {
+        comps.c_leu
+    } else if (role > 0.5f32) {
+        comps.c_plt
+    } else {
+        comps.c_ery
+    }
+}
+
+pub fn convert_cell_role(
+    mut w: cells.World,
+    comps: ArteryComponents,
+    e: cells.EntityId,
+    mut sc: FluidScratch,
+    slot: u64,
+    new_role: f32,
+    new_radius: f32,
+    new_oxygen: f32,
+) fails { cells.Error } {
+    sc.role[slot] = new_role
+    sc.rad[slot] = new_radius
+    sc.oxygen[slot] = new_oxygen
+    sc.leu_consumed[slot] = 0u32
+    sc.leu_capacity[slot] = if (new_role > 1.5f32 && new_role < 2.5f32) {
+        leu_capacity_for_radius(new_radius, sc.layer[slot])
+    } else {
+        0u32
+    }
+    if (!w.is_alive(e)) {
+        return
+    }
+    let new_tag = role_tag_component(comps, new_role)
+    if (comps.c_ery != new_tag && w.has_component(e, comps.c_ery)) {
+        let _ = w.remove_component(e, comps.c_ery)?
+    }
+    if (comps.c_plt != new_tag && w.has_component(e, comps.c_plt)) {
+        let _ = w.remove_component(e, comps.c_plt)?
+    }
+    if (comps.c_leu != new_tag && w.has_component(e, comps.c_leu)) {
+        let _ = w.remove_component(e, comps.c_leu)?
+    }
+    if (comps.c_virus != new_tag && w.has_component(e, comps.c_virus)) {
+        let _ = w.remove_component(e, comps.c_virus)?
+    }
+    if (comps.c_bacteria != new_tag && w.has_component(e, comps.c_bacteria)) {
+        let _ = w.remove_component(e, comps.c_bacteria)?
+    }
+    if (!w.has_component(e, new_tag)) {
+        w.add_tag(e, new_tag)?
+    }
+    if (w.has_component(e, comps.c_cell)) {
+        w.set_floats(e, comps.c_cell, [
+            sc.rad[slot],
+            sc.ang[slot],
+            sc.omega[slot],
+            sc.z_depth[slot],
+            sc.oxygen[slot],
+            sc.age[slot],
+        ])?
+    }
+}
+
+pub fn spawn_cell_entity(
+    mut w: cells.World,
+    comps: ArteryComponents,
+    mut rng: Rng,
+    x: f32,
+    y: f32,
+    flow_angle_deg: f32,
+    mut scratch: FluidScratch,
+    mut cell_entities: Vec<cells.EntityId>,
+) fails { cells.Error } {
+    if (scratch.count >= MAX_CELLS) {
+        return
+    }
+
+    // 3 explicit depth layers for clean back-to-front parallax and partitioned SPH:
+    // Layer 0 (deep ~38%): z in [0.06, 0.24], radius 0.78x, speed 0.68x
+    // Layer 1 (mid  ~36%): z in [0.42, 0.60], radius 0.98x, speed 1.00x
+    // Layer 2 (fore ~26%): z in [0.78, 0.96], radius 1.22x, speed 1.18x
+    let layer_roll = rng.range(0.0f32, 1.0f32)
+    let layer_id: u32 = 0u32
+    let z_depth: f32 = 0.15f32
+    let rad_scale: f32 = 0.78f32
+    let layer_speed: f32 = 0.68f32
+    if (layer_roll >= 0.74f32) {
+        layer_id = 2u32
+        z_depth = rng.range(0.78f32, 0.96f32)
+        rad_scale = 1.22f32
+        layer_speed = 1.18f32
+    } else if (layer_roll >= 0.38f32) {
+        layer_id = 1u32
+        z_depth = rng.range(0.42f32, 0.60f32)
+        rad_scale = 0.98f32
+        layer_speed = 1.00f32
+    } else {
+        layer_id = 0u32
+        z_depth = rng.range(0.06f32, 0.24f32)
+        rad_scale = 0.78f32
+        layer_speed = 0.68f32
+    }
+
+    let roll = rng.range(0.0f32, 1.0f32)
+    let role = ROLE_ERY
+    let base_r = 0.021f32
+    let tag_comp = comps.c_ery
+    let oxygen = rng.range(0.86f32, 0.99f32)
+    if (roll >= 0.9994f32) {
+        role = ROLE_VIRUS
+        base_r = rng.range(0.016f32, 0.022f32)
+        oxygen = 1.0f32
+        tag_comp = comps.c_virus
+    } else if (roll >= 0.9988f32) {
+        role = ROLE_BACTERIA
+        base_r = rng.range(0.022f32, 0.029f32)
+        oxygen = 1.0f32
+        tag_comp = comps.c_bacteria
+    } else if (roll >= 0.9768f32) {
+        role = ROLE_LEU
+        let big_leu = rng.range(0.0f32, 1.0f32) >= 0.5f32
+        base_r = if (big_leu) {
+            rng.range(0.031f32, 0.038f32)
+        } else {
+            rng.range(0.022f32, 0.027f32)
+        }
+        oxygen = 0.78f32
+        tag_comp = comps.c_leu
+    } else if (roll >= 0.8770f32) {
+        role = ROLE_PLT
+        base_r = rng.range(0.008f32, 0.011f32)
+        tag_comp = comps.c_plt
+    } else {
+        role = ROLE_ERY
+        base_r = rng.range(0.018f32, 0.024f32)
+        tag_comp = comps.c_ery
+    }
+    let radius = base_r * rad_scale
+
+    let angle = rng.range(0.0f32, TWO_PI)
+    let omega = rng.range(-1.6f32, 1.6f32)
+    let rad_a = wrap_angle_deg(flow_angle_deg) * (PI / 180.0f32)
+    let dir_x = std.f32.cos(rad_a)
+    let dir_y = std.f32.sin(rad_a)
+    let perp_x = -dir_y
+    let perp_y = dir_x
+    let lat = x * perp_x + y * perp_y
+    let lat_norm = clamp_f32(abs_f32(lat) / max_f32(DOMAIN_HALF_Y, 0.2f32), 0.0f32, 1.0f32)
+    let t_lat = max_f32(0.0f32, 1.0f32 - 0.86f32 * lat_norm * lat_norm)
+    let profile = max_f32(0.14f32, t_lat * std.f32.sqrt(t_lat))
+    let speed0 = 0.24f32 * profile * layer_speed
+    let vx = dir_x * speed0 + rng.range(-0.04f32, 0.04f32)
+    let vy = dir_y * speed0 + rng.range(-0.04f32, 0.04f32)
+
+    let e = w.spawn_with([comps.c_pos, comps.c_vel, comps.c_cell, comps.c_fluid, tag_comp])?
+    w.set_floats(e, comps.c_pos, [x, y])?
+    w.set_floats(e, comps.c_vel, [vx, vy])?
+    w.set_floats(e, comps.c_cell, [radius, angle, omega, z_depth, oxygen, 0.0f32])?
+    w.set_floats(e, comps.c_fluid, [1.0f32, 0.0f32, 0.0f32, 0.0f32])?
+
+    cell_entities.push(e)
+    scratch.push_slot(x, y, vx, vy, radius, angle, omega, z_depth, oxygen, role, layer_id)
+}
+
+pub fn reconcile_cell_population(
+    mut w: cells.World,
+    comps: ArteryComponents,
+    mut rng: Rng,
+    target_cells: u32,
+    flow_angle_deg: f32,
+    mut scratch: FluidScratch,
+    mut cell_entities: Vec<cells.EntityId>,
+) fails { cells.Error } {
+    let want = target_cells.to_u64()
+    let capped = if (want > MAX_CELLS) {
+        MAX_CELLS
+    } else if (want < MIN_CELLS.to_u64()) {
+        MIN_CELLS.to_u64()
+    } else {
+        want
+    }
+
+    let rad_a = wrap_angle_deg(flow_angle_deg) * (PI / 180.0f32)
+    let dir_x = std.f32.cos(rad_a)
+    let dir_y = std.f32.sin(rad_a)
+
+    // Spawn newcomers smoothly along the active upstream edge so pulses sweep them into frame.
+    let spawn_budget: u64 = 256u64
+    let spawned: u64 = 0u64
+    while (scratch.count < capped && spawned < spawn_budget) {
+        let sx = rng.range(-DOMAIN_HALF_X, DOMAIN_HALF_X)
+        let sy = rng.range(-DOMAIN_HALF_Y + 0.06f32, DOMAIN_HALF_Y - 0.06f32)
+        if (abs_f32(dir_x) >= abs_f32(dir_y)) {
+            if (dir_x >= 0.0f32) {
+                sx = rng.range(-DOMAIN_HALF_X - 0.08f32, -DOMAIN_HALF_X + 0.14f32)
+            } else {
+                sx = rng.range(DOMAIN_HALF_X - 0.14f32, DOMAIN_HALF_X + 0.08f32)
+            }
+        } else {
+            if (dir_y >= 0.0f32) {
+                sy = rng.range(-DOMAIN_HALF_Y - 0.06f32, -DOMAIN_HALF_Y + 0.12f32)
+            } else {
+                sy = rng.range(DOMAIN_HALF_Y - 0.12f32, DOMAIN_HALF_Y + 0.06f32)
+            }
+        }
+        spawn_cell_entity(mut w, comps, mut rng, sx, sy, flow_angle_deg, mut scratch, mut cell_entities)?
+        spawned = spawned + 1u64
+    }
+
+    let despawn_budget: u64 = 256u64
+    let removed: u64 = 0u64
+    while (scratch.count > capped && removed < despawn_budget) {
+        if (cell_entities.is_empty()) {
+            scratch.count = 0u64
+            break
+        }
+        let e = cell_entities.pop() catch {
+            std.NotFound => {
+                scratch.count = 0u64
+                break
+            },
+        }
+        if (w.is_alive(e)) {
+            w.despawn(e)?
+        }
+        scratch.count = scratch.count - 1u64
+        removed = removed + 1u64
+    }
+}

@@ -1,0 +1,32 @@
+namespace examples.artery
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$msg\n") catch {
+        err => {
+            std.sys.Stdio.eprintln("write_out failed: ${std.text.show(err)}")
+        },
+    }
+}
+
+priv fn run_headless() -> u8 needs { std.sys.Stdio } fails { cells.Error } {
+    let sim = ArterySim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..120u32 {
+        sim.step(dt)?
+    }
+    let planes = ArteryPlanes.new()
+    sim.pack_planes(mut planes)
+    write_line("cells Artery Flow ECS (abi=$ABI_VERSION, entities=${sim.w.live_count()}, cells=${sim.cell_count()}, beats=${sim.heart.beat_count}, mmhg=${planes.telemetry[5]})")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_headless() catch {
+            err => {
+                std.sys.Stdio.eprintln("artery error: ${std.text.show(err)}")
+                1u8
+            },
+        }
+    }
+}

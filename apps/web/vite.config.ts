@@ -13,6 +13,7 @@ export default defineConfig({
 				rollupOptions: {
 					input: {
 						main: resolve(rootDir, "index.html"),
+						bloodstream: resolve(rootDir, "bloodstream/index.html"),
 						game: resolve(rootDir, "game/index.html"),
 						flock: resolve(rootDir, "flock/index.html"),
 						neoncity: resolve(rootDir, "neoncity/index.html"),
