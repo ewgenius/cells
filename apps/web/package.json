@@ -4,6 +4,7 @@
 	"type": "module",
 	"scripts": {
 		"build:wasm": "./build_wasm.sh",
+		"build:og": "node scripts/generate_og.mjs",
 		"dev": "pnpm run build:wasm && cf dev",
 		"build": "pnpm run build:wasm && cf build",
 		"deploy": "pnpm run build:wasm && cf deploy",
