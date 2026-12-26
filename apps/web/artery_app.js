@@ -457,6 +457,7 @@ async function boot() {
   let sim = null;
   let paused = false;
   let gamePhase = 0;
+  let prevGameCamX = 0;
   let gameInputMask = 0;
   let pendingPropelTap = 0;
   let hoveredEntityIdx = -1;
@@ -1423,6 +1424,10 @@ async function boot() {
       hoveredEntityIdx = isPointOverHeroText(pointerX, pointerY) ? -1 : pickAtScreen(pointerX, pointerY);
     }
 
+    const curCamX = sim.gameState[11] || 0;
+    const scrollDx = gamePhase === 2 ? Math.max(0, curCamX - prevGameCamX) : 0;
+    prevGameCamX = curCamX;
+
     const tel = sim.telemetry;
     renderer.render({
       cells: sim.cells,
@@ -1439,6 +1444,7 @@ async function boot() {
       flowSpeed: params.flowSpeed,
       viscosity: params.viscosity,
       stiffness: params.stiffness,
+      scrollDx,
       zoom,
       panX,
       panY,

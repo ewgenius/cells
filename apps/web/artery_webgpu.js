@@ -434,7 +434,8 @@ fn fs_cell(frag: CellVert) -> @location(0) vec4<f32> {
     if (rFast > 1.08) { discard; }
     let mFast = 1.0 - smoothstep(0.68, 1.06, rFast);
     let dimple = mix(0.65, 1.0, smoothstep(0.08, 0.58, rFast));
-    let baseC = mix(vec3<f32>(0.24, 0.012, 0.024), vec3<f32>(0.54, 0.034, 0.058), cellOxy) * dimple * dofShade;
+    let rimHi = vec3<f32>(0.24, 0.025, 0.04) * smoothstep(0.45, 0.88, rFast) * dofShade;
+    let baseC = mix(vec3<f32>(0.24, 0.012, 0.024), vec3<f32>(0.54, 0.034, 0.058), cellOxy) * dimple * dofShade + rimHi;
     return vec4<f32>(clamp(baseC, vec3<f32>(0.0), vec3<f32>(1.0)), mFast * dofAlpha);
   }
 
@@ -1289,19 +1290,21 @@ fn fs_game(frag: GameVert) -> @location(0) vec4<f32> {
 }
 `;
 
-const COMP_GRID_W = 192;
-const COMP_GRID_H = 108;
-const COMP_LAYERS = 3;
-const COMP_LAYER_CELLS = COMP_GRID_W * COMP_GRID_H; // 20736
-const COMP_TOTAL_BUCKETS = COMP_LAYER_CELLS * COMP_LAYERS; // 62208
-const COMP_GRID_BYTES = COMP_TOTAL_BUCKETS * 3 * 4; // 746496
+const COMP_HASH_SIZE = 524288;
+const COMP_HASH_BYTES = COMP_HASH_SIZE * 4; // 2 MB
 
 const ARTERY_COMPUTE_WGSL = /* wgsl */ `
-const COMP_GRID_W: u32 = 192u;
-const COMP_GRID_H: u32 = 108u;
-const COMP_LAYERS: u32 = 3u;
-const COMP_LAYER_CELLS: u32 = 20736u;
-const COMP_TOTAL_BUCKETS: u32 = 62208u;
+const COMP_HASH_SIZE: u32 = 524288u;
+const COMP_HASH_MASK: u32 = 524287u;
+const SPH_H: f32 = 0.056;
+const SPH_H2: f32 = 0.003136;
+const SPH_INV_H: f32 = 17.857143;
+const SPH_INV_H2: f32 = 318.87755;
+const RHO0: f32 = 1.35;
+const MAX_NEIGHBORS: u32 = 8u;
+const MAX_VISITS: u32 = 16u;
+const MAX_CELL_SPD: f32 = 5.5;
+const TWO_PI_C: f32 = 6.2831853;
 
 struct CompUniforms {
   c0: vec4<f32>, // gpuCount, dt, simTime, domainScale
@@ -1315,8 +1318,10 @@ struct CompUniforms {
 };
 
 @group(0) @binding(0) var<uniform> compU: CompUniforms;
-@group(0) @binding(1) var<storage, read_write> gpuCells: array<f32>;
-@group(0) @binding(2) var<storage, read_write> gpuGrid: array<atomic<i32>>;
+@group(0) @binding(1) var<storage, read> gpuCellsSrc: array<f32>;
+@group(0) @binding(2) var<storage, read_write> gpuCellsDst: array<f32>;
+@group(0) @binding(3) var<storage, read_write> gpuHead: array<atomic<i32>>;
+@group(0) @binding(4) var<storage, read_write> gpuNext: array<i32>;
 
 fn compHashU32(val: u32) -> u32 {
   var x = val;
@@ -1330,6 +1335,12 @@ fn compHashU32(val: u32) -> u32 {
 
 fn compRand(seed: u32) -> f32 {
   return f32(compHashU32(seed) & 0x00ffffffu) / 16777216.0;
+}
+
+fn compHashCell(gx: i32, gy: i32, lay: u32) -> u32 {
+  let ux = bitcast<u32>(gx);
+  let uy = bitcast<u32>(gy);
+  return ((ux * 73856093u) ^ (uy * 19349663u) ^ (lay * 83492791u)) & COMP_HASH_MASK;
 }
 
 @compute @workgroup_size(256)
@@ -1380,74 +1391,64 @@ fn cs_init_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
   let role = select(0.0, 1.0, isPlt);
   let baseR = select(mix(0.018, 0.024, r4), mix(0.008, 0.011, r4), isPlt);
   let rad = baseR * radScale;
-  let ang = r5 * 6.2831853;
+  let ang = r5 * TWO_PI_C;
 
   let angCos = cos(flowAngleRad);
   let angSin = sin(flowAngleRad);
   let flowV = -x * angSin + y * angCos;
-  let normV = clamp(abs(flowV) / max(veinHalfY, 0.1), 0.0, 1.0);
-  let pois = max(0.28, 1.0 - 0.72 * normV * normV);
-  let spd = mix(0.32, 0.52, r6) * flowSpeed * pois * layerSpeed;
+  let latNorm = clamp(abs(flowV) / max(veinHalfY, 0.2), 0.0, 1.0);
+  let tLat = max(0.0, 1.0 - 0.86 * latNorm * latNorm);
+  let profile = max(0.14, tLat * sqrt(tLat));
+  let spd = 0.24 * flowSpeed * profile * layerSpeed;
 
-  let vx = angCos * spd;
-  let vy = angSin * spd;
-  let oxy = select(mix(0.56, 0.98, r6), mix(0.44, 0.84, r6), isPlt);
+  let vx = angCos * spd + (r6 - 0.5) * 0.08;
+  let vy = angSin * spd + (r5 - 0.5) * 0.08;
+  let oxy = mix(0.86, 0.99, r6);
 
   let base = idx * 12u;
-  gpuCells[base + 0u] = x;
-  gpuCells[base + 1u] = y;
-  gpuCells[base + 2u] = vx;
-  gpuCells[base + 3u] = vy;
-  gpuCells[base + 4u] = rad;
-  gpuCells[base + 5u] = ang;
-  gpuCells[base + 6u] = zDepth;
-  gpuCells[base + 7u] = role;
-  gpuCells[base + 8u] = 1.0;
-  gpuCells[base + 9u] = 0.0;
-  gpuCells[base + 10u] = oxy;
-  gpuCells[base + 11u] = 1000000.0 + f32(idx);
+  gpuCellsDst[base + 0u] = x;
+  gpuCellsDst[base + 1u] = y;
+  gpuCellsDst[base + 2u] = vx;
+  gpuCellsDst[base + 3u] = vy;
+  gpuCellsDst[base + 4u] = rad;
+  gpuCellsDst[base + 5u] = ang;
+  gpuCellsDst[base + 6u] = zDepth;
+  gpuCellsDst[base + 7u] = role;
+  gpuCellsDst[base + 8u] = RHO0;
+  gpuCellsDst[base + 9u] = 0.0;
+  gpuCellsDst[base + 10u] = oxy;
+  gpuCellsDst[base + 11u] = 1000000.0 + f32(idx);
 }
 
 @compute @workgroup_size(256)
-fn cs_clear_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_clear_head(@builtin(global_invocation_id) gid: vec3<u32>) {
   let bIdx = gid.x;
-  if (bIdx >= COMP_TOTAL_BUCKETS) { return; }
-  let baseB = bIdx * 3u;
-  atomicStore(&gpuGrid[baseB + 0u], 0i);
-  atomicStore(&gpuGrid[baseB + 1u], 0i);
-  atomicStore(&gpuGrid[baseB + 2u], 0i);
+  if (bIdx >= COMP_HASH_SIZE) { return; }
+  atomicStore(&gpuHead[bIdx], -1i);
 }
 
 @compute @workgroup_size(256)
-fn cs_splat_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_build_hash(@builtin(global_invocation_id) gid: vec3<u32>) {
   let idx = gid.x;
   let gpuTotal = u32(max(compU.c0.x, 0.0));
   if (idx >= gpuTotal) { return; }
 
   let base = idx * 12u;
-  let x = gpuCells[base + 0u];
-  let y = gpuCells[base + 1u];
-  let vx = gpuCells[base + 2u];
-  let vy = gpuCells[base + 3u];
-  let zDepth = gpuCells[base + 6u];
+  let x = gpuCellsSrc[base + 0u];
+  let y = gpuCellsSrc[base + 1u];
+  let zDepth = gpuCellsSrc[base + 6u];
 
-  let extX = max(compU.c1.x + 0.14, 0.3);
-  let extY = max(compU.c1.y + 0.14, 0.3);
-
-  let u = clamp((x + extX) / (extX * 2.0), 0.0, 0.9999);
-  let v = clamp((y + extY) / (extY * 2.0), 0.0, 0.9999);
-  let gx = u32(u * f32(COMP_GRID_W));
-  let gy = u32(v * f32(COMP_GRID_H));
+  let gx = i32(floor(x * SPH_INV_H));
+  let gy = i32(floor(y * SPH_INV_H));
   let lay = select(select(0u, 1u, zDepth >= 0.33), 2u, zDepth >= 0.67);
+  let h = compHashCell(gx, gy, lay);
 
-  let baseB = (lay * COMP_LAYER_CELLS + gy * COMP_GRID_W + gx) * 3u;
-  atomicAdd(&gpuGrid[baseB + 0u], 1i);
-  atomicAdd(&gpuGrid[baseB + 1u], i32(clamp(vx, -5.0, 5.0) * 256.0));
-  atomicAdd(&gpuGrid[baseB + 2u], i32(clamp(vy, -5.0, 5.0) * 256.0));
+  let prev = atomicExchange(&gpuHead[h], i32(idx));
+  gpuNext[idx] = prev;
 }
 
 @compute @workgroup_size(256)
-fn cs_step_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_step_sph(@builtin(global_invocation_id) gid: vec3<u32>) {
   let idx = gid.x;
   let gpuTotal = u32(max(compU.c0.x, 0.0));
   if (idx >= gpuTotal) { return; }
@@ -1485,95 +1486,188 @@ fn cs_step_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
   let playerY = compU.c6.z;
 
   let base = idx * 12u;
-  var x = gpuCells[base + 0u];
-  var y = gpuCells[base + 1u];
-  var vx = gpuCells[base + 2u];
-  var vy = gpuCells[base + 3u];
-  let rad = gpuCells[base + 4u];
-  var ang = gpuCells[base + 5u];
-  let zDepth = gpuCells[base + 6u];
-  let role = gpuCells[base + 7u];
-  var rho = gpuCells[base + 8u];
-  var press = gpuCells[base + 9u];
-  let oxy = gpuCells[base + 10u];
-  let cid = gpuCells[base + 11u];
+  var x = gpuCellsSrc[base + 0u];
+  var y = gpuCellsSrc[base + 1u];
+  var vx = gpuCellsSrc[base + 2u];
+  var vy = gpuCellsSrc[base + 3u];
+  let rad = gpuCellsSrc[base + 4u];
+  var ang = gpuCellsSrc[base + 5u];
+  let zDepth = gpuCellsSrc[base + 6u];
+  let role = gpuCellsSrc[base + 7u];
+  var oxy = gpuCellsSrc[base + 10u];
+  let cid = gpuCellsSrc[base + 11u];
 
-  if (abs(domScale - prevScale) > 0.0005 && prevScale > 0.001) {
+  let rescaling = abs(domScale - prevScale) > 0.0005 && prevScale > 0.001;
+  if (rescaling) {
     let sRatio = domScale / prevScale;
     x = x * sRatio;
     y = y * sRatio;
   }
 
-  let extX = max(veinHalfX + 0.14, 0.3);
-  let extY = max(veinHalfY + 0.14, 0.3);
-  let u = clamp((x + extX) / (extX * 2.0), 0.0, 0.9999);
-  let v = clamp((y + extY) / (extY * 2.0), 0.0, 0.9999);
-  let gx = i32(u * f32(COMP_GRID_W));
-  let gy = i32(v * f32(COMP_GRID_H));
   let lay = select(select(0u, 1u, zDepth >= 0.33), 2u, zDepth >= 0.67);
-  let layerOff = lay * COMP_LAYER_CELLS;
+  var rho = 1.0;
+  var press = 0.0;
+  var fx = 0.0;
+  var fy = 0.0;
 
-  var cntL = 0.0;
-  var cntR = 0.0;
-  var cntD = 0.0;
-  var cntU = 0.0;
-  var nCnt = 0.0;
-  var nVx = 0.0;
-  var nVy = 0.0;
+  if (!rescaling) {
+    let gx = i32(floor(x * SPH_INV_H));
+    let gy = i32(floor(y * SPH_INV_H));
+    var found: u32 = 0u;
+    var visits: u32 = 0u;
 
-  for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
-    let ny = clamp(gy + oy, 0, i32(COMP_GRID_H) - 1);
-    for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
-      let nx = clamp(gx + ox, 0, i32(COMP_GRID_W) - 1);
-      let b = (layerOff + u32(ny) * COMP_GRID_W + u32(nx)) * 3u;
-      let cVal = f32(atomicLoad(&gpuGrid[b + 0u]));
-      nCnt = nCnt + cVal;
-      nVx = nVx + f32(atomicLoad(&gpuGrid[b + 1u]));
-      nVy = nVy + f32(atomicLoad(&gpuGrid[b + 2u]));
-      if (ox < 0) { cntL = cntL + cVal; }
-      if (ox > 0) { cntR = cntR + cVal; }
-      if (oy < 0) { cntD = cntD + cVal; }
-      if (oy > 0) { cntU = cntU + cVal; }
+    // Pass 1: Poly6-style density from 3x3 same-layer spatial-hash neighborhood.
+    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+      if (found >= MAX_NEIGHBORS || visits >= MAX_VISITS) { break; }
+      for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+        if (found >= MAX_NEIGHBORS || visits >= MAX_VISITS) { break; }
+        let h = compHashCell(gx + ox, gy + oy, lay);
+        var cur = atomicLoad(&gpuHead[h]);
+        while (cur >= 0i && found < MAX_NEIGHBORS && visits >= 0u && visits < MAX_VISITS) {
+          let j = u32(cur);
+          if (j != idx) {
+            visits = visits + 1u;
+            let jb = j * 12u;
+            let jz = gpuCellsSrc[jb + 6u];
+            let jLay = select(select(0u, 1u, jz >= 0.33), 2u, jz >= 0.67);
+            if (jLay == lay) {
+              let dx = x - gpuCellsSrc[jb + 0u];
+              let dy = y - gpuCellsSrc[jb + 1u];
+              let d2 = dx * dx + dy * dy;
+              if (d2 < SPH_H2) {
+                let u = (SPH_H2 - d2) * SPH_INV_H2;
+                rho = rho + u * u * u * 0.62;
+                found = found + 1u;
+              }
+            }
+          }
+          cur = gpuNext[j];
+        }
+      }
     }
+
+    rho = max(0.5, rho);
+    press = stiffness * max(0.0, rho - RHO0);
+
+    // Pass 2: Pairwise SPH pressure repulsion, shear viscosity, and soft-body collision.
+    var found2: u32 = 0u;
+    var visits2: u32 = 0u;
+    var pushX = 0.0;
+    var pushY = 0.0;
+    var impX = 0.0;
+    var impY = 0.0;
+
+    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+      if (found2 >= MAX_NEIGHBORS || visits2 >= MAX_VISITS) { break; }
+      for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+        if (found2 >= MAX_NEIGHBORS || visits2 >= MAX_VISITS) { break; }
+        let h = compHashCell(gx + ox, gy + oy, lay);
+        var cur = atomicLoad(&gpuHead[h]);
+        while (cur >= 0i && found2 < MAX_NEIGHBORS && visits2 < MAX_VISITS) {
+          let j = u32(cur);
+          if (j != idx) {
+            visits2 = visits2 + 1u;
+            let jb = j * 12u;
+            let jz = gpuCellsSrc[jb + 6u];
+            let jLay = select(select(0u, 1u, jz >= 0.33), 2u, jz >= 0.67);
+            if (jLay == lay) {
+              let dx = gpuCellsSrc[jb + 0u] - x;
+              let dy = gpuCellsSrc[jb + 1u] - y;
+              let d2 = dx * dx + dy * dy;
+              if (d2 < SPH_H2 && d2 > 0.000001) {
+                let dist = sqrt(d2);
+                let nrmX = dx / dist;
+                let nrmY = dy / dist;
+                let q = (SPH_H - dist) * SPH_INV_H;
+                let jPress = gpuCellsSrc[jb + 9u];
+                let pAvg = 0.5 * (press + jPress);
+
+                found2 = found2 + 1u;
+                // Spiky pressure gradient repulsion.
+                let pMag = pAvg * q * q * 1.65;
+                fx = fx - nrmX * pMag;
+                fy = fy - nrmY * pMag;
+
+                // Shear viscosity velocity smoothing.
+                let dvx = gpuCellsSrc[jb + 2u] - vx;
+                let dvy = gpuCellsSrc[jb + 3u] - vy;
+                let viscW = viscosity * q * 1.85;
+                fx = fx + dvx * viscW;
+                fy = fy + dvy * viscW;
+
+                // Hard-core soft-body cell-cell collision within the same layer.
+                let rj = gpuCellsSrc[jb + 4u];
+                let minSep = (rad + rj) * 0.96;
+                if (dist < minSep) {
+                  let overlap = minSep - dist;
+                  let push = min(overlap * 0.42, 0.022);
+                  pushX = pushX - nrmX * push;
+                  pushY = pushY - nrmY * push;
+
+                  let relN = dvx * nrmX + dvy * nrmY;
+                  if (relN < 0.0) {
+                    let imp = clamp(-relN * 0.62, 0.0, 1.4);
+                    impX = impX - nrmX * imp;
+                    impY = impY - nrmY * imp;
+                  }
+                  let spring = overlap * 28.0;
+                  fx = fx - nrmX * spring;
+                  fy = fy - nrmY * spring;
+                }
+              }
+            }
+          }
+          cur = gpuNext[j];
+        }
+      }
+    }
+
+    x = x + clamp(pushX, -0.045, 0.045);
+    y = y + clamp(pushY, -0.045, 0.045);
+    vx = vx + clamp(impX, -2.0, 2.0);
+    vy = vy + clamp(impY, -2.0, 2.0);
   }
 
-  var fx = (cntL - cntR) * stiffness * 0.18;
-  var fy = (cntD - cntU) * stiffness * 0.18;
-
-  if (nCnt > 1.0) {
-    let meanVx = nVx / (nCnt * 256.0);
-    let meanVy = nVy / (nCnt * 256.0);
-    let viscK = clamp(viscosity * 1.8 * dt, 0.0, 0.35);
-    vx = mix(vx, meanVx, viscK);
-    vy = mix(vy, meanVy, viscK);
-  }
-
-  rho = clamp(nCnt * 0.09, 0.2, 4.0);
-  press = clamp(max(rho - 1.0, 0.0) * stiffness, 0.0, 2.0);
-
+  // Pass 3: Exact fluid.blood Poiseuille pulsatile wave flow + sinusoidal micro-turbulence.
   let angCos = cos(flowAngleRad);
   let angSin = sin(flowAngleRad);
-  let flowU = x * angCos + y * angSin;
-  let flowV = -x * angSin + y * angCos;
-  let normV = clamp(abs(flowV) / max(veinHalfY, 0.1), 0.0, 1.15);
-  let pois = max(0.24, 1.0 - 0.72 * normV * normV);
+  let perpX = -angSin;
+  let perpY = angCos;
+  let along = x * angCos + y * angSin;
+  let lat = x * perpX + y * perpY;
+
+  let invHalfLat = 1.0 / max(veinHalfY, 0.2);
+  let waveW = 0.48 * domScale;
+  let waveAlong = -(veinHalfX + 0.10) + (2.0 * veinHalfX + 0.20) * fract(heartPhase);
+  let dWave = along - waveAlong;
+  let waveBand = exp(-(dWave * dWave) / max(waveW * waveW, 0.02)) * sysWave;
+
+  let latNorm = clamp(abs(lat) * invHalfLat, 0.0, 1.0);
+  let tLat = max(0.0, 1.0 - 0.86 * latNorm * latNorm);
+  let profile = max(0.14, tLat * sqrt(tLat));
   let layerSpeed = select(select(0.68, 1.00, zDepth >= 0.33), 1.18, zDepth >= 0.67);
 
-  let waveCenter = mix(-1.95 * domScale, 1.95 * domScale, fract(heartPhase));
-  let waveW = max(0.48 * domScale, 0.1);
-  let waveDx = (flowU - waveCenter) / waveW;
-  let waveBoost = exp(-(waveDx * waveDx)) * sysWave;
-  let targetSpd = (0.34 + 0.36 * waveBoost + 0.22 * sysWave) * flowSpeed * pois * layerSpeed * (0.85 + 0.30 * flowFlux);
+  let localFlux = flowFlux * (0.48 + 1.35 * waveBand) + waveBand * 0.85;
+  let targetSpd = localFlux * flowSpeed * profile * layerSpeed;
+  let targetVx = angCos * targetSpd;
+  let targetVy = angSin * targetSpd;
 
-  let driveK = clamp(dt * 2.2, 0.0, 0.25);
-  vx = vx + (angCos * targetSpd - vx) * driveK;
-  vy = vy + (angSin * targetSpd - vy) * driveK;
+  let turbX = sin(y * 5.2 + simTime * 2.1 + zDepth * 4.0) * turbulence * 0.45;
+  let turbY = cos(x * 3.8 - simTime * 1.9 + zDepth * 5.3) * turbulence * 0.45;
 
-  let tPhase = f32(idx) * 0.017 + simTime * 2.1;
-  let turbAmp = (0.08 + 0.14 * turbulence) * (0.4 + 0.6 * layerSpeed);
-  fx = fx + sin(tPhase + flowU * 4.0) * turbAmp;
-  fy = fy + cos(tPhase * 1.17 + flowV * 5.0) * turbAmp;
+  let signLat = select(-1.0, 1.0, lat >= 0.0);
+  var marginLat = 0.0;
+  if (role < 0.5) {
+    marginLat = -latNorm * signLat * 0.08;
+  }
+  let mfx = perpX * marginLat;
+  let mfy = perpY * marginLat;
 
+  let drag = 2.4 + viscosity * 0.85;
+  vx = vx + ((targetVx - vx) * drag + fx + turbX + mfx) * dt;
+  vy = vy + ((targetVy - vy) * drag + fy + turbY + mfy) * dt;
+
+  // Interactive mouse stir impulse.
   if (stirVx * stirVx + stirVy * stirVy > 0.0001) {
     let stirRad = 0.42 * min(domScale, 3.0);
     let dsx = x - stirX;
@@ -1581,72 +1675,100 @@ fn cs_step_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ds2 = dsx * dsx + dsy * dsy;
     if (ds2 < stirRad * stirRad) {
       let falloff = 1.0 - sqrt(ds2) / stirRad;
-      let imp = falloff * falloff * 0.45;
-      vx = vx + stirVx * imp;
-      vy = vy + stirVy * imp;
+      let gain = falloff * falloff * 0.92;
+      vx = vx + stirVx * gain - dsy * gain * 1.4;
+      vy = vy + stirVy * gain + dsx * gain * 1.4;
     }
   }
-
-  vx = vx + fx * dt;
-  vy = vy + fy * dt;
 
   let spdSq = vx * vx + vy * vy;
-  let maxSpd = 2.8 * max(flowSpeed, 0.5);
-  if (spdSq > maxSpd * maxSpd) {
-    let k = maxSpd / sqrt(spdSq);
-    vx = vx * k;
-    vy = vy * k;
+  if (spdSq > MAX_CELL_SPD * MAX_CELL_SPD) {
+    let invS = MAX_CELL_SPD / sqrt(spdSq);
+    vx = vx * invS;
+    vy = vy * invS;
   }
 
-  x = x + vx * dt + scrollDx;
-  y = y + vy * dt;
+  let prevX = x - scrollDx;
+  var nx = x + vx * dt;
+  var ny = y + vy * dt;
 
-  if (valveFlag > 0.5 && abs(y) > valveGap && abs(x - valveX) < 0.095) {
-    let side = select(-1.0, 1.0, x >= valveX);
-    x = valveX + side * 0.095;
-    vx = vx * -0.25;
+  if (scrollDx > 0.0) {
+    nx = nx - scrollDx;
   }
 
-  if (playerFlag > 0.5 && lay == 2u) {
-    let dpx = x - playerX;
-    let dpy = y - playerY;
-    let dp2 = dpx * dpx + dpy * dpy;
-    let partR = 0.145;
-    if (dp2 < partR * partR && dp2 > 0.0000001) {
-      let dp = sqrt(dp2);
-      let nx = dpx / dp;
-      let ny = dpy / dp;
-      let push = partR - dp;
-      x = x + nx * push * 0.65;
-      y = y + ny * push * 0.65;
-      vx = vx + nx * push * 14.0;
-      vy = vy + ny * push * 14.0;
+  // Strict clapan valve barrier.
+  if (valveFlag > 0.5) {
+    let vt = 0.055;
+    if (abs(ny) + rad > valveGap) {
+      if (prevX >= valveX && nx < valveX + vt + rad) {
+        nx = valveX + vt + rad;
+        vx = max(vx, 0.08);
+      } else if (prevX < valveX && nx > valveX - vt - rad) {
+        nx = valveX - vt - rad;
+        vx = min(vx, -0.08);
+      }
     }
   }
 
-  let wrapX = veinHalfX + rad + 0.05;
-  let wrapY = veinHalfY + rad + 0.05;
-  if (x > wrapX) { x = x - wrapX * 2.0; }
-  if (x < -wrapX) { x = x + wrapX * 2.0; }
-  if (y > wrapY) { y = y - wrapY * 2.0; }
-  if (y < -wrapY) { y = y + wrapY * 2.0; }
+  // Top-layer foreground cell parting around the game micro-capsule.
+  if (playerFlag > 0.5 && lay == 2u) {
+    let dpx = nx - playerX;
+    let dpy = ny - playerY;
+    let partR = rad + 0.028;
+    let dp2 = dpx * dpx + dpy * dpy;
+    if (dp2 < partR * partR && dp2 > 0.000001) {
+      let dp = sqrt(dp2);
+      let pnx = dpx / dp;
+      let pny = dpy / dp;
+      let part = (partR - dp) * 0.55;
+      nx = nx + pnx * part;
+      ny = ny + pny * part;
+      vx = vx + pnx * 0.14;
+      vy = vy + pny * 0.14;
+    }
+  }
+
+  // Oxygen unloading & seamless toroidal domain wrapping.
+  oxy = clamp(oxy - dt * 0.008, 0.68, 0.995);
+  let boundX = veinHalfX + rad + 0.05;
+  let boundY = veinHalfY + rad + 0.05;
+  var wrapped = false;
+  if (nx > boundX) {
+    nx = -boundX + compRand(idx * 13u + u32(simTime * 120.0)) * 0.04;
+    wrapped = true;
+  } else if (nx < -boundX) {
+    nx = boundX - compRand(idx * 13u + u32(simTime * 120.0)) * 0.04;
+    wrapped = true;
+  }
+  if (ny > boundY) {
+    ny = -boundY + compRand(idx * 17u + u32(simTime * 120.0)) * 0.04;
+    wrapped = true;
+  } else if (ny < -boundY) {
+    ny = boundY - compRand(idx * 17u + u32(simTime * 120.0)) * 0.04;
+    wrapped = true;
+  }
+  if (wrapped) {
+    oxy = mix(0.88, 0.995, compRand(idx * 23u + u32(simTime * 60.0)));
+  }
 
   let spdNow = sqrt(vx * vx + vy * vy);
-  let spinDir = select(-1.0, 1.0, (idx & 1u) == 0u);
-  ang = ang + (0.45 + spdNow * 1.15) * dt * spinDir;
+  let shearSpin = -latNorm * signLat * targetSpd * 1.15;
+  ang = ang + (shearSpin + select(-0.22, 0.22, (idx & 1u) == 0u) * (0.4 + spdNow * 0.5)) * dt;
+  if (ang > TWO_PI_C) { ang = ang - TWO_PI_C; }
+  if (ang < 0.0) { ang = ang + TWO_PI_C; }
 
-  gpuCells[base + 0u] = x;
-  gpuCells[base + 1u] = y;
-  gpuCells[base + 2u] = vx;
-  gpuCells[base + 3u] = vy;
-  gpuCells[base + 4u] = rad;
-  gpuCells[base + 5u] = ang;
-  gpuCells[base + 6u] = zDepth;
-  gpuCells[base + 7u] = role;
-  gpuCells[base + 8u] = rho;
-  gpuCells[base + 9u] = press;
-  gpuCells[base + 10u] = oxy;
-  gpuCells[base + 11u] = cid;
+  gpuCellsDst[base + 0u] = nx;
+  gpuCellsDst[base + 1u] = ny;
+  gpuCellsDst[base + 2u] = vx;
+  gpuCellsDst[base + 3u] = vy;
+  gpuCellsDst[base + 4u] = rad;
+  gpuCellsDst[base + 5u] = ang;
+  gpuCellsDst[base + 6u] = zDepth;
+  gpuCellsDst[base + 7u] = role;
+  gpuCellsDst[base + 8u] = rho;
+  gpuCellsDst[base + 9u] = press;
+  gpuCellsDst[base + 10u] = oxy;
+  gpuCellsDst[base + 11u] = cid;
 }
 `;
 
@@ -1672,10 +1794,10 @@ export class ArteryWebGPURenderer {
 
     this.compInitPipeline = null;
     this.compClearPipeline = null;
-    this.compSplatPipeline = null;
+    this.compBuildPipeline = null;
     this.compStepPipeline = null;
     this.compBindGroupLayout = null;
-    this.compBindGroup = null;
+    this.compBindGroups = [null, null];
 
     this.bgUniformBuf = null;
     this.cellUniformBuf = null;
@@ -1683,8 +1805,10 @@ export class ArteryWebGPURenderer {
     this.postUniformBuf = null;
     this.compUniformBuf = null;
 
-    this.gpuCellBuf = null;
-    this.gpuGridBuf = null;
+    this.gpuCellBufs = [null, null];
+    this.gpuReadIdx = 0;
+    this.gpuHeadBuf = null;
+    this.gpuNextBuf = null;
     this.gpuCapacity = 0;
     this.gpuCount = 0;
     this.maxGpuCells = MAX_TOTAL_CELLS;
@@ -1776,8 +1900,8 @@ export class ArteryWebGPURenderer {
       size: 32 * 4,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
-    this.gpuGridBuf = this.device.createBuffer({
-      size: COMP_GRID_BYTES,
+    this.gpuHeadBuf = this.device.createBuffer({
+      size: COMP_HASH_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
@@ -1803,8 +1927,10 @@ export class ArteryWebGPURenderer {
     this.compBindGroupLayout = this.device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
       ],
     });
     const compPipeLayout = this.device.createPipelineLayout({
@@ -1816,15 +1942,15 @@ export class ArteryWebGPURenderer {
     });
     this.compClearPipeline = this.device.createComputePipeline({
       layout: compPipeLayout,
-      compute: { module: compMod, entryPoint: 'cs_clear_grid' },
+      compute: { module: compMod, entryPoint: 'cs_clear_head' },
     });
-    this.compSplatPipeline = this.device.createComputePipeline({
+    this.compBuildPipeline = this.device.createComputePipeline({
       layout: compPipeLayout,
-      compute: { module: compMod, entryPoint: 'cs_splat_grid' },
+      compute: { module: compMod, entryPoint: 'cs_build_hash' },
     });
     this.compStepPipeline = this.device.createComputePipeline({
       layout: compPipeLayout,
-      compute: { module: compMod, entryPoint: 'cs_step_cells' },
+      compute: { module: compMod, entryPoint: 'cs_step_sph' },
     });
 
     this.postPipeline = this.device.createRenderPipeline({
@@ -2060,26 +2186,44 @@ export class ArteryWebGPURenderer {
 
   _ensureGpuCellCapacity(count) {
     if (!this.device || count <= 0) return;
-    if (this.gpuCellBuf && count <= this.gpuCapacity && this.compBindGroup) return;
+    if (this.gpuCellBufs[0] && this.gpuCellBufs[1] && this.gpuNextBuf && count <= this.gpuCapacity && this.compBindGroups[0]) return;
     const nextCap = Math.min(
       this.maxGpuCells,
       Math.max(count, this.gpuCapacity ? this.gpuCapacity * 2 : 65536),
     );
-    if (this.gpuCellBuf) {
-      this.gpuCellBuf.destroy();
-    }
-    this.gpuCellBuf = this.device.createBuffer({
-      size: nextCap * CELL_STRIDE * 4,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    if (this.gpuCellBufs[0]) this.gpuCellBufs[0].destroy();
+    if (this.gpuCellBufs[1]) this.gpuCellBufs[1].destroy();
+    if (this.gpuNextBuf) this.gpuNextBuf.destroy();
+
+    const bufUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST;
+    const bufBytes = nextCap * CELL_STRIDE * 4;
+    this.gpuCellBufs[0] = this.device.createBuffer({ size: bufBytes, usage: bufUsage });
+    this.gpuCellBufs[1] = this.device.createBuffer({ size: bufBytes, usage: bufUsage });
+    this.gpuNextBuf = this.device.createBuffer({
+      size: nextCap * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this.gpuCapacity = nextCap;
     this.gpuCount = 0;
-    this.compBindGroup = this.device.createBindGroup({
+    this.gpuReadIdx = 0;
+    this.compBindGroups[0] = this.device.createBindGroup({
       layout: this.compBindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: this.compUniformBuf } },
-        { binding: 1, resource: { buffer: this.gpuCellBuf } },
-        { binding: 2, resource: { buffer: this.gpuGridBuf } },
+        { binding: 1, resource: { buffer: this.gpuCellBufs[0] } },
+        { binding: 2, resource: { buffer: this.gpuCellBufs[1] } },
+        { binding: 3, resource: { buffer: this.gpuHeadBuf } },
+        { binding: 4, resource: { buffer: this.gpuNextBuf } },
+      ],
+    });
+    this.compBindGroups[1] = this.device.createBindGroup({
+      layout: this.compBindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: this.compUniformBuf } },
+        { binding: 1, resource: { buffer: this.gpuCellBufs[1] } },
+        { binding: 2, resource: { buffer: this.gpuCellBufs[0] } },
+        { binding: 3, resource: { buffer: this.gpuHeadBuf } },
+        { binding: 4, resource: { buffer: this.gpuNextBuf } },
       ],
     });
   }
@@ -2299,7 +2443,7 @@ export class ArteryWebGPURenderer {
 
     const encoder = this.device.createCommandEncoder();
 
-    if (this.gpuCount > 0 && this.gpuCellBuf && this.compBindGroup) {
+    if (this.gpuCount > 0 && this.gpuCellBufs[0] && this.compBindGroups[0]) {
       const cU = this.compUniformData;
       const gPhase = gs ? (gs[0] || 0) : 0;
       const playerActive = gPhase > 1.5 && gPhase < 3.5 ? 1.0 : 0.0;
@@ -2320,6 +2464,10 @@ export class ArteryWebGPURenderer {
         }
       }
 
+      const sysW = state.systoleWave || 0;
+      const pStr = state.pulseStrength ?? 1.0;
+      const flowFlux = Math.min(3.4, Math.max(0.08, 0.08 + 1.68 * sysW * pStr));
+
       // c0: gpuCount, dt, simTime, domainScale
       cU[0] = this.gpuCount;
       cU[1] = dt;
@@ -2332,8 +2480,8 @@ export class ArteryWebGPURenderer {
       cU[7] = state.flowSpeed ?? 1.0;
       // c2: heartPhase, systoleWave, flowFlux, viscosity
       cU[8] = state.heartPhase || 0;
-      cU[9] = state.systoleWave || 0;
-      cU[10] = state.pulseStrength ?? 1.0;
+      cU[9] = sysW;
+      cU[10] = flowFlux;
       cU[11] = state.viscosity ?? 0.42;
       // c3: stiffness, turbulence, prevScale, pausedFlag
       cU[12] = state.stiffness ?? 1.0;
@@ -2366,21 +2514,25 @@ export class ArteryWebGPURenderer {
       this.pendingStirVy = 0;
 
       const cellGroups = Math.ceil(this.gpuCount / 256);
-      const gridGroups = Math.ceil(COMP_TOTAL_BUCKETS / 256);
+      const hashGroups = Math.ceil(COMP_HASH_SIZE / 256);
 
       const compPass = encoder.beginComputePass();
-      compPass.setBindGroup(0, this.compBindGroup);
       if (needsInit) {
+        // Initialize into gpuCellBufs[1] cleanly.
+        compPass.setBindGroup(0, this.compBindGroups[0]);
         compPass.setPipeline(this.compInitPipeline);
         compPass.dispatchWorkgroups(cellGroups);
+        this.gpuReadIdx = 1;
       }
       if (!state.paused) {
+        compPass.setBindGroup(0, this.compBindGroups[this.gpuReadIdx]);
         compPass.setPipeline(this.compClearPipeline);
-        compPass.dispatchWorkgroups(gridGroups);
-        compPass.setPipeline(this.compSplatPipeline);
+        compPass.dispatchWorkgroups(hashGroups);
+        compPass.setPipeline(this.compBuildPipeline);
         compPass.dispatchWorkgroups(cellGroups);
         compPass.setPipeline(this.compStepPipeline);
         compPass.dispatchWorkgroups(cellGroups);
+        this.gpuReadIdx = this.gpuReadIdx ^ 1;
       }
       compPass.end();
     }
@@ -2407,7 +2559,8 @@ export class ArteryWebGPURenderer {
     scenePass.setBindGroup(0, this.bgBindGroup);
     scenePass.draw(3);
 
-    if (this.gpuCount > 0 && this.gpuCellBuf) {
+    const activeGpuBuf = this.gpuCellBufs[this.gpuReadIdx];
+    if (this.gpuCount > 0 && activeGpuBuf) {
       const gpuL0End = Math.floor(this.gpuCount * 0.38);
       const gpuL1End = Math.floor(this.gpuCount * 0.74);
 
@@ -2430,7 +2583,7 @@ export class ArteryWebGPURenderer {
 
       // Layer 0 (deep)
       if (gpuL0End > 0) {
-        scenePass.setVertexBuffer(0, this.gpuCellBuf);
+        scenePass.setVertexBuffer(0, activeGpuBuf);
         scenePass.draw(6, gpuL0End, 0, 0);
       }
       if (ecsL0End > 0 && this.instanceBuf) {
@@ -2440,7 +2593,7 @@ export class ArteryWebGPURenderer {
 
       // Layer 1 (mid)
       if (gpuL1End > gpuL0End) {
-        scenePass.setVertexBuffer(0, this.gpuCellBuf);
+        scenePass.setVertexBuffer(0, activeGpuBuf);
         scenePass.draw(6, gpuL1End - gpuL0End, 0, gpuL0End);
       }
       if (ecsL1End > ecsL0End && this.instanceBuf) {
@@ -2450,7 +2603,7 @@ export class ArteryWebGPURenderer {
 
       // Layer 2 (fore)
       if (this.gpuCount > gpuL1End) {
-        scenePass.setVertexBuffer(0, this.gpuCellBuf);
+        scenePass.setVertexBuffer(0, activeGpuBuf);
         scenePass.draw(6, this.gpuCount - gpuL1End, 0, gpuL1End);
       }
       if (ecsCount > ecsL1End && this.instanceBuf) {
@@ -2508,13 +2661,21 @@ export class ArteryWebGPURenderer {
       this.instanceBuf.destroy();
       this.instanceBuf = null;
     }
-    if (this.gpuCellBuf) {
-      this.gpuCellBuf.destroy();
-      this.gpuCellBuf = null;
+    if (this.gpuCellBufs[0]) {
+      this.gpuCellBufs[0].destroy();
+      this.gpuCellBufs[0] = null;
     }
-    if (this.gpuGridBuf) {
-      this.gpuGridBuf.destroy();
-      this.gpuGridBuf = null;
+    if (this.gpuCellBufs[1]) {
+      this.gpuCellBufs[1].destroy();
+      this.gpuCellBufs[1] = null;
+    }
+    if (this.gpuHeadBuf) {
+      this.gpuHeadBuf.destroy();
+      this.gpuHeadBuf = null;
+    }
+    if (this.gpuNextBuf) {
+      this.gpuNextBuf.destroy();
+      this.gpuNextBuf = null;
     }
     if (this.compUniformBuf) {
       this.compUniformBuf.destroy();
@@ -2536,11 +2697,11 @@ export class ArteryWebGPURenderer {
       this.postUniformBuf.destroy();
       this.postUniformBuf = null;
     }
-    this.compBindGroup = null;
+    this.compBindGroups = [null, null];
     this.compBindGroupLayout = null;
     this.compInitPipeline = null;
     this.compClearPipeline = null;
-    this.compSplatPipeline = null;
+    this.compBuildPipeline = null;
     this.compStepPipeline = null;
     this.postBindGroup = null;
     this.bgBindGroup = null;
