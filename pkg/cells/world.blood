@@ -112,6 +112,20 @@ pub fn World.is_alive(w: World, id: EntityId) -> bool {
     meta.alive && meta.gen == id.gen()
 }
 
+/// Returns the live `EntityId` handle occupying slot `index`, or `.None` if vacant.
+@inline
+pub fn World.entity_at(w: World, index: u32) -> Option<EntityId> {
+    let idx = index.to_u64()
+    if (idx >= w.entities.len()) {
+        return .None
+    }
+    let meta = w.entities[idx]
+    if (!meta.alive || meta.gen == 0u32) {
+        return .None
+    }
+    .Some(EntityId.from_parts(index, meta.gen))
+}
+
 @inline
 @overflow(wrap)
 priv fn require_alive(w: World, id: EntityId) -> EntityMeta fails { Error } {
@@ -1892,6 +1906,28 @@ pub fn World.block_bytes_view(w: World, arch: ArchetypeId, block_idx: u64, comp:
     let start = block_idx << 6u64
     let end = start + w.archetypes[idx].block_len(block_idx).to_u64()
     w.archetypes[idx].columns[ci].bytes_slice(start, end)?
+}
+
+/// Zero-copy read-only view of all live entity indices in archetype `arch`.
+pub fn World.archetype_entities_view(w: World, arch: ArchetypeId) -> [u32] from { w } fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    w.archetypes[idx].entities_view()
+}
+
+/// Zero-copy read-only view of a `ColumnKind.Bytes` column across all live rows in archetype `arch`.
+pub fn World.archetype_bytes_view(w: World, arch: ArchetypeId, comp: ComponentId) -> [u8] from { w } fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].columns[ci].bytes_view()?
 }
 
 pub fn World.block_words_view(w: World, arch: ArchetypeId, block_idx: u64, comp: ComponentId) -> [u64] from { w } fails { Error } {

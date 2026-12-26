@@ -17,7 +17,7 @@ const OUT_PATH = path.join(PUBLIC_DIR, 'og.png');
 
 const WIDTH = 1200;
 const HEIGHT = 630;
-const CELL_STRIDE = 12;
+const CELL_BYTE_STRIDE = 32;
 const TELEMETRY_LEN = 16;
 const DOMAIN_HALF_X = 1.38;
 const DOMAIN_HALF_Y = 0.78;
@@ -96,6 +96,11 @@ class WasmBuffer {
     return p;
   }
 
+  u8View(n) {
+    const p = this.ensureBytes(n);
+    return new Uint8Array(this.e.memory.buffer, p, n);
+  }
+
   f32View(n) {
     const p = this.ensureBytes(n * 4);
     return new Float32Array(this.e.memory.buffer, p, n);
@@ -145,10 +150,11 @@ async function runSimulationFrame() {
     }
 
     const cellCount = e.art_cell_count(handle) >>> 0;
-    const totalFloats = cellCount * CELL_STRIDE;
-    const cView = cellsBuf.f32View(totalFloats);
-    const written = e.art_read_cells(handle, cellsBuf.ptr, totalFloats) >>> 0;
-    const actualCount = Math.floor(Math.min(written || totalFloats, totalFloats) / CELL_STRIDE);
+    const totalBytes = cellCount * CELL_BYTE_STRIDE;
+    const cView = cellsBuf.u8View(totalBytes);
+    const writtenBytes = e.art_read_cells_bytes(handle, cellsBuf.ptr, totalBytes) >>> 0;
+    const actualCount = Math.floor(Math.min(writtenBytes, totalBytes) / CELL_BYTE_STRIDE);
+    const dv = new DataView(cView.buffer, cView.byteOffset, cView.byteLength);
 
     const domainScale = typeof e.art_domain_scale === 'function'
       ? Math.max(1.0, Number(e.art_domain_scale(handle)) || 1.0)
@@ -160,16 +166,17 @@ async function runSimulationFrame() {
     const margin = 90;
     const visible = [];
     for (let i = 0; i < actualCount; i++) {
-      const o = i * CELL_STRIDE;
-      const wx = cView[o + 0];
-      const wy = cView[o + 1];
-      const vx = cView[o + 2];
-      const vy = cView[o + 3];
-      const radius = cView[o + 4];
-      const angle = cView[o + 5];
-      const z = Math.max(0, Math.min(1, cView[o + 6]));
-      const role = Math.round(cView[o + 7]);
-      const oxygen = Math.max(0, Math.min(1, cView[o + 10]));
+      const o = i * CELL_BYTE_STRIDE;
+      const wx = dv.getFloat32(o + 0, true);
+      const wy = dv.getFloat32(o + 4, true);
+      const vx = dv.getFloat32(o + 8, true);
+      const vy = dv.getFloat32(o + 12, true);
+      const radius = dv.getFloat32(o + 16, true);
+      const angle = dv.getFloat32(o + 20, true);
+      const z = Math.max(0, Math.min(1, dv.getFloat32(o + 24, true)));
+      const meta = dv.getUint32(o + 28, true);
+      const role = (meta >>> 20) & 0x7;
+      const oxygen = Math.max(0, Math.min(1, ((meta >>> 23) & 0x1ff) / 511.0));
 
       // Skip pathogen roles for a clean, cohesive blood-flow backdrop.
       if (role > 2) continue;

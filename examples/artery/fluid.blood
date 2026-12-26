@@ -1,15 +1,9 @@
 namespace examples.artery
 
-pub const GRID_W: u64 = 80u64
-pub const GRID_H: u64 = 48u64
-pub const LAYER_STRIDE: u64 = 3840u64
-pub const GRID_CELLS: u64 = 11520u64
+pub const GRID_W: u64 = 128u64
+pub const GRID_H: u64 = 72u64
+pub const GRID_N: u64 = 9216u64
 
-priv const SPH_H: f32 = 0.056f32
-priv const SPH_H2: f32 = 0.056f32 * 0.056f32
-priv const MAX_NEIGHBORS: u32 = 10u32
-priv const MAX_VISITS: u32 = 24u32
-priv const RHO0: f32 = 1.12f32
 priv const MAX_SPEED: f32 = 5.5f32
 priv const MAX_TRACKED_PATHOGENS: u64 = 256u64
 
@@ -22,235 +16,225 @@ pub struct FluidStats {
     pub bacteria_count: u32
     pub avg_speed: f32
     pub avg_density: f32
+    pub rbc_touched: bool
+    pub wbc_hit: bool
+    pub wbc_push_x: f32
+    pub wbc_push_y: f32
 }
 
-/// Pre-allocated spatial hash and SoA scratch buffers for zero-allocation steady-state ticks.
-pub struct FluidScratch {
-    pub count: u64
-    pub head: Vec<i32>
-    pub next: Vec<i32>
-    pub px: Vec<f32>
-    pub py: Vec<f32>
-    pub vx: Vec<f32>
-    pub vy: Vec<f32>
-    pub rad: Vec<f32>
-    pub ang: Vec<f32>
-    pub omega: Vec<f32>
-    pub z_depth: Vec<f32>
-    pub oxygen: Vec<f32>
-    pub age: Vec<f32>
-    pub role: Vec<f32>
-    pub layer: Vec<u32>
-    pub leu_consumed: Vec<u32>
-    pub leu_capacity: Vec<u32>
+/// Pre-allocated O(N + G) Eulerian PIC/FLIP fluid grid (~280 KB, zero steady-state allocations).
+pub struct FluidGrid {
     pub rho: Vec<f32>
-    pub press: Vec<f32>
+    pub mom_x: Vec<f32>
+    pub mom_y: Vec<f32>
+    pub rho_s: Vec<f32>
+    pub mx_s: Vec<f32>
+    pub my_s: Vec<f32>
+    pub ux: Vec<f32>
+    pub uy: Vec<f32>
     pub fx: Vec<f32>
     pub fy: Vec<f32>
-    pub pathogen_slots: Vec<u32>
-    pub neutralized_slots: Vec<u32>
+    pub rho_rest: f32
+    pub stir_x: f32
+    pub stir_y: f32
+    pub stir_vx: f32
+    pub stir_vy: f32
+    pub path_e: Vec<cells.EntityId>
+    pub path_x: Vec<f32>
+    pub path_y: Vec<f32>
+    pub path_rad: Vec<f32>
+    pub path_lay: Vec<u32>
+    pub path_oxy: Vec<f32>
+    pub path_role: Vec<u32>
+    pub neutralized: Vec<cells.EntityId>
+    pub tmp_archs: Vec<cells.ArchetypeId>
+    pub tmp_ents: Vec<cells.EntityId>
+    pub tmp_bytes: Vec<u8>
 }
 
-pub fn FluidScratch.new() -> FluidScratch {
-    let head: Vec<i32> = []
-    for _ in 0..GRID_CELLS {
-        head.push(-1i32)
-    }
-    let next: Vec<i32> = []
-    let px: Vec<f32> = []
-    let py: Vec<f32> = []
-    let vx: Vec<f32> = []
-    let vy: Vec<f32> = []
-    let rad: Vec<f32> = []
-    let ang: Vec<f32> = []
-    let omega: Vec<f32> = []
-    let z_depth: Vec<f32> = []
-    let oxygen: Vec<f32> = []
-    let age: Vec<f32> = []
-    let role: Vec<f32> = []
-    let layer: Vec<u32> = []
-    let leu_consumed: Vec<u32> = []
-    let leu_capacity: Vec<u32> = []
-    let rho: Vec<f32> = []
-    let press: Vec<f32> = []
-    let fx: Vec<f32> = []
-    let fy: Vec<f32> = []
-    for _ in 0..MAX_CELLS {
-        next.push(-1i32)
-        px.push(0.0f32)
-        py.push(0.0f32)
-        vx.push(0.0f32)
-        vy.push(0.0f32)
-        rad.push(0.022f32)
-        ang.push(0.0f32)
-        omega.push(0.0f32)
-        z_depth.push(0.5f32)
-        oxygen.push(0.95f32)
-        age.push(0.0f32)
-        role.push(ROLE_ERY)
-        layer.push(1u32)
-        leu_consumed.push(0u32)
-        leu_capacity.push(1u32)
-        rho.push(RHO0)
-        press.push(0.0f32)
+pub fn FluidGrid.new() -> FluidGrid {
+    let rho: Vec<f32> = Vec.with_capacity(GRID_N)
+    let mom_x: Vec<f32> = Vec.with_capacity(GRID_N)
+    let mom_y: Vec<f32> = Vec.with_capacity(GRID_N)
+    let rho_s: Vec<f32> = Vec.with_capacity(GRID_N)
+    let mx_s: Vec<f32> = Vec.with_capacity(GRID_N)
+    let my_s: Vec<f32> = Vec.with_capacity(GRID_N)
+    let ux: Vec<f32> = Vec.with_capacity(GRID_N)
+    let uy: Vec<f32> = Vec.with_capacity(GRID_N)
+    let fx: Vec<f32> = Vec.with_capacity(GRID_N)
+    let fy: Vec<f32> = Vec.with_capacity(GRID_N)
+    for _ in 0..GRID_N {
+        rho.push(0.0f32)
+        mom_x.push(0.0f32)
+        mom_y.push(0.0f32)
+        rho_s.push(1.0f32)
+        mx_s.push(0.0f32)
+        my_s.push(0.0f32)
+        ux.push(0.0f32)
+        uy.push(0.0f32)
         fx.push(0.0f32)
         fy.push(0.0f32)
     }
-    let pathogen_slots: Vec<u32> = Vec.with_capacity(MAX_TRACKED_PATHOGENS)
-    let neutralized_slots: Vec<u32> = Vec.with_capacity(MAX_TRACKED_PATHOGENS)
-    FluidScratch {
-        count: 0u64,
-        head,
-        next,
-        px,
-        py,
-        vx,
-        vy,
-        rad,
-        ang,
-        omega,
-        z_depth,
-        oxygen,
-        age,
-        role,
-        layer,
-        leu_consumed,
-        leu_capacity,
+    let tmp_bytes: Vec<u8> = Vec.with_capacity(32u64)
+    for _ in 0..32u64 {
+        tmp_bytes.push(0u8)
+    }
+    FluidGrid {
         rho,
-        press,
+        mom_x,
+        mom_y,
+        rho_s,
+        mx_s,
+        my_s,
+        ux,
+        uy,
         fx,
         fy,
-        pathogen_slots,
-        neutralized_slots,
+        rho_rest: 1.0f32,
+        stir_x: 0.0f32,
+        stir_y: 0.0f32,
+        stir_vx: 0.0f32,
+        stir_vy: 0.0f32,
+        path_e: Vec.with_capacity(MAX_TRACKED_PATHOGENS),
+        path_x: Vec.with_capacity(MAX_TRACKED_PATHOGENS),
+        path_y: Vec.with_capacity(MAX_TRACKED_PATHOGENS),
+        path_rad: Vec.with_capacity(MAX_TRACKED_PATHOGENS),
+        path_lay: Vec.with_capacity(MAX_TRACKED_PATHOGENS),
+        path_oxy: Vec.with_capacity(MAX_TRACKED_PATHOGENS),
+        path_role: Vec.with_capacity(MAX_TRACKED_PATHOGENS),
+        neutralized: Vec.with_capacity(MAX_TRACKED_PATHOGENS),
+        tmp_archs: Vec.with_capacity(32u64),
+        tmp_ents: Vec.with_capacity(1024u64),
+        tmp_bytes,
     }
 }
 
-pub fn leu_capacity_for_radius(radius: f32, layer_id: u32) -> u32 {
-    let scale = if (layer_id == 0u32) {
-        0.78f32
-    } else if (layer_id == 1u32) {
-        0.98f32
-    } else {
-        1.22f32
-    }
-    let base_r = radius / scale
-    if (base_r >= 0.0295f32) { 2u32 } else { 1u32 }
-}
-
-pub fn FluidScratch.push_slot(
-    mut sc: FluidScratch,
-    x: f32,
-    y: f32,
-    vx: f32,
-    vy: f32,
-    radius: f32,
-    ang: f32,
-    omega: f32,
-    z_depth: f32,
-    oxygen: f32,
-    role: f32,
-    layer_id: u32,
-) {
-    if (sc.count >= MAX_CELLS) {
+pub fn apply_fluid_stir(mut grid: FluidGrid, wx: f32, wy: f32, svx: f32, svy: f32) {
+    if (!std.f32.is_finite(wx) || !std.f32.is_finite(wy)) {
         return
     }
-    let idx = sc.count
-    let safe_layer = if (layer_id.to_u64() < NUM_LAYERS) { layer_id } else { (NUM_LAYERS - 1u64).to_u32() }
-    sc.px[idx] = x
-    sc.py[idx] = y
-    sc.vx[idx] = vx
-    sc.vy[idx] = vy
-    sc.rad[idx] = radius
-    sc.ang[idx] = ang
-    sc.omega[idx] = omega
-    sc.z_depth[idx] = z_depth
-    sc.oxygen[idx] = oxygen
-    sc.age[idx] = 0.0f32
-    sc.role[idx] = role
-    sc.layer[idx] = safe_layer
-    sc.leu_consumed[idx] = 0u32
-    sc.leu_capacity[idx] = if (role > 1.5f32 && role < 2.5f32) {
-        leu_capacity_for_radius(radius, safe_layer)
-    } else {
-        0u32
-    }
-    sc.rho[idx] = RHO0
-    sc.press[idx] = 0.0f32
-    sc.fx[idx] = 0.0f32
-    sc.fy[idx] = 0.0f32
-    sc.count = idx + 1u64
+    grid.stir_x = wx
+    grid.stir_y = wy
+    grid.stir_vx = clamp_f32(grid.stir_vx + finite_or(svx, 0.0f32), -6.0f32, 6.0f32)
+    grid.stir_vy = clamp_f32(grid.stir_vy + finite_or(svy, 0.0f32), -6.0f32, 6.0f32)
 }
 
-pub fn FluidScratch.remove_swap_back(mut sc: FluidScratch, idx: u64) {
-    if (idx >= sc.count || sc.count == 0u64) {
-        return
-    }
-    let last = sc.count - 1u64
-    if (idx != last) {
-        sc.px[idx] = sc.px[last]
-        sc.py[idx] = sc.py[last]
-        sc.vx[idx] = sc.vx[last]
-        sc.vy[idx] = sc.vy[last]
-        sc.rad[idx] = sc.rad[last]
-        sc.ang[idx] = sc.ang[last]
-        sc.omega[idx] = sc.omega[last]
-        sc.z_depth[idx] = sc.z_depth[last]
-        sc.oxygen[idx] = sc.oxygen[last]
-        sc.age[idx] = sc.age[last]
-        sc.role[idx] = sc.role[last]
-        sc.layer[idx] = sc.layer[last]
-        sc.leu_consumed[idx] = sc.leu_consumed[last]
-        sc.leu_capacity[idx] = sc.leu_capacity[last]
-        sc.rho[idx] = sc.rho[last]
-        sc.press[idx] = sc.press[last]
-        sc.fx[idx] = sc.fx[last]
-        sc.fy[idx] = sc.fy[last]
-    }
-    sc.count = last
+pub fn FluidGrid.sample_rho_press(g: FluidGrid, x: f32, y: f32, vein_hx: f32, vein_hy: f32, stiffness: f32) -> (f32, f32) {
+    let tx = clamp_f32((x + vein_hx) / max_f32(2.0f32 * vein_hx, 0.4f32), 0.0f32, 0.9999f32)
+    let ty = clamp_f32((y + vein_hy) / max_f32(2.0f32 * vein_hy, 0.4f32), 0.0f32, 0.9999f32)
+    let gx = (tx * GRID_W.to_f32()).to_u64()
+    let gy = (ty * GRID_H.to_f32()).to_u64()
+    let idx = gy * GRID_W + gx
+    let rel_rho = g.rho_s[idx] / max_f32(g.rho_rest, 0.25f32)
+    let press = stiffness * max_f32(0.0f32, rel_rho - 0.92f32)
+    (max_f32(0.5f32, rel_rho), press)
 }
 
-priv fn cell_gx(x: f32, bound_hx: f32) -> u64 {
-    let safe_hx = max_f32(bound_hx, 0.2f32)
-    let t = clamp_f32((x + safe_hx) / (2.0f32 * safe_hx), 0.0f32, 0.9999f32)
-    (t * GRID_W.to_f32()).to_u64()
+@inline
+@overflow(wrap)
+priv fn hash_u32(val: u32) -> u32 {
+    let x = val
+    x = x ^ (x >> 16u32)
+    x = x * 0x7feb352du32
+    x = x ^ (x >> 15u32)
+    x = x * 0x846ca68bu32
+    x = x ^ (x >> 16u32)
+    x
 }
 
-priv fn cell_gy(y: f32, bound_hy: f32) -> u64 {
-    let safe_hy = max_f32(bound_hy, 0.2f32)
-    let t = clamp_f32((y + safe_hy) / (2.0f32 * safe_hy), 0.0f32, 0.9999f32)
-    (t * GRID_H.to_f32()).to_u64()
+@inline
+@overflow(wrap)
+priv fn hash_cell(eid: u32) -> u32 {
+    hash_u32(eid * 73856093u32 + 131u32)
 }
 
-priv fn build_grid(mut sc: FluidScratch, bound_hx: f32, bound_hy: f32) {
-    for b in 0..GRID_CELLS {
-        sc.head[b] = -1i32
+@inline
+priv fn tri_wave(t: f32) -> f32 {
+    let f = t - t.floor()
+    abs_f32(f * 4.0f32 - 2.0f32) - 1.0f32
+}
+
+priv fn collect_matched_archs(w: cells.World, q: cells.QueryHandle, mut out: Vec<cells.ArchetypeId>) {
+    out.clear()
+    let matched = w.query_matched_archetypes(q) catch {
+        err => {
+            let _ = err
+            return
+        },
     }
-    let n = sc.count
-    for i in 0..n {
-        let lay = sc.layer[i].to_u64()
-        let safe_lay = if (lay < NUM_LAYERS) { lay } else { NUM_LAYERS - 1u64 }
-        let gx = cell_gx(sc.px[i], bound_hx)
-        let gy = cell_gy(sc.py[i], bound_hy)
-        let b = safe_lay * LAYER_STRIDE + gy * GRID_W + gx
-        sc.next[i] = sc.head[b]
-        sc.head[b] = i.to_i32()
+    for a in matched {
+        out.push(a)
     }
 }
 
+/// Complete O(N + G) pure-Blood PIC/FLIP fluid step running directly on `cells.World` archetypes.
 pub fn step_fluid(
-    mut sc: FluidScratch,
+    mut w: cells.World,
+    comps: ArteryComponents,
+    queries: ArteryQueries,
+    mut grid: FluidGrid,
     params: ArteryParams,
     heart: CardiacState,
     env: FluidGameEnv,
     mut rng: Rng,
     sim_time: f32,
     dt: f32,
-) -> FluidStats {
-    sc.pathogen_slots.clear()
-    sc.neutralized_slots.clear()
+) -> FluidStats fails { cells.Error } {
+    grid.path_e.clear()
+    grid.path_x.clear()
+    grid.path_y.clear()
+    grid.path_rad.clear()
+    grid.path_lay.clear()
+    grid.path_oxy.clear()
+    grid.path_role.clear()
+    grid.neutralized.clear()
 
-    let n = sc.count
-    if (n == 0u64) {
+    let scale = domain_scale_for_cells(params.target_cells)
+    let vein_hx = DOMAIN_HALF_X * scale
+    let vein_hy = DOMAIN_HALF_Y * scale
+    let inv_span_x = 1.0f32 / max_f32(2.0f32 * vein_hx, 0.4f32)
+    let inv_span_y = 1.0f32 / max_f32(2.0f32 * vein_hy, 0.4f32)
+    let gw_f = GRID_W.to_f32()
+    let gh_f = GRID_H.to_f32()
+
+    // Clear Eulerian accumulation arrays (9,216 cells).
+    for k in 0..GRID_N {
+        grid.rho[k] = 0.0f32
+        grid.mom_x[k] = 0.0f32
+        grid.mom_y[k] = 0.0f32
+    }
+
+    // Pass 1: O(N) particle-to-grid scatter of density and momentum from `cells.World`.
+    let total_n: u64 = 0u64
+    collect_matched_archs(w, queries.q_all, mut grid.tmp_archs)
+    let arch_cnt = grid.tmp_archs.len()
+    for ai in 0..arch_cnt {
+        let arch = grid.tmp_archs[ai]
+        let bytes = w.archetype_bytes_view(arch, comps.c_body)?
+        let rows = bytes.len() / CELL_BYTE_STRIDE
+        total_n += rows
+        let max_gx = GRID_W - 1u64
+        let max_gy = GRID_H - 1u64
+        for r in 0..rows {
+            let off = r * CELL_BYTE_STRIDE
+            let x = load_f32_le(bytes, off)
+            let y = load_f32_le(bytes, off + 4u64)
+            let vx = load_f32_le(bytes, off + 8u64)
+            let vy = load_f32_le(bytes, off + 12u64)
+            let tx = (x + vein_hx) * inv_span_x
+            let ty = (y + vein_hy) * inv_span_y
+            let gx_f = tx * gw_f
+            let gy_f = ty * gh_f
+            let gx = if (gx_f <= 0.0f32) { 0u64 } else if (gx_f >= gw_f - 1.0f32) { max_gx } else { gx_f.to_u64() }
+            let gy = if (gy_f <= 0.0f32) { 0u64 } else if (gy_f >= gh_f - 1.0f32) { max_gy } else { gy_f.to_u64() }
+            let idx = gy * GRID_W + gx
+            grid.rho[idx] = grid.rho[idx] + 1.0f32
+            grid.mom_x[idx] = grid.mom_x[idx] + vx
+            grid.mom_y[idx] = grid.mom_y[idx] + vy
+        }
+    }
+
+    if (total_n == 0u64) {
         return FluidStats {
             ery_count: 0u32,
             leu_count: 0u32,
@@ -259,324 +243,40 @@ pub fn step_fluid(
             bacteria_count: 0u32,
             avg_speed: 0.0f32,
             avg_density: 0.0f32,
+            rbc_touched: false,
+            wbc_hit: false,
+            wbc_push_x: 0.0f32,
+            wbc_push_y: 0.0f32,
         }
     }
 
-    let scale = domain_scale_for_cells(params.target_cells)
-    let vein_hx = DOMAIN_HALF_X * scale
-    let vein_hy = DOMAIN_HALF_Y * scale
-    let grid_hx = vein_hx + 0.14f32
-    let grid_hy = vein_hy + 0.14f32
-
-    build_grid(mut sc, grid_hx, grid_hy)
-
-    for i in 0..n {
-        if (sc.role[i] > 2.5f32 && sc.pathogen_slots.len() < MAX_TRACKED_PATHOGENS) {
-            sc.pathogen_slots.push(i.to_u32())
+    // Pass 2a: 5-point smoothing pass (smooth pressure field & viscous velocity diffusion).
+    for gy in 0..GRID_H {
+        let gyd = if (gy == 0u64) { GRID_H - 1u64 } else { gy - 1u64 }
+        let gyu = if (gy + 1u64 == GRID_H) { 0u64 } else { gy + 1u64 }
+        let row = gy * GRID_W
+        let row_d = gyd * GRID_W
+        let row_u = gyu * GRID_W
+        for gx in 0..GRID_W {
+            let gxl = if (gx == 0u64) { GRID_W - 1u64 } else { gx - 1u64 }
+            let gxr = if (gx + 1u64 == GRID_W) { 0u64 } else { gx + 1u64 }
+            let c = row + gx
+            let l = row + gxl
+            let r = row + gxr
+            let d = row_d + gx
+            let u = row_u + gx
+            grid.rho_s[c] = grid.rho[c] * 0.50f32 + (grid.rho[l] + grid.rho[r] + grid.rho[d] + grid.rho[u]) * 0.125f32
+            grid.mx_s[c] = grid.mom_x[c] * 0.50f32 + (grid.mom_x[l] + grid.mom_x[r] + grid.mom_x[d] + grid.mom_x[u]) * 0.125f32
+            grid.my_s[c] = grid.mom_y[c] * 0.50f32 + (grid.mom_y[l] + grid.mom_y[r] + grid.mom_y[d] + grid.mom_y[u]) * 0.125f32
         }
     }
 
-    // Pass 1: Layer-partitioned 2D Poly6-style density and equation-of-state pressure.
-    let inv_h2 = 1.0f32 / SPH_H2
-    for i in 0..n {
-        let xi = sc.px[i]
-        let yi = sc.py[i]
-        let lay = sc.layer[i].to_u64()
-        let safe_lay = if (lay < NUM_LAYERS) { lay } else { NUM_LAYERS - 1u64 }
-        let row_base = safe_lay * LAYER_STRIDE
-        let gx = cell_gx(xi, grid_hx)
-        let gy = cell_gy(yi, grid_hy)
-        let x0 = if (gx > 0u64) { gx - 1u64 } else { 0u64 }
-        let x1 = if (gx + 1u64 < GRID_W) { gx + 1u64 } else { GRID_W - 1u64 }
-        let y0 = if (gy > 0u64) { gy - 1u64 } else { 0u64 }
-        let y1 = if (gy + 1u64 < GRID_H) { gy + 1u64 } else { GRID_H - 1u64 }
+    // Pass 2b: O(G) Eulerian pressure gradient, Poiseuille pulsatile target, 2-octave curl vortices, & stir.
+    let rho_rest = max_f32(0.85f32, total_n.to_f32() / GRID_N.to_f32())
+    grid.rho_rest = rho_rest
+    let inv_rho_rest = 1.0f32 / rho_rest
+    let p_gain = params.stiffness * 2.45f32
 
-        let rho_acc = 1.0f32
-        let found: u32 = 0u32
-        let visits: u32 = 0u32
-        for ny in y0..(y1 + 1u64) {
-            if (found >= MAX_NEIGHBORS || visits >= MAX_VISITS) {
-                break
-            }
-            let row = row_base + ny * GRID_W
-            for nx in x0..(x1 + 1u64) {
-                if (found >= MAX_NEIGHBORS || visits >= MAX_VISITS) {
-                    break
-                }
-                let cur = sc.head[row + nx]
-                while (cur >= 0i32 && found < MAX_NEIGHBORS && visits < MAX_VISITS) {
-                    let j = cur.to_u64()
-                    if (j != i) {
-                        visits = visits + 1u32
-                        let dx = xi - sc.px[j]
-                        let dy = yi - sc.py[j]
-                        let d2 = dx * dx + dy * dy
-                        if (d2 < SPH_H2) {
-                            let u = (SPH_H2 - d2) * inv_h2
-                            rho_acc = rho_acc + u * u * u * 0.62f32
-                            found = found + 1u32
-                        }
-                    }
-                    cur = sc.next[j]
-                }
-            }
-        }
-        sc.rho[i] = max_f32(0.5f32, rho_acc)
-        sc.press[i] = params.stiffness * max_f32(0.0f32, sc.rho[i] - RHO0)
-        sc.fx[i] = 0.0f32
-        sc.fy[i] = 0.0f32
-    }
-
-    // Pass 2: Same-layer SPH pressure, viscosity, and soft-body cell-cell collisions.
-    let inv_h = 1.0f32 / SPH_H
-    for i in 0..n {
-        let xi = sc.px[i]
-        let yi = sc.py[i]
-        let vxi = sc.vx[i]
-        let vyi = sc.vy[i]
-        let ri = sc.rad[i]
-        let pi_v = sc.press[i]
-        let role_i_p2 = sc.role[i]
-        let i_is_active_leu = role_i_p2 > 1.5f32 && role_i_p2 < 2.5f32 && sc.leu_consumed[i] < sc.leu_capacity[i]
-        let i_is_path = role_i_p2 > 2.5f32
-        let lay = sc.layer[i].to_u64()
-        let safe_lay = if (lay < NUM_LAYERS) { lay } else { NUM_LAYERS - 1u64 }
-        let row_base = safe_lay * LAYER_STRIDE
-        let gx = cell_gx(xi, grid_hx)
-        let gy = cell_gy(yi, grid_hy)
-        let x0 = if (gx > 0u64) { gx - 1u64 } else { 0u64 }
-        let x1 = if (gx + 1u64 < GRID_W) { gx + 1u64 } else { GRID_W - 1u64 }
-        let y0 = if (gy > 0u64) { gy - 1u64 } else { 0u64 }
-        let y1 = if (gy + 1u64 < GRID_H) { gy + 1u64 } else { GRID_H - 1u64 }
-
-        let fx_i = sc.fx[i]
-        let fy_i = sc.fy[i]
-        let omega_i = sc.omega[i]
-        let found: u32 = 0u32
-        let visits: u32 = 0u32
-        for ny in y0..(y1 + 1u64) {
-            if (found >= MAX_NEIGHBORS || visits >= MAX_VISITS) {
-                break
-            }
-            let row = row_base + ny * GRID_W
-            for nx in x0..(x1 + 1u64) {
-                if (found >= MAX_NEIGHBORS || visits >= MAX_VISITS) {
-                    break
-                }
-                let cur = sc.head[row + nx]
-                while (cur >= 0i32 && found < MAX_NEIGHBORS && visits < MAX_VISITS) {
-                    let j = cur.to_u64()
-                    if (j > i) {
-                        visits = visits + 1u32
-                        let dx = sc.px[j] - xi
-                        let dy = sc.py[j] - yi
-                        let d2 = dx * dx + dy * dy
-                        if (d2 < SPH_H2 && d2 > 0.000001f32) {
-                            let dist = std.f32.sqrt(d2)
-                            let nrm_x = dx / dist
-                            let nrm_y = dy / dist
-                            let q = (SPH_H - dist) * inv_h
-                            let p_avg = 0.5f32 * (pi_v + sc.press[j])
-
-                            found = found + 1u32
-                            let role_j_p2 = sc.role[j]
-                            let j_is_active_leu = role_j_p2 > 1.5f32 && role_j_p2 < 2.5f32 && sc.leu_consumed[j] < sc.leu_capacity[j]
-                            let j_is_path = role_j_p2 > 2.5f32
-                            let is_engulf_pair = (i_is_active_leu && j_is_path) || (j_is_active_leu && i_is_path)
-
-                            // Spiky pressure gradient repulsion.
-                            if (!is_engulf_pair) {
-                                let p_mag = p_avg * q * q * 2.65f32
-                                fx_i = fx_i - nrm_x * p_mag
-                                fy_i = fy_i - nrm_y * p_mag
-                                sc.fx[j] = sc.fx[j] + nrm_x * p_mag
-                                sc.fy[j] = sc.fy[j] + nrm_y * p_mag
-                            }
-
-                            // Shear viscosity velocity smoothing.
-                            let dvx = sc.vx[j] - vxi
-                            let dvy = sc.vy[j] - vyi
-                            let visc_w = params.viscosity * q * 1.85f32
-                            let vfx = dvx * visc_w
-                            let vfy = dvy * visc_w
-                            fx_i = fx_i + vfx
-                            fy_i = fy_i + vfy
-                            sc.fx[j] = sc.fx[j] - vfx
-                            sc.fy[j] = sc.fy[j] - vfy
-
-                            // Hard-core soft-body cell-cell collision within the same layer (skip active engulfment pairs).
-                            let min_sep = (ri + sc.rad[j]) * 0.96f32
-                            if (!is_engulf_pair && dist < min_sep) {
-                                let overlap = min_sep - dist
-                                let push = min_f32(overlap * 0.42f32, 0.022f32)
-                                sc.px[i] = sc.px[i] - nrm_x * push
-                                sc.py[i] = sc.py[i] - nrm_y * push
-                                sc.px[j] = sc.px[j] + nrm_x * push
-                                sc.py[j] = sc.py[j] + nrm_y * push
-
-                                let rel_n = dvx * nrm_x + dvy * nrm_y
-                                if (rel_n < 0.0f32) {
-                                    let imp = clamp_f32(-rel_n * 0.78f32, 0.0f32, 1.6f32)
-                                    sc.vx[i] = sc.vx[i] - nrm_x * imp
-                                    sc.vy[i] = sc.vy[i] - nrm_y * imp
-                                    sc.vx[j] = sc.vx[j] + nrm_x * imp
-                                    sc.vy[j] = sc.vy[j] + nrm_y * imp
-
-                                    // Tangential shear imparts realistic rotational tumble and lateral scatter.
-                                    let tx = -nrm_y
-                                    let ty = nrm_x
-                                    let rel_t = dvx * tx + dvy * ty
-                                    let scat = clamp_f32(rel_t * 0.14f32, -0.35f32, 0.35f32)
-                                    sc.vx[i] = sc.vx[i] + tx * scat
-                                    sc.vy[i] = sc.vy[i] + ty * scat
-                                    sc.vx[j] = sc.vx[j] - tx * scat
-                                    sc.vy[j] = sc.vy[j] - ty * scat
-                                    let spin_imp = clamp_f32(rel_t * 2.4f32, -3.5f32, 3.5f32)
-                                    omega_i = omega_i + spin_imp
-                                    sc.omega[j] = sc.omega[j] - spin_imp
-                                }
-                                let spring = overlap * 32.0f32
-                                fx_i = fx_i - nrm_x * spring
-                                fy_i = fy_i - nrm_y * spring
-                                sc.fx[j] = sc.fx[j] + nrm_x * spring
-                                sc.fy[j] = sc.fy[j] + nrm_y * spring
-                            }
-                        }
-                    }
-                    cur = sc.next[j]
-                }
-            }
-        }
-        sc.fx[i] = fx_i
-        sc.fy[i] = fy_i
-        sc.omega[i] = clamp_f32(omega_i, -8.0f32, 8.0f32)
-    }
-
-    // Pass 2.5: Leukocyte chemotaxis, engulfment/phagocytosis, player chase, and bacterial flagellum propulsion.
-    let p_len = sc.pathogen_slots.len()
-    if (p_len > 0u64 || env.active != 0u32) {
-        let r_sense = 0.78f32
-        let r_sense2 = r_sense * r_sense
-        let r_player = 0.52f32
-        let r_player2 = r_player * r_player
-        for i in 0..n {
-            let role_i = sc.role[i]
-            if (role_i > 1.5f32 && role_i < 2.5f32) {
-                if (sc.leu_consumed[i] >= sc.leu_capacity[i]) {
-                    sc.oxygen[i] = 0.0f32
-                    continue
-                }
-                let base_oxy = if (sc.leu_consumed[i] == 0u32) { 0.78f32 } else { 0.44f32 }
-                sc.oxygen[i] = sc.oxygen[i] + (base_oxy - sc.oxygen[i]) * min_f32(1.0f32, dt * 4.0f32)
-
-                let xi = sc.px[i]
-                let yi = sc.py[i]
-                let lay_i = sc.layer[i]
-                let best_slot: i32 = -1i32
-                let best_is_player = false
-                let best_score: f32 = 9999.0f32
-                let best_dx: f32 = 0.0f32
-                let best_dy: f32 = 0.0f32
-                let best_d2: f32 = 9999.0f32
-                for k in 0..p_len {
-                    let p_slot = sc.pathogen_slots[k].to_u64()
-                    if (sc.oxygen[p_slot] <= 0.02f32) {
-                        continue
-                    }
-                    let dx = sc.px[p_slot] - xi
-                    let dy = sc.py[p_slot] - yi
-                    let d2 = dx * dx + dy * dy
-                    if (d2 < r_sense2) {
-                        let layer_penalty = if (lay_i == sc.layer[p_slot]) { 0.0f32 } else { 0.04f32 }
-                        let score = d2 + layer_penalty
-                        if (score < best_score) {
-                            best_score = score
-                            best_slot = p_slot.to_i32()
-                            best_is_player = false
-                            best_dx = dx
-                            best_dy = dy
-                            best_d2 = d2
-                        }
-                    }
-                }
-                if (env.active != 0u32) {
-                    let pdx = env.player_x - xi
-                    let pdy = env.player_y - yi
-                    let pd2 = pdx * pdx + pdy * pdy
-                    if (pd2 < r_player2 && pd2 < best_score) {
-                        best_is_player = true
-                        best_dx = pdx
-                        best_dy = pdy
-                        best_d2 = pd2
-                    }
-                }
-                if (best_is_player) {
-                    let dist = std.f32.sqrt(max_f32(best_d2, 0.000001f32))
-                    let inv_d = 1.0f32 / dist
-                    let chemo = 3.4f32 * (0.45f32 + 0.55f32 * (1.0f32 - dist / r_player))
-                    sc.fx[i] = sc.fx[i] + best_dx * inv_d * chemo
-                    sc.fy[i] = sc.fy[i] + best_dy * inv_d * chemo
-                } else if (best_slot >= 0i32) {
-                    let p_slot = best_slot.to_u64()
-                    let dist = std.f32.sqrt(max_f32(best_d2, 0.000001f32))
-                    let inv_d = 1.0f32 / dist
-                    let chemo = 5.6f32 * (0.45f32 + 0.55f32 * (1.0f32 - dist / r_sense))
-                    sc.fx[i] = sc.fx[i] + best_dx * inv_d * chemo
-                    sc.fy[i] = sc.fy[i] + best_dy * inv_d * chemo
-
-                    let next_z = clamp_f32(
-                        sc.z_depth[i] + (sc.z_depth[p_slot] - sc.z_depth[i]) * dt * 1.6f32,
-                        0.06f32,
-                        0.96f32,
-                    )
-                    sc.z_depth[i] = next_z
-                    sc.layer[i] = if (next_z < 0.33f32) { 0u32 } else if (next_z < 0.67f32) { 1u32 } else { 2u32 }
-
-                    let engulf_r = (sc.rad[i] + sc.rad[p_slot]) * 1.48f32
-                    if (sc.oxygen[p_slot] > 0.02f32 && dist < engulf_r) {
-                        let pull_t = min_f32(1.0f32, dt * 7.0f32)
-                        sc.px[p_slot] = sc.px[p_slot] + (xi - sc.px[p_slot]) * pull_t
-                        sc.py[p_slot] = sc.py[p_slot] + (yi - sc.py[p_slot]) * pull_t
-                        sc.vx[p_slot] = sc.vx[p_slot] + (sc.vx[i] - sc.vx[p_slot]) * 0.35f32
-                        sc.vy[p_slot] = sc.vy[p_slot] + (sc.vy[i] - sc.vy[p_slot]) * 0.35f32
-                        sc.z_depth[p_slot] = sc.z_depth[i]
-                        sc.layer[p_slot] = sc.layer[i]
-
-                        let next_p_oxy = max_f32(0.0f32, sc.oxygen[p_slot] - dt * 1.35f32)
-                        sc.oxygen[p_slot] = next_p_oxy
-                        sc.oxygen[i] = if (sc.leu_consumed[i] == 0u32) { 0.98f32 } else { 0.54f32 }
-
-                        if (next_p_oxy <= 0.02f32) {
-                            sc.oxygen[p_slot] = 0.0f32
-                            let next_consumed = sc.leu_consumed[i] + 1u32
-                            sc.leu_consumed[i] = next_consumed
-                            sc.rad[i] = min_f32(sc.rad[i] * 1.07f32, 0.052f32)
-                            if (next_consumed >= sc.leu_capacity[i]) {
-                                sc.oxygen[i] = 0.0f32
-                                sc.age[i] = 0.0f32
-                            } else {
-                                sc.oxygen[i] = 0.44f32
-                            }
-                        }
-                    }
-                }
-            } else if (role_i > 3.5f32) {
-                let ang_i = sc.ang[i]
-                sc.fx[i] = sc.fx[i] + std.f32.cos(ang_i) * 0.70f32
-                sc.fy[i] = sc.fy[i] + std.f32.sin(ang_i) * 0.70f32
-                let wiggle = std.f32.sin(sim_time * 9.5f32 + i.to_f32() * 1.7f32) * 0.35f32
-                sc.omega[i] = clamp_f32(sc.omega[i] + wiggle * dt * 6.0f32, -8.0f32, 8.0f32)
-            }
-        }
-        for k in 0..p_len {
-            let p_slot = sc.pathogen_slots[k].to_u64()
-            if (sc.oxygen[p_slot] <= 0.02f32) {
-                sc.neutralized_slots.push(sc.pathogen_slots[k])
-            }
-        }
-    }
-
-    // Pass 3: Integration, 0-360 directional Poiseuille pulsatile wave flow, and seamless domain wrapping.
     let angle_rad = wrap_angle_deg(params.flow_angle_deg) * (PI / 180.0f32)
     let dir_x = std.f32.cos(angle_rad)
     let dir_y = std.f32.sin(angle_rad)
@@ -586,273 +286,598 @@ pub fn step_fluid(
     let inv_sqrt_scale = 1.0f32 / std.f32.sqrt(max_f32(scale, 1.0f32))
     let s1 = 2.6f32 * inv_sqrt_scale
     let s2 = 6.4f32 * inv_sqrt_scale
-    let drag = 1.05f32 + params.viscosity * 0.72f32
-    let jitter_amp = min_f32(1.0f32, params.turbulence * 1.2f32)
-    let vortex_gain = params.turbulence * (0.90f32 + 0.95f32 * heart.systole_wave)
-
-    let ery_c: u32 = 0u32
-    let leu_c: u32 = 0u32
-    let plt_c: u32 = 0u32
-    let vir_c: u32 = 0u32
-    let bac_c: u32 = 0u32
-    let speed_sum: f32 = 0.0f32
+    let vortex_gain = params.turbulence * (0.95f32 + 1.05f32 * heart.systole_wave)
+    let pic_visc = clamp_f32(params.viscosity * 0.24f32, 0.0f32, 0.36f32)
+    let has_stir = grid.stir_vx * grid.stir_vx + grid.stir_vy * grid.stir_vy > 0.0001f32
+    let stir_rad = 0.42f32 * min_f32(scale, 3.0f32)
+    let stir_rad2 = stir_rad * stir_rad
     let rho_sum: f32 = 0.0f32
 
-    for i in 0..n {
-        let role_i = sc.role[i]
-        if (role_i > 3.5f32) {
-            bac_c = bac_c + 1u32
-        } else if (role_i > 2.5f32) {
-            vir_c = vir_c + 1u32
-        } else if (role_i > 1.5f32) {
-            leu_c = leu_c + 1u32
-        } else if (role_i > 0.5f32) {
-            plt_c = plt_c + 1u32
+    for gy in 0..GRID_H {
+        let gyd = if (gy == 0u64) { GRID_H - 1u64 } else { gy - 1u64 }
+        let gyu = if (gy + 1u64 == GRID_H) { 0u64 } else { gy + 1u64 }
+        let row = gy * GRID_W
+        let row_d = gyd * GRID_W
+        let row_u = gyu * GRID_W
+        let wy = -vein_hy + ((gy.to_f32() + 0.5f32) / gh_f) * (2.0f32 * vein_hy)
+
+        for gx in 0..GRID_W {
+            let gxl = if (gx == 0u64) { GRID_W - 1u64 } else { gx - 1u64 }
+            let gxr = if (gx + 1u64 == GRID_W) { 0u64 } else { gx + 1u64 }
+            let c = row + gx
+            let wx = -vein_hx + ((gx.to_f32() + 0.5f32) / gw_f) * (2.0f32 * vein_hx)
+
+            let r_c = grid.rho_s[c]
+            rho_sum = rho_sum + (r_c * inv_rho_rest)
+
+            // Pressure gradient force pushing cells out of dense clusters into sparser regions.
+            let dp_x = (grid.rho_s[row + gxr] - grid.rho_s[row + gxl]) * inv_rho_rest
+            let dp_y = (grid.rho_s[row_u + gx] - grid.rho_s[row_d + gx]) * inv_rho_rest
+            let gx_f = -dp_x * p_gain
+            let gy_f = -dp_y * p_gain
+
+            // Poiseuille pulsatile wave velocity field.
+            let along = wx * dir_x + wy * dir_y
+            let lat = wx * perp_x + wy * perp_y
+            let wave_phase = along * (PI / max_f32(vein_hx, 0.5f32)) - heart.phase * TWO_PI
+            let wave_ripple = (0.5f32 + 0.5f32 * std.f32.cos(wave_phase)) * heart.systole_wave * (0.18f32 / max_f32(scale, 1.0f32))
+            let lat_norm = clamp_f32(abs_f32(lat) * inv_half_lat, 0.0f32, 1.0f32)
+            let t_lat = max_f32(0.0f32, 1.0f32 - 0.86f32 * lat_norm * lat_norm)
+            let profile = max_f32(0.14f32, t_lat * std.f32.sqrt(t_lat))
+            let local_flux = heart.flow_flux * (0.86f32 + 0.28f32 * heart.systole_wave + wave_ripple) + heart.systole_wave * 0.22f32 + wave_ripple * 0.45f32
+            let tgt_spd = local_flux * params.flow_speed * profile
+            let tgt_vx = dir_x * tgt_spd
+            let tgt_vy = dir_y * tgt_spd
+
+            // Blend smoothed particle velocity into target (Eulerian viscous diffusion).
+            if (r_c > 0.20f32) {
+                let inv_r = 1.0f32 / r_c
+                let u_avg = grid.mx_s[c] * inv_r
+                let v_avg = grid.my_s[c] * inv_r
+                grid.ux[c] = tgt_vx * (1.0f32 - pic_visc) + u_avg * pic_visc
+                grid.uy[c] = tgt_vy * (1.0f32 - pic_visc) + v_avg * pic_visc
+            } else {
+                grid.ux[c] = tgt_vx
+                grid.uy[c] = tgt_vy
+            }
+
+            // 2-octave divergence-free curl vortex field computed once per grid cell.
+            let a1 = wx * s1 + sim_time * 0.95f32
+            let b1 = wy * (s1 * 1.15f32) - sim_time * 0.78f32
+            let c1x = -std.f32.sin(a1) * std.f32.sin(b1)
+            let c1y = -std.f32.cos(a1) * std.f32.cos(b1)
+
+            let rx = (wx * 0.80f32 - wy * 0.60f32) * s2
+            let ry = (wx * 0.60f32 + wy * 0.80f32) * s2
+            let a2 = rx - sim_time * 1.85f32
+            let b2 = ry + sim_time * 1.55f32
+            let u2 = -std.f32.sin(a2) * std.f32.sin(b2)
+            let v2 = -std.f32.cos(a2) * std.f32.cos(b2)
+            let c2x = u2 * 0.80f32 + v2 * 0.60f32
+            let c2y = -u2 * 0.60f32 + v2 * 0.80f32
+
+            gx_f = gx_f + (c1x * 0.82f32 + c2x * 0.66f32) * vortex_gain
+            gy_f = gy_f + (c1y * 0.82f32 + c2y * 0.66f32) * vortex_gain
+
+            // Interactive mouse stir swirl impulse applied on the Eulerian grid.
+            if (has_stir) {
+                let dsx = wx - grid.stir_x
+                let dsy = wy - grid.stir_y
+                let ds2 = dsx * dsx + dsy * dsy
+                if (ds2 < stir_rad2) {
+                    let falloff = 1.0f32 - std.f32.sqrt(ds2) / stir_rad
+                    let gain = falloff * falloff * 18.0f32
+                    gx_f = gx_f + grid.stir_vx * gain - dsy * gain * 1.4f32
+                    gy_f = gy_f + grid.stir_vy * gain + dsx * gain * 1.4f32
+                }
+            }
+
+            grid.fx[c] = gx_f
+            grid.fy[c] = gy_f
+        }
+    }
+
+    // Consume queued mouse stir impulse smoothly.
+    grid.stir_vx = 0.0f32
+    grid.stir_vy = 0.0f32
+
+    // Pass 2.5: Collect pathogens (tiny archetypes) & run leukocyte chemotaxis / phagocytosis / player hits.
+    let virus_c: u32 = 0u32
+    let bac_c: u32 = 0u32
+    collect_matched_archs(w, queries.q_virus, mut grid.tmp_archs)
+    for ai in 0..grid.tmp_archs.len() {
+        let arch = grid.tmp_archs[ai]
+        let ents = w.archetype_entities_view(arch)?
+        let bytes = w.archetype_bytes_view(arch, comps.c_body)?
+        let rows = bytes.len() / CELL_BYTE_STRIDE
+        virus_c += rows.to_u32()
+        for r in 0..rows {
+            if (grid.path_e.len() >= MAX_TRACKED_PATHOGENS) {
+                break
+            }
+            if (w.entity_at(ents[r]) is .Some(eid)) {
+                let off = r * CELL_BYTE_STRIDE
+                let z = load_f32_le(bytes, off + 24u64)
+                let lay = if (z < 0.33f32) { 0u32 } else if (z < 0.67f32) { 1u32 } else { 2u32 }
+                let meta = std.bytes.load_u32_le(bytes, off + 28u64)
+                grid.path_e.push(eid)
+                grid.path_x.push(load_f32_le(bytes, off))
+                grid.path_y.push(load_f32_le(bytes, off + 4u64))
+                grid.path_rad.push(load_f32_le(bytes, off + 16u64))
+                grid.path_lay.push(lay)
+                grid.path_oxy.push(unpack_meta_oxy(meta))
+                grid.path_role.push(ROLE_VIRUS_U32)
+            }
+        }
+    }
+
+    collect_matched_archs(w, queries.q_bacteria, mut grid.tmp_archs)
+    for ai in 0..grid.tmp_archs.len() {
+        let arch = grid.tmp_archs[ai]
+        let ents = w.archetype_entities_view(arch)?
+        let bytes = w.archetype_bytes_view(arch, comps.c_body)?
+        let rows = bytes.len() / CELL_BYTE_STRIDE
+        bac_c += rows.to_u32()
+        for r in 0..rows {
+            if (grid.path_e.len() >= MAX_TRACKED_PATHOGENS) {
+                break
+            }
+            if (w.entity_at(ents[r]) is .Some(eid)) {
+                let off = r * CELL_BYTE_STRIDE
+                let z = load_f32_le(bytes, off + 24u64)
+                let lay = if (z < 0.33f32) { 0u32 } else if (z < 0.67f32) { 1u32 } else { 2u32 }
+                let meta = std.bytes.load_u32_le(bytes, off + 28u64)
+                grid.path_e.push(eid)
+                grid.path_x.push(load_f32_le(bytes, off))
+                grid.path_y.push(load_f32_le(bytes, off + 4u64))
+                grid.path_rad.push(load_f32_le(bytes, off + 16u64))
+                grid.path_lay.push(lay)
+                grid.path_oxy.push(unpack_meta_oxy(meta))
+                grid.path_role.push(ROLE_BACTERIA_U32)
+            }
+        }
+    }
+
+    let wbc_hit = false
+    let wbc_push_x: f32 = 0.0f32
+    let wbc_push_y: f32 = 0.0f32
+    let p_len = grid.path_e.len()
+    let r_sense = 0.78f32
+    let r_sense2 = r_sense * r_sense
+    let r_player = 0.52f32
+    let r_player2 = r_player * r_player
+    let leu_c: u32 = 0u32
+
+    // Snapshot leukocyte entities once so sparse updates never alias archetype borrows.
+    grid.tmp_ents.clear()
+    collect_matched_archs(w, queries.q_leu, mut grid.tmp_archs)
+    for ai in 0..grid.tmp_archs.len() {
+        let ents = w.archetype_entities_view(grid.tmp_archs[ai])?
+        leu_c += ents.len().to_u32()
+        for r in 0..ents.len() {
+            if (w.entity_at(ents[r]) is .Some(eid)) {
+                grid.tmp_ents.push(eid)
+            }
+        }
+    }
+
+    for li in 0..grid.tmp_ents.len() {
+        let le = grid.tmp_ents[li]
+        let ls_word = if (w.has_component(le, comps.c_leu_state)) {
+            w.get_word(le, comps.c_leu_state)?
         } else {
-            ery_c = ery_c + 1u32
+            pack_leu_state(0u32, 1u32)
+        }
+        let consumed = unpack_leu_consumed(ls_word)
+        let capacity = unpack_leu_capacity(ls_word)
+        if (capacity == 0u32) {
+            capacity = 1u32
         }
 
-        let r = sc.rad[i]
-        let x = sc.px[i]
-        let y = sc.py[i]
-        let z = sc.z_depth[i]
-        let lay_i = sc.layer[i]
+        let raw_b = w.get_bytes(le, comps.c_body)?
+        for bi in 0..32u64 {
+            grid.tmp_bytes[bi] = raw_b[bi]
+        }
+        let lb = grid.tmp_bytes.view_of()
+        let lx = load_f32_le(lb, 0u64)
+        let ly = load_f32_le(lb, 4u64)
+        let lvx = load_f32_le(lb, 8u64)
+        let lvy = load_f32_le(lb, 12u64)
+        let lrad = load_f32_le(lb, 16u64)
+        let lz = load_f32_le(lb, 24u64)
+        let lmeta = std.bytes.load_u32_le(lb, 28u64)
+        let loxy = unpack_meta_oxy(lmeta)
+        let llay = if (lz < 0.33f32) { 0u32 } else if (lz < 0.67f32) { 1u32 } else { 2u32 }
 
-        let along = x * dir_x + y * dir_y
-        let lat = x * perp_x + y * perp_y
+        if (consumed >= capacity) {
+            if (loxy != 0.0f32) {
+                let dst_s = grid.tmp_bytes.view_of_mut()
+                std.bytes.store_u32_le_slice(mut dst_s, 28u64, pack_cell_meta(le.index(), ROLE_LEU_U32, 0.0f32))
+                w.set_bytes(le, comps.c_body, grid.tmp_bytes.view_of())?
+            }
+            continue
+        }
 
-        // Deterministic per-cell hash for speed variance and chaotic micro-eddies.
-        let h_a = ((i * 73856093u64) ^ (i * 19349663u64 + 131u64)) & 0xFFFFu64
-        let h_b = ((i * 83492791u64 + 17u64) ^ (i * 2654435761u64)) & 0xFFFFu64
-        let r_a = h_a.to_f32() / 65536.0f32
-        let r_b = h_b.to_f32() / 65536.0f32
+        let base_oxy = if (consumed == 0u32) { 0.78f32 } else { 0.44f32 }
+        loxy = loxy + (base_oxy - loxy) * min_f32(1.0f32, dt * 4.0f32)
 
-        // Divergence-free global pulsatile surge + gentle periodic wave ripple.
-        let wave_phase = along * (PI / max_f32(vein_hx, 0.5f32)) - heart.phase * TWO_PI
-        let wave_ripple = (0.5f32 + 0.5f32 * std.f32.cos(wave_phase)) * heart.systole_wave * (0.18f32 / max_f32(scale, 1.0f32))
+        // Check player slow-collision (layer 2 active WBCs only).
+        if (env.active != 0u32 && llay == 2u32) {
+            let pdx = env.player_x - lx
+            let pdy = env.player_y - ly
+            let hit_r = lrad + 0.022f32
+            let pd2 = pdx * pdx + pdy * pdy
+            if (pd2 < hit_r * hit_r && !wbc_hit) {
+                let kx = -1.0f32
+                let ky = 0.0f32
+                if (pd2 > 0.000001f32) {
+                    let inv_d = 1.0f32 / std.f32.sqrt(pd2)
+                    kx = pdx * inv_d
+                    ky = pdy * inv_d
+                }
+                let dist = std.f32.sqrt(max_f32(pd2, 0.0f32))
+                let push = (hit_r - dist) * 0.45f32
+                wbc_hit = true
+                wbc_push_x = kx * push
+                wbc_push_y = ky * push
+            }
+        }
 
-        // Strong Poiseuille parabolic lateral profile (~x^1.5) with slow tumbling lateral edges.
-        let lat_norm = clamp_f32(abs_f32(lat) * inv_half_lat, 0.0f32, 1.0f32)
-        let t_lat = max_f32(0.0f32, 1.0f32 - 0.86f32 * lat_norm * lat_norm)
-        let profile = max_f32(0.14f32, t_lat * std.f32.sqrt(t_lat))
+        if (p_len > 0u64 || env.active != 0u32) {
+            let best_k: i32 = -1i32
+            let best_is_player = false
+            let best_score: f32 = 9999.0f32
+            let best_dx: f32 = 0.0f32
+            let best_dy: f32 = 0.0f32
+            let best_d2: f32 = 9999.0f32
+            for k in 0..p_len {
+                if (grid.path_oxy[k] <= 0.02f32) {
+                    continue
+                }
+                let dx = grid.path_x[k] - lx
+                let dy = grid.path_y[k] - ly
+                let d2 = dx * dx + dy * dy
+                if (d2 < r_sense2) {
+                    let lpen = if (llay == grid.path_lay[k]) { 0.0f32 } else { 0.04f32 }
+                    let score = d2 + lpen
+                    if (score < best_score) {
+                        best_score = score
+                        best_k = k.to_i32()
+                        best_is_player = false
+                        best_dx = dx
+                        best_dy = dy
+                        best_d2 = d2
+                    }
+                }
+            }
+            if (env.active != 0u32) {
+                let pdx = env.player_x - lx
+                let pdy = env.player_y - ly
+                let pd2 = pdx * pdx + pdy * pdy
+                if (pd2 < r_player2 && pd2 < best_score) {
+                    best_is_player = true
+                    best_dx = pdx
+                    best_dy = pdy
+                    best_d2 = pd2
+                }
+            }
+            if (best_is_player) {
+                let dist = std.f32.sqrt(max_f32(best_d2, 0.000001f32))
+                let inv_d = 1.0f32 / dist
+                let chemo = 3.4f32 * (0.45f32 + 0.55f32 * (1.0f32 - dist / r_player))
+                lvx = lvx + best_dx * inv_d * chemo * dt
+                lvy = lvy + best_dy * inv_d * chemo * dt
+            } else if (best_k >= 0i32) {
+                let pk = best_k.to_u64()
+                let dist = std.f32.sqrt(max_f32(best_d2, 0.000001f32))
+                let inv_d = 1.0f32 / dist
+                let chemo = 5.6f32 * (0.45f32 + 0.55f32 * (1.0f32 - dist / r_sense))
+                lvx = lvx + best_dx * inv_d * chemo * dt
+                lvy = lvy + best_dy * inv_d * chemo * dt
 
-        // Layer parallax speed: layer 0 (0.68x), layer 1 (1.00x), layer 2 (1.18x).
-        let layer_speed = if (lay_i == 0u32) {
+                let engulf_r = (lrad + grid.path_rad[pk]) * 1.48f32
+                if (grid.path_oxy[pk] > 0.02f32 && dist < engulf_r) {
+                    let pull_t = min_f32(1.0f32, dt * 7.0f32)
+                    grid.path_x[pk] = grid.path_x[pk] + (lx - grid.path_x[pk]) * pull_t
+                    grid.path_y[pk] = grid.path_y[pk] + (ly - grid.path_y[pk]) * pull_t
+                    let next_p_oxy = max_f32(0.0f32, grid.path_oxy[pk] - dt * 1.35f32)
+                    grid.path_oxy[pk] = next_p_oxy
+                    loxy = if (consumed == 0u32) { 0.98f32 } else { 0.54f32 }
+
+                    if (next_p_oxy <= 0.02f32) {
+                        grid.path_oxy[pk] = 0.0f32
+                        grid.neutralized.push(grid.path_e[pk])
+                        consumed = consumed + 1u32
+                        lrad = min_f32(lrad * 1.07f32, 0.052f32)
+                        if (consumed >= capacity) {
+                            loxy = 0.0f32
+                        } else {
+                            loxy = 0.44f32
+                        }
+                        w.set_word(le, comps.c_leu_state, pack_leu_state(consumed, capacity))?
+                    }
+                }
+            }
+        }
+
+        let dst_b = grid.tmp_bytes.view_of_mut()
+        store_f32_le(mut dst_b, 8u64, lvx)
+        store_f32_le(mut dst_b, 12u64, lvy)
+        store_f32_le(mut dst_b, 16u64, lrad)
+        std.bytes.store_u32_le_slice(mut dst_b, 28u64, pack_cell_meta(le.index(), ROLE_LEU_U32, loxy))
+        w.set_bytes(le, comps.c_body, grid.tmp_bytes.view_of())?
+    }
+
+    // Write back pulled/shrinking pathogen positions & oxygen.
+    for pk in 0..p_len {
+        let pe = grid.path_e[pk]
+        if (!w.is_alive(pe)) {
+            continue
+        }
+        let raw_p = w.get_bytes(pe, comps.c_body)?
+        for bi in 0..32u64 {
+            grid.tmp_bytes[bi] = raw_p[bi]
+        }
+        let dst_p = grid.tmp_bytes.view_of_mut()
+        store_f32_le(mut dst_p, 0u64, grid.path_x[pk])
+        store_f32_le(mut dst_p, 4u64, grid.path_y[pk])
+        std.bytes.store_u32_le_slice(mut dst_p, 28u64, pack_cell_meta(pe.index(), grid.path_role[pk], grid.path_oxy[pk]))
+        w.set_bytes(pe, comps.c_body, grid.tmp_bytes.view_of())?
+    }
+
+    // Pass 3: O(N) bilinear grid gather, fast chaotic micro-jitter, advection & exact periodic wrap.
+    let drag = 1.05f32 + params.viscosity * 0.72f32
+    let jitter_amp = min_f32(1.0f32, params.turbulence * 1.2f32)
+    let jit_gain = params.turbulence * (0.46f32 + 0.42f32 * heart.systole_wave)
+    let max_spd2 = MAX_SPEED * MAX_SPEED
+    let rbc_touched = false
+    let speed_sum: f32 = 0.0f32
+    let speed_samples: u64 = 0u64
+    let ery_c: u32 = 0u32
+    let plt_c: u32 = 0u32
+    let max_gx_i = GRID_W - 1u64
+    let max_gy_i = GRID_H - 1u64
+
+    // Collect spent WBCs wrapped this tick so we refresh their sparse state after archetype iteration.
+    grid.tmp_ents.clear()
+
+    for lay_i in 0..NUM_LAYERS {
+        let lay_q = if (lay_i == 0u64) {
+            queries.q_layer0
+        } else if (lay_i == 1u64) {
+            queries.q_layer1
+        } else {
+            queries.q_layer2
+        }
+        let layer_speed = if (lay_i == 0u64) {
             0.68f32
-        } else if (lay_i == 1u32) {
+        } else if (lay_i == 1u64) {
             1.00f32
         } else {
             1.18f32
         }
+        let lay_u32 = lay_i.to_u32()
+        let is_fore = lay_i == 2u64
 
-        let speed_jitter = 1.0f32 + (r_a - 0.5f32) * 0.34f32 * jitter_amp
-        let local_flux = heart.flow_flux * (0.86f32 + 0.28f32 * heart.systole_wave + wave_ripple) + heart.systole_wave * 0.22f32 + wave_ripple * 0.45f32
-        let target_speed = local_flux * params.flow_speed * profile * layer_speed * speed_jitter
-        let target_vx = dir_x * target_speed
-        let target_vy = dir_y * target_speed
+        collect_matched_archs(w, lay_q, mut grid.tmp_archs)
+        let lay_arch_n = grid.tmp_archs.len()
+        for ai in 0..lay_arch_n {
+            let arch = grid.tmp_archs[ai]
+            w.with_archetype_bytes_mut(arch, comps.c_body) { mut bytes =>
+                let rows = bytes.len() / CELL_BYTE_STRIDE
+                for r in 0..rows {
+                    let off = r * CELL_BYTE_STRIDE
+                    let x = load_f32_le(bytes, off)
+                    let y = load_f32_le(bytes, off + 4u64)
+                    let vx = load_f32_le(bytes, off + 8u64)
+                    let vy = load_f32_le(bytes, off + 12u64)
+                    let rad = load_f32_le(bytes, off + 16u64)
+                    let ang = load_f32_le(bytes, off + 20u64)
+                    let meta = std.bytes.load_u32_le(bytes, off + 28u64)
+                    let eid_idx = unpack_meta_eid(meta)
+                    let role_u = unpack_meta_role(meta)
+                    let oxy = unpack_meta_oxy(meta)
 
-        // 2-octave divergence-free curl vortex field + per-cell Brownian micro-jostling.
-        let a1 = x * s1 + sim_time * 0.95f32 + z * 2.7f32
-        let b1 = y * (s1 * 1.15f32) - sim_time * 0.78f32 + z * 1.9f32
-        let c1x = -std.f32.sin(a1) * std.f32.sin(b1)
-        let c1y = -std.f32.cos(a1) * std.f32.cos(b1)
-
-        let rx = (x * 0.80f32 - y * 0.60f32) * s2
-        let ry = (x * 0.60f32 + y * 0.80f32) * s2
-        let a2 = rx - sim_time * 1.85f32 + z * 5.3f32
-        let b2 = ry + sim_time * 1.55f32 - z * 3.7f32
-        let u2 = -std.f32.sin(a2) * std.f32.sin(b2)
-        let v2 = -std.f32.cos(a2) * std.f32.cos(b2)
-        let c2x = u2 * 0.80f32 + v2 * 0.60f32
-        let c2y = -u2 * 0.60f32 + v2 * 0.80f32
-
-        let jit_x = std.f32.sin(sim_time * (2.6f32 + r_a * 2.8f32) + r_b * TWO_PI) * 0.42f32
-        let jit_y = std.f32.cos(sim_time * (2.3f32 + r_b * 3.1f32) + r_a * TWO_PI) * 0.42f32
-
-        let turb_x = (c1x * 0.76f32 + c2x * 0.62f32 + jit_x) * vortex_gain
-        let turb_y = (c1y * 0.76f32 + c2y * 0.62f32 + jit_y) * vortex_gain
-
-        // Gentle margination drift relative to the active flow centerline.
-        let is_leu = role_i > 1.5f32 && role_i < 2.5f32
-        let is_spent_leu = is_leu && sc.leu_consumed[i] >= sc.leu_capacity[i]
-        let sign_lat = if (lat >= 0.0f32) { 1.0f32 } else { -1.0f32 }
-        let margin_lat = 0.0f32
-        if (is_leu && !is_spent_leu) {
-            margin_lat = sign_lat * 0.22f32
-        } else if (role_i < 0.5f32) {
-            margin_lat = -lat_norm * sign_lat * 0.08f32
-        }
-        let mfx = perp_x * margin_lat
-        let mfy = perp_y * margin_lat
-
-        let nvx = sc.vx[i] + ((target_vx - sc.vx[i]) * drag + sc.fx[i] + turb_x + mfx) * dt
-        let nvy = sc.vy[i] + ((target_vy - sc.vy[i]) * drag + sc.fy[i] + turb_y + mfy) * dt
-
-        // Clamp velocity magnitude cleanly so sliders never explode.
-        let sp2 = nvx * nvx + nvy * nvy
-        if (sp2 > MAX_SPEED * MAX_SPEED) {
-            let inv_s = MAX_SPEED / std.f32.sqrt(sp2)
-            nvx = nvx * inv_s
-            nvy = nvy * inv_s
-        }
-        nvx = finite_or(nvx, 0.0f32)
-        nvy = finite_or(nvy, 0.0f32)
-
-        let nx = finite_or(x + nvx * dt, x)
-        let ny = finite_or(y + nvy * dt, y)
-
-        if (env.scroll_dx > 0.0f32) {
-            nx = nx - env.scroll_dx
-        }
-        // Part layer-2 (top foreground) blood cells around the player micro-capsule.
-        if (env.active != 0u32 && lay_i == 2u32) {
-            let pdx = nx - env.player_x
-            let pdy = ny - env.player_y
-            let p_rad = r + 0.028f32
-            let pd2 = pdx * pdx + pdy * pdy
-            if (pd2 < p_rad * p_rad && pd2 > 0.000001f32) {
-                let pd = std.f32.sqrt(pd2)
-                let pnx = pdx / pd
-                let pny = pdy / pd
-                let part = (p_rad - pd) * 0.55f32
-                nx = nx + pnx * part
-                ny = ny + pny * part
-                nvx = nvx + pnx * 0.14f32
-                nvy = nvy + pny * 0.14f32
-            }
-        }
-        if (env.valve_active != 0u32) {
-            let vt = 0.055f32
-            let prev_x = x - env.scroll_dx
-            if (abs_f32(ny) + r > env.valve_gap) {
-                if (prev_x >= env.valve_x && nx < env.valve_x + vt + r) {
-                    nx = env.valve_x + vt + r
-                    nvx = max_f32(nvx, 0.08f32)
-                } else if (prev_x < env.valve_x && nx > env.valve_x - vt - r) {
-                    nx = env.valve_x - vt - r
-                    nvx = min_f32(nvx, -0.08f32)
-                }
-            }
-        }
-
-        // Shear-induced tumble stronger near slow lateral edges.
-        let shear_spin = -lat_norm * sign_lat * target_speed * 1.15f32
-        let next_omega = clamp_f32(sc.omega[i] + (shear_spin - sc.omega[i]) * dt * 1.8f32, -8.0f32, 8.0f32)
-        let next_ang = sc.ang[i] + next_omega * dt
-        if (next_ang > TWO_PI) {
-            next_ang = next_ang - TWO_PI
-        } else if (next_ang < 0.0f32) {
-            next_ang = next_ang + TWO_PI
-        }
-
-        // Preserve pathogen integrity and leukocyte activity state; unload oxygen gently for normal blood cells.
-        let is_pathogen = role_i > 2.5f32
-        let next_oxy = if (is_pathogen) {
-            sc.oxygen[i]
-        } else if (is_leu) {
-            if (is_spent_leu) {
-                0.0f32
-            } else if (p_len == 0u64 && env.active == 0u32) {
-                let base_oxy = if (sc.leu_consumed[i] == 0u32) { 0.78f32 } else { 0.44f32 }
-                sc.oxygen[i] + (base_oxy - sc.oxygen[i]) * min_f32(1.0f32, dt * 4.0f32)
-            } else {
-                sc.oxygen[i]
-            }
-        } else {
-            clamp_f32(sc.oxygen[i] - dt * 0.008f32, 0.68f32, 0.995f32)
-        }
-        let next_age = sc.age[i] + dt
-
-        // Exact periodic 360-degree toroidal domain wrapping so density stays uniform.
-        let bound_x = vein_hx + r + 0.05f32
-        let bound_y = vein_hy + r + 0.05f32
-        let span_x = 2.0f32 * bound_x
-        let span_y = 2.0f32 * bound_y
-        let wrapped_cell = false
-        if (nx > bound_x) {
-            nx = clamp_f32(nx - span_x, -bound_x, bound_x)
-            wrapped_cell = true
-        } else if (nx < -bound_x) {
-            nx = clamp_f32(nx + span_x, -bound_x, bound_x)
-            wrapped_cell = true
-        }
-        if (ny > bound_y) {
-            ny = clamp_f32(ny - span_y, -bound_y, bound_y)
-            wrapped_cell = true
-        } else if (ny < -bound_y) {
-            ny = clamp_f32(ny + span_y, -bound_y, bound_y)
-            wrapped_cell = true
-        }
-        if (wrapped_cell) {
-            if (is_leu) {
-                if (is_spent_leu) {
-                    let ls = if (lay_i == 0u32) {
-                        0.78f32
-                    } else if (lay_i == 1u32) {
-                        0.98f32
-                    } else {
-                        1.22f32
+                    if (role_u == ROLE_ERY_U32) {
+                        ery_c += 1u32
+                    } else if (role_u == ROLE_PLT_U32) {
+                        plt_c += 1u32
                     }
-                    sc.leu_consumed[i] = 0u32
-                    next_oxy = 0.78f32
-                    next_age = 0.0f32
-                    sc.rad[i] = if (sc.leu_capacity[i] >= 2u32) { 0.034f32 * ls } else { 0.0245f32 * ls }
+
+                    // Bilinear sample Eulerian grid velocity + pressure/curl force.
+                    let fgx = clamp_f32((x + vein_hx) * inv_span_x * gw_f - 0.5f32, 0.0f32, gw_f - 1.001f32)
+                    let fgy = clamp_f32((y + vein_hy) * inv_span_y * gh_f - 0.5f32, 0.0f32, gh_f - 1.001f32)
+                    let gx0 = fgx.to_u64()
+                    let gy0 = fgy.to_u64()
+                    let gx1 = if (gx0 < max_gx_i) { gx0 + 1u64 } else { max_gx_i }
+                    let gy1 = if (gy0 < max_gy_i) { gy0 + 1u64 } else { max_gy_i }
+                    let sx = fgx - gx0.to_f32()
+                    let sy = fgy - gy0.to_f32()
+                    let w00 = (1.0f32 - sx) * (1.0f32 - sy)
+                    let w10 = sx * (1.0f32 - sy)
+                    let w01 = (1.0f32 - sx) * sy
+                    let w11 = sx * sy
+                    let i00 = gy0 * GRID_W + gx0
+                    let i10 = gy0 * GRID_W + gx1
+                    let i01 = gy1 * GRID_W + gx0
+                    let i11 = gy1 * GRID_W + gx1
+
+                    let gu = grid.ux[i00] * w00 + grid.ux[i10] * w10 + grid.ux[i01] * w01 + grid.ux[i11] * w11
+                    let gv = grid.uy[i00] * w00 + grid.uy[i10] * w10 + grid.uy[i01] * w01 + grid.uy[i11] * w11
+                    let gfx = grid.fx[i00] * w00 + grid.fx[i10] * w10 + grid.fx[i01] * w01 + grid.fx[i11] * w11
+                    let gfy = grid.fy[i00] * w00 + grid.fy[i10] * w10 + grid.fy[i01] * w01 + grid.fy[i11] * w11
+
+                    // Per-cell deterministic hash for speed variance and branchless triangle-wave micro-jitter.
+                    let ha = hash_cell(eid_idx)
+                    let r_a = (ha & 0xFFFFu32).to_f32() / 65536.0f32
+                    let r_b = ((ha >> 16u32) & 0xFFFFu32).to_f32() / 65536.0f32
+                    let speed_jitter = 1.0f32 + (r_a - 0.5f32) * 0.34f32 * jitter_amp
+
+                    let tvx = gu * layer_speed * speed_jitter
+                    let tvy = gv * layer_speed * speed_jitter
+                    let jx = tri_wave(sim_time * (0.42f32 + r_a * 0.45f32) + r_b) * jit_gain
+                    let jy = tri_wave(sim_time * (0.37f32 + r_b * 0.48f32) + r_a) * jit_gain
+
+                    // Lateral RBC margination & bacterial flagellum wiggle.
+                    let lat = x * perp_x + y * perp_y
+                    let lat_norm = clamp_f32(abs_f32(lat) * inv_half_lat, 0.0f32, 1.0f32)
+                    let sign_lat = if (lat >= 0.0f32) { 1.0f32 } else { -1.0f32 }
+                    let margin_lat = if (role_u == ROLE_ERY_U32) {
+                        -lat_norm * sign_lat * 0.08f32
+                    } else if (role_u == ROLE_LEU_U32 && oxy > 0.02f32) {
+                        sign_lat * 0.20f32
+                    } else {
+                        0.0f32
+                    }
+                    let mfx = perp_x * margin_lat
+                    let mfy = perp_y * margin_lat
+                    let extra_fx = gfx + jx + mfx
+                    let extra_fy = gfy + jy + mfy
+                    if (role_u == ROLE_BACTERIA_U32) {
+                        extra_fx = extra_fx + std.f32.cos(ang) * 0.70f32
+                        extra_fy = extra_fy + std.f32.sin(ang) * 0.70f32
+                    }
+
+                    let nvx = vx + ((tvx - vx) * drag + extra_fx) * dt
+                    let nvy = vy + ((tvy - vy) * drag + extra_fy) * dt
+                    let sp2 = nvx * nvx + nvy * nvy
+                    if (sp2 > max_spd2) {
+                        let inv_s = MAX_SPEED / std.f32.sqrt(sp2)
+                        nvx = nvx * inv_s
+                        nvy = nvy * inv_s
+                    }
+                    nvx = finite_or(nvx, 0.0f32)
+                    nvy = finite_or(nvy, 0.0f32)
+
+                    let nx = finite_or(x + nvx * dt, x)
+                    let ny = finite_or(y + nvy * dt, y)
+                    if (env.scroll_dx > 0.0f32) {
+                        nx = nx - env.scroll_dx
+                    }
+
+                    // Strict clapan valve barrier.
+                    if (env.valve_active != 0u32) {
+                        let vt = 0.055f32
+                        let prev_x = x - env.scroll_dx
+                        if (abs_f32(ny) + rad > env.valve_gap) {
+                            if (prev_x >= env.valve_x && nx < env.valve_x + vt + rad) {
+                                nx = env.valve_x + vt + rad
+                                nvx = max_f32(nvx, 0.08f32)
+                            } else if (prev_x < env.valve_x && nx > env.valve_x - vt - rad) {
+                                nx = env.valve_x - vt - rad
+                                nvx = min_f32(nvx, -0.08f32)
+                            }
+                        }
+                    }
+
+                    // Foreground layer-2 cell parting around the player micro-capsule.
+                    if (env.active != 0u32 && is_fore) {
+                        let pdx = nx - env.player_x
+                        let pdy = ny - env.player_y
+                        let p_rad = rad + 0.028f32
+                        let pd2 = pdx * pdx + pdy * pdy
+                        if (pd2 < p_rad * p_rad && pd2 > 0.000001f32) {
+                            if (role_u <= ROLE_PLT_U32) {
+                                rbc_touched = true
+                            }
+                            let pd = std.f32.sqrt(pd2)
+                            let pnx = pdx / pd
+                            let pny = pdy / pd
+                            let part = (p_rad - pd) * 0.55f32
+                            nx = nx + pnx * part
+                            ny = ny + pny * part
+                            nvx = nvx + pnx * 0.14f32
+                            nvy = nvy + pny * 0.14f32
+                        }
+                    }
+
+                    // Exact periodic toroidal wrap.
+                    let bound_x = vein_hx + rad + 0.05f32
+                    let bound_y = vein_hy + rad + 0.05f32
+                    let span_x = 2.0f32 * bound_x
+                    let span_y = 2.0f32 * bound_y
+                    let wrapped = false
+                    if (nx > bound_x) {
+                        nx = clamp_f32(nx - span_x, -bound_x, bound_x)
+                        wrapped = true
+                    } else if (nx < -bound_x) {
+                        nx = clamp_f32(nx + span_x, -bound_x, bound_x)
+                        wrapped = true
+                    }
+                    if (ny > bound_y) {
+                        ny = clamp_f32(ny - span_y, -bound_y, bound_y)
+                        wrapped = true
+                    } else if (ny < -bound_y) {
+                        ny = clamp_f32(ny + span_y, -bound_y, bound_y)
+                        wrapped = true
+                    }
+
+                    let next_oxy = oxy
+                    if (role_u <= ROLE_PLT_U32) {
+                        next_oxy = if (wrapped) {
+                            0.88f32 + 0.115f32 * r_b
+                        } else {
+                            clamp_f32(oxy - dt * 0.008f32, 0.68f32, 0.995f32)
+                        }
+                    } else if (role_u == ROLE_LEU_U32 && wrapped && oxy <= 0.02f32) {
+                        // Queue spent white WBC for immediate renewal to active on washout.
+                        next_oxy = 0.78f32
+                        grid.tmp_ents.push(cells.EntityId.from_parts(eid_idx, 0u32))
+                    }
+
+                    // Shear-induced tumble stronger near slow lateral edges.
+                    let shear_spin = -lat_norm * sign_lat * std.f32.sqrt(sp2) * 1.15f32
+                    let spin_bias = if ((eid_idx & 1u32) == 0u32) { 0.22f32 } else { -0.22f32 }
+                    let next_ang = ang + (shear_spin + spin_bias * (0.4f32 + abs_f32(nvx) * 0.5f32)) * dt
+                    if (next_ang > TWO_PI) {
+                        next_ang = next_ang - TWO_PI
+                    } else if (next_ang < 0.0f32) {
+                        next_ang = next_ang + TWO_PI
+                    }
+
+                    store_f32_le(mut bytes, off, nx)
+                    store_f32_le(mut bytes, off + 4u64, ny)
+                    store_f32_le(mut bytes, off + 8u64, nvx)
+                    store_f32_le(mut bytes, off + 12u64, nvy)
+                    store_f32_le(mut bytes, off + 20u64, next_ang)
+                    std.bytes.store_u32_le_slice(mut bytes, off + 28u64, pack_cell_meta(eid_idx, role_u, next_oxy))
+
+                    if ((r & 7u64) == 0u64) {
+                        speed_sum = speed_sum + std.f32.sqrt(sp2)
+                        speed_samples += 1u64
+                    }
+                    let _ = lay_u32
                 }
-            } else if (!is_pathogen) {
-                next_oxy = rng.range(0.88f32, 0.995f32)
-                next_age = 0.0f32
-            } else {
-                next_age = 0.0f32
-            }
+            }?
         }
-
-        sc.px[i] = nx
-        sc.py[i] = ny
-        sc.vx[i] = nvx
-        sc.vy[i] = nvy
-        sc.ang[i] = next_ang
-        sc.omega[i] = next_omega
-        sc.oxygen[i] = next_oxy
-        sc.age[i] = next_age
-
-        speed_sum = speed_sum + std.f32.sqrt(nvx * nvx + nvy * nvy)
-        rho_sum = rho_sum + sc.rho[i]
     }
 
-    let inv_n = 1.0f32 / n.to_f32()
+    // Reset sparse `c_leu_state` for any spent WBCs that washed out and renewed this tick.
+    for wi in 0..grid.tmp_ents.len() {
+        let raw_idx = grid.tmp_ents[wi].index()
+        if (w.entity_at(raw_idx) is .Some(le)) {
+            if (w.has_component(le, comps.c_leu_state)) {
+                let ls_w = w.get_word(le, comps.c_leu_state)?
+                let cap = unpack_leu_capacity(ls_w)
+                let new_cap = if (cap >= 2u32) { 2u32 } else { 1u32 }
+                w.set_word(le, comps.c_leu_state, pack_leu_state(0u32, new_cap))?
+            }
+        }
+    }
+    let _ = rng
+
+    let avg_spd = if (speed_samples > 0u64) { speed_sum / speed_samples.to_f32() } else { 0.0f32 }
     FluidStats {
         ery_count: ery_c,
         leu_count: leu_c,
         plt_count: plt_c,
-        virus_count: vir_c,
+        virus_count: virus_c,
         bacteria_count: bac_c,
-        avg_speed: speed_sum * inv_n,
-        avg_density: rho_sum * inv_n,
-    }
-}
-
-pub fn apply_fluid_stir(mut sc: FluidScratch, wx: f32, wy: f32, svx: f32, svy: f32, scale: f32) {
-    let sx = finite_or(wx, 0.0f32)
-    let sy = finite_or(wy, 0.0f32)
-    let ivx = clamp_f32(finite_or(svx, 0.0f32), -4.0f32, 4.0f32)
-    let ivy = clamp_f32(finite_or(svy, 0.0f32), -4.0f32, 4.0f32)
-    let safe_scale = max_f32(finite_or(scale, 1.0f32), 1.0f32)
-    let radius = 0.42f32 * min_f32(safe_scale, 3.0f32)
-    let r2 = radius * radius
-    let n = sc.count
-    for i in 0..n {
-        let dx = sc.px[i] - sx
-        let dy = sc.py[i] - sy
-        let d2 = dx * dx + dy * dy
-        if (d2 < r2) {
-            let falloff = 1.0f32 - std.f32.sqrt(d2) / radius
-            let gain = falloff * falloff * 0.92f32
-            // Blend direct drag with gentle swirl vorticity.
-            let nx = clamp_f32(sc.vx[i] + ivx * gain - dy * gain * 1.4f32, -MAX_SPEED, MAX_SPEED)
-            let ny = clamp_f32(sc.vy[i] + ivy * gain + dx * gain * 1.4f32, -MAX_SPEED, MAX_SPEED)
-            sc.vx[i] = nx
-            sc.vy[i] = ny
-            sc.omega[i] = clamp_f32(sc.omega[i] + (ivx * 0.8f32 - ivy * 0.8f32) * gain, -8.0f32, 8.0f32)
-        }
+        avg_speed: avg_spd,
+        avg_density: max_f32(0.5f32, rho_sum / GRID_N.to_f32()),
+        rbc_touched,
+        wbc_hit,
+        wbc_push_x,
+        wbc_push_y,
     }
 }

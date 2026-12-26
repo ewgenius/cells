@@ -1,8 +1,9 @@
 namespace examples.artery
 
-pub const ABI_VERSION: u32 = 1u32
+pub const ABI_VERSION: u32 = 2u32
 pub const DEFAULT_SEED: u64 = 0xB100_DF10_2026_0001u64
 
+pub const CELL_BYTE_STRIDE: u64 = 32u64
 pub const CELL_STRIDE: u64 = 12u64
 pub const TELEMETRY_LEN: u64 = 16u64
 pub const AUDIO_CUE_STRIDE: u64 = 8u64
@@ -13,6 +14,12 @@ pub const ROLE_PLT: f32 = 1.0f32
 pub const ROLE_LEU: f32 = 2.0f32
 pub const ROLE_VIRUS: f32 = 3.0f32
 pub const ROLE_BACTERIA: f32 = 4.0f32
+
+pub const ROLE_ERY_U32: u32 = 0u32
+pub const ROLE_PLT_U32: u32 = 1u32
+pub const ROLE_LEU_U32: u32 = 2u32
+pub const ROLE_VIRUS_U32: u32 = 3u32
+pub const ROLE_BACTERIA_U32: u32 = 4u32
 
 pub const CUE_S1_LUB: f32 = 1.0f32
 pub const CUE_S2_DUB: f32 = 2.0f32
@@ -28,12 +35,13 @@ pub const GAME_STATE_LEN: u64 = 32u64
 pub const DOMAIN_HALF_X: f32 = 1.38f32
 pub const DOMAIN_HALF_Y: f32 = 0.78f32
 
-pub const MAX_CELLS: u64 = 20000u64
+pub const MAX_CELLS: u64 = 1000000u64
 pub const MAX_TARGET_CELLS: u32 = 1000000u32
-pub const ECS_HYBRID_CAP: u32 = 5000u32
 pub const DEFAULT_TARGET_CELLS: u32 = 50000u32
 pub const MIN_CELLS: u32 = 200u32
 pub const NUM_LAYERS: u64 = 3u64
+pub const MAX_LEU_COUNT: u32 = 600u32
+pub const MAX_NATURAL_PATHOGENS: u32 = 24u32
 
 pub fn domain_scale_for_cells(target_cells: u32) -> f32 {
     if (target_cells <= 5000u32) {
@@ -44,19 +52,19 @@ pub fn domain_scale_for_cells(target_cells: u32) -> f32 {
 }
 
 pub fn ecs_target_for_cells(target_cells: u32) -> u32 {
-    let tc = if (target_cells < MIN_CELLS) {
+    if (target_cells < MIN_CELLS) {
         MIN_CELLS
     } else if (target_cells > MAX_TARGET_CELLS) {
         MAX_TARGET_CELLS
     } else {
         target_cells
     }
-    if (tc <= 10000u32) { tc } else { ECS_HYBRID_CAP }
 }
 
 pub const PI: f32 = 3.1415927f32
 pub const TWO_PI: f32 = 6.2831853f32
 
+@inline
 pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
     if (v < lo) {
         lo
@@ -67,18 +75,22 @@ pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
     }
 }
 
+@inline
 pub fn abs_f32(v: f32) -> f32 {
     if (v < 0.0f32) { -v } else { v }
 }
 
+@inline
 pub fn max_f32(a: f32, b: f32) -> f32 {
     if (a > b) { a } else { b }
 }
 
+@inline
 pub fn min_f32(a: f32, b: f32) -> f32 {
     if (a < b) { a } else { b }
 }
 
+@inline
 pub fn finite_or(v: f32, fallback: f32) -> f32 {
     if (std.f32.is_finite(v)) { v } else { fallback }
 }
@@ -93,6 +105,104 @@ pub fn wrap_angle_deg(deg: f32) -> f32 {
         r = r - 360.0f32
     }
     clamp_f32(r, 0.0f32, 359.9999f32)
+}
+
+// =============================================================================
+// Compact 32-Byte GPU-Ready Cell Body Layout (`c_body`)
+// 0..4: x (f32), 4..8: y (f32), 8..12: vx (f32), 12..16: vy (f32)
+// 16..20: rad (f32), 20..24: ang (f32), 24..28: z_depth (f32)
+// 28..32: meta (u32) = (entity_idx:20) | (role:3 << 20) | (oxy_q:9 << 23)
+// =============================================================================
+
+@inline
+pub fn pack_cell_meta(entity_idx: u32, role_u32: u32, oxy: f32) -> u32 {
+    let eid = entity_idx & 0x000F_FFFFu32
+    let r = role_u32 & 0x7u32
+    let oq = (clamp_f32(oxy, 0.0f32, 1.0f32) * 511.0f32 + 0.5f32).to_u32() & 0x1FFu32
+    eid | (r << 20u32) | (oq << 23u32)
+}
+
+@inline
+pub fn unpack_meta_eid(meta: u32) -> u32 {
+    meta & 0x000F_FFFFu32
+}
+
+@inline
+pub fn unpack_meta_role(meta: u32) -> u32 {
+    (meta >> 20u32) & 0x7u32
+}
+
+@inline
+pub fn unpack_meta_oxy(meta: u32) -> f32 {
+    ((meta >> 23u32) & 0x1FFu32).to_f32() / 511.0f32
+}
+
+@inline
+pub fn pack_leu_state(consumed: u32, capacity: u32) -> u64 {
+    (consumed & 0xFFFFu32).to_u64() | ((capacity & 0xFFFFu32).to_u64() << 16u64)
+}
+
+@inline
+pub fn unpack_leu_consumed(word: u64) -> u32 {
+    (word & 0xFFFFu64).to_u32()
+}
+
+@inline
+pub fn unpack_leu_capacity(word: u64) -> u32 {
+    ((word >> 16u64) & 0xFFFFu64).to_u32()
+}
+
+@inline
+pub fn load_f32_le(bytes: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, off))
+}
+
+@inline
+pub fn store_f32_le(mut bytes: [u8], off: u64, val: f32) {
+    std.bytes.store_u32_le_slice(mut bytes, off, std.f32.to_bits(val))
+}
+
+@inline
+pub fn layer_rad_scale(layer_id: u32) -> f32 {
+    if (layer_id == 0u32) {
+        0.78f32
+    } else if (layer_id == 1u32) {
+        0.98f32
+    } else {
+        1.22f32
+    }
+}
+
+pub fn leu_capacity_for_radius(radius: f32, layer_id: u32) -> u32 {
+    let scale = layer_rad_scale(layer_id)
+    let base_r = radius / scale
+    if (base_r >= 0.0295f32) { 2u32 } else { 1u32 }
+}
+
+@inline
+pub fn role_tag_for_u32(comps: ArteryComponents, role_u32: u32) -> cells.ComponentId {
+    if (role_u32 == ROLE_PLT_U32) {
+        comps.c_plt
+    } else if (role_u32 == ROLE_LEU_U32) {
+        comps.c_leu
+    } else if (role_u32 == ROLE_VIRUS_U32) {
+        comps.c_virus
+    } else if (role_u32 == ROLE_BACTERIA_U32) {
+        comps.c_bacteria
+    } else {
+        comps.c_ery
+    }
+}
+
+@inline
+pub fn layer_tag_for_u32(comps: ArteryComponents, layer_id: u32) -> cells.ComponentId {
+    if (layer_id == 0u32) {
+        comps.c_layer0
+    } else if (layer_id == 1u32) {
+        comps.c_layer1
+    } else {
+        comps.c_layer2
+    }
 }
 
 @derive(Copy)
@@ -228,10 +338,11 @@ pub fn ArteryParams.clamp_in_place(mut p: ArteryParams) {
 
 @derive(Copy)
 pub struct ArteryComponents {
-    pub c_pos: cells.ComponentId
-    pub c_vel: cells.ComponentId
-    pub c_cell: cells.ComponentId
-    pub c_fluid: cells.ComponentId
+    pub c_body: cells.ComponentId
+    pub c_layer0: cells.ComponentId
+    pub c_layer1: cells.ComponentId
+    pub c_layer2: cells.ComponentId
+    pub c_leu_state: cells.ComponentId
     pub c_ctrl: cells.ComponentId
     pub c_heart: cells.ComponentId
     pub c_ery: cells.ComponentId
@@ -244,19 +355,38 @@ pub struct ArteryComponents {
     pub c_player_tag: cells.ComponentId
 }
 
+@derive(Copy)
+pub struct ArteryQueries {
+    pub q_all: cells.QueryHandle
+    pub q_layer0: cells.QueryHandle
+    pub q_layer1: cells.QueryHandle
+    pub q_layer2: cells.QueryHandle
+    pub q_ery: cells.QueryHandle
+    pub q_plt: cells.QueryHandle
+    pub q_leu: cells.QueryHandle
+    pub q_virus: cells.QueryHandle
+    pub q_bacteria: cells.QueryHandle
+}
+
 pub fn ArteryComponents.register(mut w: cells.World) -> ArteryComponents fails { cells.Error } {
     let none = cells.ComponentFlags.none()
-    let c_pos = w.register_component(cells.ComponentSpec {
-        key: "artery.pos", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 2u32 }, flags: none,
+    let c_body = w.register_component(cells.ComponentSpec {
+        key: "artery.body",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Bytes { stride: 32u32, align: 4u32 },
+        flags: none,
     })?
-    let c_vel = w.register_component(cells.ComponentSpec {
-        key: "artery.vel", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 2u32 }, flags: none,
+    let c_layer0 = w.register_component(cells.ComponentSpec {
+        key: "artery.layer0", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
     })?
-    let c_cell = w.register_component(cells.ComponentSpec {
-        key: "artery.cell", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 6u32 }, flags: none,
+    let c_layer1 = w.register_component(cells.ComponentSpec {
+        key: "artery.layer1", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
     })?
-    let c_fluid = w.register_component(cells.ComponentSpec {
-        key: "artery.fluid", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 4u32 }, flags: none,
+    let c_layer2 = w.register_component(cells.ComponentSpec {
+        key: "artery.layer2", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
+    })?
+    let c_leu_state = w.register_component(cells.ComponentSpec {
+        key: "artery.leu_state", storage: cells.StorageMode.Sparse, layout: cells.ColumnKind.Words, flags: none,
     })?
     let c_ctrl = w.register_component(cells.ComponentSpec {
         key: "artery.ctrl", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 9u32 }, flags: none,
@@ -289,10 +419,11 @@ pub fn ArteryComponents.register(mut w: cells.World) -> ArteryComponents fails {
         key: "artery.player", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
     })?
     ArteryComponents {
-        c_pos,
-        c_vel,
-        c_cell,
-        c_fluid,
+        c_body,
+        c_layer0,
+        c_layer1,
+        c_layer2,
+        c_leu_state,
         c_ctrl,
         c_heart,
         c_ery,
@@ -304,6 +435,31 @@ pub fn ArteryComponents.register(mut w: cells.World) -> ArteryComponents fails {
         c_heart_tag,
         c_player_tag,
     }
+}
+
+pub fn ArteryQueries.register(mut w: cells.World, c: ArteryComponents) -> ArteryQueries fails { cells.Error } {
+    let q_all = w.register_query(cells.QueryFilter {
+        with_comps: [c.c_body],
+        without_comps: [c.c_player_tag],
+    })?
+    let q_layer0 = w.register_query(cells.QueryFilter {
+        with_comps: [c.c_body, c.c_layer0],
+        without_comps: [c.c_player_tag],
+    })?
+    let q_layer1 = w.register_query(cells.QueryFilter {
+        with_comps: [c.c_body, c.c_layer1],
+        without_comps: [c.c_player_tag],
+    })?
+    let q_layer2 = w.register_query(cells.QueryFilter {
+        with_comps: [c.c_body, c.c_layer2],
+        without_comps: [c.c_player_tag],
+    })?
+    let q_ery = w.register_query(cells.QueryFilter { with_comps: [c.c_body, c.c_ery] })?
+    let q_plt = w.register_query(cells.QueryFilter { with_comps: [c.c_body, c.c_plt] })?
+    let q_leu = w.register_query(cells.QueryFilter { with_comps: [c.c_body, c.c_leu] })?
+    let q_virus = w.register_query(cells.QueryFilter { with_comps: [c.c_body, c.c_virus] })?
+    let q_bacteria = w.register_query(cells.QueryFilter { with_comps: [c.c_body, c.c_bacteria] })?
+    ArteryQueries { q_all, q_layer0, q_layer1, q_layer2, q_ery, q_plt, q_leu, q_virus, q_bacteria }
 }
 
 pub fn write_params_to_world(

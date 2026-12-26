@@ -1,13 +1,12 @@
 // WebGL2 fallback renderer for the full-viewport Arterial Blood Flow landing demo.
-// Mirrors ArteryWebGPURenderer 1:1 (background, 3-layer instanced cells, Transform Feedback
-// extra-cell simulation, hidden micro-probe game overlay, and edge-blur/vignette post-process).
+// Mirrors ArteryWebGPURenderer 1:1 (background, 3-layer instanced 32B Blood ECS cells,
+// hidden micro-probe game overlay, and edge-blur/vignette post-process).
 
 import {
-  CELL_STRIDE,
+  CELL_BYTE_STRIDE,
   DEFAULT_CELL_COUNT,
   DOMAIN_HALF_X,
   DOMAIN_HALF_Y,
-  MAX_CELL_CAPACITY,
   MAX_TOTAL_CELLS,
   clampPan,
   clampZoom,
@@ -155,8 +154,8 @@ precision highp float;
 uniform vec4 uCell[3];
 
 layout(location = 0) in vec4 aCellA;
-layout(location = 1) in vec4 aCellB;
-layout(location = 2) in vec4 aCellC;
+layout(location = 1) in vec3 aCellB;
+layout(location = 2) in uint aCellMeta;
 
 out vec2 vLocalUv;
 out vec4 vCellAngZRO;
@@ -191,9 +190,9 @@ void main() {
   float cellRad = max(aCellB.x, 0.008);
   float cellAng = aCellB.y;
   float cellZ = clamp(aCellB.z, 0.0, 1.0);
-  float cellRole = aCellB.w;
-  float cellOxy = clamp(aCellC.z, 0.0, 1.0);
-  float cellEid = aCellC.w;
+  float cellEid = float(aCellMeta & 0xFFFFFu);
+  float cellRole = float((aCellMeta >> 20u) & 0x7u);
+  float cellOxy = clamp(float((aCellMeta >> 23u) & 0x1FFu) / 511.0, 0.0, 1.0);
 
   float hoverHit = (hoveredEid >= 0.0 && abs(cellEid - hoveredEid) < 0.25) ? 1.0 : 0.0;
   float pinHit = (pinnedEid >= 0.0 && abs(cellEid - pinnedEid) < 0.25) ? 1.0 : 0.0;
@@ -233,7 +232,7 @@ void main() {
   gl_Position = vec4(ndcPt, 0.0, 1.0);
   vLocalUv = qPt * expandFactor;
   vCellAngZRO = vec4(cellAng, cellZ, cellRole, cellOxy);
-  vCellPhys = vec4(aCellC.x, aCellC.y, cellEid, stretchAmt);
+  vCellPhys = vec4(1.0, clamp(spd * 0.22, 0.0, 1.0), cellEid, stretchAmt);
   vCellMisc = vec4(rawPxRad, squashAmt, hoverHit, pinHit);
 }
 `;
@@ -1079,253 +1078,6 @@ void main() {
 }
 `;
 
-const ARTERY_TF_VERT_GLSL = `#version 300 es
-precision highp float;
-precision highp int;
-
-const float MAX_CELL_SPD = 5.5;
-const float TWO_PI_C = 6.2831853;
-
-uniform vec4 uTf[8];
-
-layout(location = 0) in vec4 aInA;
-layout(location = 1) in vec4 aInB;
-layout(location = 2) in vec4 aInC;
-
-out vec4 vOutA;
-out vec4 vOutB;
-out vec4 vOutC;
-
-uint tfHashU32(uint val) {
-  uint x = val;
-  x = x ^ (x >> 16u);
-  x = x * 0x7feb352du;
-  x = x ^ (x >> 15u);
-  x = x * 0x846ca68bu;
-  x = x ^ (x >> 16u);
-  return x;
-}
-
-float tfRand(uint seed) {
-  return float(tfHashU32(seed) & 0x00ffffffu) / 16777216.0;
-}
-
-void main() {
-  float dt = clamp(uTf[0].y, 0.0005, 0.05);
-  float simTime = uTf[0].z;
-  float domScale = max(uTf[0].w, 1.0);
-  float veinHalfX = max(uTf[1].x, 0.2);
-  float veinHalfY = max(uTf[1].y, 0.2);
-  float flowAngleRad = uTf[1].z;
-  float flowSpeed = uTf[1].w;
-
-  float heartPhase = uTf[2].x;
-  float sysWave = uTf[2].y;
-  float flowFlux = uTf[2].z;
-  float viscosity = uTf[2].w;
-
-  float turbulence = uTf[3].y;
-  float prevScale = uTf[3].z;
-
-  float stirX = uTf[4].x;
-  float stirY = uTf[4].y;
-  float stirVx = uTf[4].z;
-  float stirVy = uTf[4].w;
-
-  float scrollDx = uTf[5].x;
-  float valveFlag = uTf[5].y;
-  float valveX = uTf[5].z;
-  float valveGap = uTf[5].w;
-
-  float playerFlag = uTf[6].x;
-  float playerX = uTf[6].y;
-  float playerY = uTf[6].z;
-
-  float x = aInA.x;
-  float y = aInA.y;
-  float vx = aInA.z;
-  float vy = aInA.w;
-  float rad = aInB.x;
-  float ang = aInB.y;
-  float zDepth = aInB.z;
-  float role = aInB.w;
-  float rho = aInC.x;
-  float press = aInC.y;
-  float oxy = aInC.z;
-  float cid = aInC.w;
-
-  if (uTf[3].w > 0.5) {
-    vOutA = aInA;
-    vOutB = aInB;
-    vOutC = aInC;
-    return;
-  }
-
-  bool rescaling = abs(domScale - prevScale) > 0.0005 && prevScale > 0.001;
-  if (rescaling) {
-    float sRatio = domScale / prevScale;
-    x = x * sRatio;
-    y = y * sRatio;
-  }
-
-  float angCos = cos(flowAngleRad);
-  float angSin = sin(flowAngleRad);
-  float perpX = -angSin;
-  float perpY = angCos;
-  float along = x * angCos + y * angSin;
-  float lat = x * perpX + y * perpY;
-
-  float invHalfLat = 1.0 / max(veinHalfY, 0.2);
-  uint uidxBase = uint(max(gl_VertexID, 0));
-  float rA = tfRand(uidxBase * 73856093u + 131u);
-  float rB = tfRand(uidxBase * 83492791u + 17u);
-  float wavePhase = along * (3.14159265 / max(veinHalfX, 0.5)) - heartPhase * TWO_PI_C;
-  float waveRipple = (0.5 + 0.5 * cos(wavePhase)) * sysWave * (0.18 / domScale);
-
-  float latNorm = clamp(abs(lat) * invHalfLat, 0.0, 1.0);
-  float tLat = max(0.0, 1.0 - 0.86 * latNorm * latNorm);
-  float profile = max(0.14, tLat * sqrt(tLat));
-  float layerSpeed = (zDepth >= 0.67) ? 1.18 : ((zDepth >= 0.33) ? 1.00 : 0.68);
-
-  float speedJitter = 1.0 + (rA - 0.5) * 0.34 * min(1.0, turbulence * 1.2);
-  float localFlux = flowFlux * (0.86 + 0.28 * sysWave + waveRipple) + sysWave * 0.22 + waveRipple * 0.45;
-  float targetSpd = localFlux * flowSpeed * profile * layerSpeed * speedJitter;
-  float targetVx = angCos * targetSpd;
-  float targetVy = angSin * targetSpd;
-
-  float invSqrtScale = 1.0 / sqrt(domScale);
-  float s1 = 2.6 * invSqrtScale;
-  float s2 = 6.4 * invSqrtScale;
-  float a1 = x * s1 + simTime * 0.95 + zDepth * 2.7;
-  float b1 = y * (s1 * 1.15) - simTime * 0.78 + zDepth * 1.9;
-  float c1x = -sin(a1) * sin(b1);
-  float c1y = -cos(a1) * cos(b1);
-
-  float rx = (x * 0.80 - y * 0.60) * s2;
-  float ry = (x * 0.60 + y * 0.80) * s2;
-  float a2 = rx - simTime * 1.85 + zDepth * 5.3;
-  float b2 = ry + simTime * 1.55 - zDepth * 3.7;
-  float u2 = -sin(a2) * sin(b2);
-  float v2 = -cos(a2) * cos(b2);
-  float c2x = u2 * 0.80 + v2 * 0.60;
-  float c2y = -u2 * 0.60 + v2 * 0.80;
-
-  float jitX = sin(simTime * (2.6 + rA * 2.8) + rB * TWO_PI_C) * 0.42;
-  float jitY = cos(simTime * (2.3 + rB * 3.1) + rA * TWO_PI_C) * 0.42;
-
-  float vortexGain = turbulence * (0.90 + 0.95 * sysWave);
-  float turbX = (c1x * 0.76 + c2x * 0.62 + jitX) * vortexGain;
-  float turbY = (c1y * 0.76 + c2y * 0.62 + jitY) * vortexGain;
-
-  float signLat = (lat >= 0.0) ? 1.0 : -1.0;
-  float marginLat = (role < 0.5) ? (-latNorm * signLat * 0.08) : 0.0;
-  float mfx = perpX * marginLat;
-  float mfy = perpY * marginLat;
-
-  float drag = 1.05 + viscosity * 0.72;
-  vx = vx + ((targetVx - vx) * drag + turbX + mfx) * dt;
-  vy = vy + ((targetVy - vy) * drag + turbY + mfy) * dt;
-
-  if (stirVx * stirVx + stirVy * stirVy > 0.0001) {
-    float stirRad = 0.42 * min(domScale, 3.0);
-    float dsx = x - stirX;
-    float dsy = y - stirY;
-    float ds2 = dsx * dsx + dsy * dsy;
-    if (ds2 < stirRad * stirRad) {
-      float falloff = 1.0 - sqrt(ds2) / stirRad;
-      float gain = falloff * falloff * 0.92;
-      vx = vx + stirVx * gain - dsy * gain * 1.4;
-      vy = vy + stirVy * gain + dsx * gain * 1.4;
-    }
-  }
-
-  float spdSq = vx * vx + vy * vy;
-  if (spdSq > MAX_CELL_SPD * MAX_CELL_SPD) {
-    float invS = MAX_CELL_SPD / sqrt(spdSq);
-    vx = vx * invS;
-    vy = vy * invS;
-  }
-
-  float prevX = x - scrollDx;
-  float nx = x + vx * dt;
-  float ny = y + vy * dt;
-
-  if (scrollDx > 0.0) {
-    nx = nx - scrollDx;
-  }
-
-  if (valveFlag > 0.5) {
-    float vt = 0.055;
-    if (abs(ny) + rad > valveGap) {
-      if (prevX >= valveX && nx < valveX + vt + rad) {
-        nx = valveX + vt + rad;
-        vx = max(vx, 0.08);
-      } else if (prevX < valveX && nx > valveX - vt - rad) {
-        nx = valveX - vt - rad;
-        vx = min(vx, -0.08);
-      }
-    }
-  }
-
-  if (playerFlag > 0.5 && zDepth >= 0.67) {
-    float dpx = nx - playerX;
-    float dpy = ny - playerY;
-    float partR = rad + 0.028;
-    float dp2 = dpx * dpx + dpy * dpy;
-    if (dp2 < partR * partR && dp2 > 0.000001) {
-      float dp = sqrt(dp2);
-      float pnx = dpx / dp;
-      float pny = dpy / dp;
-      float part = (partR - dp) * 0.55;
-      nx = nx + pnx * part;
-      ny = ny + pny * part;
-      vx = vx + pnx * 0.14;
-      vy = vy + pny * 0.14;
-    }
-  }
-
-  oxy = clamp(oxy - dt * 0.008, 0.68, 0.995);
-  float boundX = veinHalfX + rad + 0.05;
-  float boundY = veinHalfY + rad + 0.05;
-  float spanX = 2.0 * boundX;
-  float spanY = 2.0 * boundY;
-  bool wrapped = false;
-  if (nx > boundX) {
-    nx = clamp(nx - spanX, -boundX, boundX);
-    wrapped = true;
-  } else if (nx < -boundX) {
-    nx = clamp(nx + spanX, -boundX, boundX);
-    wrapped = true;
-  }
-  if (ny > boundY) {
-    ny = clamp(ny - spanY, -boundY, boundY);
-    wrapped = true;
-  } else if (ny < -boundY) {
-    ny = clamp(ny + spanY, -boundY, boundY);
-    wrapped = true;
-  }
-  if (wrapped) {
-    uint uidx = uint(max(gl_VertexID, 0));
-    oxy = mix(0.88, 0.995, tfRand(uidx * 23u + uint(max(simTime, 0.0) * 60.0)));
-  }
-
-  float spdNow = sqrt(vx * vx + vy * vy);
-  float shearSpin = -latNorm * signLat * targetSpd * 1.15;
-  float spinSign = ((gl_VertexID & 1) == 0) ? 0.22 : -0.22;
-  ang = ang + (shearSpin + spinSign * (0.4 + spdNow * 0.5)) * dt;
-  if (ang > TWO_PI_C) { ang = ang - TWO_PI_C; }
-  if (ang < 0.0) { ang = ang + TWO_PI_C; }
-
-  vOutA = vec4(nx, ny, vx, vy);
-  vOutB = vec4(rad, ang, zDepth, role);
-  vOutC = vec4(rho, press, oxy, cid);
-}
-`;
-
-const ARTERY_TF_FRAG_GLSL = `#version 300 es
-precision highp float;
-void main() {}
-`;
 
 function compileShader(gl, type, source, label) {
   const sh = gl.createShader(type);
@@ -1340,7 +1092,7 @@ function compileShader(gl, type, source, label) {
   return sh;
 }
 
-function createProgram(gl, vertSrc, fragSrc, label, tfVaryings = null) {
+function createProgram(gl, vertSrc, fragSrc, label) {
   const vs = compileShader(gl, gl.VERTEX_SHADER, vertSrc, `${label}:vs`);
   const fs = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc, `${label}:fs`);
   const prog = gl.createProgram();
@@ -1351,9 +1103,6 @@ function createProgram(gl, vertSrc, fragSrc, label, tfVaryings = null) {
   }
   gl.attachShader(prog, vs);
   gl.attachShader(prog, fs);
-  if (tfVaryings) {
-    gl.transformFeedbackVaryings(prog, tfVaryings, gl.INTERLEAVED_ATTRIBS);
-  }
   gl.linkProgram(prog);
   gl.deleteShader(vs);
   gl.deleteShader(fs);
@@ -1365,19 +1114,6 @@ function createProgram(gl, vertSrc, fragSrc, label, tfVaryings = null) {
   return prog;
 }
 
-function jsHashU32(val) {
-  let x = val >>> 0;
-  x = (x ^ (x >>> 16)) >>> 0;
-  x = Math.imul(x, 0x7feb352d) >>> 0;
-  x = (x ^ (x >>> 15)) >>> 0;
-  x = Math.imul(x, 0x846ca68b) >>> 0;
-  x = (x ^ (x >>> 16)) >>> 0;
-  return x >>> 0;
-}
-
-function jsRand(seed) {
-  return (jsHashU32(seed) & 0x00ffffff) / 16777216.0;
-}
 
 export class ArteryWebGLRenderer {
   constructor(canvas) {
@@ -1390,28 +1126,18 @@ export class ArteryWebGLRenderer {
     this.cellProg = null;
     this.gameProg = null;
     this.postProg = null;
-    this.tfProg = null;
 
     this.uBgLoc = null;
     this.uCellLoc = null;
     this.uGameLoc = null;
     this.uPostLoc = null;
     this.uSceneTexLoc = null;
-    this.uTfLoc = null;
 
     this.emptyVao = null;
     this.cellVao = null;
-    this.tfVao = null;
-    this.tfObj = null;
 
     this.instanceBuf = null;
     this.instanceCapBytes = 0;
-
-    this.tfBufs = [null, null];
-    this.tfReadIdx = 0;
-    this.tfCapacity = 0;
-    this.tfCount = 0;
-    this.maxGpuCells = 500000;
 
     this.sceneFbo = null;
     this.sceneTex = null;
@@ -1420,13 +1146,6 @@ export class ArteryWebGLRenderer {
     this.cellUniformData = new Float32Array(12);
     this.gameUniformData = new Float32Array(32);
     this.postUniformData = new Float32Array(8);
-    this.tfUniformData = new Float32Array(32);
-
-    this.pendingStirX = 0;
-    this.pendingStirY = 0;
-    this.pendingStirVx = 0;
-    this.pendingStirVy = 0;
-    this.lastRenderMs = 0;
 
     this.pixelW = 1;
     this.pixelH = 1;
@@ -1434,7 +1153,6 @@ export class ArteryWebGLRenderer {
     this.cssH = 1;
     this.dpr = 1;
     this.domainScale = computeDomainScale(DEFAULT_CELL_COUNT);
-    this.prevDomainScale = this.domainScale;
     this.zoom = defaultZoomForScale(this.domainScale);
     this.panX = 0;
     this.panY = 0;
@@ -1459,9 +1177,6 @@ export class ArteryWebGLRenderer {
     this.gl = gl;
     this.canvas.addEventListener('webglcontextlost', this._onContextLost, false);
 
-    const isMobile = typeof navigator !== 'undefined' && /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
-    this.maxGpuCells = isMobile ? 120000 : Math.min(MAX_TOTAL_CELLS, 500000);
-
     this.bgProg = createProgram(gl, ARTERY_BG_VERT_GLSL, ARTERY_BG_FRAG_GLSL, 'artery-bg');
     this.cellProg = createProgram(gl, ARTERY_CELL_VERT_GLSL, ARTERY_CELL_FRAG_GLSL, 'artery-cell');
     this.gameProg = createProgram(gl, ARTERY_GAME_VERT_GLSL, ARTERY_GAME_FRAG_GLSL, 'artery-game');
@@ -1472,25 +1187,6 @@ export class ArteryWebGLRenderer {
     this.uGameLoc = gl.getUniformLocation(this.gameProg, 'uGame');
     this.uPostLoc = gl.getUniformLocation(this.postProg, 'uPost');
     this.uSceneTexLoc = gl.getUniformLocation(this.postProg, 'uSceneTex');
-
-    try {
-      this.tfProg = createProgram(
-        gl,
-        ARTERY_TF_VERT_GLSL,
-        ARTERY_TF_FRAG_GLSL,
-        'artery-tf',
-        ['vOutA', 'vOutB', 'vOutC'],
-      );
-      this.uTfLoc = gl.getUniformLocation(this.tfProg, 'uTf');
-      this.tfVao = gl.createVertexArray();
-      this.tfObj = gl.createTransformFeedback();
-    } catch {
-      this.tfProg = null;
-      this.uTfLoc = null;
-      this.tfVao = null;
-      this.tfObj = null;
-      this.maxGpuCells = 0;
-    }
 
     this.emptyVao = gl.createVertexArray();
     this.cellVao = gl.createVertexArray();
@@ -1504,15 +1200,7 @@ export class ArteryWebGLRenderer {
     gl.vertexAttribDivisor(2, 1);
     gl.bindVertexArray(null);
 
-    if (this.tfVao) {
-      gl.bindVertexArray(this.tfVao);
-      gl.enableVertexAttribArray(0);
-      gl.enableVertexAttribArray(1);
-      gl.enableVertexAttribArray(2);
-      gl.bindVertexArray(null);
-    }
-
-    this._ensureInstanceCapacity(MAX_CELL_CAPACITY * CELL_STRIDE * 4);
+    this._ensureInstanceCapacity(DEFAULT_CELL_COUNT * CELL_BYTE_STRIDE);
     this.resize();
   }
 
@@ -1521,8 +1209,9 @@ export class ArteryWebGLRenderer {
     if (!gl) return;
     const needed = Math.max(byteLen, 64);
     if (this.instanceBuf && needed <= this.instanceCapBytes) return;
-    const baseCap = MAX_CELL_CAPACITY * CELL_STRIDE * 4;
-    const nextCap = Math.max(needed, this.instanceCapBytes ? this.instanceCapBytes * 2 : baseCap);
+    const maxCap = MAX_TOTAL_CELLS * CELL_BYTE_STRIDE;
+    const baseCap = DEFAULT_CELL_COUNT * CELL_BYTE_STRIDE;
+    const nextCap = Math.min(maxCap, Math.max(needed, this.instanceCapBytes ? this.instanceCapBytes * 2 : baseCap));
     if (this.instanceBuf) {
       gl.deleteBuffer(this.instanceBuf);
     }
@@ -1531,115 +1220,6 @@ export class ArteryWebGLRenderer {
     gl.bufferData(gl.ARRAY_BUFFER, nextCap, gl.DYNAMIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     this.instanceCapBytes = nextCap;
-  }
-
-  _initTfBufferData(count, veinHalfX, veinHalfY, flowAngleRad, flowSpeed) {
-    const gl = this.gl;
-    if (!gl || !this.tfBufs[0] || !this.tfBufs[1] || count <= 0) return;
-
-    const data = new Float32Array(count * CELL_STRIDE);
-    const l0End = Math.floor(count * 0.38);
-    const l1End = Math.floor(count * 0.74);
-    const ySpan = Math.max(veinHalfY - 0.06, 0.12);
-    const angCos = Math.cos(flowAngleRad);
-    const angSin = Math.sin(flowAngleRad);
-    const invHalfY = 1.0 / Math.max(veinHalfY, 0.2);
-
-    for (let idx = 0; idx < count; idx++) {
-      const s0 = (idx * 7 + 131) >>> 0;
-      const r0 = jsRand(s0);
-      const r1 = jsRand(s0 + 1);
-      const r2 = jsRand(s0 + 2);
-      const r3 = jsRand(s0 + 3);
-      const r4 = jsRand(s0 + 4);
-      const r5 = jsRand(s0 + 5);
-      const r6 = jsRand(s0 + 6);
-
-      let zDepth = 0.50;
-      let radScale = 0.98;
-      let layerSpeed = 1.00;
-      if (idx < l0End) {
-        zDepth = 0.06 + (0.24 - 0.06) * r2;
-        radScale = 0.78;
-        layerSpeed = 0.68;
-      } else if (idx >= l1End) {
-        zDepth = 0.78 + (0.96 - 0.78) * r2;
-        radScale = 1.22;
-        layerSpeed = 1.18;
-      } else {
-        zDepth = 0.42 + (0.60 - 0.42) * r2;
-        radScale = 0.98;
-        layerSpeed = 1.00;
-      }
-
-      const x = -veinHalfX + 2.0 * veinHalfX * r0;
-      const y = -ySpan + 2.0 * ySpan * r1;
-      const isPlt = r3 >= 0.90;
-      const role = isPlt ? 1.0 : 0.0;
-      const baseR = isPlt ? (0.008 + 0.003 * r4) : (0.018 + 0.006 * r4);
-      const rad = baseR * radScale;
-      const ang = r5 * 6.2831853;
-
-      const flowV = -x * angSin + y * angCos;
-      const latNorm = Math.min(1.0, Math.abs(flowV) * invHalfY);
-      const tLat = Math.max(0.0, 1.0 - 0.86 * latNorm * latNorm);
-      const profile = Math.max(0.14, tLat * Math.sqrt(tLat));
-      const spd = 0.24 * flowSpeed * profile * layerSpeed;
-
-      const b = idx * CELL_STRIDE;
-      data[b + 0] = x;
-      data[b + 1] = y;
-      data[b + 2] = angCos * spd + (r6 - 0.5) * 0.08;
-      data[b + 3] = angSin * spd + (r5 - 0.5) * 0.08;
-      data[b + 4] = rad;
-      data[b + 5] = ang;
-      data[b + 6] = zDepth;
-      data[b + 7] = role;
-      data[b + 8] = 1.35;
-      data[b + 9] = 0.0;
-      data[b + 10] = 0.86 + 0.13 * r6;
-      data[b + 11] = 1000000.0 + idx;
-    }
-
-    gl.bindVertexArray(null);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.tfBufs[0]);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
-    this.tfReadIdx = 0;
-    this.tfCount = count;
-  }
-
-  _ensureTfCapacity(count, veinHalfX, veinHalfY, flowAngleRad, flowSpeed) {
-    const gl = this.gl;
-    if (!gl || !this.tfProg) return false;
-    const target = Math.min(this.maxGpuCells, Math.max(0, count | 0));
-    if (target <= 0) {
-      this.tfCount = 0;
-      return false;
-    }
-    let needInit = target !== this.tfCapacity && target > this.tfCapacity;
-    if (target > this.tfCapacity) {
-      const nextCap = Math.min(this.maxGpuCells, Math.max(target, this.tfCapacity ? this.tfCapacity * 2 : 65536));
-      const byteLen = nextCap * CELL_STRIDE * 4;
-      if (this.tfBufs[0]) gl.deleteBuffer(this.tfBufs[0]);
-      if (this.tfBufs[1]) gl.deleteBuffer(this.tfBufs[1]);
-      this.tfBufs[0] = gl.createBuffer();
-      this.tfBufs[1] = gl.createBuffer();
-      gl.bindVertexArray(null);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.tfBufs[0]);
-      gl.bufferData(gl.ARRAY_BUFFER, byteLen, gl.DYNAMIC_COPY);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.tfBufs[1]);
-      gl.bufferData(gl.ARRAY_BUFFER, byteLen, gl.DYNAMIC_COPY);
-      gl.bindBuffer(gl.ARRAY_BUFFER, null);
-      this.tfCapacity = nextCap;
-      this.tfReadIdx = 0;
-      needInit = true;
-    }
-    if (needInit || target !== this.tfCount) {
-      this._initTfBufferData(target, veinHalfX, veinHalfY, flowAngleRad, flowSpeed);
-      return true;
-    }
-    return false;
   }
 
   _rebuildTargets() {
@@ -1702,14 +1282,6 @@ export class ArteryWebGLRenderer {
     }
   }
 
-  queueStir(wx, wy, vx, vy) {
-    if (!Number.isFinite(wx) || !Number.isFinite(wy)) return;
-    this.pendingStirX = wx;
-    this.pendingStirY = wy;
-    this.pendingStirVx += Number.isFinite(vx) ? vx : 0;
-    this.pendingStirVy += Number.isFinite(vy) ? vy : 0;
-  }
-
   setDomainScale(scale) {
     this.domainScale = Math.max(1.0, Number(scale) || 1.0);
   }
@@ -1726,18 +1298,6 @@ export class ArteryWebGLRenderer {
 
   getViewTransform() {
     return computeViewTransform(this.cssW, this.cssH, this.zoom, this.panX, this.panY, this.domainScale);
-  }
-
-  _drawCellSlice(buf, startInst, count) {
-    if (count <= 0 || !buf) return;
-    const gl = this.gl;
-    const baseByte = startInst * CELL_STRIDE * 4;
-    const strideBytes = CELL_STRIDE * 4;
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, strideBytes, baseByte + 0);
-    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, strideBytes, baseByte + 16);
-    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, strideBytes, baseByte + 32);
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
   }
 
   render(state) {
@@ -1758,16 +1318,9 @@ export class ArteryWebGLRenderer {
     this.panX = Number.isFinite(px) ? px : 0;
     this.panY = Number.isFinite(py) ? py : 0;
 
-    const veinHalfX = DOMAIN_HALF_X * domScale;
     const veinHalfY = DOMAIN_HALF_Y * domScale;
     const flowAngleRad = Number.isFinite(state.flowAngleRad) ? Number(state.flowAngleRad) : 0;
     const vt = computeViewTransform(this.cssW, this.cssH, this.zoom, this.panX, this.panY, domScale);
-
-    const nowMs = performance.now();
-    const dt = this.lastRenderMs > 0
-      ? Math.max(0.0005, Math.min(0.05, (nowMs - this.lastRenderMs) * 0.001))
-      : 1 / 60;
-    this.lastRenderMs = nowMs;
 
     const bgU = this.bgUniformData;
     bgU[0] = vt.halfX;
@@ -1852,123 +1405,14 @@ export class ArteryWebGLRenderer {
       gU[31] = gs[30] || 0;
     }
 
-    const ecsCount = Math.max(0, state.cellCount | 0);
-    if (ecsCount > 0 && state.cells && state.cells.length >= ecsCount * CELL_STRIDE) {
-      const floatLen = ecsCount * CELL_STRIDE;
-      this._ensureInstanceCapacity(floatLen * 4);
+    const cellCount = Math.min(MAX_TOTAL_CELLS, Math.max(0, state.cellCount | 0));
+    const byteLen = cellCount * CELL_BYTE_STRIDE;
+    if (cellCount > 0 && state.cellBytes && state.cellBytes.byteLength >= byteLen) {
+      this._ensureInstanceCapacity(byteLen);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuf);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, state.cells.subarray(0, floatLen));
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, state.cellBytes.subarray(0, byteLen));
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
     }
-
-    const totalWanted = state.totalCellCount !== undefined ? Math.round(Number(state.totalCellCount) || 0) : ecsCount;
-    const gpuTarget = this.tfProg && totalWanted > ecsCount
-      ? Math.min(this.maxGpuCells, totalWanted - ecsCount)
-      : 0;
-    let tfJustInited = false;
-    if (gpuTarget > 0) {
-      tfJustInited = this._ensureTfCapacity(gpuTarget, veinHalfX, veinHalfY, flowAngleRad, state.flowSpeed ?? 1.0);
-    } else {
-      this.tfCount = 0;
-    }
-
-    // Transform Feedback step for extra cells (> 20K ECS pool)
-    if (this.tfCount > 0 && this.tfProg && this.tfVao && this.tfObj && this.tfBufs[0] && this.tfBufs[1]) {
-      const gPhase = gs ? (gs[0] || 0) : 0;
-      const playerActive = gPhase > 1.5 && gPhase < 3.5 ? 1.0 : 0.0;
-      let valveActive = 0.0;
-      let valveX = 99.0;
-      let valveGap = 0.34;
-      if (gs && gPhase > 1.5 && gPhase < 3.5) {
-        const v0x = gs[24] ?? 99;
-        const v1x = gs[26] ?? 99;
-        if (Math.abs(v0x) < veinHalfX + 0.3) {
-          valveActive = 1.0;
-          valveX = v0x;
-          valveGap = (gs[25] || 0) * 0.34;
-        } else if (Math.abs(v1x) < veinHalfX + 0.3) {
-          valveActive = 1.0;
-          valveX = v1x;
-          valveGap = (gs[27] || 0) * 0.34;
-        }
-      }
-
-      const sysW = state.systoleWave || 0;
-      const pStr = state.pulseStrength ?? 1.0;
-      const flowFlux = Math.min(3.4, Math.max(0.08, 0.08 + 1.68 * sysW * pStr));
-      const tU = this.tfUniformData;
-      tU[0] = this.tfCount;
-      tU[1] = dt;
-      tU[2] = state.simTime || 0;
-      tU[3] = domScale;
-      tU[4] = veinHalfX;
-      tU[5] = veinHalfY;
-      tU[6] = flowAngleRad;
-      tU[7] = state.flowSpeed ?? 1.0;
-      tU[8] = state.heartPhase || 0;
-      tU[9] = sysW;
-      tU[10] = flowFlux;
-      tU[11] = state.viscosity ?? 0.42;
-      tU[12] = state.stiffness ?? 1.0;
-      tU[13] = state.turbulence ?? 0.85;
-      tU[14] = tfJustInited ? domScale : this.prevDomainScale;
-      tU[15] = state.paused ? 1.0 : 0.0;
-      tU[16] = this.pendingStirX;
-      tU[17] = this.pendingStirY;
-      tU[18] = this.pendingStirVx;
-      tU[19] = this.pendingStirVy;
-      tU[20] = state.scrollDx || 0;
-      tU[21] = valveActive;
-      tU[22] = valveX;
-      tU[23] = valveGap;
-      tU[24] = playerActive;
-      tU[25] = gs ? (gs[3] || 0) : 0;
-      tU[26] = gs ? (gs[4] || 0) : 0;
-      tU[27] = 0.0;
-      tU[28] = 0.0;
-      tU[29] = 0.0;
-      tU[30] = 0.0;
-      tU[31] = 0.0;
-
-      this.pendingStirVx = 0;
-      this.pendingStirVy = 0;
-
-      if (!state.paused) {
-        const srcBuf = this.tfBufs[this.tfReadIdx];
-        const dstBuf = this.tfBufs[this.tfReadIdx ^ 1];
-        const strideBytes = CELL_STRIDE * 4;
-
-        gl.useProgram(this.tfProg);
-        gl.uniform4fv(this.uTfLoc, tU);
-
-        gl.bindVertexArray(null);
-        gl.bindBuffer(gl.ARRAY_BUFFER, null);
-
-        gl.bindVertexArray(this.tfVao);
-        gl.bindBuffer(gl.ARRAY_BUFFER, srcBuf);
-        gl.vertexAttribPointer(0, 4, gl.FLOAT, false, strideBytes, 0);
-        gl.vertexAttribPointer(1, 4, gl.FLOAT, false, strideBytes, 16);
-        gl.vertexAttribPointer(2, 4, gl.FLOAT, false, strideBytes, 32);
-
-        gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, this.tfObj);
-        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, dstBuf);
-        gl.enable(gl.RASTERIZER_DISCARD);
-        gl.beginTransformFeedback(gl.POINTS);
-        gl.drawArrays(gl.POINTS, 0, this.tfCount);
-        gl.endTransformFeedback();
-        gl.disable(gl.RASTERIZER_DISCARD);
-        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
-        gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
-        gl.bindVertexArray(null);
-        gl.bindBuffer(gl.ARRAY_BUFFER, null);
-
-        this.tfReadIdx = this.tfReadIdx ^ 1;
-      }
-    } else {
-      this.pendingStirVx = 0;
-      this.pendingStirVy = 0;
-    }
-    this.prevDomainScale = domScale;
 
     // Pass 1 + Pass 2 -> offscreen RGBA8 sceneFbo (or direct default framebuffer if FBO unsupported)
     const targetFbo = this.usePost && this.sceneFbo ? this.sceneFbo : null;
@@ -1990,38 +1434,12 @@ export class ArteryWebGLRenderer {
     gl.uniform4fv(this.uCellLoc, cellU);
     gl.bindVertexArray(this.cellVao);
 
-    const activeTfBuf = this.tfBufs[this.tfReadIdx];
-    if (this.tfCount > 0 && activeTfBuf) {
-      const gpuL0End = Math.floor(this.tfCount * 0.38);
-      const gpuL1End = Math.floor(this.tfCount * 0.74);
-
-      const findLayerSplit = (threshold) => {
-        if (ecsCount <= 0 || !state.cells) return 0;
-        let lo = 0;
-        let hi = ecsCount;
-        while (lo < hi) {
-          const mid = (lo + hi) >>> 1;
-          if (state.cells[mid * CELL_STRIDE + 6] < threshold) lo = mid + 1;
-          else hi = mid;
-        }
-        return lo;
-      };
-      const ecsL0End = findLayerSplit(0.33);
-      const ecsL1End = findLayerSplit(0.67);
-
-      // Layer 0 (deep)
-      this._drawCellSlice(activeTfBuf, 0, gpuL0End);
-      this._drawCellSlice(this.instanceBuf, 0, ecsL0End);
-
-      // Layer 1 (mid)
-      this._drawCellSlice(activeTfBuf, gpuL0End, gpuL1End - gpuL0End);
-      this._drawCellSlice(this.instanceBuf, ecsL0End, ecsL1End - ecsL0End);
-
-      // Layer 2 (fore)
-      this._drawCellSlice(activeTfBuf, gpuL1End, this.tfCount - gpuL1End);
-      this._drawCellSlice(this.instanceBuf, ecsL1End, ecsCount - ecsL1End);
-    } else if (ecsCount > 0 && this.instanceBuf) {
-      this._drawCellSlice(this.instanceBuf, 0, ecsCount);
+    if (cellCount > 0 && this.instanceBuf) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuf);
+      gl.vertexAttribPointer(0, 4, gl.FLOAT, false, CELL_BYTE_STRIDE, 0);
+      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, CELL_BYTE_STRIDE, 16);
+      gl.vertexAttribIPointer(2, 1, gl.UNSIGNED_INT, CELL_BYTE_STRIDE, 28);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, cellCount);
     }
 
     if (drawGame) {
@@ -2060,17 +1478,12 @@ export class ArteryWebGLRenderer {
     if (this.sceneFbo) { gl.deleteFramebuffer(this.sceneFbo); this.sceneFbo = null; }
     if (this.sceneTex) { gl.deleteTexture(this.sceneTex); this.sceneTex = null; }
     if (this.instanceBuf) { gl.deleteBuffer(this.instanceBuf); this.instanceBuf = null; }
-    if (this.tfBufs[0]) { gl.deleteBuffer(this.tfBufs[0]); this.tfBufs[0] = null; }
-    if (this.tfBufs[1]) { gl.deleteBuffer(this.tfBufs[1]); this.tfBufs[1] = null; }
-    if (this.tfObj) { gl.deleteTransformFeedback(this.tfObj); this.tfObj = null; }
     if (this.emptyVao) { gl.deleteVertexArray(this.emptyVao); this.emptyVao = null; }
     if (this.cellVao) { gl.deleteVertexArray(this.cellVao); this.cellVao = null; }
-    if (this.tfVao) { gl.deleteVertexArray(this.tfVao); this.tfVao = null; }
     if (this.bgProg) { gl.deleteProgram(this.bgProg); this.bgProg = null; }
     if (this.cellProg) { gl.deleteProgram(this.cellProg); this.cellProg = null; }
     if (this.gameProg) { gl.deleteProgram(this.gameProg); this.gameProg = null; }
     if (this.postProg) { gl.deleteProgram(this.postProg); this.postProg = null; }
-    if (this.tfProg) { gl.deleteProgram(this.tfProg); this.tfProg = null; }
     this.gl = null;
   }
 }

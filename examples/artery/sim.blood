@@ -37,19 +37,13 @@ export function onEvery(ctx) {
 }
 """
 
-/// Flat packed render buffers transferred across WASM to WebGL/WebGPU.
+/// Small control/telemetry buffers (cells stream directly from `cells.World` via `read_cells_bytes`).
 pub struct ArteryPlanes {
-    pub cells: Vec<f32>
     pub telemetry: Vec<f32>
     pub game: Vec<f32>
 }
 
 pub fn ArteryPlanes.new() -> ArteryPlanes {
-    let cells_buf: Vec<f32> = []
-    for _ in 0..(MAX_CELLS * CELL_STRIDE) {
-        cells_buf.push(0.0f32)
-    }
-    cells_buf.clear()
     let tel: Vec<f32> = []
     for _ in 0..TELEMETRY_LEN {
         tel.push(0.0f32)
@@ -59,31 +53,29 @@ pub fn ArteryPlanes.new() -> ArteryPlanes {
         game_buf.push(0.0f32)
     }
     ArteryPlanes {
-        cells: cells_buf,
         telemetry: tel,
         game: game_buf,
     }
 }
 
-/// Complete deterministic pure-Blood 2D arterial particle-fluid ECS simulation.
+/// Complete deterministic pure-Blood 2D arterial PIC/FLIP simulation with 100% real `cells.World` entities.
 pub struct ArterySim {
     pub w: cells.World
     pub comps: ArteryComponents
+    pub queries: ArteryQueries
     pub params: ArteryParams
     pub heart: CardiacState
     pub ctrl_entity: cells.EntityId
-    pub cell_entities: Vec<cells.EntityId>
-    pub scratch: FluidScratch
+    pub grid: FluidGrid
     pub game: ArteryGame
     pub pinned_entity_idx: i32
-    pub pinned_slot: i32
     priv rng: Rng
     priv scripts: plasmascript.ScriptEngine
     priv script_actions: Vec<plasmascript.PendingHostCall>
     priv audio_cues: Vec<f32>
-    priv sync_cursor: u64
     priv sim_time: f32
     priv tick: u32
+    priv cell_count_cached: u32
     priv ery_count: u32
     priv leu_count: u32
     priv plt_count: u32
@@ -140,148 +132,6 @@ priv fn setup_scripts(
     scripts
 }
 
-priv fn layer_rad_scale(layer_id: u32) -> f32 {
-    if (layer_id == 0u32) {
-        0.78f32
-    } else if (layer_id == 1u32) {
-        0.98f32
-    } else {
-        1.22f32
-    }
-}
-
-priv fn compute_stats(sc: FluidScratch) -> FluidStats {
-    let n = sc.count
-    if (n == 0u64) {
-        return FluidStats {
-            ery_count: 0u32,
-            leu_count: 0u32,
-            plt_count: 0u32,
-            virus_count: 0u32,
-            bacteria_count: 0u32,
-            avg_speed: 0.0f32,
-            avg_density: 0.0f32,
-        }
-    }
-    let ery: u32 = 0u32
-    let leu: u32 = 0u32
-    let plt: u32 = 0u32
-    let vir: u32 = 0u32
-    let bac: u32 = 0u32
-    let sp: f32 = 0.0f32
-    let rh: f32 = 0.0f32
-    for i in 0..n {
-        let role_i = sc.role[i]
-        if (role_i > 3.5f32) {
-            bac = bac + 1u32
-        } else if (role_i > 2.5f32) {
-            vir = vir + 1u32
-        } else if (role_i > 1.5f32) {
-            leu = leu + 1u32
-        } else if (role_i > 0.5f32) {
-            plt = plt + 1u32
-        } else {
-            ery = ery + 1u32
-        }
-        sp = sp + std.f32.sqrt(sc.vx[i] * sc.vx[i] + sc.vy[i] * sc.vy[i])
-        rh = rh + sc.rho[i]
-    }
-    let inv = 1.0f32 / n.to_f32()
-    FluidStats {
-        ery_count: ery,
-        leu_count: leu,
-        plt_count: plt,
-        virus_count: vir,
-        bacteria_count: bac,
-        avg_speed: sp * inv,
-        avg_density: rh * inv,
-    }
-}
-
-priv fn find_slot_by_entity_idx(cell_entities: Vec<cells.EntityId>, count: u64, entity_idx: i32) -> i32 {
-    if (entity_idx < 0i32) {
-        return -1i32
-    }
-    let n = min_u64(cell_entities.len(), count)
-    let want = entity_idx.to_u32()
-    for i in 0..n {
-        if (cell_entities[i].index() == want) {
-            return i.to_i32()
-        }
-    }
-    -1i32
-}
-
-priv fn sync_single_slot_to_ecs(
-    mut w: cells.World,
-    comps: ArteryComponents,
-    cell_entities: Vec<cells.EntityId>,
-    sc: FluidScratch,
-    i: u64,
-) fails { cells.Error } {
-    let n = min_u64(cell_entities.len(), sc.count)
-    if (i >= n) {
-        return
-    }
-    let e = cell_entities[i]
-    if (w.is_alive(e)) {
-        w.set_floats(e, comps.c_pos, [sc.px[i], sc.py[i]])?
-        w.set_floats(e, comps.c_vel, [sc.vx[i], sc.vy[i]])?
-        w.set_floats(e, comps.c_cell, [
-            sc.rad[i],
-            sc.ang[i],
-            sc.omega[i],
-            sc.z_depth[i],
-            sc.oxygen[i],
-            sc.age[i],
-        ])?
-        w.set_floats(e, comps.c_fluid, [sc.rho[i], sc.press[i], sc.fx[i], sc.fy[i]])?
-    }
-}
-
-priv fn sync_cells_to_ecs(
-    mut w: cells.World,
-    comps: ArteryComponents,
-    cell_entities: Vec<cells.EntityId>,
-    sc: FluidScratch,
-    mut cursor: u64,
-    pinned_slot: i32,
-) fails { cells.Error } {
-    let n = min_u64(cell_entities.len(), sc.count)
-    if (n == 0u64) {
-        cursor = 0u64
-        return
-    }
-    if (cursor >= n) {
-        cursor = 0u64
-    }
-    let budget = min_u64(256u64, n)
-    for _ in 0..budget {
-        sync_single_slot_to_ecs(mut w, comps, cell_entities, sc, cursor)?
-        cursor = cursor + 1u64
-        if (cursor >= n) {
-            cursor = 0u64
-        }
-    }
-    if (pinned_slot >= 0i32) {
-        let ps = pinned_slot.to_u64()
-        if (ps < n) {
-            sync_single_slot_to_ecs(mut w, comps, cell_entities, sc, ps)?
-        }
-    }
-}
-
-priv fn rescale_cells(mut sc: FluidScratch, old_scale: f32, new_scale: f32) {
-    if (old_scale > 0.001f32 && abs_f32(new_scale - old_scale) > 0.001f32) {
-        let ratio = new_scale / old_scale
-        let n = sc.count
-        for i in 0..n {
-            sc.px[i] = sc.px[i] * ratio
-            sc.py[i] = sc.py[i] * ratio
-        }
-    }
-}
-
 priv fn min_u64(a: u64, b: u64) -> u64 {
     if (a < b) { a } else { b }
 }
@@ -296,9 +146,331 @@ priv fn any_script_enabled(s: ArterySim) -> bool {
     false
 }
 
+/// Switches a cell entity's role tag and updates its 32-byte `c_body` metadata in place.
+pub fn convert_cell_role(
+    mut w: cells.World,
+    comps: ArteryComponents,
+    e: cells.EntityId,
+    new_role: u32,
+    new_rad: f32,
+    new_oxy: f32,
+    mut rng: Rng,
+) fails { cells.Error } {
+    if (!w.is_alive(e) || !w.has_component(e, comps.c_body)) {
+        return
+    }
+    let buf: Vec<u8> = Vec.with_capacity(32u64)
+    let raw = w.get_bytes(e, comps.c_body)?
+    for i in 0..32u64 { buf.push(raw[i]) }
+    let z = load_f32_le(buf.view_of(), 24u64)
+    let lay = if (z < 0.33f32) { 0u32 } else if (z < 0.67f32) { 1u32 } else { 2u32 }
+    let old_meta = std.bytes.load_u32_le(buf.view_of(), 28u64)
+    let old_role = unpack_meta_role(old_meta)
+
+    if (old_role != new_role) {
+        let old_tag = role_tag_for_u32(comps, old_role)
+        let new_tag = role_tag_for_u32(comps, new_role)
+        let _ = w.remove_component(e, old_tag)?
+        w.add_tag(e, new_tag)?
+        if (old_role == ROLE_LEU_U32 && w.has_component(e, comps.c_leu_state)) {
+            let _ = w.remove_component(e, comps.c_leu_state)?
+        }
+    }
+    if (new_role == ROLE_LEU_U32) {
+        let cap = leu_capacity_for_radius(new_rad, lay)
+        w.set_word(e, comps.c_leu_state, pack_leu_state(0u32, cap))?
+    }
+    let dst = buf.view_of_mut()
+    store_f32_le(mut dst, 16u64, new_rad)
+    std.bytes.store_u32_le_slice(mut dst, 28u64, pack_cell_meta(e.index(), new_role, new_oxy))
+    w.set_bytes(e, comps.c_body, buf.view_of())?
+    let _ = rng
+}
+
+/// Bulk-initializes a freshly spawned batch archetype with deterministic random state.
+priv fn fill_new_batch(
+    mut w: cells.World,
+    comps: ArteryComponents,
+    entities: [cells.EntityId],
+    role_u32: u32,
+    layer_id: u32,
+    flow_angle_deg: f32,
+    scale: f32,
+    mut rng: Rng,
+) fails { cells.Error } {
+    if (entities.len() == 0u64) {
+        return
+    }
+    let vein_hx = DOMAIN_HALF_X * scale
+    let vein_hy = DOMAIN_HALF_Y * scale
+    let y_span = max_f32(vein_hy - 0.06f32, 0.12f32)
+    let angle_rad = wrap_angle_deg(flow_angle_deg) * (PI / 180.0f32)
+    let dir_x = std.f32.cos(angle_rad)
+    let dir_y = std.f32.sin(angle_rad)
+    let rad_scale = layer_rad_scale(layer_id)
+    let layer_spd = if (layer_id == 0u32) { 0.68f32 } else if (layer_id == 1u32) { 1.00f32 } else { 1.18f32 }
+    let z_lo = if (layer_id == 0u32) { 0.06f32 } else if (layer_id == 1u32) { 0.42f32 } else { 0.78f32 }
+    let z_hi = if (layer_id == 0u32) { 0.24f32 } else if (layer_id == 1u32) { 0.60f32 } else { 0.96f32 }
+
+    let arch = w.entity_archetype(entities[0])?
+    let ents_view = w.archetype_entities_view(arch)?
+    let arch_len = ents_view.len()
+    let start_row = if (arch_len >= entities.len()) { arch_len - entities.len() } else { 0u64 }
+
+    w.with_archetype_bytes_mut(arch, comps.c_body) { mut bytes =>
+        let rows = bytes.len() / CELL_BYTE_STRIDE
+        for r in start_row..rows {
+            let off = r * CELL_BYTE_STRIDE
+            let existing = std.bytes.load_u32_le(bytes, off + 28u64)
+            if (existing != 0u32) {
+                continue
+            }
+            let local_i = r - start_row
+            let eid_idx = if (local_i < entities.len()) { entities[local_i].index() } else { 0u32 }
+            let x = rng.range(-vein_hx, vein_hx)
+            let y = rng.range(-y_span, y_span)
+            let lat_norm = clamp_f32(abs_f32(-x * dir_y + y * dir_x) / max_f32(vein_hy, 0.2f32), 0.0f32, 1.0f32)
+            let t_lat = max_f32(0.0f32, 1.0f32 - 0.86f32 * lat_norm * lat_norm)
+            let profile = max_f32(0.14f32, t_lat * std.f32.sqrt(t_lat))
+            let spd = 0.24f32 * profile * layer_spd
+            let vx = dir_x * spd + rng.range(-0.04f32, 0.04f32)
+            let vy = dir_y * spd + rng.range(-0.04f32, 0.04f32)
+            let z = rng.range(z_lo, z_hi)
+            let ang = rng.range(0.0f32, TWO_PI)
+
+            let rad = if (role_u32 == ROLE_PLT_U32) {
+                rng.range(0.008f32, 0.011f32) * rad_scale
+            } else if (role_u32 == ROLE_LEU_U32) {
+                let big = rng.range(0.0f32, 1.0f32) >= 0.5f32
+                if (big) { rng.range(0.031f32, 0.038f32) * rad_scale } else { rng.range(0.022f32, 0.027f32) * rad_scale }
+            } else if (role_u32 == ROLE_VIRUS_U32) {
+                rng.range(0.016f32, 0.022f32) * rad_scale
+            } else if (role_u32 == ROLE_BACTERIA_U32) {
+                rng.range(0.022f32, 0.029f32) * rad_scale
+            } else {
+                rng.range(0.018f32, 0.024f32) * rad_scale
+            }
+            let oxy = if (role_u32 == ROLE_LEU_U32) {
+                0.78f32
+            } else if (role_u32 >= ROLE_VIRUS_U32) {
+                1.0f32
+            } else {
+                rng.range(0.86f32, 0.99f32)
+            }
+
+            store_f32_le(mut bytes, off, x)
+            store_f32_le(mut bytes, off + 4u64, y)
+            store_f32_le(mut bytes, off + 8u64, vx)
+            store_f32_le(mut bytes, off + 12u64, vy)
+            store_f32_le(mut bytes, off + 16u64, rad)
+            store_f32_le(mut bytes, off + 20u64, ang)
+            store_f32_le(mut bytes, off + 24u64, z)
+            std.bytes.store_u32_le_slice(mut bytes, off + 28u64, pack_cell_meta(eid_idx, role_u32, oxy))
+        }
+    }?
+
+    if (role_u32 == ROLE_LEU_U32) {
+        for eid in entities {
+            let raw = w.get_bytes(eid, comps.c_body)?
+            let rad = load_f32_le(raw, 16u64)
+            let cap = leu_capacity_for_radius(rad, layer_id)
+            w.set_word(eid, comps.c_leu_state, pack_leu_state(0u32, cap))?
+        }
+    }
+}
+
+priv fn count_query_entities(w: cells.World, q: cells.QueryHandle) -> u32 fails { cells.Error } {
+    let matched = w.query_matched_archetypes(q)?
+    let total: u64 = 0u64
+    for a in matched {
+        total += w.archetype_len(a)?
+    }
+    total.to_u32()
+}
+
+priv fn spawn_role_layer_batch(
+    mut w: cells.World,
+    comps: ArteryComponents,
+    role_u32: u32,
+    layer_id: u32,
+    count: u64,
+    flow_angle_deg: f32,
+    scale: f32,
+    mut rng: Rng,
+) fails { cells.Error } {
+    if (count == 0u64) {
+        return
+    }
+    let layer_tag = layer_tag_for_u32(comps, layer_id)
+    let role_tag = role_tag_for_u32(comps, role_u32)
+    let es = w.spawn_batch_with([comps.c_body, layer_tag, role_tag], count)?
+    fill_new_batch(mut w, comps, es.view_of(), role_u32, layer_id, flow_angle_deg, scale, mut rng)?
+}
+
+priv fn despawn_from_query(
+    mut w: cells.World,
+    q: cells.QueryHandle,
+    to_remove: u64,
+    pinned_idx: i32,
+    mut tmp: Vec<cells.EntityId>,
+) fails { cells.Error } {
+    if (to_remove == 0u64) {
+        return
+    }
+    tmp.clear()
+    let matched = w.query_matched_archetypes(q)?
+    let total_avail: u64 = 0u64
+    for a in matched {
+        total_avail += w.archetype_len(a)?
+    }
+    if (total_avail == 0u64) {
+        return
+    }
+    let m_len = matched.len()
+    for mi in 0..m_len {
+        if (tmp.len() >= to_remove) {
+            break
+        }
+        let rem_need = to_remove - tmp.len()
+        let a = matched[mi]
+        let ents = w.archetype_entities_view(a)?
+        let alen = ents.len()
+        if (alen == 0u64) {
+            continue
+        }
+        let share = if (mi + 1u64 == m_len) {
+            rem_need
+        } else {
+            min_u64(rem_need, (to_remove * alen + total_avail - 1u64) / total_avail)
+        }
+        let taken: u64 = 0u64
+        let i = alen
+        while (i > 0u64 && taken < share && tmp.len() < to_remove) {
+            i = i - 1u64
+            let idx = ents[i]
+            if (pinned_idx >= 0i32 && idx == pinned_idx.to_u32()) {
+                continue
+            }
+            if (w.entity_at(idx) is .Some(eid)) {
+                tmp.push(eid)
+                taken += 1u64
+            }
+        }
+    }
+    let _ = w.despawn_batch(tmp.view_of())?
+}
+
+priv fn reconcile_cell_population(
+    mut w: cells.World,
+    comps: ArteryComponents,
+    queries: ArteryQueries,
+    mut rng: Rng,
+    target_cells: u32,
+    flow_angle_deg: f32,
+    scale: f32,
+    pinned_idx: i32,
+    mut tmp: Vec<cells.EntityId>,
+) -> u32 fails { cells.Error } {
+    let want = ecs_target_for_cells(target_cells).to_u64()
+    let cur = count_query_entities(w, queries.q_all)?.to_u64()
+    if (cur == want) {
+        return cur.to_u32()
+    }
+    if (cur < want) {
+        let add_n = want - cur
+        let max_step = if (cur == 0u64) { add_n } else { add_n }
+        let want_leu = min_u64(MAX_LEU_COUNT.to_u64(), (want * 12u64) / 1000u64)
+        let cur_leu = count_query_entities(w, queries.q_leu)?.to_u64()
+        let add_leu = if (want_leu > cur_leu) { min_u64(want_leu - cur_leu, max_step) } else { 0u64 }
+        let rem = max_step - add_leu
+        let add_plt = (rem * 10u64) / 100u64
+        let add_ery = rem - add_plt
+
+        let l0_e = (add_ery * 38u64) / 100u64
+        let l1_e = (add_ery * 36u64) / 100u64
+        let l2_e = add_ery - l0_e - l1_e
+        spawn_role_layer_batch(mut w, comps, ROLE_ERY_U32, 0u32, l0_e, flow_angle_deg, scale, mut rng)?
+        spawn_role_layer_batch(mut w, comps, ROLE_ERY_U32, 1u32, l1_e, flow_angle_deg, scale, mut rng)?
+        spawn_role_layer_batch(mut w, comps, ROLE_ERY_U32, 2u32, l2_e, flow_angle_deg, scale, mut rng)?
+
+        let l0_p = (add_plt * 38u64) / 100u64
+        let l1_p = (add_plt * 36u64) / 100u64
+        let l2_p = add_plt - l0_p - l1_p
+        spawn_role_layer_batch(mut w, comps, ROLE_PLT_U32, 0u32, l0_p, flow_angle_deg, scale, mut rng)?
+        spawn_role_layer_batch(mut w, comps, ROLE_PLT_U32, 1u32, l1_p, flow_angle_deg, scale, mut rng)?
+        spawn_role_layer_batch(mut w, comps, ROLE_PLT_U32, 2u32, l2_p, flow_angle_deg, scale, mut rng)?
+
+        if (add_leu > 0u64) {
+            let l0_w = (add_leu * 38u64) / 100u64
+            let l1_w = (add_leu * 36u64) / 100u64
+            let l2_w = add_leu - l0_w - l1_w
+            spawn_role_layer_batch(mut w, comps, ROLE_LEU_U32, 0u32, l0_w, flow_angle_deg, scale, mut rng)?
+            spawn_role_layer_batch(mut w, comps, ROLE_LEU_U32, 1u32, l1_w, flow_angle_deg, scale, mut rng)?
+            spawn_role_layer_batch(mut w, comps, ROLE_LEU_U32, 2u32, l2_w, flow_angle_deg, scale, mut rng)?
+        }
+    } else {
+        let want_leu = min_u64(MAX_LEU_COUNT.to_u64(), (want * 12u64) / 1000u64)
+        let rem_want = if (want > want_leu) { want - want_leu } else { 0u64 }
+        let want_plt = (rem_want * 10u64) / 100u64
+        let want_ery = rem_want - want_plt
+
+        let cur_leu = count_query_entities(w, queries.q_leu)?.to_u64()
+        if (cur_leu > want_leu) {
+            despawn_from_query(mut w, queries.q_leu, cur_leu - want_leu, pinned_idx, mut tmp)?
+        }
+        let cur_plt = count_query_entities(w, queries.q_plt)?.to_u64()
+        if (cur_plt > want_plt) {
+            despawn_from_query(mut w, queries.q_plt, cur_plt - want_plt, pinned_idx, mut tmp)?
+        }
+        let cur_ery = count_query_entities(w, queries.q_ery)?.to_u64()
+        if (cur_ery > want_ery) {
+            despawn_from_query(mut w, queries.q_ery, cur_ery - want_ery, pinned_idx, mut tmp)?
+        }
+
+        let after_trim = count_query_entities(w, queries.q_all)?.to_u64()
+        if (after_trim > want) {
+            despawn_from_query(mut w, queries.q_ery, after_trim - want, pinned_idx, mut tmp)?
+        }
+        let after_ery = count_query_entities(w, queries.q_all)?.to_u64()
+        if (after_ery > want) {
+            despawn_from_query(mut w, queries.q_plt, after_ery - want, pinned_idx, mut tmp)?
+        }
+    }
+    count_query_entities(w, queries.q_all)?
+}
+
+priv fn rescale_cells(
+    mut w: cells.World,
+    comps: ArteryComponents,
+    queries: ArteryQueries,
+    old_scale: f32,
+    new_scale: f32,
+) fails { cells.Error } {
+    if (old_scale <= 0.001f32 || abs_f32(new_scale - old_scale) <= 0.001f32) {
+        return
+    }
+    let ratio = new_scale / old_scale
+    let arch_ids: Vec<cells.ArchetypeId> = []
+    let matched = w.query_matched_archetypes(queries.q_all)?
+    for a in matched {
+        arch_ids.push(a)
+    }
+    for a in arch_ids {
+        w.with_archetype_bytes_mut(a, comps.c_body) { mut bytes =>
+            let rows = bytes.len() / CELL_BYTE_STRIDE
+            for r in 0..rows {
+                let off = r * CELL_BYTE_STRIDE
+                store_f32_le(mut bytes, off, load_f32_le(bytes, off) * ratio)
+                store_f32_le(mut bytes, off + 4u64, load_f32_le(bytes, off + 4u64) * ratio)
+            }
+        }?
+    }
+}
+
 pub fn ArterySim.new(seed: u64) -> ArterySim fails { cells.Error } {
     let w = cells.World.new()
     let comps = ArteryComponents.register(mut w)?
+    let queries = ArteryQueries.register(mut w, comps)?
     let params = ArteryParams.default()
     let heart = CardiacState.new()
     let rng = Rng.new(seed)
@@ -308,46 +480,41 @@ pub fn ArterySim.new(seed: u64) -> ArterySim fails { cells.Error } {
     write_cardiac_to_world(mut w, ctrl_entity, comps, heart)?
 
     let scripts = setup_scripts(mut w, comps, ctrl_entity)?
-    let scratch = FluidScratch.new()
-    let cell_entities: Vec<cells.EntityId> = []
-
+    let grid = FluidGrid.new()
     let scale = domain_scale_for_cells(params.target_cells)
-    let ecs_count = ecs_target_for_cells(params.target_cells)
-    let vein_hx = DOMAIN_HALF_X * scale
-    let vein_hy = DOMAIN_HALF_Y * scale
+    let tmp_ents: Vec<cells.EntityId> = []
+    let live = reconcile_cell_population(
+        mut w, comps, queries, mut rng, params.target_cells, params.flow_angle_deg, scale, -1i32, mut tmp_ents,
+    )?
 
-    for _ in 0..ecs_count {
-        let sx = rng.range(-vein_hx, vein_hx)
-        let sy = rng.range(-vein_hy + 0.06f32, vein_hy - 0.06f32)
-        spawn_cell_entity(mut w, comps, mut rng, sx, sy, params.flow_angle_deg, scale, mut scratch, mut cell_entities)?
-    }
+    let ery_c = count_query_entities(w, queries.q_ery)?
+    let plt_c = count_query_entities(w, queries.q_plt)?
+    let leu_c = count_query_entities(w, queries.q_leu)?
 
-    let stats = compute_stats(scratch)
     ArterySim {
         w,
         comps,
+        queries,
         params,
         heart,
         ctrl_entity,
-        cell_entities,
-        scratch,
+        grid,
         game: ArteryGame.new(),
         pinned_entity_idx: -1i32,
-        pinned_slot: -1i32,
         rng,
         scripts,
         script_actions: [],
         audio_cues: [],
-        sync_cursor: 0u64,
         sim_time: 0.0f32,
         tick: 0u32,
-        ery_count: stats.ery_count,
-        leu_count: stats.leu_count,
-        plt_count: stats.plt_count,
-        virus_count: stats.virus_count,
-        bacteria_count: stats.bacteria_count,
-        avg_speed: stats.avg_speed,
-        avg_density: stats.avg_density,
+        cell_count_cached: live,
+        ery_count: ery_c,
+        leu_count: leu_c,
+        plt_count: plt_c,
+        virus_count: 0u32,
+        bacteria_count: 0u32,
+        avg_speed: 0.25f32,
+        avg_density: 1.0f32,
         current_scale: scale,
     }
 }
@@ -373,39 +540,24 @@ pub fn ArterySim.step(mut s: ArterySim, dt: f32) fails { cells.Error } {
     }
 
     let next_scale = domain_scale_for_cells(s.params.target_cells)
-    rescale_cells(mut s.scratch, s.current_scale, next_scale)
+    rescale_cells(mut s.w, s.comps, s.queries, s.current_scale, next_scale)?
     s.current_scale = next_scale
 
     step_cardiac(mut s.heart, s.params.bpm, s.params.pulse_strength, safe_dt, mut s.audio_cues)
-    reconcile_cell_population(
-        mut s.w,
-        s.comps,
-        mut s.rng,
-        s.params.target_cells,
-        s.params.flow_angle_deg,
-        mut s.scratch,
-        mut s.cell_entities,
+    let tmp_ents: Vec<cells.EntityId> = []
+    s.cell_count_cached = reconcile_cell_population(
+        mut s.w, s.comps, s.queries, mut s.rng, s.params.target_cells, s.params.flow_angle_deg, s.current_scale, s.pinned_entity_idx, mut tmp_ents,
     )?
-    if (s.pinned_entity_idx >= 0i32) {
-        s.pinned_slot = find_slot_by_entity_idx(s.cell_entities, s.scratch.count, s.pinned_entity_idx)
-        if (s.pinned_slot < 0i32) {
-            s.pinned_entity_idx = -1i32
-        }
+
+    if (s.pinned_entity_idx >= 0i32 && s.w.entity_at(s.pinned_entity_idx.to_u32()) is .None) {
+        s.pinned_entity_idx = -1i32
     }
 
     if (s.game.phase != GAME_OFF) {
         s.params.flow_angle_deg = 180.0f32
     }
     let env = if (s.game.phase != GAME_OFF) {
-        s.game.step(
-            mut s.w,
-            s.comps,
-            s.scratch,
-            s.heart,
-            s.params.bpm,
-            safe_dt,
-            mut s.audio_cues,
-        )?
+        s.game.step(mut s.w, s.comps, s.heart, s.params.bpm, safe_dt, mut s.audio_cues)?
     } else {
         FluidGameEnv.inactive()
     }
@@ -414,54 +566,27 @@ pub fn ArterySim.step(mut s: ArterySim, dt: f32) fails { cells.Error } {
         s.game.pathogen_spawn_cd = s.game.pathogen_spawn_cd - safe_dt
         if (s.game.pathogen_spawn_cd <= 0.0f32 && (s.virus_count + s.bacteria_count) < 18u32) {
             s.game.pathogen_spawn_cd = 1.1f32
-            let max_slots = min_u64(s.cell_entities.len(), s.scratch.count)
-            if (max_slots > 0u64) {
-                let start = s.rng.next_u64() % max_slots
-                let spawned: u32 = 0u32
-                for off in 0..max_slots {
-                    if (spawned >= 2u32) {
-                        break
-                    }
-                    let slot = (start + off) % max_slots
-                    if (s.pinned_slot >= 0i32 && slot == s.pinned_slot.to_u64()) {
-                        continue
-                    }
-                    if (s.scratch.role[slot] < 0.5f32 && s.scratch.px[slot] > 0.85f32) {
-                        let pick_fore = s.rng.range(0.0f32, 1.0f32) >= 0.5f32
-                        let lay_id = if (pick_fore) { 2u32 } else { 1u32 }
-                        let z_depth = if (pick_fore) {
-                            s.rng.range(0.78f32, 0.96f32)
-                        } else {
-                            s.rng.range(0.42f32, 0.60f32)
-                        }
-                        let rad_scale = if (pick_fore) { 1.22f32 } else { 0.98f32 }
-                        s.scratch.layer[slot] = lay_id
-                        s.scratch.z_depth[slot] = z_depth
-                        let is_virus = s.rng.range(0.0f32, 1.0f32) < 0.5f32
-                        let new_role = if (is_virus) { ROLE_VIRUS } else { ROLE_BACTERIA }
-                        let new_rad = if (is_virus) {
-                            s.rng.range(0.016f32, 0.022f32) * rad_scale
-                        } else {
-                            s.rng.range(0.022f32, 0.029f32) * rad_scale
-                        }
-                        let e = s.cell_entities[slot]
-                        convert_cell_role(mut s.w, s.comps, e, mut s.scratch, slot, new_role, new_rad, 1.0f32)?
-                        spawned = spawned + 1u32
-                    }
-                }
-            }
+            let is_virus = s.rng.range(0.0f32, 1.0f32) < 0.5f32
+            let _ = inject_pathogens_at(mut s, if (is_virus) { ROLE_VIRUS_U32 } else { ROLE_BACTERIA_U32 }, 2u32, 0.92f32, 1.25f32)?
         }
     }
 
     let stats = step_fluid(
-        mut s.scratch,
+        mut s.w,
+        s.comps,
+        s.queries,
+        mut s.grid,
         s.params,
         s.heart,
         env,
         mut s.rng,
         s.sim_time,
         safe_dt,
-    )
+    )?
+    if (s.game.phase == GAME_PLAYING) {
+        s.game.apply_fluid_hits(stats, s.params.bpm, s.heart, safe_dt, mut s.audio_cues)
+    }
+
     s.ery_count = stats.ery_count
     s.leu_count = stats.leu_count
     s.plt_count = stats.plt_count
@@ -470,68 +595,32 @@ pub fn ArterySim.step(mut s: ArterySim, dt: f32) fails { cells.Error } {
     s.avg_speed = stats.avg_speed
     s.avg_density = stats.avg_density
 
-    let neut_len = s.scratch.neutralized_slots.len()
+    let neut_len = s.grid.neutralized.len()
     if (neut_len > 0u64) {
-        let max_slots = min_u64(s.cell_entities.len(), s.scratch.count)
         for k in 0..neut_len {
-            let p_slot = s.scratch.neutralized_slots[k].to_u64()
-            if (p_slot < max_slots && s.scratch.role[p_slot] > 2.5f32) {
-                let e = s.cell_entities[p_slot]
-                let scale = layer_rad_scale(s.scratch.layer[p_slot])
-                let new_rad = s.rng.range(0.018f32, 0.024f32) * scale
+            let pe = s.grid.neutralized[k]
+            if (s.w.is_alive(pe) && s.w.has_component(pe, s.comps.c_body)) {
+                let raw = s.w.get_bytes(pe, s.comps.c_body)?
+                let z = load_f32_le(raw, 24u64)
+                let lay = if (z < 0.33f32) { 0u32 } else if (z < 0.67f32) { 1u32 } else { 2u32 }
+                let new_rad = s.rng.range(0.018f32, 0.024f32) * layer_rad_scale(lay)
                 let new_oxy = s.rng.range(0.88f32, 0.98f32)
-                convert_cell_role(mut s.w, s.comps, e, mut s.scratch, p_slot, ROLE_ERY, new_rad, new_oxy)?
+                convert_cell_role(mut s.w, s.comps, pe, ROLE_ERY_U32, new_rad, new_oxy, mut s.rng)?
             }
         }
-        s.scratch.neutralized_slots.clear()
-        let refreshed = compute_stats(s.scratch)
-        s.ery_count = refreshed.ery_count
-        s.leu_count = refreshed.leu_count
-        s.plt_count = refreshed.plt_count
-        s.virus_count = refreshed.virus_count
-        s.bacteria_count = refreshed.bacteria_count
-        s.avg_speed = refreshed.avg_speed
-        s.avg_density = refreshed.avg_density
+        s.grid.neutralized.clear()
+        s.virus_count = count_query_entities(s.w, s.queries.q_virus)?
+        s.bacteria_count = count_query_entities(s.w, s.queries.q_bacteria)?
+        s.ery_count = count_query_entities(s.w, s.queries.q_ery)?
     }
 
-    sync_cells_to_ecs(
-        mut s.w,
-        s.comps,
-        s.cell_entities,
-        s.scratch,
-        mut s.sync_cursor,
-        s.pinned_slot,
-    )?
     write_cardiac_to_world(mut s.w, s.ctrl_entity, s.comps, s.heart)?
-
     s.sim_time = s.sim_time + safe_dt
     s.tick = s.tick + 1u32
     s.w.tick = s.w.tick + 1u64
 }
 
 pub fn ArterySim.pack_planes(s: ArterySim, mut planes: ArteryPlanes) {
-    planes.cells.clear()
-    let n = min_u64(s.cell_entities.len(), s.scratch.count)
-    for lay in 0..NUM_LAYERS {
-        let lay_u32 = lay.to_u32()
-        for i in 0..n {
-            if (s.scratch.layer[i] == lay_u32) {
-                planes.cells.push(s.scratch.px[i])
-                planes.cells.push(s.scratch.py[i])
-                planes.cells.push(s.scratch.vx[i])
-                planes.cells.push(s.scratch.vy[i])
-                planes.cells.push(s.scratch.rad[i])
-                planes.cells.push(s.scratch.ang[i])
-                planes.cells.push(s.scratch.z_depth[i])
-                planes.cells.push(s.scratch.role[i])
-                planes.cells.push(s.scratch.rho[i])
-                planes.cells.push(s.scratch.press[i])
-                planes.cells.push(s.scratch.oxygen[i])
-                planes.cells.push(s.cell_entities[i].index().to_f32())
-            }
-        }
-    }
-
     if (planes.telemetry.len() != TELEMETRY_LEN) {
         planes.telemetry.clear()
         for _ in 0..TELEMETRY_LEN {
@@ -544,7 +633,7 @@ pub fn ArterySim.pack_planes(s: ArterySim, mut planes: ArteryPlanes) {
     planes.telemetry[3] = s.heart.phase
     planes.telemetry[4] = s.heart.systole_wave
     planes.telemetry[5] = s.heart.pressure_mmhg
-    planes.telemetry[6] = s.params.target_cells.to_f32()
+    planes.telemetry[6] = s.cell_count_cached.to_f32()
     planes.telemetry[7] = s.ery_count.to_f32()
     planes.telemetry[8] = s.leu_count.to_f32()
     planes.telemetry[9] = s.plt_count.to_f32()
@@ -555,6 +644,89 @@ pub fn ArterySim.pack_planes(s: ArterySim, mut planes: ArteryPlanes) {
     planes.telemetry[14] = s.params.pulse_strength
     planes.telemetry[15] = s.params.viscosity
     s.game.pack_state(s.heart, mut planes.game)
+}
+
+/// Zero-sort back-to-front copy of 32-byte `c_body` slices straight from `cells.World` archetypes.
+pub fn ArterySim.read_cells_bytes(s: ArterySim, mut out: [u8]) -> u32 {
+    let total_bytes = s.cell_count_cached.to_u64() * CELL_BYTE_STRIDE
+    if (out.len() == 0u64) {
+        return total_bytes.to_u32()
+    }
+    let write_off: u64 = 0u64
+    let cap = out.len()
+    for lay_i in 0..NUM_LAYERS {
+        let q = if (lay_i == 0u64) {
+            s.queries.q_layer0
+        } else if (lay_i == 1u64) {
+            s.queries.q_layer1
+        } else {
+            s.queries.q_layer2
+        }
+        let matched = s.w.query_matched_archetypes(q) catch {
+            err => { let _ = err; return write_off.to_u32() },
+        }
+        for ai in 0..matched.len() {
+            if (write_off + CELL_BYTE_STRIDE > cap) {
+                return write_off.to_u32()
+            }
+            let src = s.w.archetype_bytes_view(matched[ai], s.comps.c_body) catch {
+                err => { let _ = err; continue },
+            }
+            let avail = cap - write_off
+            let copy_len = min_u64(src.len(), avail)
+            let words = copy_len / 4u64
+            let j: u64 = 0u64
+            while (j < words) {
+                let b_off = j * 4u64
+                std.bytes.store_u32_le_slice(mut out, write_off + b_off, std.bytes.load_u32_le(src, b_off))
+                j += 1u64
+            }
+            write_off += words * 4u64
+        }
+    }
+    write_off.to_u32()
+}
+
+/// O(1) cell inspection returning `[x, y, vx, vy, rad, ang, z_depth, role, rho, press, oxy, entity_idx]`.
+pub fn ArterySim.inspect_cell(s: ArterySim, entity_idx: u32, mut out: [f32]) -> u32 {
+    if (out.len() < CELL_STRIDE) {
+        return 0u32
+    }
+    let .Some(e) = s.w.entity_at(entity_idx) else {
+        return 0u32
+    }
+    if (!s.w.has_component(e, s.comps.c_body)) {
+        return 0u32
+    }
+    let raw = s.w.get_bytes(e, s.comps.c_body) catch {
+        err => { let _ = err; return 0u32 },
+    }
+    let x = load_f32_le(raw, 0u64)
+    let y = load_f32_le(raw, 4u64)
+    let vx = load_f32_le(raw, 8u64)
+    let vy = load_f32_le(raw, 12u64)
+    let rad = load_f32_le(raw, 16u64)
+    let ang = load_f32_le(raw, 20u64)
+    let z = load_f32_le(raw, 24u64)
+    let meta = std.bytes.load_u32_le(raw, 28u64)
+    let role_u = unpack_meta_role(meta)
+    let oxy = unpack_meta_oxy(meta)
+    let vein_hx = DOMAIN_HALF_X * s.current_scale
+    let vein_hy = DOMAIN_HALF_Y * s.current_scale
+    let (rho, press) = s.grid.sample_rho_press(x, y, vein_hx, vein_hy, s.params.stiffness)
+    out[0] = x
+    out[1] = y
+    out[2] = vx
+    out[3] = vy
+    out[4] = rad
+    out[5] = ang
+    out[6] = z
+    out[7] = role_u.to_f32()
+    out[8] = rho
+    out[9] = press
+    out[10] = oxy
+    out[11] = entity_idx.to_f32()
+    CELL_STRIDE.to_u32()
 }
 
 pub fn ArterySim.set_params(
@@ -574,7 +746,7 @@ pub fn ArterySim.set_params(
     s.params.flow_speed = flow_speed
     s.params.clamp_in_place()
     let next_scale = domain_scale_for_cells(s.params.target_cells)
-    rescale_cells(mut s.scratch, s.current_scale, next_scale)
+    rescale_cells(mut s.w, s.comps, s.queries, s.current_scale, next_scale)?
     s.current_scale = next_scale
     write_params_to_world(mut s.w, s.ctrl_entity, s.comps, s.params)?
 }
@@ -603,17 +775,15 @@ pub fn ArterySim.set_turbulence(mut s: ArterySim, turb: f32) fails { cells.Error
 pub fn ArterySim.set_pinned(mut s: ArterySim, entity_idx: i32) {
     if (entity_idx < 0i32) {
         s.pinned_entity_idx = -1i32
-        s.pinned_slot = -1i32
         return
     }
-    let slot = find_slot_by_entity_idx(s.cell_entities, s.scratch.count, entity_idx)
-    if (slot >= 0i32) {
-        s.pinned_entity_idx = entity_idx
-        s.pinned_slot = slot
-    } else {
-        s.pinned_entity_idx = -1i32
-        s.pinned_slot = -1i32
+    if (s.w.entity_at(entity_idx.to_u32()) is .Some(e)) {
+        if (s.w.has_component(e, s.comps.c_body)) {
+            s.pinned_entity_idx = entity_idx
+            return
+        }
     }
+    s.pinned_entity_idx = -1i32
 }
 
 pub fn ArterySim.get_pinned(s: ArterySim) -> i32 {
@@ -638,8 +808,7 @@ pub fn ArterySim.game_fire(mut s: ArterySim, wx: f32, wy: f32) -> u32 fails { ce
     let hit = s.game.fire_laser(
         mut s.w,
         s.comps,
-        mut s.scratch,
-        s.cell_entities,
+        s.queries,
         mut s.rng,
         wx,
         wy,
@@ -648,127 +817,115 @@ pub fn ArterySim.game_fire(mut s: ArterySim, wx: f32, wy: f32) -> u32 fails { ce
         mut s.audio_cues,
     )?
     if (hit != 0u32) {
-        let stats = compute_stats(s.scratch)
-        s.ery_count = stats.ery_count
-        s.leu_count = stats.leu_count
-        s.plt_count = stats.plt_count
-        s.virus_count = stats.virus_count
-        s.bacteria_count = stats.bacteria_count
-        s.avg_speed = stats.avg_speed
-        s.avg_density = stats.avg_density
+        s.virus_count = count_query_entities(s.w, s.queries.q_virus)?
+        s.bacteria_count = count_query_entities(s.w, s.queries.q_bacteria)?
+        s.ery_count = count_query_entities(s.w, s.queries.q_ery)?
     }
     hit
 }
 
-pub fn ArterySim.inject_pathogens(mut s: ArterySim, role_u32: u32, count: u32) -> u32 fails { cells.Error } {
-    if (count == 0u32) {
-        return 0u32
-    }
-    if (role_u32 != 2u32 && role_u32 != 3u32 && role_u32 != 4u32) {
-        return 0u32
-    }
+priv fn inject_pathogens_at(
+    mut s: ArterySim,
+    role_u32: u32,
+    count: u32,
+    x_min: f32,
+    x_max: f32,
+) -> u32 fails { cells.Error } {
     let clamped = if (count > 40u32) { 40u32 } else { count }
-    let n = min_u64(s.cell_entities.len(), s.scratch.count)
-    if (n == 0u64) {
-        return 0u32
-    }
-
-    let start = s.rng.next_u64() % n
-    let injected: u32 = 0u32
-    for step in 0..n {
-        if (injected >= clamped) {
+    let candidates: Vec<cells.EntityId> = []
+    let matched = s.w.query_matched_archetypes(s.queries.q_ery)?
+    for ai in 0..matched.len() {
+        if (candidates.len() >= clamped.to_u64()) {
             break
         }
-        let slot = (start + step) % n
-        if (s.pinned_slot >= 0i32 && slot == s.pinned_slot.to_u64()) {
+        let ents = s.w.archetype_entities_view(matched[ai])?
+        let n = ents.len()
+        if (n == 0u64) {
             continue
         }
-        if (s.scratch.role[slot] >= 0.5f32) {
-            continue
-        }
-
-        let pick_fore = s.rng.range(0.0f32, 1.0f32) >= 0.5f32
-        let lay_id = if (pick_fore) { 2u32 } else { 1u32 }
-        let z_depth = if (pick_fore) {
-            s.rng.range(0.78f32, 0.96f32)
-        } else {
-            s.rng.range(0.42f32, 0.60f32)
-        }
-        let rad_scale = if (pick_fore) { 1.22f32 } else { 0.98f32 }
-
-        s.scratch.px[slot] = s.rng.range(-0.52f32, 0.52f32)
-        s.scratch.py[slot] = s.rng.range(-0.30f32, 0.30f32)
-        s.scratch.z_depth[slot] = z_depth
-        s.scratch.layer[slot] = lay_id
-
-        let new_role = ROLE_VIRUS
-        let new_rad = 0.020f32 * rad_scale
-        let new_oxy = 1.0f32
-        if (role_u32 == 3u32) {
-            new_role = ROLE_VIRUS
-            new_rad = s.rng.range(0.016f32, 0.022f32) * rad_scale
-            new_oxy = 1.0f32
-        } else if (role_u32 == 4u32) {
-            new_role = ROLE_BACTERIA
-            new_rad = s.rng.range(0.022f32, 0.029f32) * rad_scale
-            new_oxy = 1.0f32
-        } else {
-            new_role = ROLE_LEU
-            let big_leu = if (clamped >= 2u32) {
-                (injected % 2u32) == 1u32
-            } else {
-                s.rng.range(0.0f32, 1.0f32) >= 0.5f32
+        let start = s.rng.next_u64() % n
+        for step in 0..n {
+            if (candidates.len() >= clamped.to_u64()) {
+                break
             }
-            new_rad = if (big_leu) {
-                s.rng.range(0.031f32, 0.038f32) * rad_scale
-            } else {
-                s.rng.range(0.022f32, 0.027f32) * rad_scale
+            let idx = ents[(start + step) % n]
+            if (s.pinned_entity_idx >= 0i32 && idx == s.pinned_entity_idx.to_u32()) {
+                continue
             }
-            new_oxy = 0.78f32
+            if (s.w.entity_at(idx) is .Some(eid)) {
+                candidates.push(eid)
+            }
         }
-
-        let e = s.cell_entities[slot]
-        convert_cell_role(mut s.w, s.comps, e, mut s.scratch, slot, new_role, new_rad, new_oxy)?
-        sync_single_slot_to_ecs(mut s.w, s.comps, s.cell_entities, s.scratch, slot)?
-        injected = injected + 1u32
     }
 
-    let stats = compute_stats(s.scratch)
-    s.ery_count = stats.ery_count
-    s.leu_count = stats.leu_count
-    s.plt_count = stats.plt_count
-    s.virus_count = stats.virus_count
-    s.bacteria_count = stats.bacteria_count
-    s.avg_speed = stats.avg_speed
-    s.avg_density = stats.avg_density
+    let injected: u32 = 0u32
+    for ci in 0..candidates.len() {
+        let e = candidates[ci]
+        let raw = s.w.get_bytes(e, s.comps.c_body)?
+        let buf: Vec<u8> = Vec.with_capacity(32u64)
+        for bi in 0..32u64 { buf.push(raw[bi]) }
+        let z = load_f32_le(buf.view_of(), 24u64)
+        let lay = if (z < 0.33f32) { 0u32 } else if (z < 0.67f32) { 1u32 } else { 2u32 }
+        let rad_scale = layer_rad_scale(lay)
+
+        let new_rad = if (role_u32 == ROLE_VIRUS_U32) {
+            s.rng.range(0.016f32, 0.022f32) * rad_scale
+        } else if (role_u32 == ROLE_BACTERIA_U32) {
+            s.rng.range(0.022f32, 0.029f32) * rad_scale
+        } else {
+            let big = if (clamped >= 2u32) { (injected % 2u32) == 1u32 } else { s.rng.range(0.0f32, 1.0f32) >= 0.5f32 }
+            if (big) { s.rng.range(0.031f32, 0.038f32) * rad_scale } else { s.rng.range(0.022f32, 0.027f32) * rad_scale }
+        }
+        let new_oxy = if (role_u32 == ROLE_LEU_U32) { 0.78f32 } else { 1.0f32 }
+        let dst = buf.view_of_mut()
+        store_f32_le(mut dst, 0u64, s.rng.range(x_min, x_max))
+        store_f32_le(mut dst, 4u64, s.rng.range(-0.30f32, 0.30f32))
+        s.w.set_bytes(e, s.comps.c_body, buf.view_of())?
+        convert_cell_role(mut s.w, s.comps, e, role_u32, new_rad, new_oxy, mut s.rng)?
+        injected += 1u32
+    }
+    injected
+}
+
+pub fn ArterySim.inject_pathogens(mut s: ArterySim, role_u32: u32, count: u32) -> u32 fails { cells.Error } {
+    if (count == 0u32 || (role_u32 != 2u32 && role_u32 != 3u32 && role_u32 != 4u32)) {
+        return 0u32
+    }
+    let injected = inject_pathogens_at(mut s, role_u32, count, -0.52f32, 0.52f32)?
+    s.ery_count = count_query_entities(s.w, s.queries.q_ery)?
+    s.leu_count = count_query_entities(s.w, s.queries.q_leu)?
+    s.virus_count = count_query_entities(s.w, s.queries.q_virus)?
+    s.bacteria_count = count_query_entities(s.w, s.queries.q_bacteria)?
     injected
 }
 
 pub fn ArterySim.clear_pathogens(mut s: ArterySim) -> u32 fails { cells.Error } {
-    let n = min_u64(s.cell_entities.len(), s.scratch.count)
-    let cleared: u32 = 0u32
-    for slot in 0..n {
-        if (s.scratch.role[slot] > 2.5f32) {
-            let e = s.cell_entities[slot]
-            let scale = layer_rad_scale(s.scratch.layer[slot])
-            let new_rad = s.rng.range(0.018f32, 0.024f32) * scale
-            let new_oxy = s.rng.range(0.88f32, 0.98f32)
-            convert_cell_role(mut s.w, s.comps, e, mut s.scratch, slot, ROLE_ERY, new_rad, new_oxy)?
-            cleared = cleared + 1u32
+    let to_clear: Vec<cells.EntityId> = []
+    for q_kind in 0..2u32 {
+        let q = if (q_kind == 0u32) { s.queries.q_virus } else { s.queries.q_bacteria }
+        let matched = s.w.query_matched_archetypes(q)?
+        for ai in 0..matched.len() {
+            let ents = s.w.archetype_entities_view(matched[ai])?
+            for r in 0..ents.len() {
+                if (s.w.entity_at(ents[r]) is .Some(eid)) {
+                    to_clear.push(eid)
+                }
+            }
         }
     }
-    s.scratch.pathogen_slots.clear()
-    s.scratch.neutralized_slots.clear()
-
-    let stats = compute_stats(s.scratch)
-    s.ery_count = stats.ery_count
-    s.leu_count = stats.leu_count
-    s.plt_count = stats.plt_count
-    s.virus_count = stats.virus_count
-    s.bacteria_count = stats.bacteria_count
-    s.avg_speed = stats.avg_speed
-    s.avg_density = stats.avg_density
-    cleared
+    for e in to_clear {
+        let raw = s.w.get_bytes(e, s.comps.c_body)?
+        let z = load_f32_le(raw, 24u64)
+        let lay = if (z < 0.33f32) { 0u32 } else if (z < 0.67f32) { 1u32 } else { 2u32 }
+        let new_rad = s.rng.range(0.018f32, 0.024f32) * layer_rad_scale(lay)
+        let new_oxy = s.rng.range(0.88f32, 0.98f32)
+        convert_cell_role(mut s.w, s.comps, e, ROLE_ERY_U32, new_rad, new_oxy, mut s.rng)?
+    }
+    s.grid.neutralized.clear()
+    s.ery_count = count_query_entities(s.w, s.queries.q_ery)?
+    s.virus_count = 0u32
+    s.bacteria_count = 0u32
+    to_clear.len().to_u32()
 }
 
 pub fn ArterySim.pathogen_counts_packed(s: ArterySim) -> u32 {
@@ -781,135 +938,99 @@ pub fn ArterySim.sync_entity_by_raw(mut s: ArterySim, entity_raw: u64) fails { c
     if ((is_gen_zero && s.ctrl_entity.index() == target_idx) || (!is_gen_zero && s.ctrl_entity.raw == entity_raw)) {
         write_params_to_world(mut s.w, s.ctrl_entity, s.comps, s.params)?
         write_cardiac_to_world(mut s.w, s.ctrl_entity, s.comps, s.heart)?
-        return
-    }
-    let n = min_u64(s.cell_entities.len(), s.scratch.count)
-    for k in 0..n {
-        let e = s.cell_entities[k]
-        let matched = (is_gen_zero && e.index() == target_idx) || (!is_gen_zero && e.raw == entity_raw)
-        if (matched) {
-            sync_single_slot_to_ecs(mut s.w, s.comps, s.cell_entities, s.scratch, k)?
-            break
-        }
     }
 }
 
 pub fn ArterySim.stir(mut s: ArterySim, wx: f32, wy: f32, vx: f32, vy: f32) {
-    apply_fluid_stir(mut s.scratch, wx, wy, vx, vy, s.current_scale)
+    apply_fluid_stir(mut s.grid, wx, wy, vx, vy)
 }
 
+/// Picks the topmost cell near `(wx, wy)` across layers `2 -> 1 -> 0` directly from `cells.World`.
 pub fn ArterySim.pick_cell(s: ArterySim, wx: f32, wy: f32) -> i32 {
     let qx = finite_or(wx, 0.0f32)
     let qy = finite_or(wy, 0.0f32)
-    let n = min_u64(s.cell_entities.len(), s.scratch.count)
     let best_idx: i32 = -1i32
-    let best_layer: u32 = 0u32
     let best_norm_d2: f32 = 9999.0f32
-    for i in 0..n {
-        let r = max_f32(s.scratch.rad[i], 0.01f32)
-        let hit_r = max_f32(r * 1.45f32, 0.042f32)
-        let dx = s.scratch.px[i] - qx
-        let dy = s.scratch.py[i] - qy
-        let d2 = dx * dx + dy * dy
-        if (d2 <= hit_r * hit_r) {
-            let lay = s.scratch.layer[i]
-            let norm_d2 = d2 / (r * r)
-            if (best_idx < 0i32 || lay > best_layer || (lay == best_layer && norm_d2 < best_norm_d2)) {
-                best_idx = s.cell_entities[i].index().to_i32()
-                best_layer = lay
-                best_norm_d2 = norm_d2
+    let lay_rev: u64 = NUM_LAYERS
+    while (lay_rev > 0u64) {
+        lay_rev -= 1u64
+        let q = if (lay_rev == 2u64) {
+            s.queries.q_layer2
+        } else if (lay_rev == 1u64) {
+            s.queries.q_layer1
+        } else {
+            s.queries.q_layer0
+        }
+        let matched = s.w.query_matched_archetypes(q) catch {
+            err => { let _ = err; continue },
+        }
+        for ai in 0..matched.len() {
+            let bytes = s.w.archetype_bytes_view(matched[ai], s.comps.c_body) catch {
+                err => { let _ = err; continue },
+            }
+            let rows = bytes.len() / CELL_BYTE_STRIDE
+            for r in 0..rows {
+                let off = r * CELL_BYTE_STRIDE
+                let x = load_f32_le(bytes, off)
+                let dx = x - qx
+                if (abs_f32(dx) > 0.08f32) {
+                    continue
+                }
+                let y = load_f32_le(bytes, off + 4u64)
+                let dy = y - qy
+                if (abs_f32(dy) > 0.08f32) {
+                    continue
+                }
+                let rad = max_f32(load_f32_le(bytes, off + 16u64), 0.01f32)
+                let hit_r = max_f32(rad * 1.45f32, 0.042f32)
+                let d2 = dx * dx + dy * dy
+                if (d2 <= hit_r * hit_r) {
+                    let norm_d2 = d2 / (rad * rad)
+                    if (norm_d2 < best_norm_d2) {
+                        let meta = std.bytes.load_u32_le(bytes, off + 28u64)
+                        best_idx = unpack_meta_eid(meta).to_i32()
+                        best_norm_d2 = norm_d2
+                    }
+                }
             }
         }
+        if (best_idx >= 0i32) {
+            return best_idx
+        }
     }
-    best_idx
+    -1i32
 }
 
 pub fn ArterySim.sync_after_world_edit(mut s: ArterySim, entity_raw: u64, comp_raw: u32) fails { cells.Error } {
+    let _ = entity_raw
     let _ = comp_raw
     read_params_from_world(s.w, s.ctrl_entity, s.comps, mut s.params)?
     let next_scale = domain_scale_for_cells(s.params.target_cells)
-    rescale_cells(mut s.scratch, s.current_scale, next_scale)
+    rescale_cells(mut s.w, s.comps, s.queries, s.current_scale, next_scale)?
     s.current_scale = next_scale
     read_cardiac_from_world(s.w, s.ctrl_entity, s.comps, mut s.heart)?
-
-    // Remove any entities despawned via the inspector while keeping scratch slots aligned.
-    let i = s.cell_entities.len()
-    while (i > 0u64) {
-        i = i - 1u64
-        let e = s.cell_entities[i]
-        if (!s.w.is_alive(e)) {
-            let last = s.cell_entities.len() - 1u64
-            if (i != last) {
-                s.cell_entities[i] = s.cell_entities[last]
-            }
-            let _ = s.cell_entities.pop() catch {
-                std.NotFound => cells.EntityId.null(),
-            }
-            s.scratch.remove_swap_back(i)
-        }
+    if (s.pinned_entity_idx >= 0i32 && s.w.entity_at(s.pinned_entity_idx.to_u32()) is .None) {
+        s.pinned_entity_idx = -1i32
     }
-    if (s.pinned_entity_idx >= 0i32) {
-        s.pinned_slot = find_slot_by_entity_idx(s.cell_entities, s.scratch.count, s.pinned_entity_idx)
-        if (s.pinned_slot < 0i32) {
-            s.pinned_entity_idx = -1i32
-        }
-    }
-
-    // Read back edited component data for the targeted cell entity.
-    let target_idx = (entity_raw & cells.INDEX_MASK).to_u32()
-    let is_gen_zero = (entity_raw >> cells.GEN_SHIFT) == 0u64
-    let n = min_u64(s.cell_entities.len(), s.scratch.count)
-    for k in 0..n {
-        let e = s.cell_entities[k]
-        let matched = (is_gen_zero && e.index() == target_idx) || (!is_gen_zero && e.raw == entity_raw)
-        if (matched && s.w.is_alive(e)) {
-            if (s.w.has_component(e, s.comps.c_pos)) {
-                s.scratch.px[k] = finite_or(s.w.get_float_lane(e, s.comps.c_pos, 0u64)?, s.scratch.px[k])
-                s.scratch.py[k] = finite_or(s.w.get_float_lane(e, s.comps.c_pos, 1u64)?, s.scratch.py[k])
-            }
-            if (s.w.has_component(e, s.comps.c_vel)) {
-                s.scratch.vx[k] = finite_or(s.w.get_float_lane(e, s.comps.c_vel, 0u64)?, s.scratch.vx[k])
-                s.scratch.vy[k] = finite_or(s.w.get_float_lane(e, s.comps.c_vel, 1u64)?, s.scratch.vy[k])
-            }
-            if (s.w.has_component(e, s.comps.c_cell)) {
-                s.scratch.rad[k] = clamp_f32(finite_or(s.w.get_float_lane(e, s.comps.c_cell, 0u64)?, s.scratch.rad[k]), 0.01f32, 0.25f32)
-                s.scratch.ang[k] = finite_or(s.w.get_float_lane(e, s.comps.c_cell, 1u64)?, s.scratch.ang[k])
-                s.scratch.omega[k] = clamp_f32(finite_or(s.w.get_float_lane(e, s.comps.c_cell, 2u64)?, s.scratch.omega[k]), -8.0f32, 8.0f32)
-                let new_z = clamp_f32(finite_or(s.w.get_float_lane(e, s.comps.c_cell, 3u64)?, s.scratch.z_depth[k]), 0.0f32, 1.0f32)
-                s.scratch.z_depth[k] = new_z
-                s.scratch.layer[k] = if (new_z < 0.33f32) { 0u32 } else if (new_z < 0.67f32) { 1u32 } else { 2u32 }
-                s.scratch.oxygen[k] = clamp_f32(finite_or(s.w.get_float_lane(e, s.comps.c_cell, 4u64)?, s.scratch.oxygen[k]), 0.0f32, 1.0f32)
-                s.scratch.age[k] = max_f32(0.0f32, finite_or(s.w.get_float_lane(e, s.comps.c_cell, 5u64)?, s.scratch.age[k]))
-            }
-            if (s.w.has_component(e, s.comps.c_fluid)) {
-                s.scratch.rho[k] = max_f32(0.1f32, finite_or(s.w.get_float_lane(e, s.comps.c_fluid, 0u64)?, s.scratch.rho[k]))
-                s.scratch.press[k] = finite_or(s.w.get_float_lane(e, s.comps.c_fluid, 1u64)?, s.scratch.press[k])
-            }
-            break
-        }
-    }
-
-    let stats = compute_stats(s.scratch)
-    s.ery_count = stats.ery_count
-    s.leu_count = stats.leu_count
-    s.plt_count = stats.plt_count
-    s.virus_count = stats.virus_count
-    s.bacteria_count = stats.bacteria_count
-    s.avg_speed = stats.avg_speed
-    s.avg_density = stats.avg_density
+    s.cell_count_cached = count_query_entities(s.w, s.queries.q_all)?
+    s.ery_count = count_query_entities(s.w, s.queries.q_ery)?
+    s.plt_count = count_query_entities(s.w, s.queries.q_plt)?
+    s.leu_count = count_query_entities(s.w, s.queries.q_leu)?
+    s.virus_count = count_query_entities(s.w, s.queries.q_virus)?
+    s.bacteria_count = count_query_entities(s.w, s.queries.q_bacteria)?
 }
 
-/// Protects the controller/heart pump singleton while allowing cell entities to be despawned.
 pub fn ArterySim.can_inspect_despawn(s: ArterySim, entity_raw: u64) -> bool {
     let target_idx = (entity_raw & cells.INDEX_MASK).to_u32()
     let is_gen_zero = (entity_raw >> cells.GEN_SHIFT) == 0u64
     if ((is_gen_zero && s.ctrl_entity.index() == target_idx) || (!is_gen_zero && s.ctrl_entity.raw == entity_raw)) {
         return false
     }
-    for e in s.cell_entities.view_of() {
-        if (s.w.is_alive(e) && ((is_gen_zero && e.index() == target_idx) || (!is_gen_zero && e.raw == entity_raw))) {
-            return true
+    if (s.w.entity_at(target_idx) is .Some(e)) {
+        if (!is_gen_zero && e.raw != entity_raw) {
+            return false
         }
+        return s.w.has_component(e, s.comps.c_body) && !s.w.has_component(e, s.comps.c_player_tag)
     }
     false
 }
@@ -919,7 +1040,7 @@ pub fn ArterySim.tick_count(s: ArterySim) -> u32 {
 }
 
 pub fn ArterySim.cell_count(s: ArterySim) -> u32 {
-    min_u64(s.cell_entities.len(), s.scratch.count).to_u32()
+    s.cell_count_cached
 }
 
 pub fn ArterySim.domain_scale(s: ArterySim) -> f32 {

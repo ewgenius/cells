@@ -1,15 +1,15 @@
 // Full-viewport interactive Arterial Blood Flow landing demo.
-// Zero-import WASM bridge for /artery.wasm + WebGPU renderer + synced heartbeat audio
-// + zero-sort 20K cell stream + zoom/pan + click-to-pin + 360° flow direction + debug panel.
+// Zero-import WASM bridge for /artery.wasm + WebGPU/WebGL2 renderer + synced heartbeat audio
+// + compact 32B 1M-cell stream + zoom/pan + click-to-pin + 360° flow direction + debug panel.
 
 import {
   ArteryWebGPURenderer,
+  CELL_BYTE_STRIDE,
   CELL_STRIDE,
   DEFAULT_CELL_COUNT,
   DEFAULT_ZOOM,
   DOMAIN_HALF_X,
   DOMAIN_HALF_Y,
-  MAX_CELL_CAPACITY,
   MAX_TOTAL_CELLS,
   MIN_ZOOM,
   clampPan,
@@ -92,6 +92,7 @@ class ArteryWasm {
     this.e = exports;
     this.handle = 0n;
     this.cellsBuf = new WasmBuffer(exports);
+    this.inspectBuf = new WasmBuffer(exports);
     this.telBuf = new WasmBuffer(exports);
     this.audioBuf = new WasmBuffer(exports);
     this.gameBuf = new WasmBuffer(exports);
@@ -99,7 +100,8 @@ class ArteryWasm {
     this._enc = new TextEncoder();
     this._dec = new TextDecoder();
 
-    this.cells = new Float32Array(MAX_CELL_CAPACITY * CELL_STRIDE);
+    this.cellBytes = new Uint8Array(0);
+    this.cellByteLen = 0;
     this.telemetry = new Float32Array(TELEMETRY_LEN);
     this.gameState = new Float32Array(GAME_STATE_LEN);
     this.audioCues = new Float32Array(0);
@@ -252,23 +254,33 @@ class ArteryWasm {
     return this.e.art_game_fire(this.handle, wx, wy) | 0;
   }
 
+  inspectCell(entityIdx, outF32) {
+    if (this.handle === 0n || entityIdx < 0 || !outF32 || typeof this.e.art_inspect_cell !== 'function') {
+      return false;
+    }
+    this.inspectBuf.ensureBytes(CELL_STRIDE * 4);
+    const written = this.e.art_inspect_cell(this.handle, entityIdx >>> 0, this.inspectBuf.ptr, CELL_STRIDE) >>> 0;
+    if (written < CELL_STRIDE) return false;
+    const view = new Float32Array(this.e.memory.buffer, this.inspectBuf.ptr, CELL_STRIDE);
+    outF32.set(view, 0);
+    return true;
+  }
+
   pullFrame() {
     if (this.handle === 0n) return;
 
     const cnt = typeof this.e.art_cell_count === 'function'
       ? (this.e.art_cell_count(this.handle) >>> 0)
       : 0;
-    const cellFloats = cnt * CELL_STRIDE;
-    if (this.cells.length < cellFloats) {
-      this.cells = new Float32Array(Math.max(cellFloats, this.cells.length * 2, MAX_CELL_CAPACITY * CELL_STRIDE));
-    }
-    if (cnt > 0 && typeof this.e.art_read_cells === 'function') {
-      const view = this.cellsBuf.f32View(cellFloats);
-      const written = this.e.art_read_cells(this.handle, this.cellsBuf.ptr, cellFloats) >>> 0;
-      const copyLen = Math.min(written || cellFloats, cellFloats);
-      this.cells.set(view.subarray(0, copyLen), 0);
-      this.cellCount = Math.floor(copyLen / CELL_STRIDE);
+    const totalBytes = cnt * CELL_BYTE_STRIDE;
+    if (cnt > 0 && typeof this.e.art_read_cells_bytes === 'function') {
+      this.cellsBuf.ensureBytes(totalBytes);
+      const writtenBytes = this.e.art_read_cells_bytes(this.handle, this.cellsBuf.ptr, totalBytes) >>> 0;
+      const copyLen = Math.min(writtenBytes, totalBytes);
+      this.cellByteLen = copyLen;
+      this.cellCount = Math.floor(copyLen / CELL_BYTE_STRIDE);
     } else {
+      this.cellByteLen = 0;
       this.cellCount = 0;
     }
 
@@ -302,6 +314,11 @@ class ArteryWasm {
     } else {
       this.audioCueCount = 0;
     }
+
+    // Refresh view directly into WASM memory after all ensureBytes calls to avoid detached buffers.
+    this.cellBytes = this.cellByteLen > 0
+      ? new Uint8Array(this.e.memory.buffer, this.cellsBuf.ptr, this.cellByteLen)
+      : new Uint8Array(0);
   }
 
   _readUtf8(fn, extraArgs) {
@@ -354,6 +371,7 @@ class ArteryWasm {
       this.handle = 0n;
     }
     this.cellsBuf.free();
+    this.inspectBuf.free();
     this.telBuf.free();
     this.audioBuf.free();
     this.gameBuf.free();
@@ -467,7 +485,6 @@ async function boot() {
   let sim = null;
   let paused = false;
   let gamePhase = 0;
-  let prevGameCamX = 0;
   let gameInputMask = 0;
   let pendingPropelTap = 0;
   let hoveredEntityIdx = -1;
@@ -869,23 +886,10 @@ async function boot() {
     }
   });
 
-  /**
-   * Find cell slot matching entity_idx in packed sim.cells (linear scan, zero allocations).
-   */
-  const findSlotByEntityIdx = (eid) => {
-    if (!sim || eid < 0) return -1;
-    const cells = sim.cells;
-    const n = sim.cellCount;
-    for (let i = 0; i < n; i++) {
-      if (Math.round(cells[i * CELL_STRIDE + 11]) === eid) {
-        return i;
-      }
-    }
-    return -1;
-  };
+  const inspectOut = new Float32Array(CELL_STRIDE);
 
   /**
-   * Fast zero-allocation projected hit-test at screen coordinate (sx, sy) for up to 20K cells.
+   * Pick topmost real Blood ECS cell near screen coordinate (sx, sy) via WASM layer query.
    */
   const pickAtScreen = (sx, sy) => {
     if (!sim || !renderer) return -1;
@@ -895,40 +899,6 @@ async function boot() {
     if (Math.abs(wx) > DOMAIN_HALF_X * domainScale * 1.08 || Math.abs(wy) > DOMAIN_HALF_Y * domainScale * 1.08) {
       return -1;
     }
-
-    const cells = sim.cells;
-    const n = sim.cellCount;
-    const invHalfX = (0.5 * vt.width) / vt.halfX;
-    const invHalfY = (0.5 * vt.height) / vt.halfY;
-    const cx0 = vt.panX;
-    const cy0 = vt.panY;
-    const hw = vt.width * 0.5;
-    const hh = vt.height * 0.5;
-    const pxPerWorld = vt.scale;
-
-    let bestEid = -1;
-    let bestZ = -1e9;
-    let bestDistSq = 1e18;
-
-    for (let i = 0; i < n; i++) {
-      const b = i * CELL_STRIDE;
-      const scx = hw + (cells[b] - cx0) * invHalfX;
-      const scy = hh - (cells[b + 1] - cy0) * invHalfY;
-      const dx = sx - scx;
-      const dy = sy - scy;
-      const rPx = Math.max(8, cells[b + 4] * pxPerWorld * 1.18);
-      const d2 = dx * dx + dy * dy;
-      if (d2 <= rPx * rPx) {
-        const z = cells[b + 6];
-        if (z > bestZ + 0.04 || (z >= bestZ - 0.04 && d2 < bestDistSq)) {
-          bestZ = z;
-          bestDistSq = d2;
-          bestEid = Math.round(cells[b + 11]);
-        }
-      }
-    }
-    if (bestEid >= 0) return bestEid;
-
     const wasmEid = sim.pickCell(wx, wy);
     return wasmEid >= 0 ? wasmEid : -1;
   };
@@ -999,8 +969,7 @@ async function boot() {
       return;
     }
 
-    const slot = findSlotByEntityIdx(activeEid);
-    if (slot < 0) {
+    if (!sim.inspectCell(activeEid, inspectOut)) {
       if (isPinned) {
         setPinnedCell(-1);
       } else {
@@ -1009,19 +978,17 @@ async function boot() {
       return;
     }
 
-    const cells = sim.cells;
-    const b = slot * CELL_STRIDE;
-    const cx = cells[b];
-    const cy = cells[b + 1];
-    const vx = cells[b + 2];
-    const vy = cells[b + 3];
-    const r = cells[b + 4];
-    const z = cells[b + 6];
-    const roleIdx = clamp(Math.round(cells[b + 7]), 0, 4);
-    const dens = cells[b + 8];
-    const pres = cells[b + 9];
-    const oxy = clamp(cells[b + 10], 0, 1) * 100;
-    const eid = Math.round(cells[b + 11]);
+    const cx = inspectOut[0];
+    const cy = inspectOut[1];
+    const vx = inspectOut[2];
+    const vy = inspectOut[3];
+    const r = inspectOut[4];
+    const z = inspectOut[6];
+    const roleIdx = clamp(Math.round(inspectOut[7]), 0, 4);
+    const dens = inspectOut[8];
+    const pres = inspectOut[9];
+    const oxy = clamp(inspectOut[10], 0, 1) * 100;
+    const eid = Math.round(inspectOut[11]);
 
     const vt = renderer.getViewTransform();
     const sc = vt.worldToScreen(cx, cy);
@@ -1270,7 +1237,6 @@ async function boot() {
         const svx = dx * invScale * 26.0;
         const svy = -dy * invScale * 26.0;
         sim.stir(wp.x, wp.y, svx, svy);
-        renderer.queueStir(wp.x, wp.y, svx, svy);
       }
     }
 
@@ -1483,15 +1449,10 @@ async function boot() {
       hoveredEntityIdx = isPointOverHeroText(pointerX, pointerY) ? -1 : pickAtScreen(pointerX, pointerY);
     }
 
-    const curCamX = sim.gameState[11] || 0;
-    const scrollDx = gamePhase === 2 ? Math.max(0, curCamX - prevGameCamX) : 0;
-    prevGameCamX = curCamX;
-
     const tel = sim.telemetry;
     renderer.render({
-      cells: sim.cells,
+      cellBytes: sim.cellBytes,
       cellCount: count,
-      totalCellCount: params.cellCount,
       domainScale,
       simTime: tel[1] || 0,
       systoleWave: tel[4] || 0,
@@ -1500,11 +1461,6 @@ async function boot() {
       avgSpeed: tel[10] || 0,
       pulseStrength: tel[14] || params.pulseStrength,
       flowAngleRad: (params.flowAngleDeg || 0) * (Math.PI / 180),
-      flowSpeed: params.flowSpeed,
-      viscosity: params.viscosity,
-      stiffness: params.stiffness,
-      turbulence: params.turbulence,
-      scrollDx,
       zoom,
       panX,
       panY,
