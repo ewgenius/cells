@@ -594,6 +594,12 @@ pub fn ArterySim.set_flow_angle(mut s: ArterySim, angle_deg: f32) fails { cells.
     write_params_to_world(mut s.w, s.ctrl_entity, s.comps, s.params)?
 }
 
+pub fn ArterySim.set_turbulence(mut s: ArterySim, turb: f32) fails { cells.Error } {
+    s.params.turbulence = turb
+    s.params.clamp_in_place()
+    write_params_to_world(mut s.w, s.ctrl_entity, s.comps, s.params)?
+}
+
 pub fn ArterySim.set_pinned(mut s: ArterySim, entity_idx: i32) {
     if (entity_idx < 0i32) {
         s.pinned_entity_idx = -1i32

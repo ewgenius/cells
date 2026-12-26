@@ -447,6 +447,7 @@ const SLIDER_DEFS = [
   { key: 'cellCount', label: 'Cell Count', min: 0, max: 1000, step: 1, unit: '', digits: 0, logCells: true },
   { key: 'viscosity', label: 'Viscosity', min: 0.0, max: 1.5, step: 0.02, unit: '', digits: 2 },
   { key: 'stiffness', label: 'Stiffness', min: 0.2, max: 2.5, step: 0.05, unit: '', digits: 2 },
+  { key: 'turbulence', label: 'Turbulence', min: 0.0, max: 2.0, step: 0.05, unit: 'x', digits: 2 },
   { key: 'flowSpeed', label: 'Flow Speed', min: 0.2, max: 2.5, step: 0.05, unit: 'x', digits: 2 },
   { key: 'zoom', label: 'Zoom', min: 1.0, max: 16.0, step: 0.05, unit: 'x', digits: 2 },
 ];

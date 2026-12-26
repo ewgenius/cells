@@ -198,31 +198,31 @@ pub struct ArteryParams {
 
 pub fn ArteryParams.default() -> ArteryParams {
     ArteryParams {
-        bpm: 72.0f32,
-        pulse_strength: 1.0f32,
+        bpm: 70.0f32,
+        pulse_strength: 1.50f32,
         target_cells: DEFAULT_TARGET_CELLS,
-        viscosity: 0.34f32,
-        stiffness: 1.85f32,
-        flow_speed: 1.05f32,
-        turbulence: 0.22f32,
+        viscosity: 0.24f32,
+        stiffness: 1.75f32,
+        flow_speed: 1.12f32,
+        turbulence: 0.85f32,
         flow_angle_deg: 180.0f32,
         paused: false,
     }
 }
 
 pub fn ArteryParams.clamp_in_place(mut p: ArteryParams) {
-    p.bpm = clamp_f32(finite_or(p.bpm, 72.0f32), 36.0f32, 180.0f32)
-    p.pulse_strength = clamp_f32(finite_or(p.pulse_strength, 1.0f32), 0.1f32, 2.2f32)
+    p.bpm = clamp_f32(finite_or(p.bpm, 70.0f32), 36.0f32, 180.0f32)
+    p.pulse_strength = clamp_f32(finite_or(p.pulse_strength, 1.50f32), 0.1f32, 3.0f32)
     let tc = p.target_cells
     if (tc < MIN_CELLS) {
         p.target_cells = MIN_CELLS
     } else if (tc > MAX_TARGET_CELLS) {
         p.target_cells = MAX_TARGET_CELLS
     }
-    p.viscosity = clamp_f32(finite_or(p.viscosity, 0.34f32), 0.02f32, 1.6f32)
-    p.stiffness = clamp_f32(finite_or(p.stiffness, 1.85f32), 0.2f32, 6.0f32)
-    p.flow_speed = clamp_f32(finite_or(p.flow_speed, 1.05f32), 0.1f32, 2.8f32)
-    p.turbulence = clamp_f32(finite_or(p.turbulence, 0.22f32), 0.0f32, 1.5f32)
+    p.viscosity = clamp_f32(finite_or(p.viscosity, 0.24f32), 0.02f32, 1.6f32)
+    p.stiffness = clamp_f32(finite_or(p.stiffness, 1.75f32), 0.2f32, 6.0f32)
+    p.flow_speed = clamp_f32(finite_or(p.flow_speed, 1.12f32), 0.1f32, 2.8f32)
+    p.turbulence = clamp_f32(finite_or(p.turbulence, 0.85f32), 0.0f32, 2.5f32)
     p.flow_angle_deg = wrap_angle_deg(p.flow_angle_deg)
 }
 

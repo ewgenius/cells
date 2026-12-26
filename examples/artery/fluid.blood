@@ -9,7 +9,7 @@ priv const SPH_H: f32 = 0.056f32
 priv const SPH_H2: f32 = 0.056f32 * 0.056f32
 priv const MAX_NEIGHBORS: u32 = 10u32
 priv const MAX_VISITS: u32 = 24u32
-priv const RHO0: f32 = 1.35f32
+priv const RHO0: f32 = 1.12f32
 priv const MAX_SPEED: f32 = 5.5f32
 priv const MAX_TRACKED_PATHOGENS: u64 = 256u64
 
@@ -386,7 +386,7 @@ pub fn step_fluid(
 
                             // Spiky pressure gradient repulsion.
                             if (!is_engulf_pair) {
-                                let p_mag = p_avg * q * q * 1.65f32
+                                let p_mag = p_avg * q * q * 2.65f32
                                 fx_i = fx_i - nrm_x * p_mag
                                 fy_i = fy_i - nrm_y * p_mag
                                 sc.fx[j] = sc.fx[j] + nrm_x * p_mag
@@ -416,21 +416,26 @@ pub fn step_fluid(
 
                                 let rel_n = dvx * nrm_x + dvy * nrm_y
                                 if (rel_n < 0.0f32) {
-                                    let imp = clamp_f32(-rel_n * 0.62f32, 0.0f32, 1.4f32)
+                                    let imp = clamp_f32(-rel_n * 0.78f32, 0.0f32, 1.6f32)
                                     sc.vx[i] = sc.vx[i] - nrm_x * imp
                                     sc.vy[i] = sc.vy[i] - nrm_y * imp
                                     sc.vx[j] = sc.vx[j] + nrm_x * imp
                                     sc.vy[j] = sc.vy[j] + nrm_y * imp
 
-                                    // Tangential shear imparts realistic rotational tumble.
+                                    // Tangential shear imparts realistic rotational tumble and lateral scatter.
                                     let tx = -nrm_y
                                     let ty = nrm_x
                                     let rel_t = dvx * tx + dvy * ty
+                                    let scat = clamp_f32(rel_t * 0.14f32, -0.35f32, 0.35f32)
+                                    sc.vx[i] = sc.vx[i] + tx * scat
+                                    sc.vy[i] = sc.vy[i] + ty * scat
+                                    sc.vx[j] = sc.vx[j] - tx * scat
+                                    sc.vy[j] = sc.vy[j] - ty * scat
                                     let spin_imp = clamp_f32(rel_t * 2.4f32, -3.5f32, 3.5f32)
                                     omega_i = omega_i + spin_imp
                                     sc.omega[j] = sc.omega[j] - spin_imp
                                 }
-                                let spring = overlap * 28.0f32
+                                let spring = overlap * 32.0f32
                                 fx_i = fx_i - nrm_x * spring
                                 fy_i = fy_i - nrm_y * spring
                                 sc.fx[j] = sc.fx[j] + nrm_x * spring
@@ -578,10 +583,12 @@ pub fn step_fluid(
     let perp_x = -dir_y
     let perp_y = dir_x
     let inv_half_lat = 1.0f32 / max_f32(vein_hy, 0.2f32)
-    let wave_w = 0.48f32 * scale
-    let wave_along = -(vein_hx + 0.10f32) + (2.0f32 * vein_hx + 0.20f32) * heart.phase
-    let inv_wave_w2 = 1.0f32 / (wave_w * wave_w)
-    let drag = 2.4f32 + params.viscosity * 0.85f32
+    let inv_sqrt_scale = 1.0f32 / std.f32.sqrt(max_f32(scale, 1.0f32))
+    let s1 = 2.6f32 * inv_sqrt_scale
+    let s2 = 6.4f32 * inv_sqrt_scale
+    let drag = 1.05f32 + params.viscosity * 0.72f32
+    let jitter_amp = min_f32(1.0f32, params.turbulence * 1.2f32)
+    let vortex_gain = params.turbulence * (0.90f32 + 0.95f32 * heart.systole_wave)
 
     let ery_c: u32 = 0u32
     let leu_c: u32 = 0u32
@@ -614,9 +621,15 @@ pub fn step_fluid(
         let along = x * dir_x + y * dir_y
         let lat = x * perp_x + y * perp_y
 
-        // Traveling systolic pressure wave crest propagates smoothly along the active flow vector.
-        let d_wave = along - wave_along
-        let wave_band = std.f32.exp(-(d_wave * d_wave) * inv_wave_w2) * heart.systole_wave
+        // Deterministic per-cell hash for speed variance and chaotic micro-eddies.
+        let h_a = ((i * 73856093u64) ^ (i * 19349663u64 + 131u64)) & 0xFFFFu64
+        let h_b = ((i * 83492791u64 + 17u64) ^ (i * 2654435761u64)) & 0xFFFFu64
+        let r_a = h_a.to_f32() / 65536.0f32
+        let r_b = h_b.to_f32() / 65536.0f32
+
+        // Divergence-free global pulsatile surge + gentle periodic wave ripple.
+        let wave_phase = along * (PI / max_f32(vein_hx, 0.5f32)) - heart.phase * TWO_PI
+        let wave_ripple = (0.5f32 + 0.5f32 * std.f32.cos(wave_phase)) * heart.systole_wave * (0.18f32 / max_f32(scale, 1.0f32))
 
         // Strong Poiseuille parabolic lateral profile (~x^1.5) with slow tumbling lateral edges.
         let lat_norm = clamp_f32(abs_f32(lat) * inv_half_lat, 0.0f32, 1.0f32)
@@ -632,14 +645,32 @@ pub fn step_fluid(
             1.18f32
         }
 
-        let local_flux = heart.flow_flux * (0.48f32 + 1.35f32 * wave_band) + wave_band * 0.85f32
-        let target_speed = local_flux * params.flow_speed * profile * layer_speed
+        let speed_jitter = 1.0f32 + (r_a - 0.5f32) * 0.34f32 * jitter_amp
+        let local_flux = heart.flow_flux * (0.86f32 + 0.28f32 * heart.systole_wave + wave_ripple) + heart.systole_wave * 0.22f32 + wave_ripple * 0.45f32
+        let target_speed = local_flux * params.flow_speed * profile * layer_speed * speed_jitter
         let target_vx = dir_x * target_speed
         let target_vy = dir_y * target_speed
 
-        // Deterministic sinusoidal micro-turbulence.
-        let turb_x = std.f32.sin(y * 5.2f32 + sim_time * 2.1f32 + z * 4.0f32) * params.turbulence * 0.45f32
-        let turb_y = std.f32.cos(x * 3.8f32 - sim_time * 1.9f32 + z * 5.3f32) * params.turbulence * 0.45f32
+        // 2-octave divergence-free curl vortex field + per-cell Brownian micro-jostling.
+        let a1 = x * s1 + sim_time * 0.95f32 + z * 2.7f32
+        let b1 = y * (s1 * 1.15f32) - sim_time * 0.78f32 + z * 1.9f32
+        let c1x = -std.f32.sin(a1) * std.f32.sin(b1)
+        let c1y = -std.f32.cos(a1) * std.f32.cos(b1)
+
+        let rx = (x * 0.80f32 - y * 0.60f32) * s2
+        let ry = (x * 0.60f32 + y * 0.80f32) * s2
+        let a2 = rx - sim_time * 1.85f32 + z * 5.3f32
+        let b2 = ry + sim_time * 1.55f32 - z * 3.7f32
+        let u2 = -std.f32.sin(a2) * std.f32.sin(b2)
+        let v2 = -std.f32.cos(a2) * std.f32.cos(b2)
+        let c2x = u2 * 0.80f32 + v2 * 0.60f32
+        let c2y = -u2 * 0.60f32 + v2 * 0.80f32
+
+        let jit_x = std.f32.sin(sim_time * (2.6f32 + r_a * 2.8f32) + r_b * TWO_PI) * 0.42f32
+        let jit_y = std.f32.cos(sim_time * (2.3f32 + r_b * 3.1f32) + r_a * TWO_PI) * 0.42f32
+
+        let turb_x = (c1x * 0.76f32 + c2x * 0.62f32 + jit_x) * vortex_gain
+        let turb_y = (c1y * 0.76f32 + c2y * 0.62f32 + jit_y) * vortex_gain
 
         // Gentle margination drift relative to the active flow centerline.
         let is_leu = role_i > 1.5f32 && role_i < 2.5f32
@@ -732,22 +763,24 @@ pub fn step_fluid(
         }
         let next_age = sc.age[i] + dt
 
-        // Seamless 360-degree toroidal domain wrapping so every angle remains densely packed.
+        // Exact periodic 360-degree toroidal domain wrapping so density stays uniform.
         let bound_x = vein_hx + r + 0.05f32
         let bound_y = vein_hy + r + 0.05f32
+        let span_x = 2.0f32 * bound_x
+        let span_y = 2.0f32 * bound_y
         let wrapped_cell = false
         if (nx > bound_x) {
-            nx = -bound_x + rng.range(0.0f32, 0.04f32)
+            nx = clamp_f32(nx - span_x, -bound_x, bound_x)
             wrapped_cell = true
         } else if (nx < -bound_x) {
-            nx = bound_x - rng.range(0.0f32, 0.04f32)
+            nx = clamp_f32(nx + span_x, -bound_x, bound_x)
             wrapped_cell = true
         }
         if (ny > bound_y) {
-            ny = -bound_y + rng.range(0.0f32, 0.04f32)
+            ny = clamp_f32(ny - span_y, -bound_y, bound_y)
             wrapped_cell = true
         } else if (ny < -bound_y) {
-            ny = bound_y - rng.range(0.0f32, 0.04f32)
+            ny = clamp_f32(ny + span_y, -bound_y, bound_y)
             wrapped_cell = true
         }
         if (wrapped_cell) {

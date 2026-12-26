@@ -1307,7 +1307,7 @@ const SPH_H: f32 = 0.056;
 const SPH_H2: f32 = 0.003136;
 const SPH_INV_H: f32 = 17.857143;
 const SPH_INV_H2: f32 = 318.87755;
-const RHO0: f32 = 1.35;
+const RHO0: f32 = 1.12;
 const MAX_NEIGHBORS: u32 = 8u;
 const MAX_VISITS: u32 = 16u;
 const MAX_CELL_SPD: f32 = 5.5;
@@ -1591,7 +1591,7 @@ fn cs_step_sph(@builtin(global_invocation_id) gid: vec3<u32>) {
 
                 found2 = found2 + 1u;
                 // Spiky pressure gradient repulsion.
-                let pMag = pAvg * q * q * 1.65;
+                let pMag = pAvg * q * q * 2.65;
                 fx = fx - nrmX * pMag;
                 fy = fy - nrmY * pMag;
 
@@ -1613,11 +1613,18 @@ fn cs_step_sph(@builtin(global_invocation_id) gid: vec3<u32>) {
 
                   let relN = dvx * nrmX + dvy * nrmY;
                   if (relN < 0.0) {
-                    let imp = clamp(-relN * 0.62, 0.0, 1.4);
+                    let imp = clamp(-relN * 0.78, 0.0, 1.6);
                     impX = impX - nrmX * imp;
                     impY = impY - nrmY * imp;
+
+                    let tx = -nrmY;
+                    let ty = nrmX;
+                    let relT = dvx * tx + dvy * ty;
+                    let scat = clamp(relT * 0.14, -0.35, 0.35);
+                    impX = impX + tx * scat;
+                    impY = impY + ty * scat;
                   }
-                  let spring = overlap * 28.0;
+                  let spring = overlap * 32.0;
                   fx = fx - nrmX * spring;
                   fy = fy - nrmY * spring;
                 }
@@ -1644,6 +1651,8 @@ fn cs_step_sph(@builtin(global_invocation_id) gid: vec3<u32>) {
   let lat = x * perpX + y * perpY;
 
   let invHalfLat = 1.0 / max(veinHalfY, 0.2);
+  let rA = compRand(idx * 73856093u + 131u);
+  let rB = compRand(idx * 83492791u + 17u);
   let wavePhase = along * (3.14159265 / max(veinHalfX, 0.5)) - heartPhase * TWO_PI_C;
   let waveRipple = (0.5 + 0.5 * cos(wavePhase)) * sysWave * (0.18 / domScale);
 
@@ -1652,14 +1661,35 @@ fn cs_step_sph(@builtin(global_invocation_id) gid: vec3<u32>) {
   let profile = max(0.14, tLat * sqrt(tLat));
   let layerSpeed = select(select(0.68, 1.00, zDepth >= 0.33), 1.18, zDepth >= 0.67);
 
+  let speedJitter = 1.0 + (rA - 0.5) * 0.34 * min(1.0, turbulence * 1.2);
   let localFlux = flowFlux * (0.86 + 0.28 * sysWave + waveRipple) + sysWave * 0.22 + waveRipple * 0.45;
-  let targetSpd = localFlux * flowSpeed * profile * layerSpeed;
+  let targetSpd = localFlux * flowSpeed * profile * layerSpeed * speedJitter;
   let targetVx = angCos * targetSpd;
   let targetVy = angSin * targetSpd;
 
-  let turbScale = 1.0 / sqrt(domScale);
-  let turbX = sin(y * 5.2 * turbScale + simTime * 2.1 + zDepth * 4.0) * turbulence * 0.45;
-  let turbY = cos(x * 3.8 * turbScale - simTime * 1.9 + zDepth * 5.3) * turbulence * 0.45;
+  let invSqrtScale = 1.0 / sqrt(domScale);
+  let s1 = 2.6 * invSqrtScale;
+  let s2 = 6.4 * invSqrtScale;
+  let a1 = x * s1 + simTime * 0.95 + zDepth * 2.7;
+  let b1 = y * (s1 * 1.15) - simTime * 0.78 + zDepth * 1.9;
+  let c1x = -sin(a1) * sin(b1);
+  let c1y = -cos(a1) * cos(b1);
+
+  let rx = (x * 0.80 - y * 0.60) * s2;
+  let ry = (x * 0.60 + y * 0.80) * s2;
+  let a2 = rx - simTime * 1.85 + zDepth * 5.3;
+  let b2 = ry + simTime * 1.55 - zDepth * 3.7;
+  let u2 = -sin(a2) * sin(b2);
+  let v2 = -cos(a2) * cos(b2);
+  let c2x = u2 * 0.80 + v2 * 0.60;
+  let c2y = -u2 * 0.60 + v2 * 0.80;
+
+  let jitX = sin(simTime * (2.6 + rA * 2.8) + rB * TWO_PI_C) * 0.42;
+  let jitY = cos(simTime * (2.3 + rB * 3.1) + rA * TWO_PI_C) * 0.42;
+
+  let vortexGain = turbulence * (0.90 + 0.95 * sysWave);
+  let turbX = (c1x * 0.76 + c2x * 0.62 + jitX) * vortexGain;
+  let turbY = (c1y * 0.76 + c2y * 0.62 + jitY) * vortexGain;
 
   let signLat = select(-1.0, 1.0, lat >= 0.0);
   var marginLat = 0.0;
@@ -1669,7 +1699,7 @@ fn cs_step_sph(@builtin(global_invocation_id) gid: vec3<u32>) {
   let mfx = perpX * marginLat;
   let mfy = perpY * marginLat;
 
-  let drag = 2.4 + viscosity * 0.85;
+  let drag = 1.05 + viscosity * 0.72;
   vx = vx + ((targetVx - vx) * drag + fx + turbX + mfx) * dt;
   vy = vy + ((targetVy - vy) * drag + fy + turbY + mfy) * dt;
 
@@ -2494,7 +2524,7 @@ export class ArteryWebGPURenderer {
       cU[11] = state.viscosity ?? 0.42;
       // c3: stiffness, turbulence, prevScale, pausedFlag
       cU[12] = state.stiffness ?? 1.0;
-      cU[13] = state.turbulence ?? 0.25;
+      cU[13] = state.turbulence ?? 0.85;
       cU[14] = needsInit ? domScale : this.prevDomainScale;
       cU[15] = state.paused ? 1.0 : 0.0;
       // c4: stirX, stirY, stirVx, stirVy

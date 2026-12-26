@@ -139,6 +139,20 @@ pub fn art_set_flow_angle(handle: u64, angle_deg: f32) {
     }
 }
 
+@export("art_set_turbulence")
+pub fn art_set_turbulence(handle: u64, turb: f32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmArteryApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmArteryApp>(handle, move app) }
+    app.sim.set_turbulence(turb) catch {
+        err => { let _ = err },
+    }
+}
+
 @export("art_set_pinned")
 pub fn art_set_pinned(handle: u64, entity_idx: i32) {
     if (handle == 0u64) {

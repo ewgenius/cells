@@ -27,12 +27,13 @@ const DEFAULT_SEED = 0x4152544552593031n; // "ARTERY01"
 const ROLE_LABELS = ['ERYTHROCYTE', 'PLATELET', 'LEUKOCYTE', 'VIRUS', 'BACTERIUM'];
 
 const DEFAULT_PARAMS = {
-  bpm: 68,
-  pulseStrength: 1.35,
+  bpm: 70,
+  pulseStrength: 1.5,
   cellCount: DEFAULT_CELL_COUNT,
-  viscosity: 0.42,
-  stiffness: 1.0,
-  flowSpeed: 1.0,
+  viscosity: 0.24,
+  stiffness: 1.75,
+  turbulence: 0.85,
+  flowSpeed: 1.12,
   flowAngleDeg: 180,
   zoom: DEFAULT_ZOOM,
 };
@@ -155,6 +156,14 @@ class ArteryWasm {
       params.stiffness,
       params.flowSpeed,
     );
+    if (params.turbulence !== undefined && typeof this.e.art_set_turbulence === 'function') {
+      this.e.art_set_turbulence(this.handle, Number(params.turbulence) || 0);
+    }
+  }
+
+  setTurbulence(turb) {
+    if (this.handle === 0n || typeof this.e.art_set_turbulence !== 'function') return;
+    this.e.art_set_turbulence(this.handle, Number(turb) || 0);
   }
 
   setFlowAngle(angleDeg) {
@@ -1494,6 +1503,7 @@ async function boot() {
       flowSpeed: params.flowSpeed,
       viscosity: params.viscosity,
       stiffness: params.stiffness,
+      turbulence: params.turbulence,
       scrollDx,
       zoom,
       panX,

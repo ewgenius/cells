@@ -1176,6 +1176,9 @@ void main() {
   float lat = x * perpX + y * perpY;
 
   float invHalfLat = 1.0 / max(veinHalfY, 0.2);
+  uint uidxBase = uint(max(gl_VertexID, 0));
+  float rA = tfRand(uidxBase * 73856093u + 131u);
+  float rB = tfRand(uidxBase * 83492791u + 17u);
   float wavePhase = along * (3.14159265 / max(veinHalfX, 0.5)) - heartPhase * TWO_PI_C;
   float waveRipple = (0.5 + 0.5 * cos(wavePhase)) * sysWave * (0.18 / domScale);
 
@@ -1184,21 +1187,42 @@ void main() {
   float profile = max(0.14, tLat * sqrt(tLat));
   float layerSpeed = (zDepth >= 0.67) ? 1.18 : ((zDepth >= 0.33) ? 1.00 : 0.68);
 
+  float speedJitter = 1.0 + (rA - 0.5) * 0.34 * min(1.0, turbulence * 1.2);
   float localFlux = flowFlux * (0.86 + 0.28 * sysWave + waveRipple) + sysWave * 0.22 + waveRipple * 0.45;
-  float targetSpd = localFlux * flowSpeed * profile * layerSpeed;
+  float targetSpd = localFlux * flowSpeed * profile * layerSpeed * speedJitter;
   float targetVx = angCos * targetSpd;
   float targetVy = angSin * targetSpd;
 
-  float turbScale = 1.0 / sqrt(domScale);
-  float turbX = sin(y * 5.2 * turbScale + simTime * 2.1 + zDepth * 4.0) * turbulence * 0.45;
-  float turbY = cos(x * 3.8 * turbScale - simTime * 1.9 + zDepth * 5.3) * turbulence * 0.45;
+  float invSqrtScale = 1.0 / sqrt(domScale);
+  float s1 = 2.6 * invSqrtScale;
+  float s2 = 6.4 * invSqrtScale;
+  float a1 = x * s1 + simTime * 0.95 + zDepth * 2.7;
+  float b1 = y * (s1 * 1.15) - simTime * 0.78 + zDepth * 1.9;
+  float c1x = -sin(a1) * sin(b1);
+  float c1y = -cos(a1) * cos(b1);
+
+  float rx = (x * 0.80 - y * 0.60) * s2;
+  float ry = (x * 0.60 + y * 0.80) * s2;
+  float a2 = rx - simTime * 1.85 + zDepth * 5.3;
+  float b2 = ry + simTime * 1.55 - zDepth * 3.7;
+  float u2 = -sin(a2) * sin(b2);
+  float v2 = -cos(a2) * cos(b2);
+  float c2x = u2 * 0.80 + v2 * 0.60;
+  float c2y = -u2 * 0.60 + v2 * 0.80;
+
+  float jitX = sin(simTime * (2.6 + rA * 2.8) + rB * TWO_PI_C) * 0.42;
+  float jitY = cos(simTime * (2.3 + rB * 3.1) + rA * TWO_PI_C) * 0.42;
+
+  float vortexGain = turbulence * (0.90 + 0.95 * sysWave);
+  float turbX = (c1x * 0.76 + c2x * 0.62 + jitX) * vortexGain;
+  float turbY = (c1y * 0.76 + c2y * 0.62 + jitY) * vortexGain;
 
   float signLat = (lat >= 0.0) ? 1.0 : -1.0;
   float marginLat = (role < 0.5) ? (-latNorm * signLat * 0.08) : 0.0;
   float mfx = perpX * marginLat;
   float mfy = perpY * marginLat;
 
-  float drag = 2.4 + viscosity * 0.85;
+  float drag = 1.05 + viscosity * 0.72;
   vx = vx + ((targetVx - vx) * drag + turbX + mfx) * dt;
   vy = vy + ((targetVy - vy) * drag + turbY + mfy) * dt;
 
@@ -1886,7 +1910,7 @@ export class ArteryWebGLRenderer {
       tU[10] = flowFlux;
       tU[11] = state.viscosity ?? 0.42;
       tU[12] = state.stiffness ?? 1.0;
-      tU[13] = state.turbulence ?? 0.25;
+      tU[13] = state.turbulence ?? 0.85;
       tU[14] = tfJustInited ? domScale : this.prevDomainScale;
       tU[15] = state.paused ? 1.0 : 0.0;
       tU[16] = this.pendingStirX;
