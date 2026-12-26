@@ -9,6 +9,7 @@ OUT_FLOCK_WASM="$SCRIPT_DIR/public/flock.wasm"
 OUT_NEON_WASM="$SCRIPT_DIR/public/neoncity.wasm"
 OUT_ROBOT_WASM="$SCRIPT_DIR/public/robot.wasm"
 OUT_TESS_WASM="$SCRIPT_DIR/public/tesseract.wasm"
+OUT_MTX_WASM="$SCRIPT_DIR/public/matrix.wasm"
 
 SERVE=0
 
@@ -71,7 +72,7 @@ EOF
 fi
 
 echo "Using BLOOD_WASM_LD=$BLOOD_WASM_LD"
-echo "Building bloodstream, flock, neoncity, robot & tesseract WASM modules -> $OUT_WASM, $OUT_GAME_WASM, $OUT_FLOCK_WASM, $OUT_NEON_WASM, $OUT_ROBOT_WASM, $OUT_TESS_WASM"
+echo "Building bloodstream, flock, neoncity, robot, tesseract & matrix WASM modules -> $OUT_WASM, $OUT_GAME_WASM, $OUT_FLOCK_WASM, $OUT_NEON_WASM, $OUT_ROBOT_WASM, $OUT_TESS_WASM, $OUT_MTX_WASM"
 
 mkdir -p "$SCRIPT_DIR/public"
 
@@ -83,9 +84,10 @@ mkdir -p "$SCRIPT_DIR/public"
     blood build example-neoncity --target wasm32-unknown-unknown --emit cdylib --release -o "$OUT_NEON_WASM"
     blood build example-robot --target wasm32-unknown-unknown --emit cdylib --release -o "$OUT_ROBOT_WASM"
     blood build example-tesseract --target wasm32-unknown-unknown --emit cdylib --release -o "$OUT_TESS_WASM"
+    blood build example-matrix --target wasm32-unknown-unknown --emit cdylib --release -o "$OUT_MTX_WASM"
 )
 
-for target_wasm in "$OUT_WASM" "$OUT_GAME_WASM" "$OUT_FLOCK_WASM" "$OUT_NEON_WASM" "$OUT_ROBOT_WASM" "$OUT_TESS_WASM"; do
+for target_wasm in "$OUT_WASM" "$OUT_GAME_WASM" "$OUT_FLOCK_WASM" "$OUT_NEON_WASM" "$OUT_ROBOT_WASM" "$OUT_TESS_WASM" "$OUT_MTX_WASM"; do
     if [[ -f "$target_wasm" ]]; then
         SIZE="$(wc -c < "$target_wasm" | tr -d ' ')"
         echo "Built $target_wasm ($SIZE bytes)"

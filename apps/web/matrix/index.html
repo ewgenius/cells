@@ -1,0 +1,910 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Matrix Time Playground — Cells ECS</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <style>
+    :root {
+      --bg: #040a07;
+      --glass: rgba(6, 15, 11, 0.78);
+      --glass-hi: rgba(11, 26, 19, 0.90);
+      --border: rgba(57, 255, 136, 0.20);
+      --border-hi: rgba(57, 255, 136, 0.62);
+      --ink: #e8f5ee;
+      --ink-dim: rgba(232, 245, 238, 0.62);
+      --emerald: #39ff88;
+      --cyan: #38e8ff;
+      --gold: #ffd15c;
+      --magenta: #ff5ec4;
+      --coral: #ff5d73;
+      --debug-h: 268px;
+      --panel-w: 286px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    #matrix-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: crosshair;
+      touch-action: none;
+    }
+
+    /* Subtle atmospheric edge vignette reacting to Bullet-Time & Rewind */
+    #fx-vignette {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 4;
+      box-shadow: inset 0 0 110px rgba(0, 0, 0, 0.55);
+      transition: box-shadow 0.24s ease;
+    }
+    body.is-bullet-time #fx-vignette {
+      box-shadow: inset 0 0 120px rgba(24, 210, 108, 0.28);
+    }
+    body.is-rewinding #fx-vignette {
+      box-shadow: inset 0 0 130px rgba(32, 210, 255, 0.34);
+    }
+    body.is-ragdoll #fx-vignette {
+      box-shadow: inset 0 0 155px rgba(255, 36, 56, 0.42);
+    }
+
+    /* Top Header (plain-text subtitle, NOT a pill) */
+    #top-bar {
+      position: fixed;
+      top: 14px;
+      left: 16px;
+      right: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      pointer-events: none;
+      z-index: 14;
+    }
+
+    .brand-block {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      line-height: 1;
+      text-shadow: 0 1px 12px rgba(2, 8, 5, 0.85);
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .brand:hover { color: #ffffff; }
+    .brand-logo { width: 22px; height: 22px; display: block; flex: 0 0 auto; }
+    .brand-sub {
+      display: inline-flex;
+      align-items: center;
+      padding-left: 10px;
+      border-left: 1px solid rgba(57, 255, 136, 0.34);
+      font-size: 12px;
+      font-weight: 400;
+      letter-spacing: 0.01em;
+      color: rgba(232, 245, 238, 0.82);
+    }
+
+    #top-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .top-pill {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 6px 12px;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-dim);
+      font-variant-numeric: tabular-nums;
+    }
+    .top-pill strong { color: var(--ink); font-weight: 600; }
+
+    #btn-audio {
+      pointer-events: auto;
+      appearance: none;
+      width: 32px;
+      height: 32px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--glass);
+      color: var(--ink);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+    }
+    #btn-audio:hover { border-color: var(--border-hi); background: var(--glass-hi); }
+    #btn-audio .ico-off { display: none; }
+    #btn-audio.muted { color: var(--ink-dim); }
+    #btn-audio.muted .ico-on { display: none; }
+    #btn-audio.muted .ico-off { display: block; }
+
+    /* Center Reticle & Charge Arc */
+    #reticle {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: 56px;
+      height: 56px;
+      pointer-events: none;
+      z-index: 9;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #reticle svg {
+      width: 56px;
+      height: 56px;
+      overflow: visible;
+    }
+    #reticle .ret-dot { fill: rgba(232, 245, 238, 0.72); transition: fill 0.12s; }
+    #reticle .ret-tick { stroke: rgba(232, 245, 238, 0.45); stroke-width: 1.4; transition: stroke 0.12s; }
+    #reticle.is-aimed .ret-dot { fill: var(--cyan); }
+    #reticle.is-aimed .ret-tick { stroke: var(--cyan); }
+    #reticle.is-holding .ret-dot { fill: var(--emerald); }
+    #reticle.is-holding .ret-tick { stroke: var(--emerald); }
+    #reticle.is-jump-charging .ret-dot { fill: var(--gold); }
+    #reticle.is-jump-charging .ret-tick { stroke: var(--cyan); }
+    #reticle-charge-arc {
+      stroke: var(--emerald);
+      stroke-width: 2.5;
+      fill: none;
+      stroke-linecap: round;
+      transform: rotate(-90deg);
+      transform-origin: 28px 28px;
+      opacity: 0;
+      transition: opacity 0.12s, stroke 0.12s;
+    }
+    #reticle.is-holding #reticle-charge-arc { opacity: 0.95; stroke: var(--emerald); }
+    #reticle.is-jump-charging #reticle-charge-arc { opacity: 0.96; stroke: var(--gold); }
+    #reticle-prompt {
+      position: fixed;
+      top: calc(50% + 36px);
+      left: 50%;
+      transform: translateX(-50%);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: var(--emerald);
+      text-shadow: 0 1px 10px rgba(0, 0, 0, 0.9);
+      pointer-events: none;
+      z-index: 9;
+      white-space: nowrap;
+    }
+    #lock-hint {
+      position: fixed;
+      top: calc(50% + 54px);
+      left: 50%;
+      transform: translateX(-50%);
+      font-family: var(--mono);
+      font-size: 9.5px;
+      letter-spacing: 0.03em;
+      color: rgba(232, 245, 238, 0.56);
+      text-shadow: 0 1px 8px rgba(0, 0, 0, 0.92);
+      pointer-events: none;
+      z-index: 9;
+      white-space: nowrap;
+      transition: opacity 0.18s ease;
+    }
+    #lock-hint.hidden { opacity: 0; }
+
+    #status-banner {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      padding: 14px 22px;
+      background: rgba(4, 10, 7, 0.94);
+      border: 1px solid var(--border-hi);
+      border-radius: 10px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--ink);
+      text-align: center;
+      max-width: 90vw;
+      z-index: 50;
+    }
+    #status-banner.error { border-color: var(--coral); color: #ffd4dc; }
+    #status-banner.hidden { display: none; }
+
+    #ragdoll-banner {
+      position: fixed;
+      top: 72px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 8px 18px;
+      background: rgba(38, 6, 12, 0.88);
+      border: 1px solid rgba(255, 62, 82, 0.78);
+      box-shadow: 0 0 24px rgba(255, 38, 62, 0.32);
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: #ffccd3;
+      text-transform: uppercase;
+      pointer-events: none;
+      z-index: 16;
+      white-space: nowrap;
+    }
+    #ragdoll-banner.is-recovering {
+      background: rgba(24, 18, 6, 0.88);
+      border-color: rgba(255, 209, 92, 0.76);
+      box-shadow: 0 0 20px rgba(255, 209, 92, 0.25);
+      color: #ffeab3;
+    }
+    #ragdoll-banner.hidden { display: none; }
+
+    #ladder-prompt {
+      position: fixed;
+      top: 72px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 6px 14px;
+      background: rgba(6, 22, 14, 0.84);
+      border: 1px solid rgba(57, 255, 136, 0.56);
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      color: #c9ffdf;
+      pointer-events: none;
+      z-index: 15;
+      white-space: nowrap;
+    }
+    #ladder-prompt.hidden { display: none; }
+
+    /* Visual Branching Timeline Strip above bottom HUD */
+    #timeline-strip {
+      position: fixed;
+      left: 50%;
+      bottom: calc(max(14px, env(safe-area-inset-bottom)) + 48px);
+      transform: translateX(-50%);
+      width: min(740px, calc(100vw - 24px));
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-radius: 12px;
+      z-index: 12;
+      transition: bottom 0.16s ease;
+    }
+    body.debug-open #timeline-strip {
+      bottom: calc(var(--debug-h, 268px) + 54px);
+    }
+
+    .tl-btns {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex: 0 0 auto;
+    }
+    .tl-scrub-wrap {
+      position: relative;
+      flex: 1 1 auto;
+      min-width: 110px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    #timeline-strip.is-rewinding {
+      border-color: rgba(56, 232, 255, 0.58);
+      box-shadow: 0 0 18px rgba(56, 232, 255, 0.16);
+    }
+    .tl-track-area {
+      position: relative;
+      height: 22px;
+      display: flex;
+      align-items: center;
+    }
+    #tl-markers {
+      position: absolute;
+      inset: 0 6px;
+      pointer-events: none;
+    }
+    .tl-fork-tick {
+      position: absolute;
+      top: 1px;
+      bottom: 1px;
+      width: 2px;
+      border-radius: 2px;
+      transform: translateX(-50%);
+      opacity: 0.78;
+    }
+    .tl-branch-span {
+      position: absolute;
+      height: 2px;
+      border-radius: 2px;
+      opacity: 0.52;
+      transition: opacity 0.15s ease;
+    }
+    .tl-branch-span.active {
+      opacity: 0.92;
+      height: 2.5px;
+    }
+    .tl-cursor-dot {
+      position: absolute;
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      transform: translate(-50%, -50%);
+      border: 1px solid rgba(4, 10, 7, 0.85);
+      box-shadow: 0 0 6px var(--dot-col, var(--emerald));
+      opacity: 0.92;
+    }
+    .tl-cursor-dot.active {
+      width: 8px;
+      height: 8px;
+      box-shadow: 0 0 10px var(--dot-col, var(--emerald));
+    }
+    #timeline-strip.is-rewinding .tl-cursor-dot {
+      animation: tl-dot-pulse 0.55s ease-in-out infinite alternate;
+    }
+    @keyframes tl-dot-pulse {
+      from { transform: translate(-50%, -50%) scale(0.92); opacity: 0.82; }
+      to { transform: translate(-50%, -50%) scale(1.28); opacity: 1.0; }
+    }
+    #tl-scrub {
+      position: relative;
+      z-index: 1;
+      width: 100%;
+      margin: 0;
+      accent-color: var(--emerald);
+      cursor: pointer;
+    }
+    #tl-time-readout {
+      font-family: var(--mono);
+      font-size: 9px;
+      color: var(--ink-dim);
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
+    }
+    #tl-branches {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex: 0 0 auto;
+    }
+    .tl-branch-pill {
+      --br-col: var(--emerald);
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 7px;
+      border-radius: 999px;
+      border: 1px solid color-mix(in srgb, var(--br-col) 45%, transparent);
+      background: rgba(4, 10, 7, 0.72);
+      color: var(--ink-dim);
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .tl-branch-pill .tl-br-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--br-col);
+    }
+    .tl-branch-pill.active {
+      color: var(--ink);
+      border-color: var(--br-col);
+      background: color-mix(in srgb, var(--br-col) 18%, transparent);
+      box-shadow: 0 0 10px color-mix(in srgb, var(--br-col) 28%, transparent);
+    }
+
+    /* Collapsible right control panel */
+    #control-panel {
+      position: fixed;
+      top: 56px;
+      right: 16px;
+      bottom: 112px;
+      width: var(--panel-w);
+      display: flex;
+      flex-direction: column;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-radius: 10px;
+      z-index: 13;
+      overflow: hidden;
+      transition: transform 0.18s ease, opacity 0.18s ease, bottom 0.16s ease;
+    }
+    body.debug-open #control-panel {
+      bottom: calc(var(--debug-h, 268px) + 114px);
+    }
+    body.panel-collapsed #control-panel {
+      transform: translateX(calc(100% + 24px));
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .cp-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 11px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(57, 255, 136, 0.03);
+      flex: 0 0 auto;
+    }
+    .cp-head-title {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--emerald);
+    }
+    .cp-close {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--ink-dim);
+      font-size: 15px;
+      line-height: 1;
+      width: 22px;
+      height: 22px;
+      cursor: pointer;
+      padding: 0;
+    }
+    .cp-close:hover { color: var(--ink); }
+
+    .cp-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .cp-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid rgba(57, 255, 136, 0.12);
+    }
+    .cp-section:last-child { border-bottom: none; padding-bottom: 2px; }
+    .cp-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-dim);
+    }
+    .cp-slider {
+      width: 100%;
+      margin: 0;
+      accent-color: var(--emerald);
+      cursor: pointer;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px;
+    }
+    .grid-2 .span-2 { grid-column: span 2; }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: rgba(57, 255, 136, 0.06);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 11px;
+      font-weight: 500;
+      padding: 5px 9px;
+      border-radius: 7px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.13s, border-color 0.13s, color 0.13s;
+    }
+    .btn:hover { background: rgba(57, 255, 136, 0.15); border-color: rgba(57, 255, 136, 0.45); }
+    .btn.active {
+      background: rgba(57, 255, 136, 0.22);
+      border-color: var(--emerald);
+      color: #dcffea;
+    }
+    .btn.cyan.active {
+      background: rgba(56, 232, 255, 0.20);
+      border-color: var(--cyan);
+      color: #e0faff;
+    }
+    .btn.gold {
+      border-color: rgba(255, 209, 92, 0.44);
+      color: #ffe8ad;
+    }
+    .btn.gold:hover {
+      background: rgba(255, 209, 92, 0.18);
+      border-color: var(--gold);
+    }
+    .btn.danger {
+      border-color: rgba(255, 93, 115, 0.45);
+      color: #ffc5cf;
+    }
+    .btn.danger:hover {
+      background: rgba(255, 93, 115, 0.18);
+      border-color: var(--coral);
+    }
+    .btn.compact {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      padding: 5px 6px;
+      border-radius: 6px;
+    }
+
+    .kbd-list {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 3px 8px;
+      font-family: var(--mono);
+      font-size: 9.2px;
+      color: var(--ink-dim);
+      align-items: center;
+    }
+    .kbd-list kbd {
+      display: inline-block;
+      padding: 1px 4px;
+      background: rgba(4, 10, 7, 0.85);
+      border: 1px solid rgba(57, 255, 136, 0.26);
+      border-radius: 3px;
+      color: var(--emerald);
+      font-size: 8.6px;
+      text-align: center;
+    }
+
+    /* Bottom HUD bar */
+    #hud-bar {
+      position: fixed;
+      left: 50%;
+      bottom: max(14px, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 6px 10px;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-radius: 12px;
+      z-index: 12;
+      transition: bottom 0.16s ease;
+    }
+    body.debug-open #hud-bar {
+      bottom: calc(var(--debug-h, 268px) + 8px);
+    }
+
+    /* Resizable bottom debug shell */
+    #debug-shell {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: var(--debug-h, 268px);
+      min-height: 150px;
+      max-height: 76vh;
+      display: none;
+      flex-direction: column;
+      z-index: 20;
+      background: rgba(3, 7, 5, 0.97);
+      border-top: 1px solid rgba(57, 255, 136, 0.36);
+      font-family: var(--mono);
+    }
+    body.debug-open #debug-shell { display: flex; }
+    #debug-resizer {
+      height: 5px;
+      cursor: ns-resize;
+      background: transparent;
+      flex: 0 0 5px;
+    }
+    #debug-resizer:hover { background: rgba(57, 255, 136, 0.44); }
+    #debug-panel {
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    /* Compact mobile touch controls (hidden on desktop) */
+    #touch-controls {
+      display: none;
+      position: fixed;
+      left: 12px;
+      right: 12px;
+      bottom: calc(max(14px, env(safe-area-inset-bottom)) + 116px);
+      justify-content: space-between;
+      align-items: flex-end;
+      pointer-events: none;
+      z-index: 11;
+    }
+    .touch-pad {
+      pointer-events: auto;
+      display: grid;
+      grid-template-columns: repeat(3, 38px);
+      grid-template-rows: repeat(2, 38px);
+      gap: 4px;
+    }
+    .touch-actions {
+      pointer-events: auto;
+      display: grid;
+      grid-template-columns: repeat(2, 52px);
+      gap: 5px;
+    }
+    .tbtn {
+      appearance: none;
+      border: 1px solid rgba(57, 255, 136, 0.34);
+      background: rgba(6, 15, 11, 0.72);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+      height: 38px;
+      touch-action: none;
+    }
+    .tbtn:active { background: rgba(57, 255, 136, 0.28); border-color: var(--emerald); }
+
+    @media (max-width: 820px) {
+      .brand-sub { display: none; }
+      .top-pill { display: none; }
+      #lock-hint { display: none; }
+      #touch-controls { display: flex; }
+      body.debug-open #touch-controls { display: none; }
+      #timeline-strip {
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 6px 8px;
+        bottom: calc(max(10px, env(safe-area-inset-bottom)) + 44px);
+      }
+      .tl-track-area { height: 20px; }
+      #control-panel {
+        left: 10px;
+        right: 10px;
+        top: auto;
+        bottom: 118px;
+        width: auto;
+        max-height: 48dvh;
+      }
+      body.panel-collapsed #control-panel {
+        transform: translateY(calc(100% + 140px));
+      }
+      body.debug-open #control-panel {
+        bottom: calc(var(--debug-h, 268px) + 108px);
+        max-height: 36dvh;
+      }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="matrix-canvas"></canvas>
+  <div id="fx-vignette"></div>
+
+  <header id="top-bar">
+    <div class="brand-block">
+      <a class="brand" href="/">
+        <img class="brand-logo" src="/logo.svg" alt="" width="22" height="22">
+        <span>cells</span>
+      </a>
+      <span class="brand-sub">Matrix Time Playground</span>
+    </div>
+    <div id="top-right">
+      <div class="top-pill" aria-live="off">
+        <span>FPS <strong id="stat-fps">—</strong></span>
+        <span>TIME <strong id="stat-time">1.00x</strong></span>
+        <span>BRANCH <strong id="stat-branch">A/1</strong></span>
+        <span>PROPS <strong id="stat-props">0</strong></span>
+        <span>AGENTS <strong id="stat-agents">0</strong></span>
+        <span>KILLS <strong id="stat-kills" style="color:#ff5d73">0</strong></span>
+        <span>ENT <strong id="stat-entities">0</strong></span>
+      </div>
+      <button id="btn-audio" type="button" aria-pressed="true" title="Toggle audio (M)">
+        <svg class="ico-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+        <svg class="ico-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="reticle" aria-hidden="true">
+    <svg viewBox="0 0 56 56">
+      <circle id="reticle-charge-arc" cx="28" cy="28" r="22" stroke-dasharray="138.2" stroke-dashoffset="138.2"></circle>
+      <line class="ret-tick" x1="28" y1="15" x2="28" y2="21"></line>
+      <line class="ret-tick" x1="28" y1="35" x2="28" y2="41"></line>
+      <line class="ret-tick" x1="15" y1="28" x2="21" y2="28"></line>
+      <line class="ret-tick" x1="35" y1="28" x2="41" y2="28"></line>
+      <circle class="ret-dot" cx="28" cy="28" r="2.2"></circle>
+    </svg>
+  </div>
+  <div id="reticle-prompt"></div>
+  <div id="lock-hint">Click arena for mouse look • Esc to unlock</div>
+
+  <div id="status-banner" class="hidden"></div>
+  <div id="ragdoll-banner" class="hidden" role="status" aria-live="polite"></div>
+  <div id="ladder-prompt" class="hidden" role="status" aria-live="polite">CLIMBING LADDER • W/S Climb • Space Jump Off</div>
+
+  <aside id="control-panel" aria-label="Matrix Time controls">
+    <div class="cp-head">
+      <span class="cp-head-title">Time Controls</span>
+      <button id="btn-close-panel" class="cp-close" type="button" title="Collapse panel">×</button>
+    </div>
+    <div class="cp-scroll">
+      <section class="cp-section">
+        <div class="cp-label"><span>Time Scale</span><span id="cp-scale-val">1.00x</span></div>
+        <input id="cp-scale-slider" class="cp-slider" type="range" min="0" max="2" step="0.01" value="1">
+        <div class="grid-2">
+          <button class="btn compact" type="button" data-preset-scale="0">Freeze 0x</button>
+          <button class="btn compact" type="button" data-preset-scale="0.12">Matrix 0.12x</button>
+          <button class="btn compact" type="button" data-preset-scale="0.35">Slow 0.35x</button>
+          <button class="btn compact active" type="button" data-preset-scale="1">Normal 1x</button>
+          <button id="btn-neo-boost" class="btn compact active span-2" type="button">Neo Boost: ON</button>
+        </div>
+      </section>
+
+      <section class="cp-section">
+        <div class="cp-label"><span>Branching Timeline</span></div>
+        <div class="grid-2">
+          <button id="btn-fork" class="btn compact gold" type="button">Fork Timeline (T)</button>
+          <button id="btn-rewind" class="btn compact cyan" type="button">Hold Rewind (R)</button>
+          <button id="btn-clear-forks" class="btn compact span-2" type="button">Clear Forks</button>
+        </div>
+      </section>
+
+      <section class="cp-section">
+        <div class="cp-label"><span>Playground</span></div>
+        <div class="grid-2">
+          <button id="btn-punch" class="btn compact" type="button" title="Punch / Throw (LMB / J)">Punch (J)</button>
+          <button id="btn-kick" class="btn compact gold" type="button" title="Kick / Fly-Kick (RMB / K)">Kick (K)</button>
+          <button id="btn-dash" class="btn compact cyan" type="button" title="Kinetic dash roll (C)">Dash (C)</button>
+          <button id="btn-shockwave" class="btn compact" type="button" title="360° radial shockwave blast (F)">Shockwave (F)</button>
+          <button id="btn-volley" class="btn compact" type="button">Fire Volley (B)</button>
+          <button id="btn-spawn-agent" class="btn compact danger" type="button" title="Spawn red-eye enemy Agent">Spawn Agent</button>
+          <button id="btn-spawn-crate" class="btn compact" type="button">Drop Crate</button>
+          <button id="btn-spawn-orb" class="btn compact" type="button">Drop Orb</button>
+          <button id="btn-spawn-katana" class="btn compact gold span-2" type="button" title="Spawn forged Damascus Katana">Drop Katana</button>
+          <button id="btn-rebuild" class="btn compact" type="button">Rebuild Towers</button>
+          <button id="btn-reset" class="btn compact danger" type="button">Reset</button>
+        </div>
+      </section>
+
+      <section class="cp-section">
+        <div class="cp-label"><span>Keybinds</span></div>
+        <div class="kbd-list">
+          <kbd>Mouse</kbd><span>Aim / Look</span>
+          <kbd>WASD</kbd><span>Strafe / Move</span>
+          <kbd>Space</kbd><span>Hold Jump / Wall-Jump</span>
+          <kbd>LMB / J</kbd><span>Punch / Throw</span>
+          <kbd>RMB / K</kbd><span>Kick / Fly-Kick</span>
+          <kbd>E</kbd><span>Grab / Charge Throw</span>
+          <kbd>Katana</kbd><span>LMB Slash / Hold E Throw</span>
+          <kbd>Q</kbd><span>Bullet-Time</span>
+          <kbd>C</kbd><span>Dash Roll</span>
+          <kbd>F</kbd><span>Shockwave</span>
+          <kbd>R</kbd><span>Rewind</span>
+          <kbd>T</kbd><span>Fork</span>
+          <kbd>B</kbd><span>Fire Volley</span>
+          <kbd>1–4</kbd><span>Switch Branch</span>
+        </div>
+      </section>
+    </div>
+  </aside>
+
+  <!-- Visual Branching Timeline Strip -->
+  <div id="timeline-strip" aria-label="Branching timeline">
+    <div class="tl-btns">
+      <button id="tl-rewind" class="btn compact cyan" type="button" title="Hold to rewind timeline (R)">Rewind (R)</button>
+      <button id="tl-slow" class="btn compact" type="button" title="Toggle Bullet-Time (Q)">Bullet-Time (Q)</button>
+      <button id="tl-fork" class="btn compact gold" type="button" title="Fork parallel timeline branch (T)">Fork (T)</button>
+    </div>
+    <div class="tl-scrub-wrap">
+      <div class="tl-track-area">
+        <div id="tl-markers"></div>
+        <input id="tl-scrub" type="range" min="0" max="0" step="1" value="0" aria-label="Timeline history scrubber">
+      </div>
+      <div id="tl-time-readout">0.0s / 0.0s</div>
+    </div>
+    <div id="tl-branches" role="group" aria-label="Parallel timeline branches"></div>
+  </div>
+
+  <!-- Compact Mobile Touch Controls -->
+  <div id="touch-controls" aria-hidden="true">
+    <div class="touch-pad">
+      <span></span>
+      <button id="touch-fwd" class="tbtn" type="button">▲</button>
+      <span></span>
+      <button id="touch-left" class="tbtn" type="button">◀</button>
+      <button id="touch-back" class="tbtn" type="button">▼</button>
+      <button id="touch-right" class="tbtn" type="button">▶</button>
+    </div>
+    <div class="touch-actions">
+      <button id="touch-punch" class="tbtn" type="button">PUNCH</button>
+      <button id="touch-kick" class="tbtn" type="button">KICK</button>
+      <button id="touch-jump" class="tbtn" type="button">JUMP</button>
+      <button id="touch-grab" class="tbtn" type="button">GRAB</button>
+      <button id="touch-dash" class="tbtn" type="button">DASH</button>
+      <button id="touch-wave" class="tbtn" type="button">WAVE</button>
+      <button id="touch-slow" class="tbtn" type="button">SLOW</button>
+      <button id="touch-rew" class="tbtn" type="button">REW</button>
+      <button id="touch-fork" class="tbtn" type="button" style="grid-column: span 2;">FORK</button>
+    </div>
+  </div>
+
+  <div id="hud-bar">
+    <button id="btn-pause" class="btn" type="button" title="Pause / Resume (P)">Pause</button>
+    <button id="btn-panel" class="btn active" type="button" title="Toggle control panel">Panel</button>
+    <button id="btn-debug" class="btn" type="button" title="Toggle ECS & PlasmaScript debug panel (G)">Debug</button>
+  </div>
+
+  <div id="debug-shell">
+    <div id="debug-resizer" title="Drag to resize"></div>
+    <div id="debug-panel"></div>
+  </div>
+
+  <script type="module" src="/matrix_app.js"></script>
+</body>
+</html>

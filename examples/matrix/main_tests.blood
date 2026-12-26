@@ -1,0 +1,896 @@
+namespace examples.matrix
+
+priv fn assert_all_finite(vals: [f32]) {
+    for v in vals {
+        assert std.f32.is_finite(v)
+    }
+}
+
+test "matrix: neo runs forward, jumps, and lands cleanly with finite state" {
+    let sim = MatrixSim.new(DEFAULT_SEED)?
+    sim.agents = []
+    let dt = 1.0f32 / 60.0f32
+    let planes = MatrixPlanes.new()
+    sim.pack_planes(mut planes)?
+    let start_z = planes.player[2]
+
+    sim.set_input(0.0f32, -1.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: true, jump_pressed: false })
+    for _ in 0..30u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    assert planes.player[2] < start_z - 1.2f32
+
+    sim.set_input(0.0f32, -1.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: true })
+    let peak_y = 0.0f32
+    for _ in 0..130u32 {
+        sim.step(dt)?
+        sim.set_input(0.0f32, 0.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+        sim.pack_planes(mut planes)?
+        if (planes.player[1] > peak_y) {
+            peak_y = planes.player[1]
+        }
+    }
+    assert peak_y > 0.8f32
+    assert planes.player[1] < 0.05f32 || (planes.player[1] > 1.35f32 && planes.player[1] < 1.45f32) || (planes.player[1] > 2.95f32 && planes.player[1] < 3.05f32) || (planes.player[1] > 5.35f32 && planes.player[1] < 5.45f32)
+    assert planes.player[9] > 0.5f32
+    assert_all_finite(planes.bodies.view_of())
+    assert_all_finite(planes.player.view_of())
+    assert_all_finite(planes.telemetry.view_of())
+}
+
+test "matrix: telekinetic grab and charge-throw launches a dynamic prop" {
+    let sim = MatrixSim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    // Walk Neo closer to the front-left crate at (-1.6, 0.30, 0.4).
+    sim.set_input(-0.6f32, -0.8f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    for _ in 0..24u32 {
+        sim.step(dt)?
+    }
+    sim.set_input(0.0f32, 0.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    let grabbed = sim.grab_or_throw(-0.4f32, 0.0f32, -0.9f32, 0.0f32)?
+    assert grabbed == 1u32
+
+    for _ in 0..10u32 {
+        sim.step(dt)?
+    }
+    let planes = MatrixPlanes.new()
+    sim.pack_planes(mut planes)?
+    assert planes.player[12] > 0.5f32
+    assert planes.telemetry[14] >= 0.0f32
+
+    let thrown = sim.grab_or_throw(0.0f32, 0.15f32, -1.0f32, 0.9f32)?
+    assert thrown == 2u32
+    for _ in 0..12u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    assert planes.player[12] < 0.5f32
+    assert planes.trails.len() >= TRAIL_STRIDE
+    assert_all_finite(planes.bodies.view_of())
+    assert_all_finite(planes.trails.view_of())
+}
+
+test "matrix: bullet volley spawns projectiles and generates 3d trails" {
+    let sim = MatrixSim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    let before = sim.body_count()
+    sim.fire_volley()?
+    assert sim.body_count() == before + 6u32
+    for _ in 0..15u32 {
+        sim.step(dt)?
+    }
+    let planes = MatrixPlanes.new()
+    sim.pack_planes(mut planes)?
+    assert planes.trails.len() >= 6u64 * TRAIL_STRIDE
+    assert planes.telemetry[13] >= 6.0f32
+    assert_all_finite(planes.bodies.view_of())
+    assert_all_finite(planes.trails.view_of())
+}
+
+test "matrix: bullet-time dilation slows world time while neo boost stays responsive" {
+    let sim = MatrixSim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    sim.set_bullet_time(true)
+    sim.set_neo_boost(true)
+    sim.set_input(0.0f32, -1.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: true, jump_pressed: false })
+    for _ in 0..60u32 {
+        sim.step(dt)?
+    }
+    let planes = MatrixPlanes.new()
+    sim.pack_planes(mut planes)?
+    // World sim_time advances at 0.12x (~0.12s), while Neo moves ~0.48s worth!
+    assert planes.telemetry[1] < 0.25f32
+    assert planes.telemetry[2] < 0.2f32
+    assert planes.telemetry[17] > 0.5f32
+    assert planes.telemetry[18] > 0.5f32
+    assert planes.player[2] < 0.2f32
+    assert planes.player[14] > 0.3f32
+}
+
+test "matrix: continuous rewind restores neo earlier position accurately" {
+    let sim = MatrixSim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    let planes = MatrixPlanes.new()
+    sim.pack_planes(mut planes)?
+    let start_z = planes.player[2]
+
+    sim.set_input(0.0f32, -1.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: true, jump_pressed: false })
+    for _ in 0..60u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    let far_z = planes.player[2]
+    assert far_z < start_z - 2.5f32
+
+    sim.set_rewinding(true)
+    for _ in 0..40u32 {
+        sim.step(dt)?
+    }
+    sim.set_rewinding(false)
+    sim.pack_planes(mut planes)?
+    assert planes.player[2] > start_z - 0.35f32
+    assert planes.telemetry[8] == 0.0f32
+}
+
+test "matrix: timeline fork creates parallel branch with live ghost player and divergent bodies" {
+    let sim = MatrixSim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    // Branch 0: run left toward crate (-1.6, 0.3, 0.4), grab and throw it!
+    sim.set_input(-0.8f32, -0.6f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: true, jump_pressed: false })
+    for _ in 0..40u32 {
+        sim.step(dt)?
+    }
+    let _ = sim.grab_or_throw(-1.0f32, 0.2f32, -0.2f32, 0.9f32)?
+    sim.set_input(0.0f32, -1.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: true, jump_pressed: false })
+    for _ in 0..20u32 {
+        sim.step(dt)?
+    }
+    let _ = sim.grab_or_throw(-0.9f32, 0.2f32, -0.4f32, 1.0f32)?
+    for _ in 0..40u32 {
+        sim.step(dt)?
+    }
+
+    // Rewind to early history and fork Branch 1.
+    sim.scrub_history(5u32)?
+    let new_branch = sim.fork_timeline()?
+    assert new_branch == 1u32
+    assert sim.branch_count() == 2u32
+
+    // Branch 1: run right away from Branch 0's path and thrown crate.
+    sim.set_input(1.0f32, 0.2f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: true, jump_pressed: false })
+    for _ in 0..70u32 {
+        sim.step(dt)?
+    }
+
+    let planes = MatrixPlanes.new()
+    sim.pack_planes(mut planes)?
+    assert planes.telemetry[5] == 1.0f32
+    assert planes.telemetry[6] == 2.0f32
+    assert planes.ghost_players.len() == GHOST_PLAYER_STRIDE
+    assert planes.telemetry[11] == 1.0f32
+    assert planes.ghost_bodies.len() >= GHOST_BODY_STRIDE
+    assert planes.telemetry[12] >= 1.0f32
+    assert_all_finite(planes.ghost_players.view_of())
+    assert_all_finite(planes.ghost_bodies.view_of())
+
+    let json = sim.read_branches_json()
+    assert json.contains("\"active\":1")
+    assert json.contains("\"branches\":[")
+}
+
+test "matrix: plasmascript slots execute cleanly without errors" {
+    let sim = MatrixSim.new(DEFAULT_SEED)?
+    assert sim.script_count() == 3u32
+    assert sim.script_set_enabled(0u32, true)
+    assert sim.script_set_enabled(1u32, true)
+    assert sim.script_set_enabled(2u32, true)
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..200u32 {
+        sim.step(dt)?
+    }
+    for i in 0..sim.script_count() {
+        assert sim.script_read_error(i).is_empty()
+    }
+    assert sim.script_runs(0u32) >= 1u64
+    assert sim.script_runs(1u32) >= 1u64
+    assert sim.script_runs(2u32) >= 1u64
+}
+
+test "matrix: mtx_ecs inspect ABI round-trip and despawn protection" {
+    let h = mtx_init(DEFAULT_SEED)
+    assert h != 0u64
+    let initial_bodies = mtx_body_count(h)
+    assert initial_bodies == 66u32
+    assert mtx_step(h, 1.0f32 / 60.0f32) >= 1u32
+
+    let empty_u8: [u8; 0] = []
+    assert mtx_ecs_summary(h, mut empty_u8) > 0u32
+    assert mtx_ecs_archetype(h, 1u32, 0u32, 16u32, mut empty_u8) > 0u32
+    assert mtx_ecs_entity(h, 0u64, mut empty_u8) > 0u32
+    assert mtx_read_branches_json(h, mut empty_u8) > 0u32
+    assert mtx_script_count(h) == 3u32
+    assert mtx_script_get_name(h, 0u32, mut empty_u8) > 0u32
+    assert mtx_script_get_source(h, 0u32, mut empty_u8) > 0u32
+    assert mtx_script_read_status(h, mut empty_u8) > 0u32
+
+    let sim = MatrixSim.new(DEFAULT_SEED)?
+    let planes = MatrixPlanes.new()
+    sim.pack_planes(mut planes)?
+    // Body 0 is a static platform (protected); body 24 is the first dynamic crate (despawnable).
+    let platform_raw = planes.bodies[15].to_u64()
+    let crate_raw = planes.bodies[24u64 * BODY_STRIDE + 15u64].to_u64()
+    assert !sim.can_inspect_despawn(platform_raw)
+    assert !sim.can_inspect_despawn(sim.player_entity.raw)
+    assert sim.can_inspect_despawn(crate_raw)
+    assert mtx_ecs_despawn(h, platform_raw) == 0u32
+    assert mtx_ecs_despawn(h, sim.player_entity.raw) == 0u32
+    assert mtx_ecs_despawn(h, crate_raw) == 1u32
+    assert mtx_body_count(h) == initial_bodies - 1u32
+
+    let tel: [f32; 24] = [0.0f32; 24]
+    assert mtx_read_telemetry(h, mut tel) == 24u32
+    assert_all_finite(tel)
+
+    let pl: [f32; 20] = [0.0f32; 20]
+    assert mtx_read_player(h, mut pl) == 20u32
+    assert_all_finite(pl)
+
+    mtx_destroy(h)
+}
+
+test "matrix: double-jump air-leap, dash cooldown, and radial shockwave" {
+    let sim = MatrixSim.new(DEFAULT_SEED)?
+    sim.agents = []
+    let dt = 1.0f32 / 60.0f32
+    let planes = MatrixPlanes.new()
+
+    // 1) Normal jump + mid-air double-jump consumes air jump and boosts vy.
+    sim.set_input(0.0f32, 0.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: true })
+    sim.step(dt)?
+    sim.set_input(0.0f32, 0.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    for _ in 0..20u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    assert planes.player[9] < 0.5f32
+    let vy_before = planes.player[4]
+
+    sim.set_input(0.0f32, 0.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: true })
+    sim.step(dt)?
+    sim.set_input(0.0f32, 0.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    sim.pack_planes(mut planes)?
+    assert planes.player[4] > vy_before + 3.0f32
+
+    // Attempting a third jump in mid-air does not reset vy upward.
+    let vy_after_air = planes.player[4]
+    sim.set_input(0.0f32, 0.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: true })
+    sim.step(dt)?
+    sim.set_input(0.0f32, 0.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    sim.pack_planes(mut planes)?
+    assert planes.player[4] < vy_after_air
+
+    // Wait to land and confirm double-jump resets (jump + air-leap works again).
+    for _ in 0..150u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    assert planes.player[9] > 0.5f32
+    sim.set_input(0.0f32, 0.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: true })
+    sim.step(dt)?
+    sim.set_input(0.0f32, 0.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    for _ in 0..10u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    let vy_before_reset = planes.player[4]
+    sim.set_input(0.0f32, 0.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: true })
+    sim.step(dt)?
+    sim.set_input(0.0f32, 0.0f32, cells.physics.PI, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    sim.pack_planes(mut planes)?
+    assert planes.player[4] > vy_before_reset + 2.0f32
+
+    // 2) Dash imparts horizontal burst and enforces 0.35s cooldown.
+    assert sim.dash(1.0f32, 0.0f32) == 1u32
+    sim.pack_planes(mut planes)?
+    assert planes.player[3] > 14.0f32
+    assert sim.dash(-1.0f32, 0.0f32) == 0u32
+
+    for _ in 0..30u32 {
+        sim.step(dt)?
+    }
+    assert sim.dash(-1.0f32, 0.0f32) == 1u32
+
+    // 3) Shockwave wakes & hurls nearby props outward and upward; verify WASM exports too.
+    let h = mtx_init(DEFAULT_SEED)
+    assert h != 0u64
+    let before = MatrixPlanes.new()
+    let pl_w: [f32; 20] = [0.0f32; 20]
+    let affected = mtx_shockwave(h)
+    assert affected >= 1u32
+    assert mtx_dash(h, 0.0f32, -1.0f32) == 1u32
+    assert mtx_dash(h, 0.0f32, -1.0f32) == 0u32
+    assert mtx_step(h, dt) >= 1u32
+    assert mtx_read_player(h, mut pl_w) == 20u32
+    assert_all_finite(pl_w)
+    mtx_destroy(h)
+
+    let sw_sim = MatrixSim.new(DEFAULT_SEED)?
+    sw_sim.pack_planes(mut before)?
+    let orb_y_before = before.bodies[30u64 * BODY_STRIDE + 1u64]
+    let orb_x_before = before.bodies[30u64 * BODY_STRIDE]
+    let hit = sw_sim.shockwave()?
+    assert hit >= 1u32
+    for _ in 0..12u32 {
+        sw_sim.step(dt)?
+    }
+    let after = MatrixPlanes.new()
+    sw_sim.pack_planes(mut after)?
+    let orb_y_after = after.bodies[30u64 * BODY_STRIDE + 1u64]
+    let orb_x_after = after.bodies[30u64 * BODY_STRIDE]
+    assert orb_y_after > orb_y_before + 0.25f32
+    assert (orb_x_after < orb_x_before - 0.1f32) || (orb_x_after > orb_x_before + 0.1f32)
+    assert_all_finite(after.bodies.view_of())
+}
+
+test "matrix: hold-to-charge jump, wall-jump, punch/kick recoil, and action ABI" {
+    let dt = 1.0f32 / 60.0f32
+    let planes = MatrixPlanes.new()
+
+    // (a) Full crouch-charge jump reaches > 1.6x peak height of tap jump via physical force integration.
+    let tap_sim = MatrixSim.new(DEFAULT_SEED)?
+    tap_sim.set_jump_hold(true)
+    tap_sim.step(dt)?
+    tap_sim.set_jump_hold(false)
+    let tap_peak = 0.0f32
+    for _ in 0..70u32 {
+        tap_sim.step(dt)?
+        tap_sim.pack_planes(mut planes)?
+        if (planes.player[1] > tap_peak) {
+            tap_peak = planes.player[1]
+        }
+    }
+
+    let charge_sim = MatrixSim.new(DEFAULT_SEED)?
+    charge_sim.set_jump_hold(true)
+    for _ in 0..40u32 {
+        charge_sim.step(dt)?
+    }
+    let ch_act: [f32; 8] = [0.0f32; 8]
+    assert charge_sim.read_player_action(mut ch_act) == 8u32
+    assert ch_act[0] > 0.9f32
+    charge_sim.set_jump_hold(false)
+    let charge_peak = 0.0f32
+    let saw_flip = false
+    for _ in 0..90u32 {
+        charge_sim.step(dt)?
+        charge_sim.pack_planes(mut planes)?
+        if (planes.player[1] > charge_peak) {
+            charge_peak = planes.player[1]
+        }
+        let _ = charge_sim.read_player_action(mut ch_act)
+        if (ch_act[1] == ACRO_FRONT_FLIP) {
+            saw_flip = true
+        }
+    }
+    assert tap_peak > 1.0f32
+    assert charge_peak > tap_peak * 1.6f32
+    assert saw_flip
+
+    // (b) Wall-jump off lobby pillar (-5.5, 3.2, -1.0, hx=0.45) pushes +X & up and resets air jump.
+    let w_sim = MatrixSim.new(DEFAULT_SEED)?
+    // Walk straight -Z, brake to a clean stop aligned with pillar z = -1.0 ([-1.45, -0.55]), then sprint -X into its +X face.
+    w_sim.set_input(0.0f32, -1.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    for _ in 0..30u32 {
+        w_sim.step(dt)?
+    }
+    w_sim.set_input(0.0f32, 0.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    for _ in 0..25u32 {
+        w_sim.step(dt)?
+    }
+    w_sim.set_input(-1.0f32, 0.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: true, jump_pressed: false })
+    for _ in 0..55u32 {
+        w_sim.step(dt)?
+    }
+    w_sim.set_input(0.0f32, 0.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: true })
+    w_sim.step(dt)?
+    w_sim.set_input(0.0f32, 0.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    for _ in 0..6u32 {
+        w_sim.step(dt)?
+    }
+    let w_act: [f32; 8] = [0.0f32; 8]
+    let _ = w_sim.read_player_action(mut w_act)
+    assert w_act[3] > 0.5f32
+    assert w_act[4] > 0.5f32
+    w_sim.set_jump_hold(true)
+    w_sim.step(dt)?
+    w_sim.set_jump_hold(false)
+    for _ in 0..4u32 {
+        w_sim.step(dt)?
+    }
+    w_sim.pack_planes(mut planes)?
+    assert planes.player[3] > 5.0f32
+    assert planes.player[4] > 5.0f32
+    let _ = w_sim.read_player_action(mut w_act)
+    assert w_act[1] == ACRO_WALL_FLIP
+    // Confirm air-leap is reset after wall-jump.
+    let vy_before_reair = planes.player[4]
+    w_sim.set_jump_hold(true)
+    w_sim.step(dt)?
+    w_sim.set_jump_hold(false)
+    w_sim.pack_planes(mut planes)?
+    assert planes.player[4] > vy_before_reair + 3.0f32
+
+    // (c) Physical punch & kick impart real velocity & spin to crate/block and trigger Neo recoil.
+    let m_sim = MatrixSim.new(DEFAULT_SEED)?
+    // Move Neo right next to front-left crate (-1.6, 0.30, 0.4).
+    m_sim.set_input(-0.65f32, -0.76f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    for _ in 0..22u32 {
+        m_sim.step(dt)?
+    }
+    m_sim.set_input(0.0f32, 0.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    let pl_before = MatrixPlanes.new()
+    m_sim.pack_planes(mut pl_before)?
+    // Crate 4 (front-left) is body index 28 (24 statics + 4 prior crates).
+    let crate_row = 28u64 * BODY_STRIDE
+    let crate_spd_before = pl_before.bodies[crate_row + 12u64]
+    let p_hits = m_sim.punch(-0.55f32, 0.0f32, -0.83f32)?
+    assert p_hits >= 1u32
+    m_sim.pack_planes(mut planes)?
+    let p_act: [f32; 8] = [0.0f32; 8]
+    let _ = m_sim.read_player_action(mut p_act)
+    assert p_act[1] == ACRO_PUNCH_L
+    assert p_act[6] == 1.0f32
+    assert p_act[7] > 0.5f32
+    assert planes.bodies[crate_row + 12u64] > crate_spd_before + 4.0f32
+    // Verify Newton's 3rd-law recoil strictly reduces Neo's forward lunge velocity delta (< 3.2 m/s).
+    let dv_fwd = (planes.player[3] - pl_before.player[3]) * (-0.552f32) + (planes.player[5] - pl_before.player[5]) * (-0.834f32)
+    assert dv_fwd < 3.15f32
+
+    // Wait out punch cooldown and verify kick transitions into spin/flying kick state.
+    for _ in 0..20u32 {
+        m_sim.step(dt)?
+    }
+    let _ = m_sim.kick(0.0f32, 0.0f32, -1.0f32)?
+    let _ = m_sim.read_player_action(mut p_act)
+    assert p_act[1] == ACRO_KICK_SPIN || p_act[1] == ACRO_KICK_FLY
+
+    // (d) WASM export round-trip for mtx_set_jump_hold, mtx_punch, mtx_kick, mtx_read_player_action.
+    let h = mtx_init(DEFAULT_SEED)
+    assert h != 0u64
+    let empty_act: [f32; 0] = []
+    assert mtx_read_player_action(h, mut empty_act) == 12u32
+    mtx_set_jump_hold(h, 1u32)
+    assert mtx_step(h, dt) >= 1u32
+    let act: [f32; 8] = [0.0f32; 8]
+    assert mtx_read_player_action(h, mut act) == 8u32
+    assert act[0] > 0.0f32
+    mtx_set_jump_hold(h, 0u32)
+    let _ = mtx_punch(h, 0.0f32, 0.0f32, -1.0f32)
+    assert mtx_step(h, dt) >= 1u32
+    assert mtx_read_player_action(h, mut act) == 8u32
+    assert_all_finite(act)
+    mtx_destroy(h)
+}
+
+test "matrix: always-visible forks, rewind shows all forks, and cross-fork combat" {
+    let dt = 1.0f32 / 60.0f32
+    let planes = MatrixPlanes.new()
+
+    // Build Branch 0 running slightly forward (short ~0.5s history).
+    let sim = MatrixSim.new(DEFAULT_SEED)?
+    sim.set_input(0.0f32, -1.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    for _ in 0..30u32 {
+        sim.step(dt)?
+    }
+
+    // Rewind to early cursor and fork Branch 1.
+    sim.scrub_history(2u32)?
+    let b1 = sim.fork_timeline()?
+    assert b1 == 1u32
+    // Stand near Branch 0's path and advance > 4.0s past Branch 0's end_t (~0.5s).
+    sim.set_input(0.0f32, 0.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    for _ in 0..270u32 {
+        sim.step(dt)?
+    }
+
+    // 1) Always-visible forks: Branch 0 stays active_flag == 1.0 past end_t + 3.0s.
+    sim.pack_planes(mut planes)?
+    assert planes.ghost_players.len() == GHOST_PLAYER_STRIDE
+    assert planes.ghost_players[14] == 1.0f32
+    assert planes.ghost_players[13] >= 0.8f32
+    assert_all_finite(planes.ghost_players.view_of())
+
+    // 2) Fork Branch 2 as well, then rewind and confirm BOTH forks remain visible with trails.
+    let b2 = sim.fork_timeline()?
+    assert b2 == 2u32
+    assert sim.branch_count() == 3u32
+    sim.set_input(1.0f32, 0.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: true, jump_pressed: false })
+    for _ in 0..40u32 {
+        sim.step(dt)?
+    }
+    sim.set_rewinding(true)
+    for _ in 0..10u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    assert planes.ghost_players.len() == 2u64 * GHOST_PLAYER_STRIDE
+    assert planes.ghost_players[14] == 1.0f32
+    assert planes.ghost_players[GHOST_PLAYER_STRIDE + 14u64] == 1.0f32
+    assert planes.ghost_players[13] >= 0.9f32
+    assert planes.trails.len() >= TRAIL_STRIDE
+    sim.set_rewinding(false)
+
+    // 3) Cross-fork physical interaction: kick/punch a forked clone launches it > 0.5m,
+    //    and rewinding smoothly restores it back to its recorded timeline!
+    let combat = MatrixSim.new(DEFAULT_SEED)?
+    // Branch 0 stands still at spawn (0, 0, 2.2) for ~0.5s.
+    combat.set_input(0.0f32, 0.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    for _ in 0..30u32 {
+        combat.step(dt)?
+    }
+    combat.scrub_history(2u32)?
+    let _ = combat.fork_timeline()?
+    // Move Branch 1 slightly in front (toward +Z) so aiming -Z hits Branch 0 cleanly.
+    combat.set_input(0.0f32, 1.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    for _ in 0..12u32 {
+        combat.step(dt)?
+    }
+    combat.set_input(0.0f32, 0.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    combat.pack_planes(mut planes)?
+    let gx0 = planes.ghost_players[0]
+    let gz0 = planes.ghost_players[2]
+    let hits = combat.kick(0.0f32, 0.0f32, -1.0f32)?
+    assert hits >= 1u32
+    for _ in 0..20u32 {
+        combat.step(dt)?
+    }
+    combat.pack_planes(mut planes)?
+    let ddx = planes.ghost_players[0] - gx0
+    let ddz = planes.ghost_players[2] - gz0
+    let disp = std.f32.sqrt(ddx * ddx + ddz * ddz)
+    assert disp > 0.5f32
+    assert planes.ghost_players[13] >= 0.9f32
+
+    // Rewind restores the displaced fork back to its recorded timeline position (near spawn 0, 2.2).
+    combat.set_rewinding(true)
+    for _ in 0..12u32 {
+        combat.step(dt)?
+    }
+    combat.pack_planes(mut planes)?
+    assert abs_f32(planes.ghost_players[0]) < 0.25f32
+    assert abs_f32(planes.ghost_players[2] - 2.2f32) < 0.25f32
+    assert planes.ghost_players[14] == 1.0f32
+    assert_all_finite(planes.ghost_players.view_of())
+}
+
+test "matrix: enemy agents LOS AI, player and agent ragdoll recovery, ladders, and agent ABI" {
+    let dt = 1.0f32 / 60.0f32
+    let planes = MatrixPlanes.new()
+
+    // 1) Agents exist and LOS is blocked by cover walls vs clear in open lobby.
+    let sim = MatrixSim.new(DEFAULT_SEED)?
+    assert sim.agent_count() == 4u32
+    assert has_line_of_sight(sim, 0.0f32, 1.35f32, 2.2f32, 0.0f32, 1.35f32, -2.0f32)?
+    assert !has_line_of_sight(sim, -6.5f32, 1.35f32, 8.0f32, -6.5f32, 1.35f32, 13.0f32)?
+
+    // 2) Agent spotting Neo pursues, kicks Neo into ragdoll mode (control locked), and Neo recovers.
+    let rag_sim = MatrixSim.new(DEFAULT_SEED)?
+    rag_sim.p_px = 6.0f32
+    rag_sim.p_py = 0.0f32
+    rag_sim.p_pz = -10.5f32
+    rag_sim.p_vx = 0.0f32
+    rag_sim.p_vy = 0.0f32
+    rag_sim.p_vz = 0.0f32
+    let act12: [f32; 12] = [0.0f32; 12]
+    let saw_ragdoll = false
+    let lock_verified = false
+    let chased = false
+    for _ in 0..320u32 {
+        rag_sim.step(dt)?
+        if (rag_sim.agents[0].px < 10.5f32) {
+            chased = true
+        }
+        let n_act = rag_sim.read_player_action(mut act12)
+        assert n_act == 12u32
+        if (!saw_ragdoll && act12[8] > 0.0f32 && act12[1] == ACRO_RAGDOLL) {
+            saw_ragdoll = true
+            let dash_locked = rag_sim.dash(1.0f32, 0.0f32)
+            let punch_locked = rag_sim.punch(0.0f32, 0.0f32, -1.0f32)?
+            lock_verified = (dash_locked == 0u32 && punch_locked == 0u32)
+        }
+        if (saw_ragdoll && act12[8] <= 0.0f32) {
+            break
+        }
+    }
+    assert chased
+    assert saw_ragdoll
+    assert lock_verified
+    let _ = rag_sim.read_player_action(mut act12)
+    assert act12[8] == 0.0f32
+    assert act12[1] == ACRO_NONE
+    // Control restored after recovery.
+    assert rag_sim.dash(1.0f32, 0.0f32) == 1u32
+
+    // 3) Player kicking an Agent puts it into Agent Ragdoll mode and displaces it > 0.5m.
+    let k_sim = MatrixSim.new(DEFAULT_SEED)?
+    k_sim.p_px = 13.1f32
+    k_sim.p_py = 0.0f32
+    k_sim.p_pz = -10.5f32
+    k_sim.pack_planes(mut planes)?
+    let ax0 = planes.agents[0]
+    let az0 = planes.agents[2]
+    let kh = k_sim.kick(-1.0f32, 0.0f32, 0.0f32)?
+    assert kh >= 1u32
+    k_sim.pack_planes(mut planes)?
+    assert planes.agents[10] == ACRO_RAGDOLL
+    assert decode_agent_alert(planes.agents[14]) == 3u32
+    for _ in 0..25u32 {
+        k_sim.step(dt)?
+    }
+    k_sim.pack_planes(mut planes)?
+    let adx = planes.agents[0] - ax0
+    let adz = planes.agents[2] - az0
+    assert std.f32.sqrt(adx * adx + adz * adz) > 0.5f32
+
+    // 4) Climbing Ladder 1 (-13.5, z=-8.35) lifts Neo onto West Balcony (y >= 2.7m).
+    let l_sim = MatrixSim.new(DEFAULT_SEED)?
+    l_sim.agents = []
+    l_sim.p_px = -13.5f32
+    l_sim.p_py = 0.0f32
+    l_sim.p_pz = -7.8f32
+    l_sim.set_input(0.0f32, -1.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    l_sim.step(dt)?
+    let _ = l_sim.read_player_action(mut act12)
+    assert act12[11] > 0.5f32
+    assert act12[1] == ACRO_CLIMB
+    for _ in 0..60u32 {
+        l_sim.step(dt)?
+        let _ = l_sim.read_player_action(mut act12)
+        if (act12[11] < 0.5f32) {
+            l_sim.set_input(0.0f32, 0.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+            break
+        }
+    }
+    l_sim.pack_planes(mut planes)?
+    assert planes.player[1] >= 2.7f32
+    assert_all_finite(planes.player.view_of())
+    assert_all_finite(planes.agents.view_of())
+
+    // 5) WASM export round-trip for mtx_agent_count, mtx_read_agents, mtx_spawn_agent.
+    let h = mtx_init(DEFAULT_SEED)
+    assert h != 0u64
+    assert mtx_agent_count(h) == 4u32
+    let ag_buf: [f32; 64] = [0.0f32; 64]
+    assert mtx_read_agents(h, mut ag_buf) == 64u32
+    assert_all_finite(ag_buf)
+    assert mtx_spawn_agent(h) == 5u32
+    assert mtx_agent_count(h) == 5u32
+    let empty_ag: [f32; 0] = []
+    assert mtx_read_agents(h, mut empty_ag) == 80u32
+    mtx_destroy(h)
+}
+
+test "matrix: directional jumps, momentum strikes, and physical katanas" {
+    let dt = 1.0f32 / 60.0f32
+    let planes = MatrixPlanes.new()
+
+    // 1) Directional jump while holding +X adds real +X horizontal launch velocity.
+    let dj_sim = MatrixSim.new(DEFAULT_SEED)?
+    dj_sim.set_input(1.0f32, 0.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: true })
+    for _ in 0..5u32 {
+        dj_sim.step(dt)?
+    }
+    dj_sim.pack_planes(mut planes)?
+    assert planes.player[3] > 2.5f32
+    assert planes.player[4] > 4.0f32
+
+    // 2) Momentum-powered strike: sprinting kick hits crate harder than stationary kick.
+    // Front-left crate (-1.6, 0.30, 0.4) is body index 28.
+    let crate_row = 28u64 * BODY_STRIDE
+    let still_sim = MatrixSim.new(DEFAULT_SEED)?
+    still_sim.p_px = -1.6f32
+    still_sim.p_py = 0.0f32
+    still_sim.p_pz = 2.0f32
+    still_sim.p_vx = 0.0f32
+    still_sim.p_vy = 0.0f32
+    still_sim.p_vz = 0.0f32
+    let still_hits = still_sim.kick(0.0f32, 0.0f32, -1.0f32)?
+    assert still_hits >= 1u32
+    still_sim.pack_planes(mut planes)?
+    let still_spd = planes.bodies[crate_row + 12u64]
+
+    let sprint_sim = MatrixSim.new(DEFAULT_SEED)?
+    sprint_sim.p_px = -1.6f32
+    sprint_sim.p_py = 0.0f32
+    sprint_sim.p_pz = 2.0f32
+    sprint_sim.p_vx = 0.0f32
+    sprint_sim.p_vy = 0.0f32
+    sprint_sim.p_vz = -9.5f32
+    let sprint_hits = sprint_sim.kick(0.0f32, 0.0f32, -1.0f32)?
+    assert sprint_hits >= 1u32
+    sprint_sim.pack_planes(mut planes)?
+    let sprint_spd = planes.bodies[crate_row + 12u64]
+    assert sprint_spd > still_spd + 4.0f32
+
+    // 3) Sideways movement redirects strike trajectory along +X.
+    let side_sim = MatrixSim.new(DEFAULT_SEED)?
+    side_sim.p_px = -1.6f32
+    side_sim.p_py = 0.0f32
+    side_sim.p_pz = 2.0f32
+    side_sim.set_input(1.0f32, 0.0f32, 0.0f32, 0.0f32, MoveFlags { sprint: false, jump_pressed: false })
+    let side_hits = side_sim.kick(0.0f32, 0.0f32, -1.0f32)?
+    assert side_hits >= 1u32
+    side_sim.pack_planes(mut planes)?
+    let cx_before = planes.bodies[crate_row]
+    side_sim.step(dt)?
+    side_sim.step(dt)?
+    side_sim.pack_planes(mut planes)?
+    assert planes.bodies[crate_row] > cx_before + 0.08f32
+
+    // 4) Katana pickup sets player[12] == 2.0 and punch performs extended-reach slash ragdolling an Agent.
+    let kat_sim = MatrixSim.new(DEFAULT_SEED)?
+    // Katana 0 is near spawn at (1.2, 0.20, 1.8).
+    kat_sim.p_px = 1.2f32
+    kat_sim.p_py = 0.0f32
+    kat_sim.p_pz = 2.4f32
+    let grabbed = kat_sim.grab_or_throw(0.0f32, -0.5f32, -0.86f32, 0.0f32)?
+    assert grabbed == 1u32
+    kat_sim.pack_planes(mut planes)?
+    assert planes.player[12] == 2.0f32
+
+    // Position near Agent 0 at (11.5, 0.0, -10.5) at 2.85m distance (beyond normal 2.4m punch, inside 3.4m Katana slash!).
+    kat_sim.p_px = 11.5f32
+    kat_sim.p_py = 0.0f32
+    kat_sim.p_pz = -7.65f32
+    kat_sim.step(dt)?
+    let k_hits = kat_sim.punch(0.0f32, 0.0f32, -1.0f32)?
+    assert k_hits >= 1u32
+    kat_sim.step(dt)?
+    kat_sim.pack_planes(mut planes)?
+    assert planes.agents[10] == ACRO_RAGDOLL
+    assert decode_agent_alert(planes.agents[14]) == 3u32
+    assert planes.trails.len() >= TRAIL_STRIDE
+    assert_all_finite(planes.player.view_of())
+    assert_all_finite(planes.agents.view_of())
+
+    // 5) mtx_spawn_prop(h, 8) spawns a Katana cleanly via WASM ABI.
+    let h = mtx_init(DEFAULT_SEED)
+    assert h != 0u64
+    let before = mtx_body_count(h)
+    mtx_spawn_prop(h, 8u32)
+    assert mtx_body_count(h) == before + 1u32
+    mtx_destroy(h)
+}
+
+priv fn decode_agent_alert(packed: f32) -> u32 {
+    packed.to_u32() % 8u32
+}
+
+priv fn decode_agent_limbs(packed: f32) -> u32 {
+    packed.to_u32() / 8u32
+}
+
+priv fn count_severed_limbs_moving(planes: MatrixPlanes) -> u32 {
+    let n_bodies = planes.bodies.len() / BODY_STRIDE
+    let moving: u32 = 0u32
+    for bi in 0..n_bodies {
+        let base = bi * BODY_STRIDE
+        if (planes.bodies[base + 11u64] == ROLE_SEVERED_LIMB && planes.bodies[base + 12u64] > 0.5f32) {
+            moving += 1u32
+        }
+    }
+    moving
+}
+
+priv fn count_severed_limbs(planes: MatrixPlanes) -> u32 {
+    let n_bodies = planes.bodies.len() / BODY_STRIDE
+    let found: u32 = 0u32
+    for bi in 0..n_bodies {
+        if (planes.bodies[bi * BODY_STRIDE + 11u64] == ROLE_SEVERED_LIMB) {
+            found += 1u32
+        }
+    }
+    found
+}
+
+test "matrix: killable agents, katana limb dismemberment, and rewind resurrection" {
+    let dt = 1.0f32 / 60.0f32
+    let planes = MatrixPlanes.new()
+
+    // 1) Repeated kicks kill Agent 0 (alert == 4) and it stays dead for 150 ticks.
+    let sim = MatrixSim.new(DEFAULT_SEED)?
+    for ai in 1..sim.agents.len() {
+        sim.agents[ai].px = -19.5f32
+        sim.agents[ai].pz = 19.5f32
+        sim.agents[ai].fire_cd = 999.0f32
+    }
+    sim.p_py = 0.0f32
+    for _ in 0..4u32 {
+        sim.p_px = sim.agents[0].px + 1.25f32
+        sim.p_py = sim.agents[0].py
+        sim.p_pz = sim.agents[0].pz
+        sim.p_vx = 0.0f32
+        sim.p_vy = 0.0f32
+        sim.p_vz = 0.0f32
+        let _ = sim.kick(-1.0f32, 0.0f32, 0.0f32)?
+        for _ in 0..28u32 {
+            sim.step(dt)?
+        }
+    }
+    sim.pack_planes(mut planes)?
+    assert decode_agent_alert(planes.agents[14]) == 4u32
+    assert planes.agents[10] == ACRO_RAGDOLL
+
+    // Confirm dead Agent stays dead and never gets up or attacks over 150 ticks.
+    let player_hit_after_death = false
+    sim.p_px = sim.agents[0].px + 1.0f32
+    sim.p_py = sim.agents[0].py
+    sim.p_pz = sim.agents[0].pz
+    sim.p_ragdoll_t = 0.0f32
+    sim.p_rag_invuln = 0.0f32
+    let act12: [f32; 12] = [0.0f32; 12]
+    for _ in 0..150u32 {
+        sim.step(dt)?
+        let _ = sim.read_player_action(mut act12)
+        if (act12[8] > 0.0f32) {
+            player_hit_after_death = true
+        }
+    }
+    assert !player_hit_after_death
+    sim.pack_planes(mut planes)?
+    assert decode_agent_alert(planes.agents[14]) == 4u32
+    assert planes.agents[10] == ACRO_RAGDOLL
+
+    // 2) Katana slash severs a limb, spawns physical ROLE_SEVERED_LIMB with nonzero velocity,
+    //    and high-aim head sever kills immediately; rewinding resurrects & restores limb_mask == 31.
+    let kat = MatrixSim.new(DEFAULT_SEED)?
+    kat.p_px = 1.2f32
+    kat.p_py = 0.0f32
+    kat.p_pz = 2.4f32
+    let grabbed = kat.grab_or_throw(0.0f32, -0.5f32, -0.86f32, 0.0f32)?
+    assert grabbed == 1u32
+    kat.step(dt)?
+
+    // Horizontal mid slash severs an arm limb without killing immediately.
+    kat.p_px = kat.agents[0].px
+    kat.p_py = kat.agents[0].py
+    kat.p_pz = kat.agents[0].pz + 2.2f32
+    let s1 = kat.punch(0.0f32, 0.0f32, -1.0f32)?
+    assert s1 >= 1u32
+    kat.pack_planes(mut planes)?
+    assert decode_agent_limbs(planes.agents[14]) < 31u32
+    assert count_severed_limbs_moving(planes) >= 1u32
+    assert_all_finite(planes.bodies.view_of())
+    assert_all_finite(planes.agents.view_of())
+
+    // Wait out cooldown and perform high-aim slash to decapitate -> instant kill!
+    for _ in 0..24u32 {
+        kat.step(dt)?
+    }
+    kat.p_px = kat.agents[0].px
+    kat.p_py = kat.agents[0].py
+    kat.p_pz = kat.agents[0].pz + 2.1f32
+    let s2 = kat.punch(0.0f32, 0.45f32, -0.89f32)?
+    assert s2 >= 1u32
+    kat.pack_planes(mut planes)?
+    assert decode_agent_alert(planes.agents[14]) == 4u32
+    assert (decode_agent_limbs(planes.agents[14]) & LIMB_HEAD) == 0u32
+    assert count_severed_limbs(planes) >= 2u32
+
+    // Record a few post-kill ticks, then rewind back to frame 0 to resurrect & reattach limbs.
+    for _ in 0..6u32 {
+        kat.step(dt)?
+    }
+    kat.set_rewinding(true)
+    for _ in 0..80u32 {
+        kat.step(dt)?
+    }
+    kat.set_rewinding(false)
+    kat.pack_planes(mut planes)?
+    assert decode_agent_alert(planes.agents[14]) != 4u32
+    assert decode_agent_limbs(planes.agents[14]) == 31u32
+    assert count_severed_limbs(planes) == 0u32
+    assert_all_finite(planes.bodies.view_of())
+    assert_all_finite(planes.agents.view_of())
+}

@@ -18,6 +18,7 @@ export default defineConfig({
 						neoncity: resolve(rootDir, "neoncity/index.html"),
 						robot: resolve(rootDir, "robot/index.html"),
 						tesseract: resolve(rootDir, "tesseract/index.html"),
+						matrix: resolve(rootDir, "matrix/index.html"),
 					},
 				},
 			},

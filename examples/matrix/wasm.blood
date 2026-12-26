@@ -1,0 +1,1005 @@
+namespace examples.matrix
+
+struct WasmMatrixApp {
+    sim: MatrixSim
+    planes: MatrixPlanes
+}
+
+priv fn copy_f32_slice(src: [f32], mut dst: [f32]) -> u32 {
+    if (dst.len() == 0u64) {
+        return src.len().to_u32()
+    }
+    let n = if (src.len() < dst.len()) { src.len() } else { dst.len() }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    n.to_u32()
+}
+
+priv fn copy_str_to_slice(src: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(src)
+    let total = bytes.len()
+    if (out.len() == 0u64) {
+        return total.to_u32()
+    }
+    let n = if (total < out.len()) { total } else { out.len() }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_u32()
+}
+
+@export("mtx_init")
+pub fn mtx_init(seed: u64) -> u64 {
+    let sim = MatrixSim.new(seed) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let planes = MatrixPlanes.new()
+    sim.pack_planes(mut planes) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let app = WasmMatrixApp { sim: move sim, planes: move planes }
+    std.hot.box_new<WasmMatrixApp>(move app)
+}
+
+@export("mtx_destroy")
+pub fn mtx_destroy(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let _ = std.hot.try_box_drop<WasmMatrixApp>(handle)
+}
+
+@export("mtx_reset")
+pub fn mtx_reset(handle: u64, seed: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.reset(seed) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("mtx_step")
+pub fn mtx_step(handle: u64, dt: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.step(dt) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.tick_count()
+}
+
+@export("mtx_set_input")
+pub fn mtx_set_input(
+    handle: u64,
+    move_x: f32,
+    move_z: f32,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    sprint: u32,
+    jump_pressed: u32,
+) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.set_input(move_x, move_z, cam_yaw, cam_pitch, MoveFlags {
+        sprint: sprint != 0u32,
+        jump_pressed: jump_pressed != 0u32,
+    })
+}
+
+@export("mtx_set_jump_hold")
+pub fn mtx_set_jump_hold(handle: u64, held: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.set_jump_hold(held != 0u32)
+}
+
+@export("mtx_punch")
+pub fn mtx_punch(handle: u64, aim_x: f32, aim_y: f32, aim_z: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    let res = app.sim.punch(aim_x, aim_y, aim_z) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+    res
+}
+
+@export("mtx_kick")
+pub fn mtx_kick(handle: u64, aim_x: f32, aim_y: f32, aim_z: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    let res = app.sim.kick(aim_x, aim_y, aim_z) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+    res
+}
+
+@export("mtx_grab_or_throw")
+pub fn mtx_grab_or_throw(handle: u64, aim_x: f32, aim_y: f32, aim_z: f32, charge: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    let res = app.sim.grab_or_throw(aim_x, aim_y, aim_z, charge) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    res
+}
+
+@export("mtx_set_throw_charge")
+pub fn mtx_set_throw_charge(handle: u64, charge: f32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.set_throw_charge(charge)
+}
+
+@export("mtx_dash")
+pub fn mtx_dash(handle: u64, dir_x: f32, dir_z: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    let res = app.sim.dash(dir_x, dir_z)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+    res
+}
+
+@export("mtx_shockwave")
+pub fn mtx_shockwave(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    let res = app.sim.shockwave() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+    res
+}
+
+@export("mtx_drop_held")
+pub fn mtx_drop_held(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.drop_held()
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("mtx_set_time_scale")
+pub fn mtx_set_time_scale(handle: u64, scale: f32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.set_time_scale(scale)
+}
+
+@export("mtx_set_bullet_time")
+pub fn mtx_set_bullet_time(handle: u64, on: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.set_bullet_time(on != 0u32)
+}
+
+@export("mtx_set_neo_boost")
+pub fn mtx_set_neo_boost(handle: u64, on: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.set_neo_boost(on != 0u32)
+}
+
+@export("mtx_set_rewinding")
+pub fn mtx_set_rewinding(handle: u64, on: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.set_rewinding(on != 0u32)
+}
+
+@export("mtx_scrub_history")
+pub fn mtx_scrub_history(handle: u64, cursor: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.scrub_history(cursor) catch {
+        err => { let _ = err },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("mtx_set_paused")
+pub fn mtx_set_paused(handle: u64, paused: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.set_paused(paused != 0u32)
+}
+
+@export("mtx_fork_timeline")
+pub fn mtx_fork_timeline(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    let bi = app.sim.fork_timeline() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return bi
+        },
+    }
+    bi
+}
+
+@export("mtx_switch_branch")
+pub fn mtx_switch_branch(handle: u64, branch_idx: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    let bi = app.sim.switch_branch(branch_idx) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return bi
+        },
+    }
+    bi
+}
+
+@export("mtx_clear_forks")
+pub fn mtx_clear_forks(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.clear_forks()
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("mtx_read_branches_json")
+pub fn mtx_read_branches_json(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_str_to_slice(app.sim.read_branches_json(), mut out)
+}
+
+@export("mtx_fire_volley")
+pub fn mtx_fire_volley(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.fire_volley() catch {
+        err => { let _ = err },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("mtx_spawn_prop")
+pub fn mtx_spawn_prop(handle: u64, role: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.spawn_prop(role) catch {
+        err => { let _ = err },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("mtx_rebuild_towers")
+pub fn mtx_rebuild_towers(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.rebuild_towers() catch {
+        err => { let _ = err },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("mtx_set_highlight")
+pub fn mtx_set_highlight(handle: u64, entity_idx: u32) {
+    if (handle == 0u64) {
+        return
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.highlight_entity(entity_idx)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("mtx_body_count")
+pub fn mtx_body_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    (app.planes.bodies.len() / BODY_STRIDE).to_u32()
+}
+
+@export("mtx_agent_count")
+pub fn mtx_agent_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.agent_count()
+}
+
+@export("mtx_spawn_agent")
+pub fn mtx_spawn_agent(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    let count = app.sim.spawn_agent() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+    count
+}
+
+@export("mtx_ghost_player_count")
+pub fn mtx_ghost_player_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    (app.planes.ghost_players.len() / GHOST_PLAYER_STRIDE).to_u32()
+}
+
+@export("mtx_ghost_body_count")
+pub fn mtx_ghost_body_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    (app.planes.ghost_bodies.len() / GHOST_BODY_STRIDE).to_u32()
+}
+
+@export("mtx_trail_count")
+pub fn mtx_trail_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    (app.planes.trails.len() / TRAIL_STRIDE).to_u32()
+}
+
+@export("mtx_audio_cue_count")
+pub fn mtx_audio_cue_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.peek_audio_cue_count()
+}
+
+@export("mtx_read_bodies")
+pub fn mtx_read_bodies(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_f32_slice(app.planes.bodies.view_of(), mut out)
+}
+
+@export("mtx_read_player")
+pub fn mtx_read_player(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_f32_slice(app.planes.player.view_of(), mut out)
+}
+
+@export("mtx_read_agents")
+pub fn mtx_read_agents(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_f32_slice(app.planes.agents.view_of(), mut out)
+}
+
+@export("mtx_read_player_action")
+pub fn mtx_read_player_action(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.read_player_action(mut out)
+}
+
+@export("mtx_read_ghost_players")
+pub fn mtx_read_ghost_players(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_f32_slice(app.planes.ghost_players.view_of(), mut out)
+}
+
+@export("mtx_read_ghost_bodies")
+pub fn mtx_read_ghost_bodies(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_f32_slice(app.planes.ghost_bodies.view_of(), mut out)
+}
+
+@export("mtx_read_trails")
+pub fn mtx_read_trails(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_f32_slice(app.planes.trails.view_of(), mut out)
+}
+
+@export("mtx_read_telemetry")
+pub fn mtx_read_telemetry(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_f32_slice(app.planes.telemetry.view_of(), mut out)
+}
+
+@export("mtx_read_audio_cues")
+pub fn mtx_read_audio_cues(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    if (out.len() == 0u64) {
+        return app.sim.peek_audio_cue_len()
+    }
+    let cues = app.sim.drain_audio_cues()
+    copy_f32_slice(cues.view_of(), mut out)
+}
+
+@export("mtx_script_count")
+pub fn mtx_script_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.script_count()
+}
+
+@export("mtx_script_get_enabled")
+pub fn mtx_script_get_enabled(handle: u64, slot_id: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    if (app.sim.script_get_enabled(slot_id)) { 1u32 } else { 0u32 }
+}
+
+@export("mtx_script_set_enabled")
+pub fn mtx_script_set_enabled(handle: u64, slot_id: u32, enabled: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    if (app.sim.script_set_enabled(slot_id, enabled != 0u32)) { 1u32 } else { 0u32 }
+}
+
+@export("mtx_script_get_name")
+pub fn mtx_script_get_name(handle: u64, slot_id: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_read_name(slot_id), mut out)
+}
+
+@export("mtx_script_get_source")
+pub fn mtx_script_get_source(handle: u64, slot_id: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_read_source(slot_id), mut out)
+}
+
+@export("mtx_script_set_source")
+pub fn mtx_script_set_source(handle: u64, slot_id: u32, enabled: u32, src: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let text = std.text.from_utf8_slice(src) catch {
+        std.Malformed { .. } => return 0u32,
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    if (app.sim.script_upsert(slot_id, enabled != 0u32, text)) { 1u32 } else { 0u32 }
+}
+
+@export("mtx_script_get_error")
+pub fn mtx_script_get_error(handle: u64, slot_id: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_read_error(slot_id), mut out)
+}
+
+@export("mtx_script_read_status")
+pub fn mtx_script_read_status(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_status_json(), mut out)
+}
+
+@export("mtx_script_runs")
+pub fn mtx_script_runs(handle: u64, slot_id: u32) -> u64 {
+    if (handle == 0u64) {
+        return 0u64
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u64
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    app.sim.script_runs(slot_id)
+}
+
+@export("mtx_ecs_summary")
+pub fn mtx_ecs_summary(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_summary_json(), mut out)
+}
+
+@export("mtx_ecs_archetype")
+pub fn mtx_ecs_archetype(handle: u64, arch_id: u32, offset: u32, limit: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_archetype_entities_json(arch_id, offset.to_u64(), limit.to_u64()), mut out)
+}
+
+@export("mtx_ecs_entity")
+pub fn mtx_ecs_entity(handle: u64, entity_raw: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_entity_json(entity_raw), mut out)
+}
+
+@export("mtx_ecs_set_floats")
+pub fn mtx_ecs_set_floats(handle: u64, entity_raw: u64, comp_raw: u32, vals: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_floats(entity_raw, comp_raw, vals)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("mtx_ecs_set_word")
+pub fn mtx_ecs_set_word(handle: u64, entity_raw: u64, comp_raw: u32, value: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_word(entity_raw, comp_raw, value)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("mtx_ecs_set_bytes")
+pub fn mtx_ecs_set_bytes(handle: u64, entity_raw: u64, comp_raw: u32, bytes: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_bytes(entity_raw, comp_raw, bytes)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("mtx_ecs_set_enabled")
+pub fn mtx_ecs_set_enabled(handle: u64, entity_raw: u64, comp_raw: u32, enabled: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_enabled(entity_raw, comp_raw, enabled != 0u32)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("mtx_ecs_toggle_component")
+pub fn mtx_ecs_toggle_component(handle: u64, entity_raw: u64, comp_raw: u32, add: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    if (!app.sim.w.inspect_toggle_component(entity_raw, comp_raw, add != 0u32)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, comp_raw) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("mtx_ecs_despawn")
+pub fn mtx_ecs_despawn(handle: u64, entity_raw: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmMatrixApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmMatrixApp>(handle, move app) }
+    if (!app.sim.can_inspect_despawn(entity_raw)) {
+        return 0u32
+    }
+    if (!app.sim.w.inspect_despawn(entity_raw)) {
+        return 0u32
+    }
+    app.sim.sync_after_world_edit(entity_raw, 0u32) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}

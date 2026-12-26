@@ -1,0 +1,12 @@
+Package {
+    name: "example-matrix"
+    entry: "examples.matrix.main"
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+        Dep { name: "cells.physics", source: .Path { path: "../../pkg/cells-physics" } }
+        Dep { name: "plasmascript", source: .Path { path: "../../pkg/plasmascript" } }
+    ]
+    ffi: Ffi {
+        symbols: ["mtx_*"]
+    }
+}
