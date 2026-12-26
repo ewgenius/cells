@@ -13,9 +13,9 @@ test "ABI v2 strides, dense blood cells, intact skin gate, severed veins, bleedi
         sim.step()?
     }
     let base = sim.telemetry()?
-    assert base.erythrocytes >= 400u32
-    assert base.thrombocytes >= 80u32
-    assert base.leukocytes >= 48u32
+    assert base.erythrocytes >= 1000u32
+    assert base.thrombocytes >= 200u32
+    assert base.leukocytes >= 120u32
     assert base.avg_o2 > 0.2
     assert base.avg_pressure > 80.0
     assert base.avg_temp_c >= 35.0 && base.avg_temp_c <= 39.0
@@ -745,4 +745,170 @@ test "moderate cut bleeds visibly and heals naturally via thrombocytes without k
     assert after.alive_lobes == 4u32
     assert after.clots_sealed >= 1u32
     assert after.avg_health > 0.70
+}
+
+test "no marrow organs exist and TOOL_SURGE generates new blood cells inside the nearest heart" {
+    let sim = BloodSim.new(0x5026_BEA7u64, 1u32)?
+    let planes = RenderPlanes.new()
+    let counts: [u32; 3] = [1u32, 4u32, 6u32]
+    for n in counts {
+        sim.reset(n)?
+        sim.pack_planes(mut planes)?
+        let oi: u64 = 0u64
+        while (oi < planes.organs.len()) {
+            assert planes.organs[oi + 3u64] != 3.0
+            oi += ORGAN_STRIDE
+        }
+    }
+
+    sim.reset(4u32)?
+    let hub_map: Map<u32, bool> = Map.new()
+    for ve in sim.vessel_ids {
+        if (!sim.w.is_alive(ve)) { continue }
+        let bs = sim.w.get_bytes(ve, sim.c_meta)?
+        if ((bs[3] & FLAG_HEART_HUB) != 0u8) {
+            hub_map.insert(ve.index(), true)
+        }
+    }
+    assert hub_map.len() >= 1u64
+
+    let before: Map<u32, bool> = Map.new()
+    sim.w.query_for_each_entity(sim.q_cells) { eid => before.insert(eid.index(), true) }?
+
+    assert sim.apply_tool(TOOL_SURGE, 640.0, 396.0)? == TOOL_RES_OK
+
+    let spawned: u64 = 0u64
+    let after_cells: Vec<cells.EntityId> = []
+    sim.w.query_for_each_entity(sim.q_cells) { eid => after_cells.push(eid) }?
+    for ce in after_cells {
+        if (before.lookup(ce.index()) ?? false) { continue }
+        let bs = sim.w.get_bytes(ce, sim.c_meta)?
+        let aux = std.bytes.load_u32_le(bs, 4u64)
+        let src_idx = aux & 0xFFFFu32
+        assert (hub_map.lookup(src_idx) ?? false)
+        let seg_t = sim.w.get_float_lane(ce, sim.c_flow, 0u64)?
+        assert seg_t >= 0.0 && seg_t <= 0.10
+        spawned += 1u64
+    }
+    assert spawned >= 20u64
+}
+
+test "leukocytes decay toward resting baseline when calm and rebound inside hearts under infection" {
+    let sim = BloodSim.new(0x1E0C_0C77u64, 4u32)?
+    assert sim.apply_tool(TOOL_SURGE, 640.0, 396.0)? == TOOL_RES_OK
+    let peak_wbc = sim.telemetry()?.leukocytes
+
+    for _ in 0..420 {
+        sim.step()?
+    }
+    let after_calm = sim.telemetry()?
+    assert after_calm.leukocytes + 15u32 < peak_wbc
+    assert after_calm.leukocytes >= 32u32
+
+    for _ in 0..1800 {
+        sim.step()?
+    }
+    let after_long = sim.telemetry()?
+    assert after_long.leukocytes == 32u32
+
+    assert sim.apply_cut_segment(500.0, 290.0, 660.0, 380.0)?
+    assert sim.apply_tool(TOOL_BACTERIA, 580.0, 335.0)? == TOOL_RES_OK
+    for _ in 0..160 {
+        sim.step()?
+    }
+    let after_inf = sim.telemetry()?
+    assert after_inf.leukocytes > after_long.leukocytes
+}
+
+test "lobes breathe independently, resting O2 stays below 100%, and TOOL_BREATH ignores sealed-lung lobes" {
+    let sim = BloodSim.new(0xB2EA_7401u64, 4u32)?
+    for _ in 0..120 {
+        sim.step()?
+    }
+
+    let p_phase = RenderPlanes.new()
+    sim.pack_planes(mut p_phase)?
+    assert p_phase.lobes.len() == 4u64 * LOBE_STRIDE
+    let min_bp = p_phase.lobes[8u64]
+    let max_bp = p_phase.lobes[8u64]
+    for li in 1..4u64 {
+        let bp = p_phase.lobes[li * LOBE_STRIDE + 8u64]
+        if (bp < min_bp) { min_bp = bp }
+        if (bp > max_bp) { max_bp = bp }
+    }
+    assert max_bp - min_bp > 0.08
+
+    for _ in 0..240 {
+        sim.step()?
+    }
+    let calm_tel = sim.telemetry()?
+    assert calm_tel.avg_o2 >= 0.82 && calm_tel.avg_o2 <= 0.975
+
+    let p_calm = RenderPlanes.new()
+    sim.pack_planes(mut p_calm)?
+    for li in 0..4u64 {
+        assert p_calm.lobes[li * LOBE_STRIDE + 4u64] < 0.985
+    }
+
+    // Locate lung organs for lobe 0 and lobe 1
+    let lx0: f32 = 0.0
+    let ly0: f32 = 0.0
+    let found0 = false
+    let lx1: f32 = 0.0
+    let ly1: f32 = 0.0
+    let found1 = false
+    let oi: u64 = 0u64
+    while (oi < p_calm.organs.len()) {
+        if (p_calm.organs[oi + 3u64] == KIND_LUNG.to_f32()) {
+            let l_idx = p_calm.organs[oi + 4u64].to_u64()
+            if (l_idx == 0u64 && !found0) {
+                lx0 = p_calm.organs[oi]
+                ly0 = p_calm.organs[oi + 1u64]
+                found0 = true
+            } else if (l_idx == 1u64 && !found1) {
+                lx1 = p_calm.organs[oi]
+                ly1 = p_calm.organs[oi + 1u64]
+                found1 = true
+            }
+        }
+        oi += ORGAN_STRIDE
+    }
+    assert found0 && found1
+
+    let cx0 = p_calm.lobes[0u64]
+    let cy0 = p_calm.lobes[1u64]
+    let bx0 = cx0 - (lx0 - cx0) * 0.5
+    let by0 = cy0 - (ly0 - cy0) * 0.5
+
+    let cx1 = p_calm.lobes[LOBE_STRIDE]
+    let cy1 = p_calm.lobes[LOBE_STRIDE + 1u64]
+    let bx1 = cx1 - (lx1 - cx1) * 0.5
+    let by1 = cy1 - (ly1 - cy1) * 0.5
+
+    // Seal lobe 0's lung hole
+    assert sim.apply_tool(TOOL_BREATH, lx0, ly0)? == TOOL_RES_OK
+    for _ in 0..30 {
+        sim.step()?
+    }
+
+    let p_pre = RenderPlanes.new()
+    sim.pack_planes(mut p_pre)?
+    let o2_l0_before = p_pre.lobes[4u64]
+    let o2_l1_before = p_pre.lobes[LOBE_STRIDE + 4u64]
+
+    // Clicking Breath on sealed lobe 0 must be blocked and have zero O2 effect
+    assert sim.apply_tool(TOOL_BREATH, bx0, by0)? == TOOL_RES_BLOCKED
+    let p_post0 = RenderPlanes.new()
+    sim.pack_planes(mut p_post0)?
+    assert p_post0.lobes[4u64] <= o2_l0_before + 0.0001
+
+    // Clicking Breath on unsealed lobe 1 succeeds and boosts lobe 1's O2
+    assert sim.apply_tool(TOOL_BREATH, bx1, by1)? == TOOL_RES_OK
+    let p_post1 = RenderPlanes.new()
+    sim.pack_planes(mut p_post1)?
+    assert p_post1.lobes[LOBE_STRIDE + 4u64] > o2_l1_before + 0.04
+
+    // Unseal lobe 0's lung hole; clicking Breath on lobe 0 now succeeds
+    assert sim.apply_tool(TOOL_BREATH, lx0, ly0)? == TOOL_RES_OK
+    assert sim.apply_tool(TOOL_BREATH, bx0, by0)? == TOOL_RES_OK
 }

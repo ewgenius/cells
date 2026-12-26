@@ -96,7 +96,7 @@ priv fn run_headless(creatures: u32, show_browser_hint: bool) -> u8 needs { std.
     }
     write_line("  links: count=${planes.links.len() / LINK_STRIDE} max_len=$max_link_len severed_vessels=$severed_segs")
 
-    // Trigger a marrow surge to flush fresh erythrocytes, thrombocytes, and leukocytes.
+    // Trigger a cardiac surge to pump fresh erythrocytes, thrombocytes, and leukocytes from the nearest heart.
     let _ = sim.apply_tool(TOOL_SURGE, 640.0, 360.0)?
     for _ in 0..60 {
         sim.step()?

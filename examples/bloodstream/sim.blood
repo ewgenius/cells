@@ -14,7 +14,6 @@ pub const MAX_LOBES: u32 = 12u32
 pub const KIND_LOBE: u8 = 0u8
 pub const KIND_HEART: u8 = 1u8
 pub const KIND_LUNG: u8 = 2u8
-pub const KIND_MARROW: u8 = 3u8
 pub const KIND_EYE: u8 = 4u8
 pub const KIND_MOUTH: u8 = 5u8
 pub const KIND_VESSEL: u8 = 6u8
@@ -58,19 +57,21 @@ const GRID_MAX_X: i8 = 2
 const GRID_MIN_Y: i8 = -1
 const GRID_MAX_Y: i8 = 1
 
-const RBC_PER_LOBE: u64 = 110u64
-const PLT_PER_LOBE: u64 = 24u64
-const WBC_PER_LOBE: u64 = 14u64
+const RBC_PER_LOBE: u64 = 280u64
+const PLT_PER_LOBE: u64 = 56u64
+const WBC_PER_LOBE: u64 = 32u64
+const WBC_REST_PER_LOBE: u64 = 8u64
+const WBC_ACTIVE_PER_LOBE: u64 = 38u64
 
 const CELL_SIZE: f32 = 64.0
 const DT: f32 = 1.0 / 60.0
 const TWO_PI: f32 = 6.2831853
 const MAX_WOUNDS: u64 = 64u64
 const MAX_BACTERIA: u64 = 180u64
-const MAX_PARTICLES: u64 = 380u64
-const MAX_ERYTHROCYTES: u64 = 1100u64
-const MAX_THROMBOCYTES: u64 = 280u64
-const MAX_LEUKOCYTES: u64 = 180u64
+const MAX_PARTICLES: u64 = 560u64
+const MAX_ERYTHROCYTES: u64 = 3600u64
+const MAX_THROMBOCYTES: u64 = 720u64
+const MAX_LEUKOCYTES: u64 = 420u64
 const AOI_WOUND_RADIUS: f32 = 120.0
 const BACTERIA_WOUND_RADIUS: f32 = 56.0
 const WOUND_CLOT_BLOCK: f32 = 0.72
@@ -1656,12 +1657,12 @@ priv fn spawn_lobe(
     let e = s.w.spawn_with([s.c_pos, s.c_phys, s.c_flow, s.c_vitals, s.c_anim, s.c_meta, s.c_lobe])?
     let flags = if (accessory_id == 1u32) { FLAG_GLASSES } else { 0u8 }
     let h_phase = wrap_unit(idx.to_f32() * 0.14)
-    let b_phase = wrap_unit(idx.to_f32() * 0.08)
+    let b_phase = rng_range(mut s, 0.0, 1.0)
     let spawn_anim = if (is_grafted) { 0.0 } else { 1.0 }
     let hw_enc = encode_lobe_dim(hw)
     let hh_enc = encode_lobe_dim(hh)
     s.w.set_floats(e, s.c_pos, [cx, cy])?
-    s.w.set_floats(e, s.c_phys, [0.92, 1.0, 0.0, h_phase])?
+    s.w.set_floats(e, s.c_phys, [0.90, 1.0, 0.0, h_phase])?
     s.w.set_floats(e, s.c_flow, [b_phase, 0.0, 0.0, packed_flags])?
     s.w.set_floats(e, s.c_vitals, [120.0, 37.0, 1.0, 0.0])?
     s.w.set_floats(e, s.c_anim, [spawn_anim, 0.0])?
@@ -1754,14 +1755,14 @@ priv fn spawn_blood_cell(
     let py = sy + (dy - sy) * seg_t
     let ang = std.f32.atan2(dy - sy, dx - sx)
     let rad = if (kind == KIND_ERYTHROCYTE) {
-        rng_range(mut s, 5.2, 6.6)
+        rng_range(mut s, 4.6, 6.2)
     } else if (kind == KIND_THROMBOCYTE) {
-        rng_range(mut s, 3.8, 4.8)
+        rng_range(mut s, 3.4, 4.5)
     } else {
-        rng_range(mut s, 7.6, 9.2)
+        rng_range(mut s, 7.0, 8.6)
     }
     let o2 = if (kind == KIND_ERYTHROCYTE) { rng_range(mut s, 0.72, 0.96) } else { 0.85 }
-    let spd = rng_range(mut s, 0.78, 1.24)
+    let spd = rng_range(mut s, 0.72, 1.34)
     let ph = rng_range(mut s, 0.0, TWO_PI)
     s.w.set_floats(e, s.c_pos, [px, py])?
     s.w.set_floats(e, s.c_vel, [0.0, 0.0])?
@@ -2257,12 +2258,9 @@ priv fn spawn_single_lobe(
     face_r.push(mr)
 
     let lr = rng_range(mut s, 12.5, 15.5) * clamp_f32(organ_scale, 0.85, 1.05)
-    let br = rng_range(mut s, 12.5, 16.0) * clamp_f32(organ_scale, 0.85, 1.05)
 
     let lx = cx + rng_range(mut s, 0.28, 0.64) * hw
     let ly = cy + rng_range(mut s, -0.56, 0.08) * hh
-    let bx = cx + rng_range(mut s, -0.66, -0.26) * hw
-    let by = cy + rng_range(mut s, -0.18, 0.36) * hh
 
     let fn_len = face_x.len()
     for _ in 0..5 {
@@ -2270,23 +2268,13 @@ priv fn spawn_single_lobe(
             let (nlx, nly) = repel_point(lx, ly, face_x[fi], face_y[fi], face_r[fi] + lr + 12.0)
             lx = nlx
             ly = nly
-            let (nbx, nby) = repel_point(bx, by, face_x[fi], face_y[fi], face_r[fi] + br + 12.0)
-            bx = nbx
-            by = nby
         }
-        let (nlx2, nly2) = repel_point(lx, ly, bx, by, lr + br + 16.0)
-        lx = nlx2
-        ly = nly2
         lx = clamp_f32(lx, cx - 0.72 * hw, cx + 0.72 * hw)
         ly = clamp_f32(ly, cy - 0.72 * hh, cy + 0.72 * hh)
-        bx = clamp_f32(bx, cx - 0.72 * hw, cx + 0.72 * hw)
-        by = clamp_f32(by, cy - 0.72 * hh, cy + 0.72 * hh)
     }
 
     let lung = spawn_organ(mut s, lobe, lobe_idx.to_u8(), KIND_LUNG, lx, ly, lr, wrap_unit(lobe_idx.to_f32() * 0.09), lx - cx, ly - cy, 0.0, 0.0)?
-    let marrow = spawn_organ(mut s, lobe, lobe_idx.to_u8(), KIND_MARROW, bx, by, br, wrap_unit(lobe_idx.to_f32() * 0.21), bx - cx, by - cy, 0.0, 0.0)?
     s.organ_ids.push(lung)
-    s.organ_ids.push(marrow)
 
     let n_nodes: u64 = 12u64 + (rng_next_u64(mut s) % 3u64)
     let theta_off = rng_range(mut s, 0.0, TWO_PI)
@@ -2304,11 +2292,6 @@ priv fn spawn_single_lobe(
         if (d_l > lr + 8.0 && d_l < 62.0) {
             vx += (lx - vx) * 0.14
             vy += (ly - vy) * 0.14
-        }
-        let d_b = std.f32.sqrt((vx - bx) * (vx - bx) + (vy - by) * (vy - by))
-        if (d_b > br + 8.0 && d_b < 62.0) {
-            vx += (bx - vx) * 0.14
-            vy += (by - vy) * 0.14
         }
         for fi in 0..fn_len {
             let (nvx, nvy) = repel_point(vx, vy, face_x[fi], face_y[fi], face_r[fi] + 10.0)
@@ -2333,7 +2316,7 @@ priv fn spawn_single_lobe(
     let n_branches: u64 = 1u64 + (rng_next_u64(mut s) % 2u64)
     for bi in 0..n_branches {
         let (wx_ref, wy_ref) = if (bi == 0u64) {
-            (bx + rng_range(mut s, -10.0, 10.0), by + rng_range(mut s, -10.0, 10.0))
+            (cx + rng_range(mut s, -18.0, 18.0), cy + rng_range(mut s, -18.0, 18.0))
         } else {
             (lx + rng_range(mut s, -10.0, 10.0), ly + rng_range(mut s, -10.0, 10.0))
         }
@@ -3513,21 +3496,34 @@ pub fn BloodSim.apply_tool(mut s: BloodSim, tool: u32, wx: f32, wy: f32) -> u32 
             }
         }
         if (!toggled) {
-            s.breath_boost = 1.0
+            if (!is_inside_body(s, x, y)?) {
+                return TOOL_RES_FAIL
+            }
+            let (_, le) = nearest_lobe_entity(s, x, y)?
+            if (le.is_null() || !s.w.is_alive(le)) {
+                return TOOL_RES_FAIL
+            }
+            let lm = read_meta(s.w, le, s.c_meta)?
+            if (unpack_lobe_death(lm.aux_u32) != DEATH_NONE) {
+                return TOOL_RES_BLOCKED
+            }
+            let open_lungs: Vec<cells.EntityId> = []
             for oi in 0..on {
                 let oe = s.organ_ids[oi]
                 if (!s.w.is_alive(oe)) { continue }
                 let om = read_meta(s.w, oe, s.c_meta)?
-                if (om.kind != KIND_LUNG) { continue }
-                if (is_lung_pinched(s.w, oe, s.c_pinched)?) { continue }
-                let li = om.lobe_idx.to_u64()
-                if (li < s.lobe_ids.len() && s.w.is_alive(s.lobe_ids[li])) {
-                    let dc = unpack_lobe_death(read_meta(s.w, s.lobe_ids[li], s.c_meta)?.aux_u32)
-                    if (dc != DEATH_NONE) { continue }
+                if (om.kind != KIND_LUNG || om.lobe_idx != lm.lobe_idx) { continue }
+                if (!is_lung_pinched(s.w, oe, s.c_pinched)?) {
+                    open_lungs.push(oe)
                 }
+            }
+            if (open_lungs.is_empty()) {
+                return TOOL_RES_BLOCKED
+            }
+            for oe in open_lungs {
                 let lx = s.w.get_float_lane(oe, s.c_pos, 0u64)?
                 let ly = s.w.get_float_lane(oe, s.c_pos, 1u64)?
-                for _ in 0..4 {
+                for _ in 0..5 {
                     let ang = rng_range(mut s, 0.0, TWO_PI)
                     let spd = rng_range(mut s, 26.0, 62.0)
                     let _ = spawn_particle(
@@ -3537,64 +3533,129 @@ pub fn BloodSim.apply_tool(mut s: BloodSim, tool: u32, wx: f32, wy: f32) -> u32 
                     )?
                 }
             }
-            let ln = s.lobe_ids.len()
-            for li in 0..ln {
-                let le = s.lobe_ids[li]
-                if (!s.w.is_alive(le)) { continue }
-                let dc = unpack_lobe_death(read_meta(s.w, le, s.c_meta)?.aux_u32)
-                if (dc != DEATH_NONE) { continue }
-                let o2 = clamp_f32(s.w.get_float_lane(le, s.c_phys, 0u64)? + 0.14, 0.0, 1.0)
-                let bv = s.w.get_float_lane(le, s.c_phys, 1u64)?
-                let inf = s.w.get_float_lane(le, s.c_phys, 2u64)?
-                let hp = s.w.get_float_lane(le, s.c_phys, 3u64)?
-                s.w.set_floats(le, s.c_phys, [o2, bv, inf, hp])?
-            }
+            let o2 = clamp_f32(s.w.get_float_lane(le, s.c_phys, 0u64)? + 0.09, 0.0, 0.99)
+            let bv = s.w.get_float_lane(le, s.c_phys, 1u64)?
+            let inf = s.w.get_float_lane(le, s.c_phys, 2u64)?
+            let hp = s.w.get_float_lane(le, s.c_phys, 3u64)?
+            s.w.set_floats(le, s.c_phys, [o2, bv, inf, hp])?
+            let blink = s.w.get_float_lane(le, s.c_flow, 1u64)?
+            let panic = s.w.get_float_lane(le, s.c_flow, 2u64)?
+            let flags_f = s.w.get_float_lane(le, s.c_flow, 3u64)?
+            s.w.set_floats(le, s.c_flow, [0.08, blink, panic, flags_f])?
         }
         let triggers = s.w.drain_observer_triggers()
         s.hooks_fired += triggers.len()
         rebuild_grid_and_aoi(mut s)?
         return TOOL_RES_OK
     } else if (tool == TOOL_SURGE) {
-        let vn = nearest_vessel(s, x, y)?
-        if (!vn.is_null() && s.w.is_alive(vn)) {
-            let targets = s.w.relation_targets(vn, s.r_flows_into)
-            let dst = if (!targets.is_empty()) { targets[0] } else { vn }
-            let vm = read_meta(s.w, vn, s.c_meta)?
-            let c_rbc = s.w.query_count(s.q_erythro)?
-            let c_plt = s.w.query_count(s.q_thrombo)?
-            let c_wbc = s.w.query_count(s.q_leuko)?
-            let n_rbc = if (c_rbc + 12u64 <= MAX_ERYTHROCYTES) { 12u64 } else { 0u64 }
-            let n_plt = if (c_plt + 8u64 <= MAX_THROMBOCYTES) { 8u64 } else { 0u64 }
-            let n_wbc = if (c_wbc + 6u64 <= MAX_LEUKOCYTES) { 6u64 } else { 0u64 }
-            for _ in 0..n_rbc {
-                let _ = spawn_blood_cell(mut s, KIND_ERYTHROCYTE, vm.lobe_idx, vn, dst, rng_range(mut s, 0.0, 0.5))?
+        let best_live_h = cells.EntityId.null()
+        let best_live_d2: f32 = 1_000_000_000.0
+        let best_any_h = cells.EntityId.null()
+        let best_any_d2: f32 = 1_000_000_000.0
+        for oe in s.organ_ids {
+            if (!s.w.is_alive(oe)) { continue }
+            let om = read_meta(s.w, oe, s.c_meta)?
+            if (om.kind != KIND_HEART) { continue }
+            let hx_c = s.w.get_float_lane(oe, s.c_pos, 0u64)?
+            let hy_c = s.w.get_float_lane(oe, s.c_pos, 1u64)?
+            let dx_c = hx_c - x
+            let dy_c = hy_c - y
+            let d2_c = dx_c * dx_c + dy_c * dy_c
+            if (d2_c < best_any_d2) {
+                best_any_d2 = d2_c
+                best_any_h = oe
             }
-            for _ in 0..n_plt {
-                let _ = spawn_blood_cell(mut s, KIND_THROMBOCYTE, vm.lobe_idx, vn, dst, rng_range(mut s, 0.0, 0.5))?
+            let h_bpm_c = s.w.get_float_lane(oe, s.c_flow, 0u64)?
+            if (h_bpm_c > 0.5 && d2_c < best_live_d2) {
+                best_live_d2 = d2_c
+                best_live_h = oe
             }
-            for _ in 0..n_wbc {
-                let _ = spawn_blood_cell(mut s, KIND_LEUKOCYTE, vm.lobe_idx, vn, dst, rng_range(mut s, 0.0, 0.5))?
+        }
+        let heart = if (!best_live_h.is_null() && s.w.is_alive(best_live_h)) { best_live_h } else { best_any_h }
+        if (!heart.is_null() && s.w.is_alive(heart)) {
+            let hm = read_meta(s.w, heart, s.c_meta)?
+            let by_idx = build_entity_map(s.w)
+            let hub = match by_idx.lookup(hm.aux_u32) {
+                .Some(e) => if (s.w.is_alive(e)) { e } else { cells.EntityId.null() },
+                .None => cells.EntityId.null(),
             }
-            let vx = s.w.get_float_lane(vn, s.c_pos, 0u64)?
-            let vy = s.w.get_float_lane(vn, s.c_pos, 1u64)?
+            let hx = s.w.get_float_lane(heart, s.c_pos, 0u64)?
+            let hy = s.w.get_float_lane(heart, s.c_pos, 1u64)?
+
+            // Brief adrenaline BPM kick on living heart
+            let h_bpm = s.w.get_float_lane(heart, s.c_flow, 0u64)?
+            if (h_bpm > 0.5) {
+                let tilt_h = s.w.get_float_lane(heart, s.c_flow, 1u64)?
+                let shared_h = s.w.get_float_lane(heart, s.c_flow, 2u64)?
+                let hub_h = s.w.get_float_lane(heart, s.c_flow, 3u64)?
+                let ph_h = s.w.get_float_lane(heart, s.c_phys, 2u64)?
+                let rad_h = s.w.get_float_lane(heart, s.c_phys, 3u64)?
+                let next_bpm = clamp_f32(h_bpm + 15.0, 60.0, 195.0)
+                let bpm_norm = clamp_f32((next_bpm - 60.0) / 100.0, 0.0, 1.0)
+                s.w.set_floats(heart, s.c_phys, [bpm_norm, systole_curve(ph_h), ph_h, rad_h])?
+                s.w.set_floats(heart, s.c_flow, [next_bpm, tilt_h, shared_h, hub_h])?
+            }
+
+            if (!hub.is_null() && s.w.is_alive(hub)) {
+                let targets = s.w.relation_targets(hub, s.r_flows_into)
+                let tn = targets.len()
+                if (tn > 0u64) {
+                    let c_rbc = s.w.query_count(s.q_erythro)?
+                    let c_plt = s.w.query_count(s.q_thrombo)?
+                    let c_wbc = s.w.query_count(s.q_leuko)?
+                    let n_rbc = if (c_rbc + 28u64 <= MAX_ERYTHROCYTES) { 28u64 } else { 0u64 }
+                    let n_plt = if (c_plt + 16u64 <= MAX_THROMBOCYTES) { 16u64 } else { 0u64 }
+                    let n_wbc = if (c_wbc + 10u64 <= MAX_LEUKOCYTES) { 10u64 } else { 0u64 }
+                    for i in 0..n_rbc {
+                        let dst = targets[i % tn]
+                        if (s.w.is_alive(dst)) {
+                            let dli = read_meta(s.w, dst, s.c_meta)?.lobe_idx
+                            let _ = spawn_blood_cell(mut s, KIND_ERYTHROCYTE, dli, hub, dst, rng_range(mut s, 0.0, 0.08))?
+                        }
+                    }
+                    for i in 0..n_plt {
+                        let dst = targets[(i + 1u64) % tn]
+                        if (s.w.is_alive(dst)) {
+                            let dli = read_meta(s.w, dst, s.c_meta)?.lobe_idx
+                            let _ = spawn_blood_cell(mut s, KIND_THROMBOCYTE, dli, hub, dst, rng_range(mut s, 0.0, 0.08))?
+                        }
+                    }
+                    for i in 0..n_wbc {
+                        let dst = targets[(i + 2u64) % tn]
+                        if (s.w.is_alive(dst)) {
+                            let dli = read_meta(s.w, dst, s.c_meta)?.lobe_idx
+                            let _ = spawn_blood_cell(mut s, KIND_LEUKOCYTE, dli, hub, dst, rng_range(mut s, 0.0, 0.08))?
+                        }
+                    }
+                }
+            }
+
             for _ in 0..4 {
                 let ang = rng_range(mut s, 0.0, TWO_PI)
                 let spd = rng_range(mut s, 18.0, 42.0)
                 let _ = spawn_particle(
-                    mut s, KIND_GAS_PUFF, vx, vy,
+                    mut s, KIND_GAS_PUFF, hx, hy,
                     std.f32.cos(ang) * spd, std.f32.sin(ang) * spd,
                     0.95, 0.55, 5.5,
                 )?
             }
-            let target_li = vm.lobe_idx
+
+            let served = s.w.relation_targets(heart, s.r_pumps_for)
+            let served_map: Map<u32, bool> = Map.new()
+            for se in served {
+                if (s.w.is_alive(se)) {
+                    served_map.insert(se.index(), true)
+                }
+            }
             let ln = s.lobe_ids.len()
             for li in 0..ln {
                 let le = s.lobe_ids[li]
                 if (!s.w.is_alive(le)) { continue }
                 let lm = read_meta(s.w, le, s.c_meta)?
                 let dc = unpack_lobe_death(lm.aux_u32)
-                if (lm.lobe_idx == target_li || dc == DEATH_NONE) {
-                    let boost: f32 = if (lm.lobe_idx == target_li) { 0.12 } else { 0.04 }
+                let is_served = served_map.lookup(le.index()) ?? false
+                if (is_served || dc == DEATH_NONE) {
+                    let boost: f32 = if (is_served) { 0.12 } else { 0.04 }
                     let o2 = s.w.get_float_lane(le, s.c_phys, 0u64)?
                     let bv = clamp_f32(s.w.get_float_lane(le, s.c_phys, 1u64)? + boost, 0.0, 1.0)
                     let inf = s.w.get_float_lane(le, s.c_phys, 2u64)?
@@ -3675,15 +3736,14 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
         }
     }
     s.breath_boost = if (s.breath_boost > 0.008) { s.breath_boost - 0.015 } else { 0.0 }
-    let breath_rate = 0.24 + s.breath_boost * 0.22 + (if (wound_count > 0u64 || bac_count > 0u64) { 0.12 } else { 0.0 })
-    s.breath_phase = wrap_unit(s.breath_phase + DT * breath_rate)
-    let breath_open = clamp_f32(0.5 + 0.5 * std.f32.sin(s.breath_phase * TWO_PI) + s.breath_boost * 0.45, 0.0, 1.0)
 
     // 2. Gather per-lobe living/physiology buffers & global heart BPM
     let lobe_o2: Vec<f32> = []
     let lobe_bv: Vec<f32> = []
     let lobe_inf: Vec<f32> = []
     let lobe_hp: Vec<f32> = []
+    let lobe_bp: Vec<f32> = []
+    let lobe_breath_open: Vec<f32> = []
     let lobe_pressure: Vec<f32> = []
     let lobe_temp: Vec<f32> = []
     let lobe_health: Vec<f32> = []
@@ -3707,6 +3767,8 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
             lobe_bv.push(0.0)
             lobe_inf.push(0.0)
             lobe_hp.push(0.0)
+            lobe_bp.push(0.75)
+            lobe_breath_open.push(0.0)
             lobe_pressure.push(0.0)
             lobe_temp.push(31.0)
             lobe_health.push(0.0)
@@ -3727,6 +3789,7 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
         let o2 = s.w.get_float_lane(le, s.c_phys, 0u64)?
         let bv = s.w.get_float_lane(le, s.c_phys, 1u64)?
         let hp = s.w.get_float_lane(le, s.c_phys, 3u64)?
+        let bp = s.w.get_float_lane(le, s.c_flow, 0u64)?
         let blink = s.w.get_float_lane(le, s.c_flow, 1u64)?
         let panic = s.w.get_float_lane(le, s.c_flow, 2u64)?
         let flags_f = s.w.get_float_lane(le, s.c_flow, 3u64)?
@@ -3776,6 +3839,8 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
         lobe_bv.push(bv)
         lobe_inf.push(inf_f)
         lobe_hp.push(hp)
+        lobe_bp.push(bp)
+        lobe_breath_open.push(0.0)
         lobe_pressure.push(pressure)
         lobe_temp.push(temp_c)
         lobe_health.push(health)
@@ -4075,6 +4140,11 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
         let local_bac = lobe_bac_cnt[li]
 
         if (dc != DEATH_NONE) {
+            let cur_bp = lobe_bp[li]
+            let d_exh = 0.75 - cur_bp
+            let w_exh = if (d_exh > 0.5) { d_exh - 1.0 } else if (d_exh < -0.5) { d_exh + 1.0 } else { d_exh }
+            lobe_bp[li] = wrap_unit(cur_bp + w_exh * clamp_f32(DT * 3.0, 0.0, 1.0))
+            lobe_breath_open[li] = 0.0
             lobe_pressure[li] = clamp_f32(pressure + (0.0 - pressure) * 0.04, 0.0, 180.0)
             lobe_o2[li] = clamp_f32(o2 + (0.0 - o2) * 0.025, 0.0, 1.0)
             lobe_temp[li] = clamp_f32(temp_c + (31.0 - temp_c) * 0.02, 30.0, 43.0)
@@ -4114,14 +4184,34 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
         let p_alpha: f32 = if (target_p < pressure) { 0.026 } else { 0.045 }
         let next_p = clamp_f32(pressure + (target_p - pressure) * p_alpha, 0.0, 180.0)
 
-        // Local oxygenation requires unpinched lung AND perfusion (pressure > 18)
+        // Independent per-lobe breath phase & inhale-driven oxygenation
+        let inhale_flux: f32 = 0.0
+        if (open_lungs_per[li] > 0u32) {
+            let rate_var = ((li * 37u64 + 13u64) % 7u64).to_f32() / 6.0
+            let local_breath_rate = 0.175 + rate_var * 0.085 + (if (local_wounds > 0u32 || local_bac > 0u32) { 0.08 } else { 0.0 }) + clamp_f32((0.88 - o2) * 0.35, 0.0, 0.16)
+            let next_bp = wrap_unit(lobe_bp[li] + DT * local_breath_rate)
+            let next_open = clamp_f32(0.5 + 0.5 * std.f32.sin(next_bp * TWO_PI), 0.0, 1.0)
+            let c_in = std.f32.cos(next_bp * TWO_PI)
+            inhale_flux = if (c_in > 0.0) { c_in } else { 0.0 }
+            lobe_bp[li] = next_bp
+            lobe_breath_open[li] = next_open
+        } else {
+            let cur_bp = lobe_bp[li]
+            let d_exh = 0.75 - cur_bp
+            let w_exh = if (d_exh > 0.5) { d_exh - 1.0 } else if (d_exh < -0.5) { d_exh + 1.0 } else { d_exh }
+            lobe_bp[li] = wrap_unit(cur_bp + w_exh * clamp_f32(DT * 3.0, 0.0, 1.0))
+            lobe_breath_open[li] = 0.0
+        }
+
+        // Local oxygenation requires unpinched lung, active inhale phase, AND perfusion (pressure > 18)
         let local_lung_ratio = if (total_lungs_per[li] > 0u32) {
             open_lungs_per[li].to_f32() / total_lungs_per[li].to_f32()
         } else {
             1.0
         }
         let perf_o2 = clamp_f32((next_p - 18.0) / 62.0, 0.0, 1.0)
-        let o2_gain = (0.062 * local_lung_ratio * perf_o2 * (0.65 + 0.55 * breath_open) + s.breath_boost * 0.14) * DT
+        let diff_grad = clamp_f32((0.975 - o2) / 0.14, 0.0, 1.0)
+        let o2_gain = (0.195 * local_lung_ratio * perf_o2 * inhale_flux * diff_grad) * DT
         let bac_o2_load = clamp_f32(local_bac.to_f32() * 0.0045, 0.0, 0.045)
         let o2_drain = (0.024 + bac_o2_load + eff_bleed * 0.004) * DT
         let next_o2 = clamp_f32(o2 + o2_gain - o2_drain, 0.0, 1.0)
@@ -4162,6 +4252,10 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
         lobe_blink[li] = next_blink
         lobe_panic[li] = new_panic
         lobe_stress[li] = target_panic
+    }
+
+    if (ln > 0u64) {
+        s.breath_phase = lobe_bp[0u64]
     }
 
     // 4. Bridge coupling across intact, unclogged (sev == 0) cross-lobe r_flows_into edges
@@ -4288,7 +4382,7 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
             lobe_health[li] = health
         }
 
-        let new_bp = wrap_unit(s.breath_phase + li.to_f32() * 0.05)
+        let new_bp = lobe_bp[li]
         s.w.set_floats(le, s.c_phys, [o2, bv, inf_f, lobe_hp[li]])?
         s.w.set_floats(le, s.c_flow, [new_bp, lobe_blink[li], lobe_panic[li], lobe_flags[li]])?
         s.w.set_floats(le, s.c_vitals, [p, t, lobe_health[li], lobe_stress[li]])?
@@ -4366,7 +4460,7 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
                     plt_near += 1u64
                 }
             }
-            let inc = 5u64 + plt_near * 18u64
+            let inc = 5u64 + plt_near * 10u64
             if (inc > dead_node_inc[dvi]) {
                 dead_node_inc[dvi] = inc
             }
@@ -4420,6 +4514,23 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
     if (target_rbc_count > MAX_ERYTHROCYTES) {
         target_rbc_count = MAX_ERYTHROCYTES
     }
+    let cur_wbc_count = s.w.query_count(s.q_leuko)?
+    let any_inflamed = for li in 0..ln {
+        if (lobe_death[li] == DEATH_NONE && (lobe_inf[li] > 0.06 || lobe_heart_infl[li] > 0.06)) {
+            break true
+        }
+    } else {
+        false
+    }
+    let immune_reason = bac_count > 0u64 || wound_count > 0u64 || any_inflamed
+    let target_wbc_active = alive_cnt.to_u64() * WBC_ACTIVE_PER_LOBE
+    if (target_wbc_active > MAX_LEUKOCYTES) {
+        target_wbc_active = MAX_LEUKOCYTES
+    }
+    let rest_wbc_target = alive_cnt.to_u64() * WBC_REST_PER_LOBE
+    if (rest_wbc_target > MAX_LEUKOCYTES) {
+        rest_wbc_target = MAX_LEUKOCYTES
+    }
     for oi in 0..on {
         let oe = s.organ_ids[oi]
         if (!s.w.is_alive(oe)) { continue }
@@ -4427,7 +4538,6 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
         let li = om.lobe_idx.to_u64()
         let l_dead = li < ln && lobe_death[li] != DEATH_NONE
         let panic = if (li < ln) { lobe_panic[li] } else { 0.0 }
-        let l_stress = if (li < ln) { lobe_stress[li] } else { 0.0 }
         let rad = s.w.get_float_lane(oe, s.c_phys, 3u64)?
         let ox = s.w.get_float_lane(oe, s.c_pos, 0u64)?
         let oy = s.w.get_float_lane(oe, s.c_pos, 1u64)?
@@ -4451,15 +4561,64 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
                 let hub_h = s.w.get_float_lane(oe, s.c_flow, 3u64)?
                 s.w.set_floats(oe, s.c_phys, [0.0, 0.0, ph_h, rad])?
                 s.w.set_floats(oe, s.c_flow, [0.0, tilt_h, shared_h, hub_h])?
+            } else {
+                if (cur_rbc_count < target_rbc_count && s.w.tick % 8u64 == (oi * 3u64) % 8u64) {
+                    if (by_index.lookup(om.aux_u32) is .Some(hub) && s.w.is_alive(hub)) {
+                        let tgts = s.w.relation_targets(hub, s.r_flows_into)
+                        if (!tgts.is_empty()) {
+                            let dst = tgts[(s.w.tick / 8u64 + oi) % tgts.len()]
+                            if (s.w.is_alive(dst)) {
+                                let dli = read_meta(s.w, dst, s.c_meta)?.lobe_idx
+                                pending_spawns.push(PendingSpawn {
+                                    kind: KIND_ERYTHROCYTE,
+                                    lobe_idx: dli,
+                                    x: ox,
+                                    y: oy,
+                                    vx: 0.0,
+                                    vy: 0.0,
+                                    o2: 0.85,
+                                    src_idx: hub.index(),
+                                    dst_idx: dst.index(),
+                                })
+                                cur_rbc_count += 1u64
+                            }
+                        }
+                    }
+                }
+                if (immune_reason && cur_wbc_count < target_wbc_active && s.w.tick % 14u64 == (oi * 5u64) % 14u64) {
+                    if (by_index.lookup(om.aux_u32) is .Some(hub) && s.w.is_alive(hub)) {
+                        let tgts = s.w.relation_targets(hub, s.r_flows_into)
+                        if (!tgts.is_empty()) {
+                            let dst = tgts[(s.w.tick / 14u64 + oi + 1u64) % tgts.len()]
+                            if (s.w.is_alive(dst)) {
+                                let dli = read_meta(s.w, dst, s.c_meta)?.lobe_idx
+                                pending_spawns.push(PendingSpawn {
+                                    kind: KIND_LEUKOCYTE,
+                                    lobe_idx: dli,
+                                    x: ox,
+                                    y: oy,
+                                    vx: 0.0,
+                                    vy: 0.0,
+                                    o2: 0.85,
+                                    src_idx: hub.index(),
+                                    dst_idx: dst.index(),
+                                })
+                                cur_wbc_count += 1u64
+                            }
+                        }
+                    }
+                }
             }
             continue
         } else if (om.kind == KIND_LUNG) {
             let pinched = is_lung_pinched(s.w, oe, s.c_pinched)?
             let p_f = if (pinched || l_dead) { 1.0 } else { 0.0 }
-            let open_v = if (pinched || l_dead) { 0.05 } else { breath_open }
-            s.w.set_floats(oe, s.c_phys, [open_v, p_f, s.breath_phase, rad])?
+            let lb_bp = if (li < ln) { lobe_bp[li] } else { s.breath_phase }
+            let lb_open = if (li < ln) { lobe_breath_open[li] } else { 0.5 }
+            let open_v = if (pinched || l_dead) { 0.05 } else { lb_open }
+            s.w.set_floats(oe, s.c_phys, [open_v, p_f, lb_bp, rad])?
             if (!pinched && !l_dead && particles.len() + pending_spawns.len() < MAX_PARTICLES && s.w.tick % 24u64 == (li * 7u64) % 24u64) {
-                let is_inhale = breath_open > 0.5
+                let is_inhale = std.f32.cos(lb_bp * TWO_PI) > 0.0
                 let ang = rng_range(mut s, 0.0, TWO_PI)
                 let spd = rng_range(mut s, 14.0, 32.0)
                 pending_spawns.push(PendingSpawn {
@@ -4474,30 +4633,6 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
                     dst_idx: 0u32,
                 })
             }
-        } else if (om.kind == KIND_MARROW) {
-            let act = if (l_dead) { 0.0 } else { clamp_f32(0.35 + l_stress * 0.65, 0.0, 1.0) }
-            let ph = wrap_unit(s.w.get_float_lane(oe, s.c_phys, 2u64)? + DT * (if (l_dead) { 0.0 } else { 0.9 }))
-            s.w.set_floats(oe, s.c_phys, [act, 0.0, ph, rad])?
-            if (!l_dead && cur_rbc_count < target_rbc_count && s.w.tick % 20u64 == (li * 7u64) % 20u64) {
-                let vn = nearest_vessel(s, ox, oy)?
-                if (!vn.is_null() && s.w.is_alive(vn)) {
-                    let tgts = s.w.relation_targets(vn, s.r_flows_into)
-                    if (!tgts.is_empty() && s.w.is_alive(tgts[0])) {
-                        pending_spawns.push(PendingSpawn {
-                            kind: KIND_ERYTHROCYTE,
-                            lobe_idx: om.lobe_idx,
-                            x: ox,
-                            y: oy,
-                            vx: 0.0,
-                            vy: 0.0,
-                            o2: 0.85,
-                            src_idx: vn.index(),
-                            dst_idx: tgts[0].index(),
-                        })
-                        cur_rbc_count += 1u64
-                    }
-                }
-            }
         } else if (om.kind == KIND_EYE) {
             let look = std.f32.atan2(s.cursor_y - oy, s.cursor_x - ox)
             let blink = if (li < ln) { lobe_blink[li] } else { 0.0 }
@@ -4511,6 +4646,31 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
             let open_amt = if (l_dead) { 0.12 } else { clamp_f32(0.14 + panic * 0.72 + (if (s.breath_boost > 0.2) { 0.35 } else { 0.0 }), 0.0, 1.0) }
             let ph = wrap_unit(s.w.get_float_lane(oe, s.c_phys, 2u64)? + DT * (if (l_dead) { 0.0 } else { 1.2 + panic * 1.8 }))
             s.w.set_floats(oe, s.c_phys, [mood, open_amt, ph, rad])?
+        }
+    }
+
+    // 7b. Calm-state leukocyte clearance (apoptosis toward resting patrol floor)
+    if (!immune_reason && cur_wbc_count > rest_wbc_target) {
+        let excess = cur_wbc_count - rest_wbc_target
+        let decay_period: u64 = if (excess > rest_wbc_target * 2u64) {
+            10u64
+        } else if (excess > rest_wbc_target) {
+            16u64
+        } else {
+            24u64
+        }
+        if (s.w.tick % decay_period == 0u64 && !cell_ids.is_empty()) {
+            let c_len = cell_ids.len()
+            let start = (s.w.tick / decay_period) % c_len
+            for step_i in 0..c_len {
+                let ce = cell_ids[(start + step_i) % c_len]
+                if (!s.w.is_alive(ce)) { continue }
+                let cm = read_meta(s.w, ce, s.c_meta)?
+                if (cm.kind != KIND_LEUKOCYTE || cm.state != STATE_PATROL) { continue }
+                if (!s.w.relation_targets(ce, s.r_phagocytosing).is_empty()) { continue }
+                despawn_list.push(ce)
+                break
+            }
         }
     }
 
@@ -4576,7 +4736,7 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
                 }
             }
         }
-        let next_clot = clamp_f32(clot + close_clot * 0.115 * DT, 0.0, 1.0)
+        let next_clot = clamp_f32(clot + close_clot * 0.062 * DT, 0.0, 1.0)
         let next_bleed = clamp_f32(1.0 - next_clot, 0.0, 1.0)
 
         let p_scale = clamp_f32(local_p / 90.0, 0.15, 1.4)
@@ -4674,7 +4834,7 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
                 close_atk += 1.0
             }
         }
-        let next_hp = hp - close_atk * 0.58 * DT
+        let next_hp = hp - close_atk * 0.34 * DT
         if (next_hp <= 0.0) {
             for ae in attackers {
                 if (s.w.is_alive(ae)) {
@@ -5343,7 +5503,13 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
             let src_opt = by_index.lookup(ps.src_idx)
             let dst_opt = by_index.lookup(ps.dst_idx)
             if (src_opt is .Some(src_e) && dst_opt is .Some(dst_e) && s.w.is_alive(src_e) && s.w.is_alive(dst_e)) {
-                let _ = spawn_blood_cell(mut s, KIND_ERYTHROCYTE, ps.lobe_idx, src_e, dst_e, rng_range(mut s, 0.0, 0.4))?
+                let _ = spawn_blood_cell(mut s, KIND_ERYTHROCYTE, ps.lobe_idx, src_e, dst_e, rng_range(mut s, 0.0, 0.06))?
+            }
+        } else if (ps.kind == KIND_LEUKOCYTE) {
+            let src_opt = by_index.lookup(ps.src_idx)
+            let dst_opt = by_index.lookup(ps.dst_idx)
+            if (src_opt is .Some(src_e) && dst_opt is .Some(dst_e) && s.w.is_alive(src_e) && s.w.is_alive(dst_e)) {
+                let _ = spawn_blood_cell(mut s, KIND_LEUKOCYTE, ps.lobe_idx, src_e, dst_e, rng_range(mut s, 0.0, 0.06))?
             }
         } else if (ps.kind == KIND_DROPLET) {
             let _ = spawn_particle(mut s, KIND_DROPLET, ps.x, ps.y, ps.vx, ps.vy, ps.o2, rng_range(mut s, 0.55, 1.15), rng_range(mut s, 2.8, 5.0))?
@@ -5379,8 +5545,6 @@ pub fn BloodSim.telemetry(s: BloodSim) -> BloodTelemetry fails { cells.Error } {
     let live_lobes: u32 = 0u32
     let alive_lobes: u32 = 0u32
     let dead_lobes: u32 = 0u32
-    let lead_hp: f32 = 0.0
-    let found_lead = false
 
     let cause_counts: [u32; 5] = [0u32; 5]
     let first_dead_cause: u8 = DEATH_NONE
@@ -5398,10 +5562,6 @@ pub fn BloodSim.telemetry(s: BloodSim) -> BloodTelemetry fails { cells.Error } {
         sum_h += s.w.get_float_lane(le, s.c_vitals, 2u64)?
         if (dc == DEATH_NONE) {
             alive_lobes += 1u32
-            if (!found_lead) {
-                lead_hp = s.w.get_float_lane(le, s.c_phys, 3u64)?
-                found_lead = true
-            }
         } else {
             dead_lobes += 1u32
             if (dc <= DEATH_HYPOTHERMIA) {
@@ -5441,9 +5601,8 @@ pub fn BloodSim.telemetry(s: BloodSim) -> BloodTelemetry fails { cells.Error } {
     let out_ekg: f32 = 0.0
     if (alive_lobes > 0u32) {
         let bpm_sum: f32 = 0.0
+        let ekg_sum: f32 = 0.0
         let live_hearts: u32 = 0u32
-        let fastest_bpm: f32 = -1.0
-        let fastest_phase: f32 = lead_hp
         for oe in s.organ_ids {
             if (!s.w.is_alive(oe)) { continue }
             let om = read_meta(s.w, oe, s.c_meta)?
@@ -5451,16 +5610,13 @@ pub fn BloodSim.telemetry(s: BloodSim) -> BloodTelemetry fails { cells.Error } {
             let h_bpm = s.w.get_float_lane(oe, s.c_flow, 0u64)?
             if (h_bpm > 0.5) {
                 bpm_sum += h_bpm
+                ekg_sum += pqrst_sample(s.w.get_float_lane(oe, s.c_phys, 2u64)?)
                 live_hearts += 1u32
-                if (h_bpm > fastest_bpm) {
-                    fastest_bpm = h_bpm
-                    fastest_phase = s.w.get_float_lane(oe, s.c_phys, 2u64)?
-                }
             }
         }
         if (live_hearts > 0u32) {
             out_bpm = bpm_sum / live_hearts.to_f32()
-            out_ekg = pqrst_sample(fastest_phase)
+            out_ekg = clamp_f32(ekg_sum / std.f32.sqrt(live_hearts.to_f32()), -1.6, 1.8)
         }
     }
 
@@ -5648,7 +5804,15 @@ pub fn BloodSim.pack_planes(s: BloodSim, mut p: RenderPlanes) fails { cells.Erro
         } else {
             0.0
         }
-        let phase_out = if (om.kind == KIND_EYE) { s.breath_phase } else { ph_or_look }
+        let phase_out = if (om.kind == KIND_EYE) {
+            if (li < ln && s.w.is_alive(s.lobe_ids[li])) {
+                s.w.get_float_lane(s.lobe_ids[li], s.c_flow, 0u64)?
+            } else {
+                s.breath_phase
+            }
+        } else {
+            ph_or_look
+        }
         let look_out = if (om.kind == KIND_EYE) {
             ph_or_look
         } else if (om.kind == KIND_HEART) {

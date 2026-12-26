@@ -21,7 +21,6 @@ const SPARKLINE_SAMPLES = 90;
 
 const ORG_HEART = 1;
 const ORG_LUNG = 2;
-const ORG_MARROW = 3;
 const ORG_EYE = 4;
 const ORG_MOUTH = 5;
 const ORG_WOUND = 11;
@@ -141,7 +140,6 @@ function organKindMeta(kind) {
   switch (k) {
     case ORG_HEART: return { label: 'HEART', color: '#ff3547' };
     case ORG_LUNG: return { label: 'LUNG', color: '#59e3f5' };
-    case ORG_MARROW: return { label: 'MARROW', color: '#f5c852' };
     case ORG_EYE: return { label: 'EYE', color: '#f6e7e3' };
     case ORG_MOUTH: return { label: 'MOUTH', color: '#ff7c7c' };
     case ORG_WOUND: return { label: 'WOUND', color: '#ff9d3b' };
@@ -412,10 +410,6 @@ export function findNearestEntity(sim, wx, wy, maxDist = 36) {
     } else if (kind === ORG_LUNG) {
       fields.push(['c_phys.open', fmtPct(val0)]);
       fields.push(['c_pinched', val1 > 0.5 ? 'TRUE (BLOCKED)' : 'false']);
-      fields.push(['c_phys.ph', fmt(phase, 2)]);
-      fields.push(['c_infl', fmtPct(infl)]);
-    } else if (kind === ORG_MARROW) {
-      fields.push(['c_phys.act', fmtPct(val0)]);
       fields.push(['c_phys.ph', fmt(phase, 2)]);
       fields.push(['c_infl', fmtPct(infl)]);
     } else if (kind === ORG_EYE) {
@@ -906,10 +900,6 @@ export function drawEcsDebugOverlays(
           text = pinched ? 'LUNG PINCH' : 'LUNG';
           fg = pinched ? '#ffc078' : '#7ef0ff';
           border = pinched ? 'rgba(255, 157, 59, 0.65)' : 'rgba(89, 227, 245, 0.55)';
-        } else if (kind === ORG_MARROW) {
-          text = 'MARROW';
-          fg = '#ffe082';
-          border = 'rgba(245, 200, 82, 0.55)';
         } else if (kind === ORG_WOUND) {
           text = `WND ${Math.round(clamp(val0, 0, 1) * 100)}%`;
           fg = '#ffb366';
@@ -1484,7 +1474,7 @@ export class EcsDebugPanel {
     const c1 = el('div', 'edp-col');
     const c1Hdr = el('div', 'edp-hdr');
     c1Hdr.appendChild(el('span', '', 'Pipeline & Frame Timing'));
-    this._modePill = el('span', 'edp-pill', 'Canvas2D');
+    this._modePill = el('span', 'edp-pill', 'WebGPU');
     c1Hdr.appendChild(this._modePill);
     c1.appendChild(c1Hdr);
 
@@ -1758,9 +1748,9 @@ export class EcsDebugPanel {
     const { nLobes, nVessels, nOrgans, nCells, nLinks } = simCounts(sim);
 
     // Col 1: Pipeline & Timing
-    const mode = meta.rendererMode === 'WebGPU' ? 'WebGPU' : 'Canvas2D';
+    const mode = meta.rendererMode || 'WebGPU';
     this._modePill.textContent = mode;
-    this._modePill.className = mode === 'WebGPU' ? 'edp-pill' : 'edp-pill canvas2d';
+    this._modePill.className = 'edp-pill';
     this._stepVal.textContent = `${wasmStepMs.toFixed(2)}ms`;
     this._renVal.textContent = `${renderMs.toFixed(2)}ms`;
     const fps = Number.isFinite(meta.fps) ? Math.round(meta.fps) : 0;

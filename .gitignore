@@ -1,6 +1,7 @@
 # Blood toolchain & store
 /.blood/
 /.blood-db/
+/.cloudflare/
 
 # Machine-local skill symlink (points into ~/.blood/default/share/skill)
 /.agents/skills/blood

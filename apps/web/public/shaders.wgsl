@@ -14,7 +14,6 @@ const STRIDE_LINK: u32 = 6u;
 // Organ kinds
 const ORG_HEART: i32 = 1;
 const ORG_LUNG: i32 = 2;
-const ORG_MARROW: i32 = 3;
 const ORG_EYE: i32 = 4;
 const ORG_MOUTH: i32 = 5;
 const ORG_WOUND: i32 = 11;
@@ -211,32 +210,6 @@ fn sd_quad_bezier_t(p: vec2f, p0: vec2f, cp: vec2f, p2: vec2f) -> vec2f {
     return vec2f(best_d, best_t);
 }
 
-fn eval_cubic(p0: vec2f, p1: vec2f, p2: vec2f, p3: vec2f, t: f32) -> vec2f {
-    let mt = 1.0 - t;
-    let mt2 = mt * mt;
-    let t2 = t * t;
-    return mt2 * mt * p0 + 3.0 * mt2 * t * p1 + 3.0 * mt * t2 * p2 + t2 * t * p3;
-}
-
-fn sd_cubic_bezier_t(p: vec2f, p0: vec2f, p1: vec2f, p2: vec2f, p3: vec2f) -> vec2f {
-    var best_d = 1e9;
-    var best_t = 0.0;
-    let steps = 12;
-    var prev = p0;
-    for (var i = 1; i <= steps; i = i + 1) {
-        let t1 = f32(i) / f32(steps);
-        let t0 = f32(i - 1) / f32(steps);
-        let curr = eval_cubic(p0, p1, p2, p3, t1);
-        let st = sd_segment_t(p, prev, curr);
-        if (st.x < best_d) {
-            best_d = st.x;
-            best_t = mix(t0, t1, st.y);
-        }
-        prev = curr;
-    }
-    return vec2f(best_d, best_t);
-}
-
 // Exact match to renderer.js hashPair() using wrapping u32 multiplication
 fn hash_pair(x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
     let a = bitcast<u32>(i32(round(x0 * 10.0)));
@@ -371,7 +344,11 @@ fn eval_lobe_sdf(p: vec2f, idx: u32) -> f32 {
     let spawn_anim = clamp(lobes[o + 17u], 0.0, 1.0);
 
     let s = spawn_bounce_scale(spawn_anim);
-    let breathe = select(1.0 + sin(breath) * 0.008, 1.0, death_cause > 0.5);
+    let breath_wave = sin(breath * TWO_PI);
+    let breath_amp = select(0.048, 0.0, death_cause > 0.5);
+    let breathe_x = 1.0 + breath_wave * breath_amp;
+    let breathe_y = 1.0 + breath_wave * (breath_amp * 1.15);
+    let breath_lift = vec2f(0.0, -breath_wave * select(2.6, 0.0, death_cause > 0.5));
 
     // Liquid sway & subtle volume-preserving jelly squash-stretch during graft emergence
     var jelly_sx = 1.0;
@@ -395,7 +372,7 @@ fn eval_lobe_sdf(p: vec2f, idx: u32) -> f32 {
         shudder = vec2f(sin(u.time_sec * 58.0 + fi * 3.1), cos(u.time_sec * 51.0 + fi * 1.7) * 0.85) * mag;
     }
 
-    let c = vec2f(cx, cy) + sway + shudder;
+    let c = vec2f(cx, cy) + sway + shudder + breath_lift;
     let rel = p - c;
     let ang = select(atan2(rel.y, rel.x), 0.0, dot(rel, rel) < 1e-4);
 
@@ -408,9 +385,74 @@ fn eval_lobe_sdf(p: vec2f, idx: u32) -> f32 {
         + cos(ang * 5.0 - u.time_sec * 1.0 + f32(idx) * 2.7) * 0.85)
         * select(1.0, 0.25, death_cause > 0.5);
 
-    let shw = hw * s * jelly_sx * breathe;
-    let shh = hh * s * jelly_sy * breathe;
+    let shw = hw * s * jelly_sx * breathe_x;
+    let shh = hh * s * jelly_sy * breathe_y;
     return sd_rounded_box(p, c, shw, shh, min(shw, shh) * 0.34) - warp - live_wobble;
+}
+
+fn eval_drips_sdf(p: vec2f) -> f32 {
+    let n = u32(max(u.lobe_count, 0.0));
+    if (n == 0u) {
+        return 1e5;
+    }
+    var max_y = -1e9;
+    for (var i = 0u; i < n; i = i + 1u) {
+        let o = i * STRIDE_LOBE;
+        max_y = max(max_y, lobes[o + 1u] + lobes[o + 3u]);
+    }
+    if (p.y < max_y - 95.0 || p.y > max_y + 82.0) {
+        return 1e5;
+    }
+
+    let time = u.time_sec;
+    var d_all = 1e5;
+    var anchors = array<f32, 3>(-0.46, 0.08, 0.48);
+    for (var i = 0u; i < n; i = i + 1u) {
+        let o = i * STRIDE_LOBE;
+        let cx = lobes[o];
+        let cy = lobes[o + 1u];
+        let hw = max(lobes[o + 2u], 8.0);
+        let hh = max(lobes[o + 3u], 8.0);
+        if (cy + hh < max_y - 36.0) {
+            continue;
+        }
+        let spawn_anim = clamp(lobes[o + 17u], 0.0, 1.0);
+        if (spawn_anim <= 0.45) {
+            continue;
+        }
+        let drip_grow = smoothstep(0.45, 1.0, spawn_anim);
+        let s = spawn_bounce_scale(spawn_anim);
+        let breath = lobes[o + 8u];
+        let death_cause = lobes[o + 15u];
+        let breath_wave = sin(breath * TWO_PI);
+        let breath_amp = select(0.048, 0.0, death_cause > 0.5);
+        let shw = hw * s * (1.0 + breath_wave * breath_amp);
+        let shh = hh * s * (1.0 + breath_wave * (breath_amp * 1.15));
+        let breath_lift_y = -breath_wave * select(2.6, 0.0, death_cause > 0.5);
+
+        for (var k = 0u; k < 3u; k = k + 1u) {
+            if (((i + k) % 2u) == 1u && n > 2u) {
+                continue;
+            }
+            let x = cx + anchors[k] * shw;
+            let top_y = cy + breath_lift_y + shh - 10.0;
+            let base_len = (16.0 + f32((i * 7u + k * 5u) % 16u)) * drip_grow;
+            let r = (4.8 + f32((i + k * 3u) % 3u) * 1.15) * drip_grow;
+            let phase = f32(i) * 1.7 + f32(k) * 2.3;
+            let droop = base_len + sin(time * 1.65 + phase) * 3.6 * drip_grow;
+            let tip = vec2f(x, top_y + droop);
+
+            if (abs(p.x - x) > 48.0 || p.y < top_y - 28.0 || p.y > tip.y + 44.0) {
+                continue;
+            }
+
+            let d_neck = sd_capsule(p, vec2f(x, top_y - 6.0), tip - vec2f(0.0, r * 0.35), r * 0.38);
+            let d_bulb = length(vec2f((p.x - tip.x) * 1.04, (p.y - tip.y) * 0.88)) - r;
+            let d_drop = smin(d_neck, d_bulb, r * 1.1);
+            d_all = min(d_all, d_drop);
+        }
+    }
+    return d_all;
 }
 
 fn eval_body_sdf(p: vec2f) -> f32 {
@@ -427,6 +469,10 @@ fn eval_body_sdf(p: vec2f) -> f32 {
         let k = mix(28.0, 58.0, clamp(max(g_i, acc_graft * near_d), 0.0, 1.0));
         d = smin(d, di, k);
         acc_graft = max(acc_graft, g_i);
+    }
+    let d_drips = eval_drips_sdf(p);
+    if (d_drips < 60.0) {
+        d = smin(d, d_drips, 14.0);
     }
     return d;
 }
@@ -467,6 +513,11 @@ fn eval_body_full(p: vec2f) -> BodySample {
             d2 = di;
             i2 = i;
         }
+    }
+
+    let d_drips = eval_drips_sdf(p);
+    if (d_drips < 60.0) {
+        merged = smin(merged, d_drips, 14.0);
     }
 
     out.dist = merged;
@@ -713,184 +764,6 @@ fn eval_bokeh_spores(p: vec2f, time: f32) -> vec3f {
     return col;
 }
 
-fn eval_nerve_cables_and_hairs(p: vec2f, time: f32) -> vec4f {
-    let n = u32(max(u.lobe_count, 0.0));
-    if (n == 0u) {
-        return vec4f(0.0);
-    }
-
-    var min_x = 1e9;
-    var max_x = -1e9;
-    var min_y = 1e9;
-    var max_y = -1e9;
-    for (var i = 0u; i < n; i = i + 1u) {
-        let o = i * STRIDE_LOBE;
-        let cx = lobes[o];
-        let cy = lobes[o + 1u];
-        let hw = lobes[o + 2u];
-        let hh = lobes[o + 3u];
-        min_x = min(min_x, cx - hw);
-        max_x = max(max_x, cx + hw);
-        min_y = min(min_y, cy - hh);
-        max_y = max(max_y, cy + hh);
-    }
-    let bcx = (min_x + max_x) * 0.5;
-    let out_layer_skip = (p.x < max_x - 140.0) && (p.y > min_y + 30.0);
-    if (out_layer_skip) {
-        return vec4f(0.0);
-    }
-
-    var accum = vec4f(0.0);
-
-    // 1. Right-side dark glossy curved nerve cables with neon-emerald pulses
-    var emitted = 0u;
-    for (var i = 0u; i < n; i = i + 1u) {
-        if (emitted >= 4u) {
-            break;
-        }
-        let o = i * STRIDE_LOBE;
-        let cx = lobes[o];
-        let cy = lobes[o + 1u];
-        let hw = lobes[o + 2u];
-        // Pick lobes on the rightmost frontier
-        if (cx + hw < max_x - 42.0) {
-            continue;
-        }
-        let fi = f32(emitted);
-        let sign_y = select(1.0, -1.0, (emitted % 2u) == 0u);
-        let sx = cx + hw * 0.88;
-        let sy = cy + sign_y * 14.0;
-        let reach = clamp(u.world_w - sx - 16.0, 120.0, 340.0);
-        let phase = fi * 1.9;
-        let sway = sin(time * 1.1 + phase) * 9.0;
-        let p0 = vec2f(sx, sy);
-        let p1 = vec2f(sx + reach * 0.32, sy + select(28.0, -52.0, (emitted % 2u) == 0u));
-        let p2 = vec2f(sx + reach * 0.68, sy + select(68.0, 18.0, (emitted % 2u) == 0u));
-        let p3 = vec2f(min(u.world_w - 8.0, sx + reach), sy + select(92.0, 34.0, (emitted % 2u) == 0u) + sway);
-        let w = clamp(8.8 - fi * 0.9, 5.4, 9.2);
-        let speed = 0.36 + f32(emitted % 3u) * 0.08;
-
-        let dt = sd_cubic_bezier_t(p, p0, p1, p2, p3);
-        let d = dt.x;
-        let t = dt.y;
-        if (d < w + 24.0) {
-            // Soft emerald aura around cable
-            let aura = smoothstep(w * 0.5 + 8.0, w * 0.5 - 1.0, d) * 0.28;
-            accum = blend_over(accum, vec4f(0.07, 0.27, 0.17, aura));
-
-            // Dark glossy outer casing + maroon inner body
-            let outer_a = smoothstep(w * 0.5 + 1.8, w * 0.5 + 0.5, d);
-            accum = blend_over(accum, vec4f(0.07, 0.012, 0.02, outer_a));
-            let inner_a = smoothstep(w * 0.37, w * 0.28, d);
-            accum = blend_over(accum, vec4f(0.16, 0.031, 0.047, inner_a));
-
-            // Top wet specular highlight ridge
-            let p_hi = vec2f(p.x, p.y + w * 0.2);
-            let d_hi = sd_cubic_bezier_t(p_hi, p0, p1, p2, p3).x;
-            let hi_a = smoothstep(max(0.9, w * 0.12), 0.0, d_hi) * 0.22 * inner_a;
-            accum = blend_over(accum, vec4f(1.0, 0.78, 0.72, hi_a));
-
-            // Two traveling neon-emerald bioluminescent pulses
-            for (var k = 0; k < 2; k = k + 1) {
-                let pt = fract(time * speed + f32(k) * 0.5 + phase * 0.17);
-                let pp = eval_cubic(p0, p1, p2, p3, pt);
-                let fade = sin(pt * PI);
-                let pd = length(p - pp);
-                let pr = 9.0 + fade * 9.0;
-                let glow = smoothstep(pr, 0.0, pd) * fade;
-                let core = smoothstep(pr * 0.35, 0.0, pd) * fade;
-                let tail = smoothstep(0.07, 0.0, pt - t) * step(t, pt) * smoothstep(w * 0.28, 0.0, d) * fade * 0.75;
-                let e_col = mix(vec3f(0.06, 0.78, 0.42), vec3f(0.82, 1.0, 0.89), core);
-                let e_a = clamp(glow * 0.65 + core * 0.85 + tail, 0.0, 1.0);
-                accum = blend_over(accum, vec4f(e_col, e_a));
-            }
-        }
-        emitted = emitted + 1u;
-    }
-
-    // 2. Two delicate thin dark top filaments sweeping off top edge
-    if (p.y < min_y + 24.0) {
-        for (var h = 0; h < 2; h = h + 1) {
-            let is_first = h == 0;
-            let phase = select(2.6, 0.5, is_first);
-            let sw = sin(time * 1.35 + phase) * 11.0;
-            let hp0 = vec2f(bcx + select(26.0, -34.0, is_first), min_y + 12.0);
-            let hp1 = vec2f(bcx + select(42.0, -62.0, is_first) + sw * 0.4, min_y + select(-82.0, -78.0, is_first));
-            let hp2 = vec2f(bcx + select(126.0, -12.0, is_first) + sw * 0.7, min_y + select(-118.0, -128.0, is_first));
-            let hp3 = vec2f(bcx + select(188.0, -58.0, is_first) + sw, max(12.0, min_y + select(-96.0, -172.0, is_first)));
-            let hw = select(1.7, 2.1, is_first);
-            let hd = sd_cubic_bezier_t(p, hp0, hp1, hp2, hp3).x;
-            let ha = smoothstep(hw * 0.5 + 0.8, hw * 0.5 - 0.3, hd) * 0.88;
-            accum = blend_over(accum, vec4f(0.10, 0.024, 0.031, ha));
-        }
-    }
-
-    return accum;
-}
-
-fn eval_hanging_drips(p: vec2f, time: f32) -> vec4f {
-    let n = u32(max(u.lobe_count, 0.0));
-    if (n == 0u) {
-        return vec4f(0.0);
-    }
-    var max_y = -1e9;
-    for (var i = 0u; i < n; i = i + 1u) {
-        let o = i * STRIDE_LOBE;
-        max_y = max(max_y, lobes[o + 1u] + lobes[o + 3u]);
-    }
-    if (p.y < max_y - 160.0 || p.y > max_y + 72.0) {
-        return vec4f(0.0);
-    }
-
-    var accum = vec4f(0.0);
-    for (var i = 0u; i < n; i = i + 1u) {
-        let o = i * STRIDE_LOBE;
-        let cx = lobes[o];
-        let cy = lobes[o + 1u];
-        let hw = lobes[o + 2u];
-        let hh = lobes[o + 3u];
-        // Only lowest-row lobes drip
-        if (cy + hh < max_y - 36.0) {
-            continue;
-        }
-        var anchors = array<f32, 3>(-0.46, 0.08, 0.48);
-        for (var k = 0u; k < 3u; k = k + 1u) {
-            if (((i + k) % 2u) == 1u && n > 2u) {
-                continue;
-            }
-            let x = cx + anchors[k] * hw;
-            let top_y = cy + hh - 8.0;
-            let base_len = 18.0 + f32((i * 7u + k * 5u) % 16u);
-            let r = 4.6 + f32((i + k * 3u) % 3u) * 1.1;
-            let phase = f32(i) * 1.7 + f32(k) * 2.3;
-            let droop = base_len + sin(time * 1.65 + phase) * 3.8;
-            let tip = vec2f(x, top_y + droop);
-
-            if (abs(p.x - x) > r * 2.6 || p.y < top_y - 8.0 || p.y > tip.y + r * 2.0) {
-                continue;
-            }
-
-            // Smooth neck + bulbous teardrop
-            let d_neck = sd_capsule(p, vec2f(x, top_y - 4.0), tip - vec2f(0.0, r * 0.35), r * 0.36);
-            let d_bulb = length(vec2f((p.x - tip.x) * 1.05, (p.y - tip.y) * 0.88)) - r * 0.94;
-            let d = smin(d_neck, d_bulb, r * 0.85);
-            if (d < 1.5) {
-                let a = smoothstep(1.2, -0.5, d);
-                let g = clamp((p.y - top_y) / max(droop + r, 1.0), 0.0, 1.0);
-                var col = mix(vec3f(0.35, 0.047, 0.055), vec3f(0.616, 0.078, 0.102), smoothstep(0.0, 0.52, g));
-                col = mix(col, vec3f(0.85, 0.157, 0.149), smoothstep(0.5, 0.86, g));
-                col = mix(col, vec3f(0.345, 0.024, 0.035), smoothstep(0.86, 1.0, g));
-
-                // Specular teardrop catchlight
-                let sp = length(vec2f((p.x - (tip.x - r * 0.32)) * 1.4, (p.y - (tip.y - r * 0.05)) * 0.8));
-                col = mix(col, vec3f(1.0, 0.88, 0.83), smoothstep(r * 0.34, 0.0, sp) * 0.78);
-                accum = blend_over(accum, vec4f(col, a));
-            }
-        }
-    }
-    return accum;
-}
-
 @fragment
 fn fs_backdrop_back(in: QuadOut) -> @location(0) vec4f {
     let p = in.world_pos;
@@ -938,21 +811,15 @@ fn fs_backdrop_back(in: QuadOut) -> @location(0) vec4f {
         let halo_a = mix(0.24, 0.0, smoothstep(0.14, 1.0, hd));
         col = mix(col, halo_col, halo_a);
 
-        // Right-side nerve cables with neon-emerald pulses & top filaments
-        let cables = eval_nerve_cables_and_hairs(p, time);
-        col = mix(col, cables.rgb, cables.a);
+        let d_body = eval_body_sdf(p);
 
-        // Wet crimson hanging drips along bottom contour
-        let drips = eval_hanging_drips(p, time);
-        col = mix(col, drips.rgb, drips.a);
-
-        // Grounded drop shadow (+18px Y)
-        let d_shadow = eval_body_sdf(p - vec2f(0.0, 18.0));
-        let sh_a = smoothstep(8.0, -4.0, d_shadow) * 0.68;
-        col = mix(col, vec3f(0.0, 0.0, 0.0), sh_a);
+        // Soft ambient contact darkening around body + fused drips (no harsh shifted cutout)
+        if (d_body > 0.0 && d_body < 44.0) {
+            let ao = 1.0 - smoothstep(0.0, 44.0, d_body);
+            col = col * (1.0 - ao * ao * 0.42);
+        }
 
         // Deep oxblood-to-crimson fleshy interior cavity base fill
-        let d_body = eval_body_sdf(p);
         if (d_body < 3.0) {
             let max_dim = max(bmax.x - bmin.x, bmax.y - bmin.y) * 0.72;
             let light_c = bc - vec2f(max_dim * 0.16, max_dim * 0.2);
@@ -1307,8 +1174,6 @@ fn vs_organ(
         pad = r * (2.30 + sc * 0.14);
     } else if (kind == ORG_LUNG) {
         pad = r * 1.95;
-    } else if (kind == ORG_MARROW) {
-        pad = r * 1.7;
     } else if (kind == ORG_EYE) {
         pad = r * 2.05;
     } else if (kind == ORG_MOUTH) {
@@ -1582,124 +1447,99 @@ fn fs_organ_internal(in: OrganOut) -> @location(0) vec4f {
         return accum;
     }
 
-    if (kind == ORG_LUNG) {
-        let lp = in.world_pos - center;
-        let dilation = select(clamp(val0, 0.0, 1.3), 0.0, is_dead);
-        let pinched = val1 > 0.5;
-        var accum = vec4f(0.0);
-        let ld = length(lp);
-
-        if (!is_dead) {
-            if (!pinched) {
-                let mr = r * (1.2 + dilation * 0.45);
-                let ma = smoothstep(mr, r * 0.35, ld) * (0.08 + dilation * 0.14);
-                accum = blend_over(accum, vec4f(0.43, 0.894, 0.98, ma));
-            } else {
-                let ring_r = r * 1.18;
-                let ang = atan2(lp.y, lp.x);
-                let dash = step(0.0, sin(ang * 10.0));
-                let ra = smoothstep(1.5 + aa, 0.2, abs(ld - ring_r)) * dash * 0.55;
-                accum = blend_over(accum, vec4f(0.349, 0.89, 0.96, ra));
-            }
-        }
-
-        let er = vec2f(
-            r * select(0.94 + dilation * 0.12, 0.86, is_dead),
-            r * select(0.86 + dilation * 0.10, 0.78, is_dead)
-        );
-        let d_out = sd_ellipse_approx(lp, er);
-        if (d_out < aa * 2.0) {
-            let g = clamp(length(lp - vec2f(-r * 0.2, -r * 0.2)) / (r * 1.05), 0.0, 1.0);
-            var lcol = select(
-                mix(vec3f(0.784, 0.294, 0.361), vec3f(0.478, 0.098, 0.165), smoothstep(0.15, 0.68, g)),
-                mix(vec3f(0.353, 0.290, 0.322), vec3f(0.212, 0.169, 0.196), smoothstep(0.15, 0.68, g)),
-                is_dead
-            );
-            lcol = mix(lcol, select(vec3f(0.212, 0.027, 0.067), vec3f(0.102, 0.075, 0.094), is_dead), smoothstep(0.68, 1.0, g));
-
-            // Recessed central bronchus hole
-            let hole_s = select(select(0.46 + dilation * 0.30, 0.24, pinched), 0.28, is_dead);
-            let hr = vec2f(r * hole_s * 1.04, r * hole_s * select(0.90, 0.42, pinched || is_dead));
-            let d_hole = sd_ellipse_approx(lp, hr);
-            if (d_hole < 1.5) {
-                let hg = clamp(length(lp / max(hr * 1.15, vec2f(1.0))), 0.0, 1.0);
-                var hcol = mix(vec3f(0.035, 0.004, 0.020), select(vec3f(0.133, 0.024, 0.059), vec3f(0.11, 0.086, 0.106), is_dead), smoothstep(0.0, 0.72, hg));
-                hcol = mix(hcol, select(vec3f(0.345, 0.067, 0.122), vec3f(0.212, 0.165, 0.192), is_dead), smoothstep(0.72, 1.0, hg));
-                if (!pinched && !is_dead) {
-                    let ring_wave = sin(hg * 18.0 - phase) * 0.5 + 0.5;
-                    hcol = mix(hcol, vec3f(0.67, 0.36, 0.42), smoothstep(0.84, 0.98, ring_wave) * 0.28);
-                }
-                lcol = mix(lcol, hcol, smoothstep(1.2, -0.5, d_hole));
-            }
-
-            // Crisp top cyan O2 rim arc when open
-            if (!pinched && !is_dead) {
-                let ang = atan2(lp.y, lp.x);
-                let arc_m = smoothstep(-PI * 0.85, -PI * 0.68, ang) * smoothstep(-PI * 0.1, -PI * 0.25, ang);
-                let arc_d = abs(ld - r * (0.88 + dilation * 0.08));
-                lcol = mix(lcol, vec3f(0.71, 0.94, 1.0), smoothstep(1.5, 0.0, arc_d) * arc_m * 0.4);
-            }
-
-            accum = blend_over(accum, vec4f(lcol, smoothstep(aa, -aa, d_out)));
-        }
-
-        // Pinched X marker
-        if (pinched) {
-            let s = r * 0.52;
-            let d1 = sd_segment_t(lp, vec2f(-s, -s * 0.75), vec2f(s, s * 0.75)).x;
-            let d2 = sd_segment_t(lp, vec2f(s, -s * 0.75), vec2f(-s, s * 0.75)).x;
-            let dx = min(d1, d2);
-            accum = blend_over(accum, vec4f(0.078, 0.016, 0.031, smoothstep(3.0 + aa, 2.2, dx) * 0.85));
-            let xcol = select(vec3f(0.451, 0.925, 1.0), vec3f(0.435, 0.545, 0.573), is_dead);
-            accum = blend_over(accum, vec4f(xcol, smoothstep(1.4 + aa, 0.7, dx)));
-        }
-
-        if (accum.a < 0.005) { discard; }
-        return accum;
-    }
-
-    if (kind == ORG_MARROW) {
-        let lp = in.world_pos - center;
-        let prod = select(clamp(val0, 0.0, 1.5), 0.0, is_dead);
-        let pulse = select(1.0 + sin(u.time_sec * 2.4 + phase) * 0.045 + prod * 0.06, 1.0, is_dead);
-        let sp = rot2(lp / vec2f(pulse, 0.99 / sqrt(max(pulse, 0.25))), -0.14);
-        var accum = vec4f(0.0);
-
-        if (!is_dead) {
-            let ga = smoothstep(r * 1.35, r * 0.1, length(sp)) * (0.22 + prod * 0.16);
-            accum = blend_over(accum, vec4f(1.0, 0.651, 0.243, ga));
-        }
-
-        let d_m = sd_ellipse_approx(sp, vec2f(r * 1.06, r * 0.84));
-        if (d_m < aa * 2.0) {
-            let g = clamp(length(sp - vec2f(-r * 0.22, -r * 0.22)) / (r * 1.05), 0.0, 1.0);
-            var mcol = select(
-                mix(vec3f(1.0, 0.682, 0.329), vec3f(0.745, 0.267, 0.141), smoothstep(0.0, 0.45, g)),
-                mix(vec3f(0.365, 0.294, 0.290), vec3f(0.231, 0.180, 0.192), smoothstep(0.0, 0.55, g)),
-                is_dead
-            );
-            mcol = mix(mcol, select(vec3f(0.231, 0.035, 0.063), vec3f(0.114, 0.086, 0.098), is_dead), smoothstep(0.55, 1.0, g));
-
-            // 6 golden-amber spongy sinusoid vesicles
-            for (var k = 0; k < 6; k = k + 1) {
-                let fk = f32(k);
-                let ang = fk / 6.0 * TWO_PI + phase * 0.3;
-                let dist = r * (0.28 + f32(k % 2) * 0.22);
-                let vc = vec2f(cos(ang) * dist, sin(ang) * dist * 0.78);
-                let vr = r * (0.14 + f32(k % 3) * 0.04);
-                let va = smoothstep(vr + 0.8, vr * 0.4, length(sp - vc));
-                let vcol = select(vec3f(1.0, 0.808, 0.463), vec3f(0.408, 0.345, 0.361), is_dead);
-                let vop = select(0.28 + 0.18 * sin(u.time_sec * 3.0 + fk), 0.26, is_dead);
-                mcol = mix(mcol, vcol, va * vop);
-            }
-            accum = blend_over(accum, vec4f(mcol, smoothstep(aa, -aa, d_m)));
-        }
-        if (accum.a < 0.005) { discard; }
-        return accum;
-    }
-
     discard;
     return vec4f(0.0);
+}
+
+@fragment
+fn fs_organ_lung(in: OrganOut) -> @location(0) vec4f {
+    let o = in.o_idx * STRIDE_ORGAN;
+    let kind = i32(round(organs[o + 3u]));
+    if (kind != ORG_LUNG) {
+        discard;
+    }
+    let lobe_idx = i32(round(organs[o + 4u]));
+    let center = vec2f(organs[o], organs[o + 1u]) + lobe_shudder(lobe_idx, u.time_sec);
+    let r = max(organs[o + 2u], 8.0);
+    let phase = organs[o + 5u];
+    let val0 = organs[o + 6u];
+    let val1 = organs[o + 8u];
+    let is_dead = lobe_is_dead(lobe_idx);
+    let aa = world_pixel_size() * 1.1;
+
+    let lp = in.world_pos - center;
+    let dilation = select(clamp(val0, 0.0, 1.3), 0.0, is_dead);
+    let pinched = val1 > 0.5;
+    var accum = vec4f(0.0);
+    let ld = length(lp);
+
+    if (!is_dead) {
+        if (!pinched) {
+            let mr = r * (1.2 + dilation * 0.45);
+            let ma = smoothstep(mr, r * 0.35, ld) * (0.08 + dilation * 0.14);
+            accum = blend_over(accum, vec4f(0.43, 0.894, 0.98, ma));
+        } else {
+            let ring_r = r * 1.18;
+            let ang = atan2(lp.y, lp.x);
+            let dash = step(0.0, sin(ang * 10.0));
+            let ra = smoothstep(1.5 + aa, 0.2, abs(ld - ring_r)) * dash * 0.55;
+            accum = blend_over(accum, vec4f(0.349, 0.89, 0.96, ra));
+        }
+    }
+
+    let er = vec2f(
+        r * select(0.94 + dilation * 0.12, 0.86, is_dead),
+        r * select(0.86 + dilation * 0.10, 0.78, is_dead)
+    );
+    let d_out = sd_ellipse_approx(lp, er);
+    if (d_out < aa * 2.0) {
+        let g = clamp(length(lp - vec2f(-r * 0.2, -r * 0.2)) / (r * 1.05), 0.0, 1.0);
+        var lcol = select(
+            mix(vec3f(0.784, 0.294, 0.361), vec3f(0.478, 0.098, 0.165), smoothstep(0.15, 0.68, g)),
+            mix(vec3f(0.353, 0.290, 0.322), vec3f(0.212, 0.169, 0.196), smoothstep(0.15, 0.68, g)),
+            is_dead
+        );
+        lcol = mix(lcol, select(vec3f(0.212, 0.027, 0.067), vec3f(0.102, 0.075, 0.094), is_dead), smoothstep(0.68, 1.0, g));
+
+        // Recessed central bronchus hole
+        let hole_s = select(select(0.46 + dilation * 0.30, 0.24, pinched), 0.28, is_dead);
+        let hr = vec2f(r * hole_s * 1.04, r * hole_s * select(0.90, 0.42, pinched || is_dead));
+        let d_hole = sd_ellipse_approx(lp, hr);
+        if (d_hole < 1.5) {
+            let hg = clamp(length(lp / max(hr * 1.15, vec2f(1.0))), 0.0, 1.0);
+            var hcol = mix(vec3f(0.035, 0.004, 0.020), select(vec3f(0.133, 0.024, 0.059), vec3f(0.11, 0.086, 0.106), is_dead), smoothstep(0.0, 0.72, hg));
+            hcol = mix(hcol, select(vec3f(0.345, 0.067, 0.122), vec3f(0.212, 0.165, 0.192), is_dead), smoothstep(0.72, 1.0, hg));
+            if (!pinched && !is_dead) {
+                let ring_wave = sin(hg * 18.0 - phase) * 0.5 + 0.5;
+                hcol = mix(hcol, vec3f(0.67, 0.36, 0.42), smoothstep(0.84, 0.98, ring_wave) * 0.28);
+            }
+            lcol = mix(lcol, hcol, smoothstep(1.2, -0.5, d_hole));
+        }
+
+        // Crisp top cyan O2 rim arc when open
+        if (!pinched && !is_dead) {
+            let ang = atan2(lp.y, lp.x);
+            let arc_m = smoothstep(-PI * 0.85, -PI * 0.68, ang) * smoothstep(-PI * 0.1, -PI * 0.25, ang);
+            let arc_d = abs(ld - r * (0.88 + dilation * 0.08));
+            lcol = mix(lcol, vec3f(0.71, 0.94, 1.0), smoothstep(1.5, 0.0, arc_d) * arc_m * 0.4);
+        }
+
+        accum = blend_over(accum, vec4f(lcol, smoothstep(aa, -aa, d_out)));
+    }
+
+    // Pinched X marker
+    if (pinched) {
+        let s = r * 0.52;
+        let d1 = sd_segment_t(lp, vec2f(-s, -s * 0.75), vec2f(s, s * 0.75)).x;
+        let d2 = sd_segment_t(lp, vec2f(s, -s * 0.75), vec2f(-s, s * 0.75)).x;
+        let dx = min(d1, d2);
+        accum = blend_over(accum, vec4f(0.078, 0.016, 0.031, smoothstep(3.0 + aa, 2.2, dx) * 0.85));
+        let xcol = select(vec3f(0.451, 0.925, 1.0), vec3f(0.435, 0.545, 0.573), is_dead);
+        accum = blend_over(accum, vec4f(xcol, smoothstep(1.4 + aa, 0.7, dx)));
+    }
+
+    if (accum.a < 0.005) { discard; }
+    return accum;
 }
 
 @fragment
@@ -1784,11 +1624,19 @@ fn fs_organ_wound(in: OrganOut) -> @location(0) vec4f {
     return accum;
 }
 
+fn surface_feature_alpha() -> f32 {
+    return clamp(u.skin_opacity / 0.48, 0.0, 1.0);
+}
+
 @fragment
 fn fs_organ_mouth(in: OrganOut) -> @location(0) vec4f {
     let o = in.o_idx * STRIDE_ORGAN;
     let kind = i32(round(organs[o + 3u]));
     if (kind != ORG_MOUTH) {
+        discard;
+    }
+    let face_alpha = surface_feature_alpha();
+    if (face_alpha < 0.005) {
         discard;
     }
     let lobe_idx = i32(round(organs[o + 4u]));
@@ -1830,7 +1678,7 @@ fn fs_organ_mouth(in: OrganOut) -> @location(0) vec4f {
         let sheen_m = smoothstep(0.0, ry * 0.7, lp.y) * smoothstep(rx * 0.85, rx * 0.2, abs(lp.x));
         accum = blend_over(accum, vec4f(low_col, smoothstep(max(0.8, r * 0.055) + aa, 0.15, abs(d_o - 1.1)) * sheen_m * low_op));
         if (accum.a < 0.005) { discard; }
-        return accum;
+        return vec4f(accum.rgb, accum.a * face_alpha);
     }
 
     // Style 5: shy off-center smirk
@@ -1964,7 +1812,7 @@ fn fs_organ_mouth(in: OrganOut) -> @location(0) vec4f {
     accum = blend_over(accum, vec4f(low_col, low_a));
 
     if (accum.a < 0.005) { discard; }
-    return accum;
+    return vec4f(accum.rgb, accum.a * face_alpha);
 }
 
 @fragment
@@ -1972,6 +1820,10 @@ fn fs_organ_eye(in: OrganOut) -> @location(0) vec4f {
     let o = in.o_idx * STRIDE_ORGAN;
     let kind = i32(round(organs[o + 3u]));
     if (kind != ORG_EYE) {
+        discard;
+    }
+    let face_alpha = surface_feature_alpha();
+    if (face_alpha < 0.005) {
         discard;
     }
     let lobe_idx = i32(round(organs[o + 4u]));
@@ -2124,7 +1976,7 @@ fn fs_organ_eye(in: OrganOut) -> @location(0) vec4f {
     accum = blend_over(accum, vec4f(select(vec3f(0.20, 0.024, 0.035), vec3f(0.133, 0.102, 0.141), is_dead), rim_a));
 
     if (accum.a < 0.005) { discard; }
-    return accum;
+    return vec4f(accum.rgb, accum.a * face_alpha);
 }
 
 // =============================================================================
@@ -2227,6 +2079,10 @@ fn vs_glasses(
 
 @fragment
 fn fs_glasses(in: GlassesOut) -> @location(0) vec4f {
+    let face_alpha = surface_feature_alpha();
+    if (face_alpha < 0.005) {
+        discard;
+    }
     let lens_w = in.geom0.x;
     let lens_h = in.geom0.y;
     let bridge = in.geom0.z;
@@ -2299,7 +2155,7 @@ fn fs_glasses(in: GlassesOut) -> @location(0) vec4f {
     accum = blend_over(accum, vec4f(gold_col, smoothstep(inner_hw + aa, inner_hw - aa * 0.5, d_frame) * shimmer));
 
     if (accum.a < 0.005) { discard; }
-    return accum;
+    return vec4f(accum.rgb, accum.a * face_alpha);
 }
 
 // =============================================================================
@@ -2731,7 +2587,7 @@ fn fs_skin_overlay(in: QuadOut) -> @location(0) vec4f {
     }
 
     // Soft inner bevel shadow
-    let bevel_a = smoothstep(-22.0, -1.0, d) * (0.36 + alpha * 0.32);
+    let bevel_a = smoothstep(-16.0, -0.5, d) * (0.28 + alpha * 0.26);
     accum = blend_over(accum, vec4f(0.110, 0.012, 0.020, bevel_a));
 
     // 4. Blinn-Phong + Fresnel wet glossy specular catchlights (THE SHOWSTOPPER)

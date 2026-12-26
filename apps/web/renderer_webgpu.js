@@ -247,6 +247,7 @@ export async function createWebGpuRenderer(canvas, options = {}) {
       links: makePipeline('links', 'vs_link', 'fs_link', ALPHA_BLEND),
       cells: makePipeline('cells', 'vs_cell', 'fs_cell', ALPHA_BLEND),
       skinOverlay: makePipeline('skin-overlay', 'vs_quad', 'fs_skin_overlay', ALPHA_BLEND),
+      organLung: makePipeline('organ-lung', 'vs_organ', 'fs_organ_lung', ALPHA_BLEND),
       organWound: makePipeline('organ-wound', 'vs_organ', 'fs_organ_wound', ALPHA_BLEND),
       organMouth: makePipeline('organ-mouth', 'vs_organ', 'fs_organ_mouth', ALPHA_BLEND),
       organEye: makePipeline('organ-eye', 'vs_organ', 'fs_organ_eye', ALPHA_BLEND),
@@ -325,7 +326,7 @@ export async function createWebGpuRenderer(canvas, options = {}) {
   }
 
   function render(frame) {
-    if (destroyed || !frame) return;
+    if (destroyed || !frame) return false;
 
     const lobesArr = frame.lobes;
     const vesselsArr = frame.vessels;
@@ -362,7 +363,7 @@ export async function createWebGpuRenderer(canvas, options = {}) {
     const tel = frame.telemetry;
     uniformData[0] = finiteOr(frame.worldW, WORLD_W);
     uniformData[1] = finiteOr(frame.worldH, WORLD_H);
-    uniformData[2] = finiteOr(frame.time, 0);
+    uniformData[2] = finiteOr(frame.time ?? frame.timeSec, 0);
     uniformData[3] = finiteOr(frame.skinOpacity, 0.48);
     uniformData[4] = nLobes;
     uniformData[5] = nVessels;
@@ -390,7 +391,7 @@ export async function createWebGpuRenderer(canvas, options = {}) {
     const pass = encoder.beginRenderPass(renderPassDesc);
     pass.setBindGroup(0, bindGroup);
 
-    // 1. Abyssal backdrop, branching capillary roots, nerve cables, drips & flesh cavity
+    // 1. Abyssal backdrop, branching capillary roots, drips & flesh cavity
     pass.setPipeline(pipelines.backdrop);
     pass.draw(6, 1, 0, 0);
 
@@ -402,7 +403,7 @@ export async function createWebGpuRenderer(canvas, options = {}) {
       pass.draw(6, nVessels, 0, 0);
     }
 
-    // 3. Internal organs (Heart, Lung, Marrow) under skin overlay
+    // 3. Internal organs (Heart) under skin overlay
     if (nOrgans > 0) {
       pass.setPipeline(pipelines.organInternal);
       pass.draw(6, nOrgans, 0, 0);
@@ -426,8 +427,10 @@ export async function createWebGpuRenderer(canvas, options = {}) {
       pass.draw(6, 1, 0, 0);
     }
 
-    // 7. Surface organs (exact layering: wounds -> mouths -> eyes -> unified gold glasses)
+    // 7. Surface organs (exact layering: lung holes -> wounds -> mouths -> eyes -> unified gold glasses)
     if (nOrgans > 0) {
+      pass.setPipeline(pipelines.organLung);
+      pass.draw(6, nOrgans, 0, 0);
       pass.setPipeline(pipelines.organWound);
       pass.draw(6, nOrgans, 0, 0);
       pass.setPipeline(pipelines.organMouth);
@@ -440,6 +443,7 @@ export async function createWebGpuRenderer(canvas, options = {}) {
 
     pass.end();
     device.queue.submit([encoder.finish()]);
+    return true;
   }
 
   function destroy() {

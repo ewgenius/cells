@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-  <title>Them — Bloodstream // cells ECS</title>
+  <title>Bloodstream — cells ECS</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23160408'/%3E%3Ccircle cx='16' cy='16' r='10' fill='%23ff3547'/%3E%3Ccircle cx='13' cy='13' r='4' fill='%23ff8a8a' opacity='0.55'/%3E%3C/svg%3E">
   <style>
     :root {
       --bg-void: #050102;
@@ -61,9 +62,13 @@
 
     #debug-panel {
       display: none;
-      flex: 0 0 236px;
+      flex-direction: column;
+      flex: 0 0 272px;
+      gap: 6px;
       width: 100%;
-      padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+      padding: 6px 10px max(8px, env(safe-area-inset-bottom));
+      padding-left: max(10px, env(safe-area-inset-left));
+      padding-right: max(10px, env(safe-area-inset-right));
       border-top: 1px solid var(--hud-border-hi);
       background: linear-gradient(180deg, rgba(16, 4, 7, 0.96), rgba(8, 2, 4, 0.99));
       box-shadow: 0 -10px 28px rgba(0, 0, 0, 0.65);
@@ -72,6 +77,36 @@
     }
 
     #debug-panel.open {
+      display: flex;
+    }
+
+    #debug-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 10px;
+      background: linear-gradient(180deg, rgba(26, 7, 11, 0.9), rgba(13, 3, 6, 0.94));
+      border: 1px solid rgba(255, 112, 102, 0.24);
+      flex: 0 0 auto;
+    }
+
+    #debug-controls .dock-group {
+      justify-content: flex-start;
+    }
+
+    #debug-controls .scrubber-group {
+      flex: 1 1 220px;
+      min-width: 180px;
+      max-width: 440px;
+    }
+
+    #debug-ecs-mount {
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
       display: flex;
     }
 
@@ -117,7 +152,7 @@
       position: absolute;
       top: 10px;
       left: 12px;
-      right: 12px;
+      right: 62px;
       display: flex;
       align-items: center;
       gap: 10px;
@@ -126,6 +161,54 @@
       z-index: 20;
       pointer-events: auto;
       overflow: hidden;
+    }
+
+    /* Top-right sound icon button */
+    .sound-fab {
+      position: absolute;
+      top: 10px;
+      right: 12px;
+      width: 42px;
+      height: 42px;
+      padding: 0;
+      border-radius: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-main);
+      cursor: pointer;
+      z-index: 21;
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 80ms ease;
+    }
+
+    .sound-fab:hover {
+      background: linear-gradient(180deg, rgba(46, 12, 18, 0.9), rgba(22, 6, 10, 0.92));
+      border-color: var(--hud-border-hi);
+      color: #fff6f4;
+    }
+
+    .sound-fab:active {
+      transform: scale(0.95);
+    }
+
+    .sound-fab svg {
+      width: 20px;
+      height: 20px;
+      display: block;
+    }
+
+    .sound-fab.audio-off {
+      color: #d69698;
+      border-color: rgba(255, 92, 108, 0.35);
+      background: linear-gradient(180deg, rgba(42, 10, 14, 0.84), rgba(18, 4, 7, 0.88));
+    }
+
+    .sound-fab.audio-off .icon-sound-on {
+      display: none;
+    }
+
+    .sound-fab:not(.audio-off) .icon-sound-off {
+      display: none;
     }
 
     .brand {
@@ -268,6 +351,9 @@
     .vital-chip.alive .stat-v { color: var(--emerald); }
     .vital-chip.alive.warn .stat-v { color: var(--amber); }
     .vital-chip.alive.dead .stat-v { color: var(--scarlet); text-shadow: 0 0 8px rgba(255, 53, 71, 0.65); }
+    .vital-chip.hp .stat-v { color: #6effba; }
+    .vital-chip.hp.warn .stat-v { color: #ffb84d; }
+    .vital-chip.hp.dead .stat-v { color: #ff4c5e; text-shadow: 0 0 8px rgba(255, 53, 71, 0.65); }
 
     .bpm-val.flatline {
       color: var(--scarlet);
@@ -371,50 +457,56 @@
       margin: 0 2px;
     }
 
-    /* Compact floating legend */
+    /* Vertical right-edge legend (no title) */
     #legend {
       position: absolute;
-      left: 12px;
-      bottom: 72px;
+      top: 62px;
+      right: 12px;
+      left: auto;
+      bottom: auto;
       display: flex;
       flex-direction: column;
-      gap: 4px;
-      padding: 6px 10px;
-      border-radius: 11px;
+      align-items: flex-start;
+      gap: 6px;
+      padding: 8px 9px;
+      border-radius: 12px;
       z-index: 16;
       pointer-events: auto;
-      font-size: 10.5px;
+      font-size: 10px;
       color: var(--text-dim);
       transition: opacity 160ms ease, transform 160ms ease;
     }
 
-    #legend.collapsed .legend-items {
-      display: none;
-    }
-
-    .legend-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      cursor: pointer;
-      font-family: var(--mono);
-      font-size: 9px;
-      letter-spacing: 0.1em;
-      text-transform: uppercase;
-      color: var(--text-dim);
-    }
-
-    .legend-header:hover {
-      color: var(--text-main);
-    }
-
     .legend-items {
       display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 6px;
+      padding-top: 0;
+    }
+
+    /* Vertical left-edge skin opacity rail */
+    #skin-rail {
+      position: absolute;
+      left: 12px;
+      top: 50%;
+      transform: translateY(-50%);
+      display: flex;
+      flex-direction: column;
       align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-      padding-top: 2px;
+      gap: 8px;
+      padding: 10px 7px;
+      border-radius: 14px;
+      z-index: 18;
+      pointer-events: auto;
+    }
+
+    .skin-rail-lbl {
+      font-family: var(--mono);
+      font-size: 8.5px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--text-faint);
     }
 
     .legend-item {
@@ -472,34 +564,47 @@
       background: rgba(14, 48, 56, 0.7);
     }
 
-    /* BOTTOM CONTROL DOCK */
+    /* BOTTOM INVENTORY BAR */
     #bottom-dock {
       position: absolute;
-      left: 12px;
-      right: 12px;
+      left: 50%;
+      right: auto;
+      transform: translateX(-50%);
       bottom: 10px;
+      width: max-content;
+      max-width: calc(100% - 20px);
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 7px 11px;
-      border-radius: 14px;
+      gap: 6px;
+      padding: 6px;
+      border-radius: 15px;
       z-index: 20;
       pointer-events: auto;
+      overflow-x: auto;
+      overflow-y: hidden;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+
+    #bottom-dock::-webkit-scrollbar {
+      display: none;
     }
 
     .dock-group {
       display: flex;
       align-items: center;
+      justify-content: center;
+      flex-wrap: nowrap;
       gap: 5px;
       flex: 0 0 auto;
     }
 
     .dock-sep {
       width: 1px;
-      height: 26px;
+      height: 36px;
       background: var(--hud-border);
       margin: 0 2px;
+      flex: 0 0 auto;
     }
 
     .group-label {
@@ -517,14 +622,14 @@
       background: rgba(255, 255, 255, 0.045);
       color: var(--text-dim);
       font-family: var(--sans);
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
-      padding: 5px 9px;
-      border-radius: 9px;
+      padding: 4px 8px;
+      border-radius: 8px;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 5px;
+      gap: 4px;
       transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 80ms ease;
       white-space: nowrap;
     }
@@ -553,6 +658,13 @@
       color: #fff7f4;
       border-color: var(--hud-border-hi);
       box-shadow: 0 0 14px rgba(255, 72, 72, 0.22);
+    }
+
+    .btn.tool[data-tool="0"].active {
+      background: rgba(186, 146, 255, 0.22);
+      border-color: rgba(216, 184, 255, 0.72);
+      box-shadow: 0 0 14px rgba(200, 162, 255, 0.28);
+      color: #f6eeff;
     }
 
     .btn.tool[data-tool="1"].active {
@@ -602,24 +714,6 @@
       border-color: rgba(255, 162, 56, 0.82);
       box-shadow: 0 0 16px rgba(255, 120, 28, 0.34);
       color: #fff2e0;
-    }
-
-    .btn.count-btn.pm-btn {
-      padding: 5px 8px;
-      min-width: 26px;
-      font-weight: 700;
-      color: #ffe2dc;
-      border-color: rgba(255, 160, 145, 0.25);
-    }
-
-    .btn.count-btn.pm-btn:hover {
-      background: rgba(56, 242, 156, 0.16);
-      border-color: rgba(56, 242, 156, 0.55);
-    }
-
-    #btn-cube-remove:hover {
-      background: rgba(255, 56, 78, 0.22);
-      border-color: rgba(255, 96, 114, 0.6);
     }
 
     /* Whole-Organism Flatline Death Banner (non-blocking to canvas & scrubber) */
@@ -725,30 +819,10 @@
       border-color: rgba(56, 242, 156, 0.8);
     }
 
-    .btn.count-btn {
-      padding: 5px 7px;
-      font-family: var(--mono);
-      font-size: 11px;
-      min-width: 26px;
-      justify-content: center;
-    }
-
-    .btn.count-btn.active {
-      background: rgba(255, 90, 90, 0.24);
-      border-color: rgba(255, 130, 118, 0.65);
-    }
-
     .btn.icon-btn {
       font-family: var(--mono);
       font-size: 11px;
-      padding: 5px 8px;
-    }
-
-    .btn.gpu-on {
-      background: rgba(56, 242, 156, 0.16);
-      border-color: rgba(56, 242, 156, 0.56);
-      color: #d6ffec;
-      box-shadow: 0 0 12px rgba(56, 242, 156, 0.18);
+      padding: 4px 7px;
     }
 
     .btn.audio-off {
@@ -782,20 +856,74 @@
       cursor: not-allowed;
     }
 
-    /* Skin X-Ray slider */
-    .slider-wrap {
-      display: flex;
+    .inv-slot {
+      position: relative;
+      width: 54px;
+      height: 54px;
+      padding: 7px 4px 4px;
+      border-radius: 11px;
+      flex-direction: column;
+      justify-content: center;
       align-items: center;
-      gap: 7px;
-      padding: 0 4px;
+      gap: 3px;
+      flex: 0 0 auto;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(0, 0, 0, 0.22));
+      border-color: rgba(255, 200, 190, 0.16);
+      box-shadow: inset 0 1px 0 rgba(255, 220, 210, 0.08);
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 100ms ease, box-shadow 120ms ease;
+    }
+
+    .inv-slot:hover {
+      transform: translateY(-2px);
+    }
+
+    .inv-slot:active {
+      transform: scale(0.95);
+    }
+
+    .inv-slot svg {
+      width: 22px;
+      height: 22px;
+      display: block;
+      flex: 0 0 auto;
+    }
+
+    .inv-slot .inv-lbl {
+      font-family: var(--mono);
+      font-size: 8.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      line-height: 1;
+      opacity: 0.88;
+    }
+
+    .inv-slot .kbd {
+      position: absolute;
+      top: 3px;
+      left: 4px;
+      font-family: var(--mono);
+      font-size: 7.5px;
+      line-height: 1;
+      padding: 1px 3px;
+      border-radius: 3px;
+      background: rgba(0, 0, 0, 0.5);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: var(--text-dim);
+    }
+
+    .btn.debug-slot.debug-on {
+      background: rgba(89, 227, 245, 0.18);
+      border-color: rgba(89, 227, 245, 0.68);
+      color: #defaff;
+      box-shadow: 0 0 14px rgba(89, 227, 245, 0.28);
     }
 
     .slider-val {
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 10px;
       color: var(--text-main);
       min-width: 30px;
-      text-align: right;
+      text-align: center;
       font-variant-numeric: tabular-nums;
     }
 
@@ -807,47 +935,54 @@
     }
 
     #xray-slider {
-      width: 78px;
+      writing-mode: vertical-lr;
+      direction: rtl;
+      width: 26px;
+      height: 172px;
+      margin: 0;
     }
 
-    input[type="range"]::-webkit-slider-runnable-track {
-      height: 5px;
+    #xray-slider::-webkit-slider-runnable-track {
+      width: 7px;
+      height: 100%;
       border-radius: 999px;
-      background: linear-gradient(90deg, rgba(255, 64, 82, 0.28), rgba(255, 108, 102, 0.68));
-      border: 1px solid rgba(255, 200, 190, 0.14);
+      background: linear-gradient(0deg, rgba(255, 64, 82, 0.22), rgba(255, 108, 102, 0.78));
+      border: 1px solid rgba(255, 200, 190, 0.18);
     }
 
-    input[type="range"]::-webkit-slider-thumb {
+    #xray-slider::-webkit-slider-thumb {
       -webkit-appearance: none;
       appearance: none;
-      width: 13px;
-      height: 13px;
+      width: 17px;
+      height: 17px;
       border-radius: 999px;
       background: #ffe8e3;
       border: 2px solid #ff4050;
-      margin-top: -5px;
-      box-shadow: 0 0 10px rgba(255, 64, 80, 0.6);
+      margin-left: -6px;
+      margin-top: 0;
+      box-shadow: 0 0 10px rgba(255, 64, 80, 0.65);
     }
 
-    input[type="range"]::-moz-range-track {
-      height: 5px;
+    #xray-slider::-moz-range-track {
+      width: 7px;
+      height: 100%;
       border-radius: 999px;
-      background: linear-gradient(90deg, rgba(255, 64, 82, 0.28), rgba(255, 108, 102, 0.68));
-      border: 1px solid rgba(255, 200, 190, 0.14);
+      background: linear-gradient(0deg, rgba(255, 64, 82, 0.22), rgba(255, 108, 102, 0.78));
+      border: 1px solid rgba(255, 200, 190, 0.18);
     }
 
-    input[type="range"]::-moz-range-thumb {
-      width: 13px;
-      height: 13px;
+    #xray-slider::-moz-range-thumb {
+      width: 17px;
+      height: 17px;
       border-radius: 999px;
       background: #ffe8e3;
       border: 2px solid #ff4050;
-      box-shadow: 0 0 10px rgba(255, 64, 80, 0.6);
+      box-shadow: 0 0 10px rgba(255, 64, 80, 0.65);
     }
 
     /* Timeline scrubber */
     .scrubber-group {
-      flex: 1 1 170px;
+      flex: 0 1 185px;
       min-width: 145px;
       display: flex;
       align-items: center;
@@ -860,20 +995,37 @@
     }
 
     #scrub-slider::-webkit-slider-runnable-track {
+      height: 5px;
+      border-radius: 999px;
       background: linear-gradient(90deg, rgba(56, 242, 156, 0.26), rgba(255, 184, 72, 0.45));
+      border: 1px solid rgba(255, 200, 190, 0.14);
     }
 
     #scrub-slider::-webkit-slider-thumb {
-      border-color: var(--emerald);
+      -webkit-appearance: none;
+      appearance: none;
+      width: 13px;
+      height: 13px;
+      border-radius: 999px;
+      background: #ffe8e3;
+      border: 2px solid var(--emerald);
+      margin-top: -5px;
       box-shadow: 0 0 10px rgba(56, 242, 156, 0.55);
     }
 
     #scrub-slider::-moz-range-track {
+      height: 5px;
+      border-radius: 999px;
       background: linear-gradient(90deg, rgba(56, 242, 156, 0.26), rgba(255, 184, 72, 0.45));
+      border: 1px solid rgba(255, 200, 190, 0.14);
     }
 
     #scrub-slider::-moz-range-thumb {
-      border-color: var(--emerald);
+      width: 13px;
+      height: 13px;
+      border-radius: 999px;
+      background: #ffe8e3;
+      border: 2px solid var(--emerald);
       box-shadow: 0 0 10px rgba(56, 242, 156, 0.55);
     }
 
@@ -898,7 +1050,7 @@
     #tool-hint {
       position: absolute;
       left: 50%;
-      bottom: 64px;
+      bottom: 84px;
       transform: translateX(-50%);
       display: inline-flex;
       align-items: center;
@@ -924,7 +1076,7 @@
       text-overflow: ellipsis;
       pointer-events: none;
       z-index: 19;
-      transition: border-color 180ms ease, box-shadow 180ms ease, color 180ms ease;
+      transition: border-color 180ms ease, box-shadow 180ms ease, color 180ms ease, opacity 160ms ease;
     }
 
     #tool-hint::before {
@@ -941,7 +1093,7 @@
     #toast {
       position: absolute;
       left: 50%;
-      bottom: 98px;
+      bottom: 116px;
       transform: translateX(-50%) translateY(8px);
       padding: 8px 15px;
       border-radius: 999px;
@@ -1044,10 +1196,6 @@
       to { transform: rotate(360deg); }
     }
 
-    #btn-more {
-      display: none;
-    }
-
     .mobile-scroll-hide {
       scrollbar-width: none;
       -ms-overflow-style: none;
@@ -1066,11 +1214,9 @@
 
     @media (max-width: 960px) {
       #top-hud { flex-wrap: wrap; gap: 6px; padding: 6px 9px; }
-      #bottom-dock { flex-wrap: wrap; gap: 6px; }
-      .dock-sep { display: none; }
-      #legend { bottom: 112px; }
-      #tool-hint { bottom: 108px; }
-      #toast { bottom: 142px; }
+      #bottom-dock { gap: 5px; }
+      #tool-hint { bottom: 82px; }
+      #toast { bottom: 114px; }
     }
 
     /* Mobile phones & narrow tablets */
@@ -1078,7 +1224,7 @@
       #top-hud {
         top: max(6px, env(safe-area-inset-top));
         left: max(6px, env(safe-area-inset-left));
-        right: max(6px, env(safe-area-inset-right));
+        right: max(50px, calc(env(safe-area-inset-right) + 46px));
         flex-wrap: nowrap;
         gap: 6px;
         padding: 5px 8px;
@@ -1089,6 +1235,14 @@
         scrollbar-width: none;
       }
       #top-hud::-webkit-scrollbar { display: none; }
+      .sound-fab {
+        top: max(6px, env(safe-area-inset-top));
+        right: max(6px, env(safe-area-inset-right));
+        width: 38px;
+        height: 38px;
+        border-radius: 11px;
+      }
+      .sound-fab svg { width: 18px; height: 18px; }
       .brand { padding-right: 7px; gap: 6px; }
       .brand-sub { display: none; }
       .brand-title { font-size: 12px; }
@@ -1100,69 +1254,73 @@
       .vital { width: 46px; }
       .vital-chip { min-width: 38px; padding: 2px 4px; }
 
-      #bottom-dock {
+      #skin-rail {
         left: max(6px, env(safe-area-inset-left));
+        padding: 8px 5px;
+        gap: 6px;
+      }
+      #xray-slider {
+        height: 132px;
+      }
+
+      #legend {
+        top: calc(50px + env(safe-area-inset-top));
         right: max(6px, env(safe-area-inset-right));
-        bottom: max(6px, env(safe-area-inset-bottom));
-        flex-wrap: wrap;
-        justify-content: flex-start;
+        left: auto;
+        bottom: auto;
+        padding: 6px 7px;
         gap: 5px;
-        padding: 6px 8px;
-        border-radius: 12px;
+      }
+      .legend-items {
+        gap: 5px;
+      }
+
+      #bottom-dock {
+        bottom: max(8px, env(safe-area-inset-bottom));
+        max-width: calc(100% - 14px);
+        gap: 4px;
+        padding: 5px;
+        border-radius: 13px;
       }
       .dock-group {
-        max-width: 100%;
-        overflow-x: auto;
-        overflow-y: hidden;
-        -webkit-overflow-scrolling: touch;
-        scrollbar-width: none;
+        gap: 4px;
       }
-      .dock-group::-webkit-scrollbar { display: none; }
-      .dock-tools {
-        flex: 1 1 100%;
+      .dock-sep {
+        height: 28px;
       }
-      .dock-actions-primary {
-        flex: 1 1 100%;
-        justify-content: space-between;
+      .inv-slot {
+        width: 46px;
+        height: 46px;
+        padding: 5px 3px 3px;
+        border-radius: 10px;
       }
+      .inv-slot svg {
+        width: 19px;
+        height: 19px;
+      }
+      .inv-slot .inv-lbl {
+        font-size: 7.5px;
+      }
+      .inv-slot .kbd { display: none; }
       .btn {
-        min-height: 36px;
-        padding: 6px 9px;
+        min-height: 30px;
+        padding: 4px 8px;
         font-size: 11px;
       }
-      .btn.kbd-hide .kbd,
-      .btn .kbd { display: none; }
-      #btn-more {
-        display: inline-flex;
-      }
-      #bottom-dock .mobile-extra {
-        display: none;
-      }
-      #bottom-dock.drawer-open .mobile-extra {
-        display: flex;
-        flex: 1 1 auto;
-      }
-      #bottom-dock.drawer-open .scrubber-group.mobile-extra {
-        flex: 1 1 100%;
-        min-width: 0;
-      }
-      #legend {
-        left: max(8px, env(safe-area-inset-left));
-        bottom: calc(96px + env(safe-area-inset-bottom));
-        padding: 5px 8px;
-      }
       #tool-hint {
-        bottom: calc(98px + env(safe-area-inset-bottom));
+        bottom: calc(68px + env(safe-area-inset-bottom));
         max-width: calc(100% - 16px);
-        white-space: normal;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
         text-align: center;
-        font-size: 10px;
+        font-size: 10.5px;
         line-height: 1.25;
         padding: 4px 10px;
         border-radius: 12px;
       }
       #toast {
-        bottom: calc(134px + env(safe-area-inset-bottom));
+        bottom: calc(100px + env(safe-area-inset-bottom));
         max-width: calc(100% - 20px);
         white-space: normal;
         text-align: center;
@@ -1181,9 +1339,18 @@
 
     @media (max-width: 768px) {
       #debug-panel {
-        flex: 0 0 38dvh;
-        min-height: 185px;
-        max-height: 280px;
+        flex: 0 0 42dvh;
+        min-height: 225px;
+        max-height: 320px;
+      }
+      #debug-controls {
+        padding: 5px 7px;
+        gap: 5px;
+      }
+      #debug-controls .scrubber-group {
+        min-width: 150px;
+        max-width: none;
+        width: 100%;
       }
     }
 
@@ -1208,14 +1375,14 @@
 <body>
   <div id="viewport-wrap">
   <canvas id="stage-webgpu" aria-hidden="true"></canvas>
-  <canvas id="stage" aria-label="Them bloodstream simulation canvas"></canvas>
+  <canvas id="stage" aria-label="Bloodstream simulation canvas"></canvas>
 
   <!-- Top Telemetry HUD -->
   <header id="top-hud" class="hud-surface">
     <div class="brand">
       <span class="brand-orb" id="brand-orb"></span>
       <div class="brand-text">
-        <span class="brand-title">Them</span>
+        <span class="brand-title">Bloodstream</span>
         <span class="brand-sub">BLOOD // cells ECS</span>
       </div>
     </div>
@@ -1224,26 +1391,30 @@
       <canvas id="ekg-canvas" width="296" height="60"></canvas>
       <div class="bpm-readout">
         <span class="bpm-val" id="val-bpm">--</span>
-        <span class="bpm-lbl">BPM</span>
+        <span class="bpm-lbl" id="val-bpm-lbl">BPM</span>
       </div>
     </div>
 
     <div class="vitals">
-      <div class="vital-chip bp">
+      <div class="vital-chip bp" id="chip-bp">
         <span class="stat-k">BP</span>
         <span class="stat-v" id="val-bp">--</span>
       </div>
-      <div class="vital">
+      <div class="vital" id="vital-blood">
         <div class="vital-head"><span>VOL</span><b id="val-blood">--%</b></div>
         <div class="meter"><div class="meter-fill" id="meter-blood"></div></div>
       </div>
-      <div class="vital">
+      <div class="vital" id="vital-o2">
         <div class="vital-head"><span>O₂</span><b id="val-o2">--%</b></div>
         <div class="meter"><div class="meter-fill" id="meter-o2"></div></div>
       </div>
       <div class="vital-chip temp" id="chip-temp">
         <span class="stat-k">TEMP</span>
         <span class="stat-v" id="val-temp">--°</span>
+      </div>
+      <div class="vital-chip hp" id="chip-hp">
+        <span class="stat-k">HP</span>
+        <span class="stat-v" id="val-hp">--%</span>
       </div>
       <div class="vital-chip alive" id="chip-alive">
         <span class="stat-k">ALIVE</span>
@@ -1276,110 +1447,168 @@
     </div>
   </div>
 
-  <!-- Compact Legend -->
-  <aside id="legend" class="hud-surface">
-    <div class="legend-header" id="legend-toggle" title="Toggle legend">
-      <span>Legend</span>
-      <span id="legend-chevron">▾</span>
-    </div>
+  <!-- Top-Right Sound Icon Button -->
+  <button id="btn-audio" class="hud-surface sound-fab" title="Mute bio-audio SFX (M)" aria-label="Toggle sound" aria-pressed="true">
+    <svg class="icon-sound-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M11 5 6 9H3v6h3l5 4V5Z"/>
+      <path d="M15.5 8.5a5 5 0 0 1 0 7"/>
+      <path d="M19 5a9.5 9.5 0 0 1 0 14"/>
+    </svg>
+    <svg class="icon-sound-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M11 5 6 9H3v6h3l5 4V5Z"/>
+      <path d="m22 9-6 6"/>
+      <path d="m16 9 6 6"/>
+    </svg>
+  </button>
+
+  <!-- Vertical Right-Edge Legend (no title) -->
+  <aside id="legend" class="hud-surface" aria-label="Legend">
     <div class="legend-items">
       <span class="legend-item"><span class="swatch swatch-ery"></span>RBC</span>
       <span class="legend-item"><span class="swatch swatch-thr"></span>PLT</span>
       <span class="legend-item"><span class="swatch swatch-leu"></span>WBC</span>
       <span class="legend-item"><span class="swatch swatch-bac"></span>Bacteria</span>
       <span class="legend-item"><span class="swatch swatch-fib"></span>Fibrin</span>
-      <span class="legend-item"><span class="swatch swatch-pinch"></span>Pinched Lung</span>
+      <span class="legend-item"><span class="swatch swatch-pinch"></span>Pinched</span>
     </div>
+  </aside>
+
+  <!-- Vertical Left-Edge Skin Opacity Rail -->
+  <aside id="skin-rail" class="hud-surface" title="Skin opacity / X-Ray depth">
+    <span class="skin-rail-lbl">Skin</span>
+    <input id="xray-slider" type="range" min="0" max="100" value="48" aria-label="Skin opacity">
+    <span class="slider-val" id="xray-val">48%</span>
   </aside>
 
   <!-- Contextual Tool Hint Micro-Pill -->
   <div id="tool-hint" role="status" aria-live="polite"></div>
 
-  <!-- Bottom Control Dock -->
+  <!-- Bottom Inventory Instrument Bar -->
   <footer id="bottom-dock" class="hud-surface">
-    <div class="dock-group dock-tools" role="group" aria-label="Tools">
-      <button class="btn tool active" data-tool="1" title="Slice tissue and vessels (click & drag)">
-        <span class="kbd">1</span>Scalpel
+    <div class="dock-group dock-tools" role="group" aria-label="Instruments">
+      <button class="btn tool inv-slot active" data-tool="0" title="Inspect organs, lobes, cuts &amp; veins on hover (drag to pan) [I]">
+        <span class="kbd">I</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="6.5"/>
+          <path d="m20 20-4.2-4.2"/>
+        </svg>
+        <span class="inv-lbl">Inspect</span>
       </button>
-      <button class="btn tool" data-tool="2" title="Inject bacteria (click & drag)">
-        <span class="kbd">2</span>Bacteria
+      <button class="btn tool inv-slot" data-tool="1" title="Slice tissue and vessels (click &amp; drag) [1]">
+        <span class="kbd">1</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m14.5 4.5 5 5"/>
+          <path d="M4 20c3.5-.5 6.8-2.2 9.5-4.9l6-6a2.1 2.1 0 0 0-3-3l-6 6C7.8 14.8 4.8 17.5 4 20Z"/>
+        </svg>
+        <span class="inv-lbl">Scalpel</span>
       </button>
-      <button class="btn tool" data-tool="3" title="Pinch or release breathing hole">
-        <span class="kbd">3</span>Breath
+      <button class="btn tool inv-slot" data-tool="2" title="Inject bacteria into open cuts (click &amp; drag) [2]">
+        <span class="kbd">2</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="5"/>
+          <path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1"/>
+          <circle cx="10.5" cy="10.8" r="0.9" fill="currentColor"/>
+          <circle cx="13.8" cy="13.2" r="0.7" fill="currentColor"/>
+        </svg>
+        <span class="inv-lbl">Infect</span>
       </button>
-      <button class="btn tool" data-tool="4" title="Trigger adrenaline & heartbeat surge">
-        <span class="kbd">4</span>Surge
+      <button class="btn tool inv-slot" data-tool="3" title="Seal/open lung hole, or tap an unsealed cube to inhale [3]">
+        <span class="kbd">3</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 9h9.5a2.5 2.5 0 1 0-2.3-3.5"/>
+          <path d="M3 13h14.5a3 3 0 1 1-2.8 4.1"/>
+          <path d="M6 17h4.5"/>
+        </svg>
+        <span class="inv-lbl">Breath</span>
       </button>
-      <button class="btn tool" data-tool="5" title="Graft a new fused cube onto an open slot">
-        <span class="kbd">5</span>+Graft
+      <button class="btn tool inv-slot" data-tool="4" title="Trigger adrenaline &amp; heart cell surge [4]">
+        <span class="kbd">4</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 12h4l2.4-6 3.2 12 2.6-8 1.8 2h5"/>
+        </svg>
+        <span class="inv-lbl">Surge</span>
       </button>
-      <button class="btn tool" data-tool="6" title="Sever a fused cube from the organism">
-        <span class="kbd">6</span>-Sever
+      <button class="btn tool inv-slot" data-tool="5" title="Graft a new fused cube onto an open slot [5]">
+        <span class="kbd">5</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="4" width="16" height="16" rx="4"/>
+          <path d="M12 8v8M8 12h8"/>
+        </svg>
+        <span class="inv-lbl">Graft</span>
       </button>
-      <button class="btn tool" data-tool="7" title="Defibrillator shock: revive dead heart/cube & zap bacteria"><span class="kbd">7</span>⚡Defib</button>
-      <button class="btn tool" data-tool="8" title="Thermal cauterizer: sear open cuts & sterilize bacteria"><span class="kbd">8</span>🔥Sear</button>
+      <button class="btn tool inv-slot" data-tool="6" title="Sever a fused cube from the organism [6]">
+        <span class="kbd">6</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="4" width="16" height="16" rx="4"/>
+          <path d="M8 12h8"/>
+        </svg>
+        <span class="inv-lbl">Sever</span>
+      </button>
+      <button class="btn tool inv-slot" data-tool="7" title="Defibrillator shock: revive dead heart/cube &amp; zap bacteria [7]">
+        <span class="kbd">7</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M13 2.5 5 13h6l-1 8.5 9-11.5h-6l0-7.5Z"/>
+        </svg>
+        <span class="inv-lbl">Defib</span>
+      </button>
+      <button class="btn tool inv-slot" data-tool="8" title="Thermal cauterizer: sear open cuts &amp; sterilize bacteria [8]">
+        <span class="kbd">8</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12.5 3c1.8 3.2 4.5 5.4 4.5 9.2a5 5 0 1 1-10 0c0-2.1 1.1-3.8 2.4-5.2.1 1.5.9 2.4 2 2.7-.2-2.2.1-4.5 1.1-6.7Z"/>
+        </svg>
+        <span class="inv-lbl">Sear</span>
+      </button>
     </div>
 
     <span class="dock-sep"></span>
 
-    <div class="dock-group mobile-extra" role="group" aria-label="Fused creatures">
-      <span class="group-label">Fused</span>
-      <button class="btn count-btn" data-count="1">1</button>
-      <button class="btn count-btn" data-count="2">2</button>
-      <button class="btn count-btn active" data-count="4">4</button>
-      <button class="btn count-btn" data-count="6">6</button>
-      <button class="btn count-btn" data-count="9">9</button>
-      <button class="btn count-btn pm-btn" id="btn-cube-add" title="Graft one cube (max 12)">+</button>
-      <button class="btn count-btn pm-btn" id="btn-cube-remove" title="Sever outermost cube (min 1)">&minus;</button>
-    </div>
-
-    <span class="dock-sep"></span>
-
-    <div class="dock-group slider-wrap mobile-extra" title="Skin opacity / X-Ray depth">
-      <span class="group-label">Skin</span>
-      <input id="xray-slider" type="range" min="0" max="100" value="48" aria-label="Skin opacity">
-      <span class="slider-val" id="xray-val">48%</span>
-    </div>
-
-    <span class="dock-sep"></span>
-
-    <div class="dock-group dock-actions-primary" role="group" aria-label="Playback and quick controls">
-      <button class="btn icon-btn" id="btn-play" title="Play / Pause (Space)">Pause</button>
-      <button class="btn icon-btn mobile-extra" id="btn-speed" title="Simulation speed">1x</button>
-      <button class="btn icon-btn mobile-extra" id="btn-reset" title="Reset creature">Reset</button>
-      <button class="btn icon-btn mobile-extra" id="btn-gpu" title="Switch WebGPU / Canvas2D renderer">2D</button>
-      <button class="btn icon-btn" id="btn-audio" title="Toggle bio-audio SFX (M)">SFX</button>
-      <button class="btn icon-btn zoom-btn mobile-extra" id="btn-zoom-out" title="Zoom out (-)">&minus;</button>
-      <button class="btn icon-btn zoom-readout" id="btn-zoom-reset" title="Reset camera view (0)">1.0x</button>
-      <button class="btn icon-btn zoom-btn mobile-extra" id="btn-zoom-in" title="Zoom in (+)">+</button>
-      <button class="btn icon-btn" id="btn-debug" title="Toggle realtime ECS debug panel & overlays (D)">ECS</button>
-      <button class="btn icon-btn" id="btn-more" title="Show/hide extra controls">&ctdot; More</button>
-    </div>
-
-    <span class="dock-sep"></span>
-
-    <div class="scrubber-group mobile-extra" role="group" aria-label="Rollback timeline">
-      <button class="btn icon-btn" id="btn-rew" title="Rewind one snapshot (R)">&laquo; REW</button>
-      <input id="scrub-slider" type="range" min="0" max="0" value="0" aria-label="Rollback snapshot scrubber">
-      <div class="scrub-meta">
-        <b id="scrub-tick">T0</b>
-        <span id="scrub-snaps">0/0</span>
-      </div>
-    </div>
+    <button class="btn inv-slot debug-slot" id="btn-debug" title="Toggle debug, playback &amp; time-travel panel (D)">
+      <span class="kbd">D</span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="4" width="18" height="16" rx="3"/>
+        <path d="m7.5 10 2.5 2-2.5 2"/>
+        <path d="M12.5 14h4"/>
+      </svg>
+      <span class="inv-lbl">Debug</span>
+    </button>
   </footer>
 
   <!-- Floating Status Toast -->
   <div id="toast" role="status" aria-live="polite"></div>
   </div>
 
-  <!-- Optional Realtime ECS Debug Panel (below game screen) -->
-  <section id="debug-panel" aria-label="Realtime ECS debug panel"></section>
+  <!-- Expandable Debug Panel (playback, speed, time travel, zoom & live ECS telemetry) -->
+  <section id="debug-panel" aria-label="Realtime ECS debug panel">
+    <div id="debug-controls">
+      <div class="dock-group" role="group" aria-label="Playback">
+        <button class="btn icon-btn" id="btn-play" title="Play / Pause (Space)">Pause</button>
+        <button class="btn icon-btn" id="btn-speed" title="Simulation speed">1x</button>
+        <button class="btn icon-btn" id="btn-reset" title="Reset creature">Reset</button>
+      </div>
+
+      <div class="scrubber-group" role="group" aria-label="Time travel">
+        <button class="btn icon-btn" id="btn-rew" title="Rewind one snapshot (R)">&laquo; REW</button>
+        <input id="scrub-slider" type="range" min="0" max="0" value="0" aria-label="Rollback snapshot scrubber">
+        <div class="scrub-meta">
+          <b id="scrub-tick">T0</b>
+          <span id="scrub-snaps">0/0</span>
+        </div>
+      </div>
+
+      <div class="dock-group" role="group" aria-label="Camera zoom">
+        <button class="btn icon-btn zoom-btn" id="btn-zoom-out" title="Zoom out (-)">&minus;</button>
+        <button class="btn icon-btn zoom-readout" id="btn-zoom-reset" title="Reset camera view (0)">1.0x</button>
+        <button class="btn icon-btn zoom-btn" id="btn-zoom-in" title="Zoom in (+)">+</button>
+      </div>
+    </div>
+    <div id="debug-ecs-mount"></div>
+  </section>
 
   <!-- Loading / Error Banner -->
   <div id="status-overlay">
     <div class="status-card">
       <div class="spinner" id="status-spinner"></div>
-      <h1 id="status-title">Waking Them&hellip;</h1>
+      <h1 id="status-title">Loading Bloodstream&hellip;</h1>
       <p id="status-body">Loading pure-Blood WASM bloodstream simulation.</p>
       <code id="status-cmd" style="display:none;">cd apps/web &amp;&amp; pnpm dev</code>
       <p class="status-error" id="status-err" style="display:none;"></p>
