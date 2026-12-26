@@ -1,0 +1,165 @@
+namespace cells.net
+
+/// Captured `ROLLBACK`-flagged components for a single entity.
+pub struct EntitySnap {
+    pub entity: cells.EntityId
+    pub comps: Vec<cells.SnapshotComponent>
+}
+
+/// Selective rollback snapshot for one simulation tick.
+pub struct FrameSnapshot {
+    pub tick: u64
+    pub occupied: bool
+    pub entities: Vec<EntitySnap>
+}
+
+/// Ring buffer capturing only `COMP_FLAG_ROLLBACK` components per tick.
+pub struct RollbackRing {
+    priv capacity: u64
+    priv slots: Vec<FrameSnapshot>
+}
+
+pub fn RollbackRing.new(capacity: u64) -> RollbackRing fails { cells.Error } {
+    if (capacity == 0u64) {
+        fail cells.Error.InvalidLayout { message: "RollbackRing capacity must be > 0" }
+    }
+    let slots: Vec<FrameSnapshot> = Vec.with_capacity(capacity)
+    for _ in 0..capacity {
+        slots.push(FrameSnapshot { tick: 0u64, occupied: false, entities: [] })
+    }
+    RollbackRing { capacity, slots }
+}
+
+pub fn RollbackRing.capture(mut r: RollbackRing, w: cells.World) fails { cells.Error } {
+    let slot_idx = w.tick % r.capacity
+    let snapped: Vec<EntitySnap> = []
+    let live = w.all_live_entities()
+    for eid in live {
+        let all_comps = w.entity_components(eid)?
+        let rb_comps: Vec<cells.SnapshotComponent> = []
+        for sc in all_comps {
+            if (w.registry.component(sc.id) is .Some(desc)) {
+                if (desc.flags.is_rollback()) {
+                    rb_comps.push(sc.clone())
+                }
+            }
+        }
+        if (!rb_comps.is_empty()) {
+            snapped.push(EntitySnap { entity: eid, comps: rb_comps })
+        }
+    }
+    r.slots[slot_idx] = FrameSnapshot {
+        tick: w.tick,
+        occupied: true,
+        entities: snapped,
+    }
+}
+
+pub fn RollbackRing.has_tick(r: RollbackRing, tick: u64) -> bool {
+    let slot = r.slots[tick % r.capacity]
+    slot.occupied && slot.tick == tick
+}
+
+priv fn apply_snapshot_comp(
+    mut w: cells.World,
+    entity: cells.EntityId,
+    sc: cells.SnapshotComponent,
+) fails { cells.Error } {
+    match sc.payload {
+        cells.SnapshotPayload.Tag => w.add_tag(entity, sc.id)?,
+        cells.SnapshotPayload.Word { value } => w.set_word(entity, sc.id, value)?,
+        cells.SnapshotPayload.Bytes { data } => w.set_bytes(entity, sc.id, data.view_of())?,
+        cells.SnapshotPayload.Blob { data } => w.set_blob(entity, sc.id, data.view_of())?,
+    }
+    if (w.registry.component(sc.id) is .Some(desc)) {
+        if (desc.flags.is_enableable()) {
+            w.set_enabled(entity, sc.id, sc.enabled)?
+        }
+    }
+}
+
+/// Restores all captured `ROLLBACK` components for `target_tick` without disturbing non-rollback state.
+pub fn RollbackRing.restore(r: RollbackRing, mut w: cells.World, target_tick: u64) fails { cells.Error } {
+    let slot_idx = target_tick % r.capacity
+    if (!r.slots[slot_idx].occupied || r.slots[slot_idx].tick != target_tick) {
+        fail cells.Error.OutOfBounds { index: target_tick, len: r.capacity }
+    }
+    let en = r.slots[slot_idx].entities.len()
+    for ei in 0..en {
+        let es = r.slots[slot_idx].entities[ei]
+        if (!w.is_alive(es.entity)) {
+            w.restore_entity(es.entity)?
+        }
+        let cn = es.comps.len()
+        for ci in 0..cn {
+            apply_snapshot_comp(mut w, es.entity, es.comps[ci])?
+        }
+    }
+    w.tick = target_tick
+}
+
+/// Zero-allocation flat ring buffer storing raw packed POD column snapshots per tick.
+pub struct ColumnRing {
+    priv frames: u64
+    priv stride_bytes: u64
+    priv ticks: Vec<u64>
+    priv occupied: Vec<bool>
+    priv lens: Vec<u64>
+    priv storage: buf<u8>
+}
+
+pub fn ColumnRing.new(frames: u64, max_bytes_per_frame: u64) -> ColumnRing fails { cells.Error } {
+    if (frames == 0u64) {
+        fail cells.Error.InvalidLayout { message: "ColumnRing frames must be > 0" }
+    }
+    let ticks: Vec<u64> = Vec.with_capacity(frames)
+    let occupied: Vec<bool> = Vec.with_capacity(frames)
+    let lens: Vec<u64> = Vec.with_capacity(frames)
+    for _ in 0..frames {
+        ticks.push(0u64)
+        occupied.push(false)
+        lens.push(0u64)
+    }
+    ColumnRing {
+        frames,
+        stride_bytes: max_bytes_per_frame,
+        ticks,
+        occupied,
+        lens,
+        storage: std.buf.filled(frames * max_bytes_per_frame, 0u8),
+    }
+}
+
+/// Copies `src` into slot `tick % frames` with zero heap allocations or buffer copies.
+pub fn ColumnRing.capture_bytes(mut r: ColumnRing, tick: u64, src: [u8]) fails { cells.Error } {
+    let n = src.len()
+    if (n > r.stride_bytes) {
+        fail cells.Error.OutOfBounds { index: n, len: r.stride_bytes }
+    }
+    let slot = tick % r.frames
+    let base = slot * r.stride_bytes
+    if (n > 0u64) {
+        std.buf.copy_from_slice(mut r.storage, base, src, 0u64, n)
+    }
+    r.ticks[slot] = tick
+    r.occupied[slot] = true
+    r.lens[slot] = n
+}
+
+/// Copies saved bytes for `tick` into `dst`, returning the saved byte count.
+pub fn ColumnRing.restore_bytes(r: ColumnRing, tick: u64, mut dst: [u8]) -> u64 fails { cells.Error } {
+    let slot = tick % r.frames
+    if (!r.occupied[slot] || r.ticks[slot] != tick) {
+        fail cells.Error.OutOfBounds { index: tick, len: r.frames }
+    }
+    let n = r.lens[slot]
+    if (n > dst.len()) {
+        fail cells.Error.OutOfBounds { index: n, len: dst.len() }
+    }
+    let base = slot * r.stride_bytes
+    let view = std.buf.slice_u8(r.storage, base, base + n)
+    for i in 0..n {
+        dst[i] = view[i]
+    }
+    n
+}

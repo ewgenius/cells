@@ -1,0 +1,25 @@
+namespace cells.spatial
+
+/// Updates `dormant_tag` membership on all live entities in `w` based on `active_indices`.
+/// Returns `(slept, woke)` counts.
+pub fn update_dormancy_from_visible(
+    mut w: cells.World,
+    dormant_tag: cells.ComponentId,
+    active_indices: bitmap.Roaring,
+) -> (u64, u64) fails { cells.Error } {
+    let live = w.all_live_entities()
+    let slept: u64 = 0u64
+    let woke: u64 = 0u64
+    for eid in live {
+        let is_active = active_indices.contains(eid.index())
+        let is_dormant = w.has_component(eid, dormant_tag)
+        if (is_active && is_dormant) {
+            let _ = w.remove_component(eid, dormant_tag)?
+            woke += 1u64
+        } else if (!is_active && !is_dormant) {
+            w.add_tag(eid, dormant_tag)?
+            slept += 1u64
+        }
+    }
+    (slept, woke)
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "cells.net"
+    caps: []
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../cells" } }
+    ]
+}

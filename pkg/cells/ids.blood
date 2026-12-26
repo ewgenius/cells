@@ -1,0 +1,214 @@
+namespace cells
+
+pub const INDEX_MASK: u64 = 0x0000_0000_FFFF_FFFFu64
+pub const GEN_SHIFT: u64 = 32u64
+pub const GEN_MASK: u32 = 0x0FFF_FFFFu32
+pub const FLAGS_SHIFT: u64 = 60u64
+pub const FLAGS_MASK: u8 = 0x0Fu8
+
+pub const FLAG_IS_PAIR: u8 = 0x01u8
+pub const FLAG_IS_WILDCARD: u8 = 0x02u8
+pub const FLAG_DONT_FRAGMENT: u8 = 0x04u8
+pub const FLAG_AUTO_OVERRIDE: u8 = 0x08u8
+
+/// First ID available for user-registered components and relations.
+pub const BUILTIN_ID_LIMIT: u32 = 256u32
+
+// Reserved built-in relation, wildcard, and trait IDs (`1..256`).
+pub const REL_CHILD_OF: u32 = 1u32
+pub const REL_IS_A: u32 = 2u32
+pub const REL_DEPENDS_ON: u32 = 3u32
+pub const ID_WILDCARD: u32 = 4u32
+pub const TRAIT_EXCLUSIVE: u32 = 5u32
+pub const TRAIT_SYMMETRIC: u32 = 6u32
+pub const TRAIT_ACYCLIC: u32 = 7u32
+pub const TRAIT_ON_DELETE_REMOVE: u32 = 8u32
+pub const TRAIT_ON_DELETE_CASCADE: u32 = 9u32
+pub const TRAIT_ON_DELETE_FAIL: u32 = 10u32
+pub const TRAIT_DONT_FRAGMENT: u32 = 11u32
+pub const TRAIT_TAG: u32 = 12u32
+pub const TRAIT_ENABLEABLE: u32 = 13u32
+pub const TRAIT_REPLICATED: u32 = 14u32
+pub const TRAIT_PRESENCE: u32 = 15u32
+pub const TRAIT_LOCAL: u32 = 16u32
+pub const TRAIT_ROLLBACK: u32 = 17u32
+
+/// Increments a 28-bit generation counter, wrapping past `GEN_MASK` and skipping `0`.
+@overflow(wrap)
+pub fn next_generation(gen: u32) -> u32 {
+    let next = (gen + 1u32) & GEN_MASK
+    if (next == 0u32) { 1u32 } else { next }
+}
+
+/// 64-bit generational entity handle (`flags:4 | gen:28 | index:32`).
+/// Generation `0` is reserved for the null/invalid sentinel.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EntityId {
+    pub raw: u64
+}
+
+pub fn EntityId.null() -> EntityId {
+    EntityId { raw: 0u64 }
+}
+
+pub fn EntityId.from_parts(index: u32, gen: u32) -> EntityId {
+    let g = (gen & GEN_MASK).to_u64()
+    EntityId { raw: (g << GEN_SHIFT) | index.to_u64() }
+}
+
+pub fn EntityId.from_raw(raw: u64) -> EntityId {
+    EntityId { raw }
+}
+
+pub fn EntityId.is_null(id: EntityId) -> bool {
+    id.gen() == 0u32
+}
+
+pub fn EntityId.index(id: EntityId) -> u32 {
+    (id.raw & INDEX_MASK).to_u32()
+}
+
+pub fn EntityId.gen(id: EntityId) -> u32 {
+    ((id.raw >> GEN_SHIFT).to_u32()) & GEN_MASK
+}
+
+pub fn EntityId.flags(id: EntityId) -> u8 {
+    ((id.raw >> FLAGS_SHIFT).to_u8()) & FLAGS_MASK
+}
+
+/// Dense identifier for a registered component type.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ComponentId {
+    pub raw: u32
+}
+
+pub fn ComponentId.new(raw: u32) -> ComponentId {
+    ComponentId { raw }
+}
+
+pub fn ComponentId.index(id: ComponentId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Dense identifier for a registered relation kind.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RelationId {
+    pub raw: u32
+}
+
+pub fn RelationId.new(raw: u32) -> RelationId {
+    RelationId { raw }
+}
+
+pub fn RelationId.index(id: RelationId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Dense identifier for an archetype table.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ArchetypeId {
+    pub raw: u32
+}
+
+pub fn ArchetypeId.new(raw: u32) -> ArchetypeId {
+    ArchetypeId { raw }
+}
+
+pub fn ArchetypeId.index(id: ArchetypeId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Dense identifier for a cached query handle.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct QueryId {
+    pub raw: u32
+}
+
+pub fn QueryId.new(raw: u32) -> QueryId {
+    QueryId { raw }
+}
+
+pub fn QueryId.index(id: QueryId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Typed copyable component handle pairing a `ComponentId` with its phantom type `T`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Comp<T> {
+    pub id: ComponentId
+}
+
+pub fn Comp.new<T>(id: ComponentId) -> Comp<T> {
+    Comp { id }
+}
+
+/// Unified 64-bit identifier for components, entities, pairs `(rel, target)`, and wildcards.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CellId {
+    pub raw: u64
+}
+
+pub fn CellId.from_component(id: ComponentId) -> CellId {
+    CellId { raw: id.raw.to_u64() }
+}
+
+pub fn CellId.from_entity(id: EntityId) -> CellId {
+    CellId { raw: id.raw }
+}
+
+pub fn CellId.pair(rel: RelationId, target_index: u32, flags: u8) -> CellId {
+    let f = ((flags | FLAG_IS_PAIR) & FLAGS_MASK).to_u64()
+    let r = (rel.raw & GEN_MASK).to_u64()
+    CellId { raw: (f << FLAGS_SHIFT) | (r << GEN_SHIFT) | target_index.to_u64() }
+}
+
+pub fn CellId.wildcard_target(rel: RelationId) -> CellId {
+    CellId.pair(rel, ID_WILDCARD, FLAG_IS_WILDCARD)
+}
+
+pub fn CellId.wildcard_rel(target_index: u32) -> CellId {
+    CellId.pair(RelationId.new(ID_WILDCARD), target_index, FLAG_IS_WILDCARD)
+}
+
+pub fn CellId.is_pair(id: CellId) -> bool {
+    (id.flags() & FLAG_IS_PAIR) != 0u8
+}
+
+pub fn CellId.is_wildcard(id: CellId) -> bool {
+    (id.flags() & FLAG_IS_WILDCARD) != 0u8
+}
+
+pub fn CellId.flags(id: CellId) -> u8 {
+    ((id.raw >> FLAGS_SHIFT).to_u8()) & FLAGS_MASK
+}
+
+pub fn CellId.rel_id(id: CellId) -> u32 {
+    ((id.raw >> GEN_SHIFT).to_u32()) & GEN_MASK
+}
+
+pub fn CellId.target_index(id: CellId) -> u32 {
+    (id.raw & INDEX_MASK).to_u32()
+}
+
+pub fn CellId.with_flags(id: CellId, extra: u8) -> CellId {
+    let f = (extra & FLAGS_MASK).to_u64()
+    CellId { raw: id.raw | (f << FLAGS_SHIFT) }
+}
+
+/// Typed recoverable errors produced by `cells`.
+@derive(Eq, Show)
+pub enum Error {
+    EntityNotFound { id: EntityId },
+    ComponentNotFound { id: ComponentId },
+    RelationNotFound { id: RelationId },
+    DuplicateComponentKey { key: str },
+    ComponentNotPresent { entity: EntityId, component: ComponentId },
+    InvalidLayout { message: str },
+    InvalidPayloadSize { expected: u32, actual: u64 },
+    NotEnableable { component: ComponentId },
+    CycleDetected { from: EntityId, to: EntityId },
+    DeleteBlocked { entity: EntityId },
+    ValidationRejected { reason: str },
+    InvalidCommand { reason: str },
+    OutOfBounds { index: u64, len: u64 },
+}

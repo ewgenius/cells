@@ -1,0 +1,247 @@
+namespace cells
+
+pub const SPARSE_PAGE_SHIFT: u64 = 12u64
+pub const SPARSE_PAGE_SIZE: u64 = 4096u64
+pub const SPARSE_PAGE_MASK: u64 = 4095u64
+pub const SPARSE_ABSENT: u32 = std.u32.MAX
+
+/// Lazily paged sparse-set storage for non-fragmenting (`DontFragment`) components.
+pub struct SparseStore {
+    pub component_id: ComponentId
+    priv pages: Vec<buf<u32>>
+    priv dense_entities: Vec<u32>
+    priv dense_data: ColumnData
+    priv added_ticks: Vec<u64>
+    priv changed_ticks: Vec<u64>
+    priv disabled: HiBitSet
+}
+
+pub fn SparseStore.new(component_id: ComponentId, kind: ColumnKind) -> SparseStore {
+    SparseStore {
+        component_id,
+        pages: [],
+        dense_entities: [],
+        dense_data: ColumnData.from_kind(kind, 0u64),
+        added_ticks: [],
+        changed_ticks: [],
+        disabled: HiBitSet.new(),
+    }
+}
+
+pub fn SparseStore.len(s: SparseStore) -> u64 {
+    s.dense_entities.len()
+}
+
+pub fn SparseStore.is_empty(s: SparseStore) -> bool {
+    s.dense_entities.is_empty()
+}
+
+pub fn SparseStore.page_count(s: SparseStore) -> u64 {
+    let total: u64 = 0u64
+    for p in s.pages {
+        if (std.buf.len(p) > 0u64) {
+            total += 1u64
+        }
+    }
+    total
+}
+
+priv fn sparse_lookup(pages: Vec<buf<u32>>, entity_index: u32) -> Option<u32> {
+    let idx = entity_index.to_u64()
+    let page_idx = idx >> SPARSE_PAGE_SHIFT
+    if (page_idx >= pages.len()) {
+        return .None
+    }
+    let page = std.buf.view_of(pages[page_idx])
+    if (page.len() == 0u64) {
+        return .None
+    }
+    let slot = page[idx & SPARSE_PAGE_MASK]
+    if (slot == SPARSE_ABSENT) { .None } else { .Some(slot) }
+}
+
+priv fn sparse_set_slot(mut pages: Vec<buf<u32>>, entity_index: u32, dense_idx: u32) fails { Error } {
+    let idx = entity_index.to_u64()
+    let page_idx = idx >> SPARSE_PAGE_SHIFT
+    let offset = idx & SPARSE_PAGE_MASK
+    while (pages.len() <= page_idx) {
+        pages.push(std.buf.new())
+    }
+    let page = pages.replace(page_idx, std.buf.new()) catch {
+        std.NotFound => fail Error.OutOfBounds { index: page_idx, len: pages.len() },
+    }
+    if (std.buf.len(page) == 0u64) {
+        page = std.buf.filled(SPARSE_PAGE_SIZE, SPARSE_ABSENT)
+    }
+    std.buf.set(mut page, offset, dense_idx)
+    let _ = pages.replace(page_idx, move page) catch {
+        std.NotFound => fail Error.OutOfBounds { index: page_idx, len: pages.len() },
+    }
+}
+
+pub fn SparseStore.dense_index(s: SparseStore, entity_index: u32) -> Option<u32> {
+    sparse_lookup(s.pages, entity_index)
+}
+
+pub fn SparseStore.contains(s: SparseStore, entity_index: u32) -> bool {
+    sparse_lookup(s.pages, entity_index) is .Some(_)
+}
+
+pub fn SparseStore.insert_tag(mut s: SparseStore, entity_index: u32, tick: u64) -> bool fails { Error } {
+    match sparse_lookup(s.pages, entity_index) {
+        .Some(di) => {
+            s.changed_ticks[di.to_u64()] = tick
+            false
+        },
+        .None => {
+            let di = s.dense_entities.len().to_u32()
+            s.dense_data.push_tag()?
+            s.dense_entities.push(entity_index)
+            s.added_ticks.push(tick)
+            s.changed_ticks.push(tick)
+            sparse_set_slot(mut s.pages, entity_index, di)?
+            true
+        },
+    }
+}
+
+pub fn SparseStore.insert_word(mut s: SparseStore, entity_index: u32, value: u64, tick: u64) -> bool fails { Error } {
+    match sparse_lookup(s.pages, entity_index) {
+        .Some(di) => {
+            let row = di.to_u64()
+            s.dense_data.set_word(row, value)?
+            s.changed_ticks[row] = tick
+            false
+        },
+        .None => {
+            let di = s.dense_entities.len().to_u32()
+            s.dense_data.push_word(value)?
+            s.dense_entities.push(entity_index)
+            s.added_ticks.push(tick)
+            s.changed_ticks.push(tick)
+            sparse_set_slot(mut s.pages, entity_index, di)?
+            true
+        },
+    }
+}
+
+pub fn SparseStore.insert_bytes(mut s: SparseStore, entity_index: u32, bytes: [u8], tick: u64) -> bool fails { Error } {
+    match sparse_lookup(s.pages, entity_index) {
+        .Some(di) => {
+            let row = di.to_u64()
+            s.dense_data.set_bytes(row, bytes)?
+            s.changed_ticks[row] = tick
+            false
+        },
+        .None => {
+            let di = s.dense_entities.len().to_u32()
+            s.dense_data.push_bytes(bytes)?
+            s.dense_entities.push(entity_index)
+            s.added_ticks.push(tick)
+            s.changed_ticks.push(tick)
+            sparse_set_slot(mut s.pages, entity_index, di)?
+            true
+        },
+    }
+}
+
+pub fn SparseStore.insert_blob(mut s: SparseStore, entity_index: u32, bytes: [u8], tick: u64) -> bool fails { Error } {
+    match sparse_lookup(s.pages, entity_index) {
+        .Some(di) => {
+            let row = di.to_u64()
+            s.dense_data.set_blob(row, bytes)?
+            s.changed_ticks[row] = tick
+            false
+        },
+        .None => {
+            let di = s.dense_entities.len().to_u32()
+            s.dense_data.push_blob(bytes)?
+            s.dense_entities.push(entity_index)
+            s.added_ticks.push(tick)
+            s.changed_ticks.push(tick)
+            sparse_set_slot(mut s.pages, entity_index, di)?
+            true
+        },
+    }
+}
+
+pub fn SparseStore.get_word(s: SparseStore, entity_index: u32) -> Option<u64> fails { Error } {
+    match sparse_lookup(s.pages, entity_index) {
+        .Some(di) => .Some(s.dense_data.get_word(di.to_u64())?),
+        .None => .None,
+    }
+}
+
+pub fn SparseStore.get_bytes(s: SparseStore, entity_index: u32) -> Option<[u8]> from { s } fails { Error } {
+    match sparse_lookup(s.pages, entity_index) {
+        .Some(di) => .Some(s.dense_data.get_bytes(di.to_u64())?),
+        .None => .None,
+    }
+}
+
+pub fn SparseStore.get_blob(s: SparseStore, entity_index: u32) -> Option<[u8]> from { s } fails { Error } {
+    match sparse_lookup(s.pages, entity_index) {
+        .Some(di) => .Some(s.dense_data.get_blob(di.to_u64())?),
+        .None => .None,
+    }
+}
+
+pub fn SparseStore.remove(mut s: SparseStore, entity_index: u32) -> bool fails { Error } {
+    let di = match sparse_lookup(s.pages, entity_index) {
+        .Some(d) => d,
+        .None => return false,
+    }
+    let row = di.to_u64()
+    let last = s.dense_entities.len() - 1u64
+    let moved_entity = s.dense_entities[last]
+    s.dense_data.swap_remove(row)?
+    let _ = s.dense_entities.swap_remove(row) catch {
+        std.NotFound => fail Error.OutOfBounds { index: row, len: last + 1u64 },
+    }
+    let _ = s.added_ticks.swap_remove(row) catch {
+        std.NotFound => fail Error.OutOfBounds { index: row, len: last + 1u64 },
+    }
+    let _ = s.changed_ticks.swap_remove(row) catch {
+        std.NotFound => fail Error.OutOfBounds { index: row, len: last + 1u64 },
+    }
+    sparse_set_slot(mut s.pages, entity_index, SPARSE_ABSENT)?
+    if (row < last) {
+        sparse_set_slot(mut s.pages, moved_entity, di)?
+    }
+    let _ = s.disabled.clear(entity_index.to_u64())
+    true
+}
+
+pub fn SparseStore.added_tick(s: SparseStore, entity_index: u32) -> Option<u64> {
+    match sparse_lookup(s.pages, entity_index) {
+        .Some(di) => .Some(s.added_ticks[di.to_u64()]),
+        .None => .None,
+    }
+}
+
+pub fn SparseStore.changed_tick(s: SparseStore, entity_index: u32) -> Option<u64> {
+    match sparse_lookup(s.pages, entity_index) {
+        .Some(di) => .Some(s.changed_ticks[di.to_u64()]),
+        .None => .None,
+    }
+}
+
+pub fn SparseStore.set_enabled(mut s: SparseStore, entity_index: u32, enabled: bool) {
+    if (enabled) {
+        let _ = s.disabled.clear(entity_index.to_u64())
+    } else {
+        let _ = s.disabled.set(entity_index.to_u64())
+    }
+}
+
+pub fn SparseStore.is_enabled(s: SparseStore, entity_index: u32) -> bool {
+    !s.disabled.contains(entity_index.to_u64())
+}
+
+pub fn SparseStore.entities_view(s: SparseStore) -> [u32] from { s } {
+    s.dense_entities.view_of()
+}
+
+pub fn SparseStore.data_view(s: SparseStore) -> view ColumnData from { s } {
+    s.dense_data
+}

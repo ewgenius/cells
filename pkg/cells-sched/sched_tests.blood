@@ -1,0 +1,90 @@
+namespace cells.sched
+
+priv fn write_word_indices(chunk_idx: u64, mut chunk: [u64]) {
+    let base = chunk_idx * 8u64
+    let n = chunk.len()
+    for i in 0..n {
+        chunk[i] = (base + i) * 2u64
+    }
+}
+
+priv fn inc_bytes_chunk(chunk_idx: u64, mut chunk: [u8]) {
+    let _ = chunk_idx
+    let n = chunk.len()
+    for i in 0..n {
+        chunk[i] = chunk[i] + 1u8
+    }
+}
+
+priv fn scale_f32_chunk(chunk_idx: u64, mut chunk: [f32]) {
+    let _ = chunk_idx
+    let n = chunk.len()
+    for i in 0..n {
+        chunk[i] = chunk[i] * 3.0f32
+    }
+}
+
+priv fn build_worker_cmds(wid: u64) -> cells.CommandBuffer {
+    let cb = cells.CommandBuffer.new(wid.to_u32())
+    cb.push_spawn()
+    cb.push_spawn()
+    let val: [u8; 1] = [wid.to_u8()]
+    cb.push_set_resource("last_worker", val)
+    cb
+}
+
+priv fn reject_all_validator(w: cells.World, h: cells.CmdHeader, payload: [u8]) -> Option<cells.Error> {
+    let _ = w
+    let _ = h
+    let _ = payload
+    .Some(cells.Error.ValidationRejected { reason: "blocked" })
+}
+
+test "sched package links core" {
+    assert core_version() == "0.0.1"
+}
+
+test "sched: pool chunk parallel mutation" {
+    provide { std.tasks.PoolTasks } {
+        let ws: Vec<u64> = Vec.filled(32u64, 0u64)
+        par_mutate_chunks(mut ws.view_of_mut(), 8u64, write_word_indices)
+        for i in 0..32 {
+            assert ws[i] == i * 2u64
+        }
+
+        let bs: Vec<u8> = Vec.filled(16u64, 5u8)
+        par_mutate_chunks(mut bs.view_of_mut(), 4u64, inc_bytes_chunk)
+        for i in 0..16 {
+            assert bs[i] == 6u8
+        }
+
+        let fs: Vec<f32> = Vec.filled(16u64, 2.0f32)
+        par_mutate_chunks(mut fs.view_of_mut(), 4u64, scale_f32_chunk)
+        for i in 0..16 {
+            assert fs[i] == 6.0f32
+        }
+    }
+}
+
+test "sched: pool parallel command record, merge, and guard" {
+    provide { std.tasks.PoolTasks } {
+        let w = cells.World.new()
+        let spawned = par_record_and_flush(mut w, 4u64, build_worker_cmds)?
+        assert spawned.len() == 8u64
+        assert w.live_count() == 8u64
+        // Worker 3 merges last, so last_worker must always be 3.
+        assert w.get_resource("last_worker") is .Some(v) && v.len() == 1u64 && v[0] == 3u8
+
+        let tick_before = w.tick
+        let rejected = try {
+            let _ = par_record_and_flush_guarded(mut w, 2u64, build_worker_cmds, reject_all_validator)?
+            false
+        } catch {
+            cells.Error.ValidationRejected { .. } => true,
+            other => fail other,
+        }
+        assert rejected
+        assert w.tick == tick_before
+        assert w.live_count() == 8u64
+    }
+}

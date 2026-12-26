@@ -1,0 +1,1141 @@
+namespace cells
+
+/// Per-entity slot record indexing directly into an archetype block.
+@derive(Copy, Eq, Show)
+pub struct EntityMeta {
+    pub archetype_id: u32
+    pub block_idx: u32
+    pub row_in_block: u8
+    pub gen: u32
+    pub alive: bool
+}
+
+/// Raw component payload used by `World.from_snapshot` hydration.
+pub enum SnapshotPayload {
+    Tag,
+    Word { value: u64 },
+    Bytes { data: Vec<u8> },
+    Blob { data: Vec<u8> },
+}
+
+/// Component entry inside a `SnapshotEntity`.
+pub struct SnapshotComponent {
+    pub id: ComponentId
+    pub payload: SnapshotPayload
+    pub enabled: bool = true
+}
+
+/// Entity entry used for raw snapshot hydration via `World.from_snapshot`.
+pub struct SnapshotEntity {
+    pub id: EntityId
+    pub components: Vec<SnapshotComponent>
+}
+
+/// Core Entity Component System world container (`caps: []`, zero-dep, zero-`unsafe`).
+pub struct World {
+    pub tick: u64
+    pub registry: Registry
+    priv entities: Vec<EntityMeta>
+    priv free_list: Vec<u32>
+    priv live_count: u64
+    priv archetypes: Vec<Archetype>
+    priv archetype_index: Map<Vec<ComponentId>, ArchetypeId>
+    priv comp_archetypes: Map<ComponentId, Vec<ArchetypeId>>
+    priv non_empty_mask: HiBitSet
+    priv sparse_stores: Vec<SparseStore>
+    priv sparse_slot: Map<ComponentId, u64>
+    priv resources: Map<str, Vec<u8>>
+    priv queries: Vec<QueryState>
+    priv query_by_comp: Map<ComponentId, Vec<QueryId>>
+    priv all_queries: Vec<QueryId>
+    priv relations: RelationStore
+}
+
+pub fn World.new() -> World {
+    let reg = Registry.new()
+    World.with_registry(move reg)
+}
+
+pub fn World.with_registry(move registry: Registry) -> World {
+    let empty_sig: Vec<ComponentId> = []
+    let empty_arch = Archetype.new(ArchetypeId.new(0u32), [], [])
+    let arch_index: Map<Vec<ComponentId>, ArchetypeId> = Map.new()
+    arch_index.insert(empty_sig, ArchetypeId.new(0u32))
+    World {
+        tick: 1u64,
+        registry,
+        entities: [],
+        free_list: [],
+        live_count: 0u64,
+        archetypes: [empty_arch],
+        archetype_index: arch_index,
+        comp_archetypes: Map.new(),
+        non_empty_mask: HiBitSet.new(),
+        sparse_stores: [],
+        sparse_slot: Map.new(),
+        resources: Map.new(),
+        queries: [],
+        query_by_comp: Map.new(),
+        all_queries: [],
+        relations: RelationStore.new(),
+    }
+}
+
+pub fn World.advance_tick(mut w: World) -> u64 {
+    w.tick += 1u64
+    w.tick
+}
+
+pub fn World.live_count(w: World) -> u64 {
+    w.live_count
+}
+
+pub fn World.archetype_count(w: World) -> u64 {
+    w.archetypes.len()
+}
+
+pub fn World.is_alive(w: World, id: EntityId) -> bool {
+    if (id.is_null()) {
+        return false
+    }
+    let idx = id.index().to_u64()
+    if (idx >= w.entities.len()) {
+        return false
+    }
+    let meta = w.entities[idx]
+    meta.alive && meta.gen == id.gen()
+}
+
+priv fn require_alive(w: World, id: EntityId) -> EntityMeta fails { Error } {
+    if (id.is_null()) {
+        fail Error.EntityNotFound { id }
+    }
+    let idx = id.index().to_u64()
+    if (idx >= w.entities.len()) {
+        fail Error.EntityNotFound { id }
+    }
+    let meta = w.entities[idx]
+    if (!meta.alive || meta.gen != id.gen()) {
+        fail Error.EntityNotFound { id }
+    }
+    meta
+}
+
+priv fn require_component_meta(w: World, id: ComponentId) -> (StorageMode, ColumnKind, ComponentFlags) fails { Error } {
+    match w.registry.component(id) {
+        .Some(desc) => (desc.storage, desc.layout, desc.flags),
+        .None => fail Error.ComponentNotFound { id },
+    }
+}
+
+priv fn is_sparse_storage(storage: StorageMode) -> bool {
+    storage is StorageMode.Sparse
+}
+
+priv fn ensure_sparse_store(mut w: World, comp: ComponentId, kind: ColumnKind) -> u64 {
+    match w.sparse_slot.lookup(comp) {
+        .Some(slot) => slot,
+        .None => {
+            let slot = w.sparse_stores.len()
+            w.sparse_stores.push(SparseStore.new(comp, kind))
+            w.sparse_slot.insert(comp, slot)
+            slot
+        },
+    }
+}
+
+priv fn update_non_empty_flag(mut w: World, arch_id: ArchetypeId, is_non_empty: bool) {
+    let bit = arch_id.index()
+    let changed = if (is_non_empty) {
+        w.non_empty_mask.set(bit)
+    } else {
+        w.non_empty_mask.clear(bit)
+    }
+    if (changed) {
+        notify_queries_archetype_non_empty(mut w, arch_id, is_non_empty)
+    }
+}
+
+priv fn sorted_insert_sig(base: Vec<ComponentId>, comp: ComponentId) -> Vec<ComponentId> {
+    let out: Vec<ComponentId> = Vec.with_capacity(base.len() + 1u64)
+    let inserted = false
+    for c in base {
+        if (!inserted && comp.raw < c.raw) {
+            out.push(comp)
+            inserted = true
+        }
+        out.push(c)
+    }
+    if (!inserted) {
+        out.push(comp)
+    }
+    out
+}
+
+priv fn sorted_remove_sig(base: Vec<ComponentId>, comp: ComponentId) -> Vec<ComponentId> {
+    let out: Vec<ComponentId> = Vec.with_capacity(base.len())
+    for c in base {
+        if (c != comp) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn find_or_create_archetype(mut w: World, sig: Vec<ComponentId>) -> ArchetypeId fails { Error } {
+    match w.archetype_index.index_of_slice_opt(sig.view_of()) {
+        .Some(_) => {
+            // Re-lookup through owned slice clone only on hit to avoid mutating map
+            match w.archetype_index.lookup(sig) {
+                .Some(aid) => return aid,
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let kinds: Vec<ColumnKind> = Vec.with_capacity(sig.len())
+    for cid in sig {
+        let (_, layout, _) = require_component_meta(w, cid)?
+        kinds.push(layout)
+    }
+    let aid = ArchetypeId.new(w.archetypes.len().to_u32())
+    let sig_for_map = sig.clone()
+    let sig_for_comp = sig.clone()
+    w.archetypes.push(Archetype.new(aid, sig.clone(), move kinds))
+    w.archetype_index.insert(move sig_for_map, aid)
+    for cid in sig_for_comp {
+        w.comp_archetypes.push_entry(cid, aid)
+    }
+    notify_queries_new_archetype(mut w, aid)
+    aid
+}
+
+priv fn resolve_add_archetype(mut w: World, src_id: ArchetypeId, comp: ComponentId) -> ArchetypeId fails { Error } {
+    let src_idx = src_id.index()
+    if (w.archetypes[src_idx].has_component(comp)) {
+        return src_id
+    }
+    match w.archetypes[src_idx].add_edges.lookup(comp) {
+        .Some(dst_id) => return dst_id,
+        .None => {},
+    }
+    let sig = sorted_insert_sig(w.archetypes[src_idx].components, comp)
+    let dst_id = find_or_create_archetype(mut w, sig)?
+    w.archetypes[src_idx].add_edges.insert(comp, dst_id)
+    w.archetypes[dst_id.index()].remove_edges.insert(comp, src_id)
+    dst_id
+}
+
+priv fn resolve_remove_archetype(mut w: World, src_id: ArchetypeId, comp: ComponentId) -> ArchetypeId fails { Error } {
+    let src_idx = src_id.index()
+    if (!w.archetypes[src_idx].has_component(comp)) {
+        return src_id
+    }
+    match w.archetypes[src_idx].remove_edges.lookup(comp) {
+        .Some(dst_id) => return dst_id,
+        .None => {},
+    }
+    let sig = sorted_remove_sig(w.archetypes[src_idx].components, comp)
+    let dst_id = find_or_create_archetype(mut w, sig)?
+    w.archetypes[src_idx].remove_edges.insert(comp, dst_id)
+    w.archetypes[dst_id.index()].add_edges.insert(comp, src_id)
+    dst_id
+}
+
+priv fn migrate_entity_archetype(
+    mut w: World,
+    entity_index: u32,
+    src_id: ArchetypeId,
+    dst_id: ArchetypeId,
+) -> (u32, u8) fails { Error } {
+    let meta = w.entities[entity_index.to_u64()]
+    let src_idx = src_id.index()
+    let dst_idx = dst_id.index()
+    if (src_idx == dst_idx) {
+        return (meta.block_idx, meta.row_in_block)
+    }
+    let src_arch = w.archetypes.replace(src_idx, Archetype.empty_placeholder()) catch {
+        std.NotFound => fail Error.OutOfBounds { index: src_idx, len: w.archetypes.len() },
+    }
+    let dst_arch = w.archetypes.replace(dst_idx, Archetype.empty_placeholder()) catch {
+        std.NotFound => {
+            let _ = w.archetypes.replace(src_idx, move src_arch) catch {
+                std.NotFound => Archetype.empty_placeholder(),
+            }
+            fail Error.OutOfBounds { index: dst_idx, len: w.archetypes.len() }
+        },
+    }
+
+    let (dst_b_idx, dst_row) = dst_arch.push_zeroed_row(entity_index, w.tick)
+    let src_b_u64 = meta.block_idx.to_u64()
+    let src_r_u64 = meta.row_in_block.to_u64()
+    let dst_b_u64 = dst_b_idx.to_u64()
+    let dst_r_u64 = dst_row.to_u64()
+
+    let dst_nc = dst_arch.components.len()
+    for dci in 0..dst_nc {
+        let comp = dst_arch.components[dci]
+        if (src_arch.col_index(comp) is .Some(sci)) {
+            let src_meta = src_arch.blocks[src_b_u64].meta[sci]
+            overwrite_row_from(
+                mut dst_arch.blocks[dst_b_u64].columns[dci],
+                dst_r_u64,
+                src_arch.blocks[src_b_u64].columns[sci],
+                src_r_u64,
+            )?
+            dst_arch.blocks[dst_b_u64].meta[dci].set_enabled(
+                dst_row,
+                src_meta.is_enabled(meta.row_in_block),
+            )
+            if (src_meta.added_tick < dst_arch.blocks[dst_b_u64].meta[dci].added_tick) {
+                dst_arch.blocks[dst_b_u64].meta[dci].added_tick = src_meta.added_tick
+            }
+        }
+    }
+
+    let moved_opt = src_arch.swap_remove(meta.block_idx, meta.row_in_block)?
+    let src_non_empty = src_arch.len > 0u64
+    let dst_non_empty = dst_arch.len > 0u64
+
+    let _ = w.archetypes.replace(src_idx, move src_arch) catch {
+        std.NotFound => Archetype.empty_placeholder(),
+    }
+    let _ = w.archetypes.replace(dst_idx, move dst_arch) catch {
+        std.NotFound => Archetype.empty_placeholder(),
+    }
+
+    if (moved_opt is .Some(moved_idx)) {
+        w.entities[moved_idx.to_u64()].block_idx = meta.block_idx
+        w.entities[moved_idx.to_u64()].row_in_block = meta.row_in_block
+    }
+    w.entities[entity_index.to_u64()].archetype_id = dst_id.raw
+    w.entities[entity_index.to_u64()].block_idx = dst_b_idx
+    w.entities[entity_index.to_u64()].row_in_block = dst_row
+
+    update_non_empty_flag(mut w, src_id, src_non_empty)
+    update_non_empty_flag(mut w, dst_id, dst_non_empty)
+    (dst_b_idx, dst_row)
+}
+
+priv fn collect_missing_required(w: World, entity_index: u32, root: ComponentId) -> Vec<ComponentId> {
+    let stack: Vec<ComponentId> = []
+    let seen: Set<ComponentId> = Set.new()
+    let missing: Vec<ComponentId> = []
+    match w.registry.component(root) {
+        .Some(desc) => {
+            for req in desc.required {
+                stack.push(req)
+            }
+        },
+        .None => return missing,
+    }
+    while (!stack.is_empty()) {
+        let cur = stack.pop() catch {
+            std.NotFound => break,
+        }
+        if (!seen.insert(cur)) {
+            continue
+        }
+        let present = has_component_by_index(w, entity_index, cur)
+        if (!present) {
+            missing.push(cur)
+        }
+        if (w.registry.component(cur) is .Some(desc)) {
+            for req in desc.required {
+                if (!seen.contains(req)) {
+                    stack.push(req)
+                }
+            }
+        }
+    }
+    missing
+}
+
+priv fn has_component_by_index(w: World, entity_index: u32, comp: ComponentId) -> bool {
+    match w.registry.component(comp) {
+        .Some(desc) => {
+            if (is_sparse_storage(desc.storage)) {
+                match w.sparse_slot.lookup(comp) {
+                    .Some(slot) => w.sparse_stores[slot].contains(entity_index),
+                    .None => false,
+                }
+            } else {
+                let arch_id = w.entities[entity_index.to_u64()].archetype_id.to_u64()
+                w.archetypes[arch_id].has_component(comp)
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn ensure_required_components(mut w: World, entity_index: u32, comp: ComponentId) fails { Error } {
+    let missing = collect_missing_required(w, entity_index, comp)
+    for req in missing {
+        let (storage, layout, _) = require_component_meta(w, req)?
+        if (is_sparse_storage(storage)) {
+            let slot = ensure_sparse_store(mut w, req, layout)
+            match layout {
+                ColumnKind.Tag => { let _ = w.sparse_stores[slot].insert_tag(entity_index, w.tick)? },
+                ColumnKind.Words => { let _ = w.sparse_stores[slot].insert_word(entity_index, 0u64, w.tick)? },
+                ColumnKind.Bytes { stride, .. } => {
+                    let zeros: Vec<u8> = Vec.zeroed_u8(stride.to_u64())
+                    let _ = w.sparse_stores[slot].insert_bytes(entity_index, zeros.view_of(), w.tick)?
+                },
+                ColumnKind.Blobs => {
+                    let empty: [u8; 0] = []
+                    let _ = w.sparse_stores[slot].insert_blob(entity_index, empty, w.tick)?
+                },
+            }
+        } else {
+            let src_id = ArchetypeId.new(w.entities[entity_index.to_u64()].archetype_id)
+            let dst_id = resolve_add_archetype(mut w, src_id, req)?
+            let _ = migrate_entity_archetype(mut w, entity_index, src_id, dst_id)?
+        }
+    }
+}
+
+priv fn ensure_table_membership(mut w: World, entity_index: u32, comp: ComponentId) -> (u64, u64, u8, u64) fails { Error } {
+    let cur_arch = ArchetypeId.new(w.entities[entity_index.to_u64()].archetype_id)
+    let target_arch = if (w.archetypes[cur_arch.index()].has_component(comp)) {
+        cur_arch
+    } else {
+        let dst = resolve_add_archetype(mut w, cur_arch, comp)?
+        let _ = migrate_entity_archetype(mut w, entity_index, cur_arch, dst)?
+        dst
+    }
+    let meta = w.entities[entity_index.to_u64()]
+    let col_idx = match w.archetypes[target_arch.index()].col_index(comp) {
+        .Some(ci) => ci,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    (target_arch.index(), meta.block_idx.to_u64(), meta.row_in_block, col_idx)
+}
+
+pub fn World.register_component(mut w: World, move spec: ComponentSpec) -> ComponentId fails { Error } {
+    w.registry.register_component(move spec)?
+}
+
+pub fn World.register_relation(mut w: World, move spec: RelationSpec) -> RelationId fails { Error } {
+    w.registry.register_relation(move spec)?
+}
+
+pub fn World.spawn(mut w: World) -> EntityId {
+    let idx: u32 = w.free_list.pop() catch {
+        std.NotFound => {
+            let new_idx = w.entities.len().to_u32()
+            w.entities.push(EntityMeta {
+                archetype_id: 0u32,
+                block_idx: 0u32,
+                row_in_block: 0u8,
+                gen: 1u32,
+                alive: false,
+            })
+            new_idx
+        },
+    }
+    let gen = w.entities[idx.to_u64()].gen
+    let (b_idx, row) = w.archetypes[0].push_zeroed_row(idx, w.tick)
+    w.entities[idx.to_u64()] = EntityMeta {
+        archetype_id: 0u32,
+        block_idx: b_idx,
+        row_in_block: row,
+        gen,
+        alive: true,
+    }
+    w.live_count += 1u64
+    update_non_empty_flag(mut w, ArchetypeId.new(0u32), true)
+    EntityId.from_parts(idx, gen)
+}
+
+pub fn World.spawn_batch(mut w: World, count: u64) -> Vec<EntityId> {
+    let out: Vec<EntityId> = Vec.with_capacity(count)
+    w.entities.reserve(count)
+    for _ in 0..count {
+        out.push(w.spawn())
+    }
+    out
+}
+
+pub fn World.despawn(mut w: World, id: EntityId) fails { Error } {
+    let _ = require_alive(w, id)?
+    let closure = collect_despawn_closure(w, id)?
+    for target in closure {
+        if (!w.is_alive(target)) {
+            continue
+        }
+        detach_all_edges_for(mut w, target)
+        let meta = w.entities[target.index().to_u64()]
+        let e_idx = target.index()
+        let ns = w.sparse_stores.len()
+        for si in 0..ns {
+            let _ = w.sparse_stores[si].remove(e_idx)?
+        }
+        let arch_id = ArchetypeId.new(meta.archetype_id)
+        let arch_idx = arch_id.index()
+        let moved_opt = w.archetypes[arch_idx].swap_remove(meta.block_idx, meta.row_in_block)?
+        if (moved_opt is .Some(moved_idx)) {
+            w.entities[moved_idx.to_u64()].block_idx = meta.block_idx
+            w.entities[moved_idx.to_u64()].row_in_block = meta.row_in_block
+        }
+        let non_empty = w.archetypes[arch_idx].len > 0u64
+        update_non_empty_flag(mut w, arch_id, non_empty)
+
+        let next_gen = next_generation(meta.gen)
+        w.entities[e_idx.to_u64()] = EntityMeta {
+            archetype_id: 0u32,
+            block_idx: 0u32,
+            row_in_block: 0u8,
+            gen: next_gen,
+            alive: false,
+        }
+        w.free_list.push(e_idx)
+        w.live_count -= 1u64
+    }
+}
+
+pub fn World.has_component(w: World, id: EntityId, comp: ComponentId) -> bool {
+    if (!w.is_alive(id)) {
+        return false
+    }
+    has_component_by_index(w, id.index(), comp)
+}
+
+pub fn World.add_tag(mut w: World, id: EntityId, comp: ComponentId) fails { Error } {
+    let _ = require_alive(w, id)?
+    let (storage, layout, _) = require_component_meta(w, comp)?
+    if (!(layout is ColumnKind.Tag)) {
+        fail Error.InvalidLayout { message: "add_tag requires ColumnKind.Tag" }
+    }
+    let e_idx = id.index()
+    ensure_required_components(mut w, e_idx, comp)?
+    if (is_sparse_storage(storage)) {
+        let slot = ensure_sparse_store(mut w, comp, layout)
+        let _ = w.sparse_stores[slot].insert_tag(e_idx, w.tick)?
+    } else {
+        let (a_idx, b_idx, row, ci) = ensure_table_membership(mut w, e_idx, comp)?
+        w.archetypes[a_idx].blocks[b_idx].meta[ci].mark_changed(row, w.tick)
+    }
+}
+
+pub fn World.set_word(mut w: World, id: EntityId, comp: ComponentId, value: u64) fails { Error } {
+    let _ = require_alive(w, id)?
+    let (storage, layout, _) = require_component_meta(w, comp)?
+    if (!(layout is ColumnKind.Words)) {
+        fail Error.InvalidLayout { message: "set_word requires ColumnKind.Words" }
+    }
+    let e_idx = id.index()
+    ensure_required_components(mut w, e_idx, comp)?
+    if (is_sparse_storage(storage)) {
+        let slot = ensure_sparse_store(mut w, comp, layout)
+        let _ = w.sparse_stores[slot].insert_word(e_idx, value, w.tick)?
+    } else {
+        let (a_idx, b_idx, row, ci) = ensure_table_membership(mut w, e_idx, comp)?
+        w.archetypes[a_idx].blocks[b_idx].columns[ci].set_word(row.to_u64(), value)?
+        w.archetypes[a_idx].blocks[b_idx].meta[ci].mark_changed(row, w.tick)
+    }
+}
+
+pub fn World.set_bytes(mut w: World, id: EntityId, comp: ComponentId, bytes: [u8]) fails { Error } {
+    let _ = require_alive(w, id)?
+    let (storage, layout, _) = require_component_meta(w, comp)?
+    match layout {
+        ColumnKind.Bytes { stride, .. } => {
+            if (bytes.len() != stride.to_u64()) {
+                fail Error.InvalidPayloadSize { expected: stride, actual: bytes.len() }
+            }
+        },
+        _ => fail Error.InvalidLayout { message: "set_bytes requires ColumnKind.Bytes" },
+    }
+    let e_idx = id.index()
+    ensure_required_components(mut w, e_idx, comp)?
+    if (is_sparse_storage(storage)) {
+        let slot = ensure_sparse_store(mut w, comp, layout)
+        let _ = w.sparse_stores[slot].insert_bytes(e_idx, bytes, w.tick)?
+    } else {
+        let (a_idx, b_idx, row, ci) = ensure_table_membership(mut w, e_idx, comp)?
+        w.archetypes[a_idx].blocks[b_idx].columns[ci].set_bytes(row.to_u64(), bytes)?
+        w.archetypes[a_idx].blocks[b_idx].meta[ci].mark_changed(row, w.tick)
+    }
+}
+
+pub fn World.set_blob(mut w: World, id: EntityId, comp: ComponentId, bytes: [u8]) fails { Error } {
+    let _ = require_alive(w, id)?
+    let (storage, layout, _) = require_component_meta(w, comp)?
+    if (!(layout is ColumnKind.Blobs)) {
+        fail Error.InvalidLayout { message: "set_blob requires ColumnKind.Blobs" }
+    }
+    let e_idx = id.index()
+    ensure_required_components(mut w, e_idx, comp)?
+    if (is_sparse_storage(storage)) {
+        let slot = ensure_sparse_store(mut w, comp, layout)
+        let _ = w.sparse_stores[slot].insert_blob(e_idx, bytes, w.tick)?
+    } else {
+        let (a_idx, b_idx, row, ci) = ensure_table_membership(mut w, e_idx, comp)?
+        w.archetypes[a_idx].blocks[b_idx].columns[ci].set_blob(row.to_u64(), bytes)?
+        w.archetypes[a_idx].blocks[b_idx].meta[ci].mark_changed(row, w.tick)
+    }
+}
+
+pub fn World.remove_component(mut w: World, id: EntityId, comp: ComponentId) -> bool fails { Error } {
+    let meta = require_alive(w, id)?
+    let (storage, _, _) = require_component_meta(w, comp)?
+    let e_idx = id.index()
+    if (is_sparse_storage(storage)) {
+        match w.sparse_slot.lookup(comp) {
+            .Some(slot) => w.sparse_stores[slot].remove(e_idx)?,
+            .None => false,
+        }
+    } else {
+        let src_id = ArchetypeId.new(meta.archetype_id)
+        if (!w.archetypes[src_id.index()].has_component(comp)) {
+            return false
+        }
+        let dst_id = resolve_remove_archetype(mut w, src_id, comp)?
+        let _ = migrate_entity_archetype(mut w, e_idx, src_id, dst_id)?
+        true
+    }
+}
+
+pub fn World.get_word(w: World, id: EntityId, comp: ComponentId) -> u64 fails { Error } {
+    let meta = require_alive(w, id)?
+    let (storage, _, _) = require_component_meta(w, comp)?
+    if (is_sparse_storage(storage)) {
+        match w.sparse_slot.lookup(comp) {
+            .Some(slot) => match w.sparse_stores[slot].get_word(id.index())? {
+                .Some(v) => v,
+                .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+            },
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+    } else {
+        let a_idx = meta.archetype_id.to_u64()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+        w.archetypes[a_idx].blocks[meta.block_idx.to_u64()].columns[ci].get_word(meta.row_in_block.to_u64())?
+    }
+}
+
+pub fn World.get_bytes(w: World, id: EntityId, comp: ComponentId) -> [u8] from { w } fails { Error } {
+    let meta = require_alive(w, id)?
+    let (storage, _, _) = require_component_meta(w, comp)?
+    if (is_sparse_storage(storage)) {
+        match w.sparse_slot.lookup(comp) {
+            .Some(slot) => match w.sparse_stores[slot].get_bytes(id.index())? {
+                .Some(v) => v,
+                .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+            },
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+    } else {
+        let a_idx = meta.archetype_id.to_u64()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+        w.archetypes[a_idx].blocks[meta.block_idx.to_u64()].columns[ci].get_bytes(meta.row_in_block.to_u64())?
+    }
+}
+
+pub fn World.get_blob(w: World, id: EntityId, comp: ComponentId) -> [u8] from { w } fails { Error } {
+    let meta = require_alive(w, id)?
+    let (storage, _, _) = require_component_meta(w, comp)?
+    if (is_sparse_storage(storage)) {
+        match w.sparse_slot.lookup(comp) {
+            .Some(slot) => match w.sparse_stores[slot].get_blob(id.index())? {
+                .Some(v) => v,
+                .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+            },
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+    } else {
+        let a_idx = meta.archetype_id.to_u64()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+        w.archetypes[a_idx].blocks[meta.block_idx.to_u64()].columns[ci].get_blob(meta.row_in_block.to_u64())?
+    }
+}
+
+pub fn World.set_enabled(mut w: World, id: EntityId, comp: ComponentId, enabled: bool) fails { Error } {
+    let meta = require_alive(w, id)?
+    let (storage, _, flags) = require_component_meta(w, comp)?
+    if (!flags.is_enableable()) {
+        fail Error.NotEnableable { component: comp }
+    }
+    if (is_sparse_storage(storage)) {
+        let slot = match w.sparse_slot.lookup(comp) {
+            .Some(s) => s,
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+        if (!w.sparse_stores[slot].contains(id.index())) {
+            fail Error.ComponentNotPresent { entity: id, component: comp }
+        }
+        w.sparse_stores[slot].set_enabled(id.index(), enabled)
+    } else {
+        let a_idx = meta.archetype_id.to_u64()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+        let b_idx = meta.block_idx.to_u64()
+        w.archetypes[a_idx].blocks[b_idx].meta[ci].set_enabled(meta.row_in_block, enabled)
+        w.archetypes[a_idx].blocks[b_idx].meta[ci].mark_changed(meta.row_in_block, w.tick)
+    }
+}
+
+pub fn World.is_enabled(w: World, id: EntityId, comp: ComponentId) -> bool fails { Error } {
+    let meta = require_alive(w, id)?
+    let (storage, _, _) = require_component_meta(w, comp)?
+    if (is_sparse_storage(storage)) {
+        let slot = match w.sparse_slot.lookup(comp) {
+            .Some(s) => s,
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+        if (!w.sparse_stores[slot].contains(id.index())) {
+            fail Error.ComponentNotPresent { entity: id, component: comp }
+        }
+        w.sparse_stores[slot].is_enabled(id.index())
+    } else {
+        let a_idx = meta.archetype_id.to_u64()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+        w.archetypes[a_idx].blocks[meta.block_idx.to_u64()].meta[ci].is_enabled(meta.row_in_block)
+    }
+}
+
+pub fn World.entity_archetype(w: World, id: EntityId) -> ArchetypeId fails { Error } {
+    let meta = require_alive(w, id)?
+    ArchetypeId.new(meta.archetype_id)
+}
+
+pub fn World.component_changed_tick(w: World, id: EntityId, comp: ComponentId) -> u64 fails { Error } {
+    let meta = require_alive(w, id)?
+    let (storage, _, _) = require_component_meta(w, comp)?
+    if (is_sparse_storage(storage)) {
+        let slot = match w.sparse_slot.lookup(comp) {
+            .Some(s) => s,
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+        match w.sparse_stores[slot].changed_tick(id.index()) {
+            .Some(t) => t,
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+    } else {
+        let a_idx = meta.archetype_id.to_u64()
+        let ci = match w.archetypes[a_idx].col_index(comp) {
+            .Some(c) => c,
+            .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+        }
+        w.archetypes[a_idx].blocks[meta.block_idx.to_u64()].meta[ci].changed_tick
+    }
+}
+
+// --- Resources ---
+
+pub fn World.set_resource(mut w: World, key: str, data: [u8]) {
+    let owned: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data {
+        owned.push(b)
+    }
+    w.resources.insert(key.clone(), move owned)
+}
+
+pub fn World.get_resource(w: World, key: str) -> Option<[u8]> from { w } {
+    match w.resources.get_view(key) {
+        .Some(v) => .Some(v.view_of()),
+        .None => .None,
+    }
+}
+
+pub fn World.remove_resource(mut w: World, key: str) -> bool {
+    w.resources.remove(key) is .Some(_)
+}
+
+// --- Direct Block Accessors for SIMD / Hot Iteration ---
+
+pub fn World.archetype_block_count(w: World, arch: ArchetypeId) -> u64 fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    w.archetypes[idx].blocks.len()
+}
+
+pub fn World.block_len(w: World, arch: ArchetypeId, block_idx: u64) -> u8 fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    if (block_idx >= w.archetypes[idx].blocks.len()) {
+        fail Error.OutOfBounds { index: block_idx, len: w.archetypes[idx].blocks.len() }
+    }
+    w.archetypes[idx].blocks[block_idx].count
+}
+
+pub fn World.block_entities_view(w: World, arch: ArchetypeId, block_idx: u64) -> [u32] from { w } fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    if (block_idx >= w.archetypes[idx].blocks.len()) {
+        fail Error.OutOfBounds { index: block_idx, len: w.archetypes[idx].blocks.len() }
+    }
+    w.archetypes[idx].blocks[block_idx].entities_view()
+}
+
+pub fn World.block_bytes_view(w: World, arch: ArchetypeId, block_idx: u64, comp: ComponentId) -> [u8] from { w } fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].blocks[block_idx].columns[ci].bytes_view()?
+}
+
+pub fn World.block_words_view(w: World, arch: ArchetypeId, block_idx: u64, comp: ComponentId) -> [u64] from { w } fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].blocks[block_idx].columns[ci].words_view()?
+}
+
+pub fn World.with_block_bytes_mut(
+    mut w: World,
+    arch: ArchetypeId,
+    block_idx: u64,
+    comp: ComponentId,
+    f: (mut [u8]) -> (),
+) fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    let count = w.archetypes[idx].blocks[block_idx].count
+    w.archetypes[idx].blocks[block_idx].columns[ci].with_bytes_mut(f)?
+    let m = w.archetypes[idx].blocks[block_idx].meta[ci]
+    m.changed_tick = w.tick
+    m.dirty_mask = m.dirty_mask | mask64_all(count)
+    w.archetypes[idx].blocks[block_idx].meta[ci] = m
+}
+
+pub fn World.with_block_words_mut(
+    mut w: World,
+    arch: ArchetypeId,
+    block_idx: u64,
+    comp: ComponentId,
+    f: (mut [u64]) -> (),
+) fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    let count = w.archetypes[idx].blocks[block_idx].count
+    w.archetypes[idx].blocks[block_idx].columns[ci].with_words_mut(f)?
+    let m = w.archetypes[idx].blocks[block_idx].meta[ci]
+    m.changed_tick = w.tick
+    m.dirty_mask = m.dirty_mask | mask64_all(count)
+    w.archetypes[idx].blocks[block_idx].meta[ci] = m
+}
+
+// --- Raw Snapshot Hydration ---
+
+/// Hydrates a `World` directly from snapshot records, preserving exact entity IDs,
+/// generations, free-list gaps, components, enabled bits, and `tick`.
+pub fn World.from_snapshot(
+    move registry: Registry,
+    tick: u64,
+    entities: Vec<SnapshotEntity>,
+) -> World fails { Error } {
+    let w = World.with_registry(move registry)
+    w.tick = tick
+    let max_idx: u64 = 0u64
+    let has_any = false
+    for se in entities {
+        if (se.id.is_null()) {
+            fail Error.InvalidCommand { reason: "snapshot entity id cannot be null" }
+        }
+        let idx = se.id.index().to_u64()
+        if (!has_any || idx > max_idx) {
+            max_idx = idx
+            has_any = true
+        }
+    }
+    if (has_any) {
+        let need = max_idx + 1u64
+        w.entities.reserve(need)
+        for _ in 0..need {
+            w.entities.push(EntityMeta {
+                archetype_id: 0u32,
+                block_idx: 0u32,
+                row_in_block: 0u8,
+                gen: 1u32,
+                alive: false,
+            })
+        }
+    }
+    for se in entities {
+        let idx = se.id.index()
+        let idx_u64 = idx.to_u64()
+        if (w.entities[idx_u64].alive) {
+            fail Error.InvalidCommand { reason: "duplicate entity index in snapshot" }
+        }
+        let (b_idx, row) = w.archetypes[0].push_zeroed_row(idx, tick)
+        w.entities[idx_u64] = EntityMeta {
+            archetype_id: 0u32,
+            block_idx: b_idx,
+            row_in_block: row,
+            gen: se.id.gen(),
+            alive: true,
+        }
+        w.live_count += 1u64
+        update_non_empty_flag(mut w, ArchetypeId.new(0u32), true)
+
+        for sc in se.components {
+            match sc.payload {
+                SnapshotPayload.Tag => w.add_tag(se.id, sc.id)?,
+                SnapshotPayload.Word { value } => w.set_word(se.id, sc.id, value)?,
+                SnapshotPayload.Bytes { data } => w.set_bytes(se.id, sc.id, data.view_of())?,
+                SnapshotPayload.Blob { data } => w.set_blob(se.id, sc.id, data.view_of())?,
+            }
+            if (!sc.enabled) {
+                w.set_enabled(se.id, sc.id, false)?
+            }
+        }
+    }
+    let total_slots = w.entities.len()
+    for i in 0..total_slots {
+        if (!w.entities[i].alive) {
+            w.free_list.push(i.to_u32())
+        }
+    }
+    w
+}
+
+// --- Introspection & Restore Hooks ---
+
+/// Restores a previously despawned or gap entity slot with its exact `EntityId` (index + gen).
+pub fn World.restore_entity(mut w: World, id: EntityId) fails { Error } {
+    if (id.is_null()) {
+        fail Error.InvalidCommand { reason: "cannot restore null entity id" }
+    }
+    let idx = id.index()
+    let idx_u64 = idx.to_u64()
+    if (idx_u64 >= w.entities.len()) {
+        let old_len = w.entities.len()
+        let need = idx_u64 + 1u64
+        w.entities.reserve(need - old_len)
+        for i in old_len..need {
+            w.entities.push(EntityMeta {
+                archetype_id: 0u32,
+                block_idx: 0u32,
+                row_in_block: 0u8,
+                gen: 1u32,
+                alive: false,
+            })
+            if (i < idx_u64) {
+                w.free_list.push(i.to_u32())
+            }
+        }
+    } else {
+        if (w.entities[idx_u64].alive) {
+            fail Error.InvalidCommand { reason: "entity slot is already alive" }
+        }
+        let fn_len = w.free_list.len()
+        for fi in 0..fn_len {
+            if (w.free_list[fi] == idx) {
+                let _ = w.free_list.swap_remove(fi) catch { std.NotFound => idx }
+                break
+            }
+        }
+    }
+    let (b_idx, row) = w.archetypes[0].push_zeroed_row(idx, w.tick)
+    w.entities[idx_u64] = EntityMeta {
+        archetype_id: 0u32,
+        block_idx: b_idx,
+        row_in_block: row,
+        gen: id.gen(),
+        alive: true,
+    }
+    w.live_count += 1u64
+    update_non_empty_flag(mut w, ArchetypeId.new(0u32), true)
+}
+
+/// Returns all currently live entities in ascending slot-index order.
+pub fn World.all_live_entities(w: World) -> Vec<EntityId> {
+    let out: Vec<EntityId> = Vec.with_capacity(w.live_count)
+    let n = w.entities.len()
+    for i in 0..n {
+        let m = w.entities[i]
+        if (m.alive) {
+            out.push(EntityId.from_parts(i.to_u32(), m.gen))
+        }
+    }
+    out
+}
+
+priv fn clone_slice_u8(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+priv fn sorted_insert_snapshot_comp(mut list: Vec<SnapshotComponent>, move item: SnapshotComponent) {
+    let n = list.len()
+    let target_raw = item.id.raw
+    for i in 0..n {
+        if (list[i].id.raw > target_raw) {
+            list.push(move item)
+            let j = list.len() - 1u64
+            while (j > i) {
+                list.swap(j, j - 1u64)
+                j -= 1u64
+            }
+            return
+        }
+    }
+    list.push(move item)
+}
+
+/// Captures all table and sparse components (plus enabled flags) on `id`,
+/// sorted ascending by `ComponentId.raw`.
+pub fn World.entity_components(w: World, id: EntityId) -> Vec<SnapshotComponent> fails { Error } {
+    let meta = require_alive(w, id)?
+    let out: Vec<SnapshotComponent> = []
+    let a_idx = meta.archetype_id.to_u64()
+    let b_idx = meta.block_idx.to_u64()
+    let row = meta.row_in_block
+    let row_u64 = row.to_u64()
+
+    let nc = w.archetypes[a_idx].components.len()
+    for ci in 0..nc {
+        let cid = w.archetypes[a_idx].components[ci]
+        let enabled = w.archetypes[a_idx].blocks[b_idx].meta[ci].is_enabled(row)
+        let payload = match w.archetypes[a_idx].blocks[b_idx].columns[ci].kind() {
+            ColumnKind.Tag => SnapshotPayload.Tag,
+            ColumnKind.Words => SnapshotPayload.Word {
+                value: w.archetypes[a_idx].blocks[b_idx].columns[ci].get_word(row_u64)?,
+            },
+            ColumnKind.Bytes { .. } => SnapshotPayload.Bytes {
+                data: clone_slice_u8(w.archetypes[a_idx].blocks[b_idx].columns[ci].get_bytes(row_u64)?),
+            },
+            ColumnKind.Blobs => SnapshotPayload.Blob {
+                data: clone_slice_u8(w.archetypes[a_idx].blocks[b_idx].columns[ci].get_blob(row_u64)?),
+            },
+        }
+        sorted_insert_snapshot_comp(mut out, SnapshotComponent { id: cid, payload, enabled })
+    }
+
+    let ns = w.sparse_stores.len()
+    let e_idx = id.index()
+    for si in 0..ns {
+        if (w.sparse_stores[si].contains(e_idx)) {
+            let cid = w.sparse_stores[si].component_id
+            let enabled = w.sparse_stores[si].is_enabled(e_idx)
+            let (_, layout, _) = require_component_meta(w, cid)?
+            let payload = match layout {
+                ColumnKind.Tag => SnapshotPayload.Tag,
+                ColumnKind.Words => SnapshotPayload.Word {
+                    value: w.sparse_stores[si].get_word(e_idx)? ?? 0u64,
+                },
+                ColumnKind.Bytes { .. } => {
+                    let bytes = match w.sparse_stores[si].get_bytes(e_idx)? {
+                        .Some(s) => clone_slice_u8(s),
+                        .None => [],
+                    }
+                    SnapshotPayload.Bytes { data: bytes }
+                },
+                ColumnKind.Blobs => {
+                    let bytes = match w.sparse_stores[si].get_blob(e_idx)? {
+                        .Some(s) => clone_slice_u8(s),
+                        .None => [],
+                    }
+                    SnapshotPayload.Blob { data: bytes }
+                },
+            }
+            sorted_insert_snapshot_comp(mut out, SnapshotComponent { id: cid, payload, enabled })
+        }
+    }
+    out
+}
+
+pub fn World.archetype_components(w: World, arch: ArchetypeId) -> [ComponentId] from { w } fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    w.archetypes[idx].components.view_of()
+}
+
+pub fn World.archetype_len(w: World, arch: ArchetypeId) -> u64 fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    w.archetypes[idx].len
+}
+
+pub fn World.block_dirty_mask(w: World, arch: ArchetypeId, block_idx: u64, comp: ComponentId) -> u64 fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    if (block_idx >= w.archetypes[idx].blocks.len()) {
+        fail Error.OutOfBounds { index: block_idx, len: w.archetypes[idx].blocks.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].blocks[block_idx].meta[ci].dirty_mask
+}
+
+pub fn World.block_changed_tick(w: World, arch: ArchetypeId, block_idx: u64, comp: ComponentId) -> u64 fails { Error } {
+    let idx = arch.index()
+    if (idx >= w.archetypes.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.archetypes.len() }
+    }
+    if (block_idx >= w.archetypes[idx].blocks.len()) {
+        fail Error.OutOfBounds { index: block_idx, len: w.archetypes[idx].blocks.len() }
+    }
+    let ci = match w.archetypes[idx].col_index(comp) {
+        .Some(c) => c,
+        .None => fail Error.ComponentNotFound { id: comp },
+    }
+    w.archetypes[idx].blocks[block_idx].meta[ci].changed_tick
+}
+
+pub fn World.clear_all_dirty_masks(mut w: World) {
+    let na = w.archetypes.len()
+    for ai in 0..na {
+        let nb = w.archetypes[ai].blocks.len()
+        for bi in 0..nb {
+            let nm = w.archetypes[ai].blocks[bi].meta.len()
+            for mi in 0..nm {
+                w.archetypes[ai].blocks[bi].meta[mi].clear_dirty()
+            }
+        }
+    }
+}

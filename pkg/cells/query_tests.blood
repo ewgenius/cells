@@ -1,0 +1,112 @@
+namespace cells
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn count_query_zero_alloc(w: World, q: QueryHandle) -> u64 fails { Error } {
+    w.query_count(q)?
+}
+
+test "query: cached incremental updates, filters, mixed sparse, and ad-hoc parity" {
+    let w = World.new()
+    let c_a = w.register_component(ComponentSpec {
+        key: "a",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let c_b = w.register_component(ComponentSpec {
+        key: "b",
+        storage: StorageMode.Tag,
+        layout: ColumnKind.Tag,
+    })?
+    let c_s = w.register_component(ComponentSpec {
+        key: "s",
+        storage: StorageMode.Sparse,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+
+    // Register query BEFORE any matching archetypes exist.
+    let q_all = w.register_query(QueryFilter {
+        with_comps: [c_a],
+        without_comps: [c_b],
+    })?
+    let q_enabled = w.register_query(QueryFilter {
+        with_comps: [c_a],
+        without_comps: [c_b],
+        enabled_only: true,
+    })?
+    let q_mixed = w.register_query(QueryFilter {
+        with_comps: [c_a, c_s],
+        enabled_only: true,
+    })?
+
+    assert w.query_count(q_all)? == 0u64
+
+    let e1 = w.spawn()
+    let e2 = w.spawn()
+    let e3 = w.spawn()
+    w.set_word(e1, c_a, 1u64)?
+    w.set_word(e2, c_a, 2u64)?
+    w.set_word(e3, c_a, 3u64)?
+    w.add_tag(e3, c_b)?
+    w.set_word(e1, c_s, 100u64)?
+    w.set_word(e2, c_s, 200u64)?
+
+    assert count_query_zero_alloc(w, q_all)? == 2u64
+    assert w.query_count(q_mixed)? == 2u64
+
+    // Disable table component on e1 and sparse component on e2.
+    w.set_enabled(e1, c_a, false)?
+    w.set_enabled(e2, c_s, false)?
+    assert count_query_zero_alloc(w, q_enabled)? == 1u64
+    assert w.query_count(q_mixed)? == 0u64
+
+    // Cached vs ad-hoc parity.
+    let adhoc = w.query_adhoc_entities(QueryFilter {
+        with_comps: [c_a],
+        without_comps: [c_b],
+        enabled_only: true,
+    })?
+    assert adhoc.len() == 1u64
+    assert adhoc[0] == e2
+
+    // Empty <-> non-empty transition removes archetype from non_empty_matched.
+    w.despawn(e1)?
+    w.despawn(e2)?
+    assert count_query_zero_alloc(w, q_all)? == 0u64
+    assert w.query_matched_archetypes(q_all)?.len() == 0u64
+}
+
+test "query: changed_since skips unchanged blocks and SIMD mutates block bytes" {
+    let w = World.new()
+    let c_pos = w.register_component(ComponentSpec {
+        key: "pos_f32",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 4u32, align: 4u32 },
+    })?
+    let e = w.spawn_batch(8u64)
+    for eid in e {
+        let p: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        w.set_bytes(eid, c_pos, p)?
+    }
+    let t_init = w.tick
+    let _ = w.advance_tick()
+    let q_changed = w.register_query(QueryFilter {
+        with_comps: [c_pos],
+        changed_since: .Some(t_init),
+    })?
+    assert w.query_count(q_changed)? == 0u64
+
+    let arch = w.entity_archetype(e[0])?
+    let delta = std.simd.f32x8.splat(3.5f32)
+    w.with_block_bytes_mut(arch, 0u64, c_pos) { mut bytes =>
+        let v = std.simd.f32x8.load(bytes, 0u64)
+        std.simd.f32x8.store(std.simd.f32x8.add(v, delta), mut bytes, 0u64)
+    }?
+
+    assert w.query_count(q_changed)? == 8u64
+    for eid in e {
+        let raw = w.get_bytes(eid, c_pos)?
+        assert std.f32.from_bits(std.bytes.load_u32_le(raw, 0u64)) == 3.5f32
+    }
+}

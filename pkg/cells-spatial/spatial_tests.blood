@@ -1,0 +1,89 @@
+namespace cells.spatial
+
+test "spatial package links core and bitmap" {
+    let set = empty_entity_set()
+    assert set.is_empty()
+    let inserted = set.insert(42u32)
+    assert inserted
+    assert set.contains(42u32)
+    assert cells.version() == "0.0.1"
+}
+
+test "spatial: Morton 2D and 3D round-trips including negative coords" {
+    let xs: Vec<i32> = [-100000i32, -1i32, 0i32, 1i32, 42i32, 100000i32]
+    for x in xs {
+        for y in xs {
+            let code = morton_encode_2d(bias_coord_2d(x), bias_coord_2d(y))
+            let (ux, uy) = morton_decode_2d(code)
+            assert unbias_coord_2d(ux) == x
+            assert unbias_coord_2d(uy) == y
+        }
+    }
+
+    let z3 = morton_encode_3d(bias_coord_3d(-500i32), bias_coord_3d(0i32), bias_coord_3d(12345i32))
+    let (dx, dy, dz) = morton_decode_3d(z3)
+    assert unbias_coord_3d(dx) == -500i32
+    assert unbias_coord_3d(dy) == 0i32
+    assert unbias_coord_3d(dz) == 12345i32
+}
+
+test "spatial: 2D/3D grids, AOI diffs, and dormancy integration" {
+    let g2 = Grid2D.new(10.0f32)?
+    assert g2.upsert(1u32, 2.0f32, 3.0f32)
+    assert !g2.upsert(1u32, 4.0f32, 5.0f32) // same cell
+    assert g2.upsert(2u32, -5.0f32, -5.0f32)
+    assert g2.len() == 2u64
+    assert g2.cell_count() == 2u64
+
+    let near = g2.query_aabb(-10.0f32, -10.0f32, -0.1f32, -0.1f32)
+    assert near.contains(2u32)
+    assert !near.contains(1u32)
+
+    assert g2.upsert(1u32, -2.0f32, -2.0f32) // moves into cell (-1, -1)
+    assert g2.cell_count() == 1u64
+    let both = g2.query_aabb(-10.0f32, -10.0f32, -0.1f32, -0.1f32)
+    assert both.len() == 2u64
+    assert g2.remove(1u32)
+    assert g2.len() == 1u64
+
+    let g3 = Grid3D.new(8.0f32)?
+    assert g3.upsert(7u32, 1.0f32, 2.0f32, 3.0f32)
+    let hit3 = g3.query_aabb(0.0f32, 0.0f32, 0.0f32, 7.0f32, 7.0f32, 7.0f32)
+    assert hit3.contains(7u32)
+    assert g3.remove(7u32)
+    assert g3.cell_count() == 0u64
+
+    // AOI diffs
+    let tracker = AoiTracker.new()
+    let v1 = bitmap.Roaring.from_slice([1u32, 2u32, 3u32])
+    let dirty1 = bitmap.Roaring.from_slice([2u32, 99u32])
+    let d1 = tracker.update_observer(10u64, v1, dirty1)
+    assert d1.entered.len() == 3u64
+    assert d1.left.is_empty()
+    assert d1.dirty_visible.contains(2u32)
+    assert !d1.dirty_visible.contains(99u32)
+
+    let v2 = bitmap.Roaring.from_slice([2u32, 3u32, 4u32])
+    let d2 = tracker.update_observer(10u64, v2, dirty1)
+    assert d2.entered.len() == 1u64 && d2.entered.contains(4u32)
+    assert d2.left.len() == 1u64 && d2.left.contains(1u32)
+    assert tracker.visible_count(10u64) == 3u64
+
+    // Dormancy integration with cells.World
+    let w = cells.World.new()
+    let c_dormant = w.register_component(cells.ComponentSpec {
+        key: "dormant",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+    let q_active = w.register_query(cells.QueryFilter { without_comps: [c_dormant] })?
+    let e0 = w.spawn()
+    let e1 = w.spawn()
+    let e2 = w.spawn()
+    let active_bm = bitmap.Roaring.from_slice([e0.index(), e2.index()])
+    let (slept, woke) = update_dormancy_from_visible(mut w, c_dormant, active_bm)?
+    assert slept == 1u64
+    assert woke == 0u64
+    assert w.has_component(e1, c_dormant)
+    assert w.query_count(q_active)? == 2u64
+}

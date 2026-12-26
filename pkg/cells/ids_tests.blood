@@ -1,0 +1,60 @@
+namespace cells
+
+test "ids: entity packing, null sentinel, and generation wrap" {
+    let null_id = EntityId.null()
+    assert null_id.is_null()
+    assert null_id.index() == 0u32
+    assert null_id.gen() == 0u32
+
+    let e = EntityId.from_parts(42u32, 7u32)
+    assert !e.is_null()
+    assert e.index() == 42u32
+    assert e.gen() == 7u32
+    assert e.flags() == 0u8
+    assert EntityId.from_raw(e.raw) == e
+
+    let max_idx = EntityId.from_parts(std.u32.MAX, GEN_MASK)
+    assert max_idx.index() == std.u32.MAX
+    assert max_idx.gen() == GEN_MASK
+    assert next_generation(0u32) == 1u32
+    assert next_generation(1u32) == 2u32
+    assert next_generation(GEN_MASK) == 1u32
+}
+
+test "ids: cell id pairs and wildcards" {
+    let cid = ComponentId.new(BUILTIN_ID_LIMIT + 3u32)
+    let c_cell = CellId.from_component(cid)
+    assert !c_cell.is_pair()
+    assert !c_cell.is_wildcard()
+    assert c_cell.target_index() == cid.raw
+
+    let rel = RelationId.new(REL_CHILD_OF)
+    let p = CellId.pair(rel, 99u32, 0u8)
+    assert p.is_pair()
+    assert !p.is_wildcard()
+    assert p.rel_id() == REL_CHILD_OF
+    assert p.target_index() == 99u32
+
+    let wt = CellId.wildcard_target(rel)
+    assert wt.is_pair()
+    assert wt.is_wildcard()
+    assert wt.rel_id() == REL_CHILD_OF
+    assert wt.target_index() == ID_WILDCARD
+
+    let wr = CellId.wildcard_rel(12u32)
+    assert wr.is_pair()
+    assert wr.is_wildcard()
+    assert wr.rel_id() == ID_WILDCARD
+    assert wr.target_index() == 12u32
+
+    let flagged = p.with_flags(FLAG_DONT_FRAGMENT | FLAG_AUTO_OVERRIDE)
+    assert (flagged.flags() & FLAG_DONT_FRAGMENT) != 0u8
+    assert (flagged.flags() & FLAG_AUTO_OVERRIDE) != 0u8
+    assert flagged.rel_id() == REL_CHILD_OF
+    assert flagged.target_index() == 99u32
+}
+
+test "ids: typed component handle preserves id" {
+    let h: Comp<f32> = Comp.new(ComponentId.new(300u32))
+    assert h.id.index() == 300u64
+}

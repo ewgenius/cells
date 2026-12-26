@@ -1,0 +1,203 @@
+namespace cells.derive
+
+test "derive package links core" {
+    assert core_version() == "0.0.1"
+}
+
+@derive(Copy, Eq, Show, cells.derive.Component)
+priv struct SamplePod {
+    pub x: f32
+    pub y: f32
+    pub id: u64
+    pub flags: u16
+    pub active: bool
+}
+
+@derive(Copy, Eq, Show, cells.derive.Component)
+priv struct SignedPod {
+    pub a: i8
+    pub b: i16
+    pub c: i32
+    pub d: i64
+}
+
+@derive(Copy, Eq, Show, cells.derive.Component)
+priv struct EmptyTag {}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn roundtrip_sample_zero_alloc(sample: SamplePod, mut scratch: buf<u8>) -> SamplePod fails { std.Malformed } {
+    std.buf.clear(mut scratch)
+    SamplePod.pack_into(sample, mut scratch)
+    SamplePod.unpack_from(std.buf.view_of(scratch), 0u64)?
+}
+
+test "phase0 spike: Component derive schema and offsets" {
+    let schema = SamplePod.component_schema()
+    assert schema.name == "SamplePod"
+    assert schema.stride == 19u32
+    assert schema.align == 8u32
+    assert schema.is_pod
+    assert schema.fields.len() == 5
+    assert schema.fields[0] == FieldSchema { name: "x", offset: 0u32, size: 4u32 }
+    assert schema.fields[1] == FieldSchema { name: "y", offset: 4u32, size: 4u32 }
+    assert schema.fields[2] == FieldSchema { name: "id", offset: 8u32, size: 8u32 }
+    assert schema.fields[3] == FieldSchema { name: "flags", offset: 16u32, size: 2u32 }
+    assert schema.fields[4] == FieldSchema { name: "active", offset: 18u32, size: 1u32 }
+}
+
+test "phase0 spike: Component derive pack/unpack roundtrip and zero-alloc" {
+    let sample = SamplePod { x: 1.5f32, y: -2.25f32, id: 0x0102_0304_0506_0708u64, flags: 0xABCDu16, active: true }
+    let buf: buf<u8> = std.buf.new()
+    std.buf.reserve(mut buf, 64u64)
+
+    let rt = roundtrip_sample_zero_alloc(sample, mut buf)?
+    assert rt == sample
+
+    let offset_buf: buf<u8> = std.buf.filled(3u64, 0xAAu8)
+    SamplePod.pack_into(sample, mut offset_buf)
+    assert std.buf.len(offset_buf) == 22u64
+    let at3 = SamplePod.unpack_from(std.buf.view_of(offset_buf), 3u64)?
+    assert at3 == sample
+}
+
+test "phase0 spike: Component derive signed values roundtrip" {
+    let s = SignedPod { a: -5i8, b: -1234i16, c: -987654i32, d: -1234567890123i64 }
+    let buf: buf<u8> = std.buf.new()
+    SignedPod.pack_into(s, mut buf)
+    assert std.buf.len(buf) == 15u64
+    let got = SignedPod.unpack_from(std.buf.view_of(buf), 0u64)?
+    assert got == s
+}
+
+test "phase0 spike: Component derive rejects truncated and invalid bool" {
+    let short: Vec<u8> = [0u8, 1u8, 2u8]
+    let truncated_ok = try {
+        let _ = SamplePod.unpack_from(short.view_of(), 0u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert truncated_ok
+
+    let sample = SamplePod { x: 0.0f32, y: 0.0f32, id: 1u64, flags: 0u16, active: false }
+    let buf: buf<u8> = std.buf.new()
+    SamplePod.pack_into(sample, mut buf)
+    std.buf.set(mut buf, 18u64, 2u8)
+    let bad_bool_ok = try {
+        let _ = SamplePod.unpack_from(std.buf.view_of(buf), 0u64)?
+        false
+    } catch {
+        std.Malformed { at } => at == 18u64,
+    }
+    assert bad_bool_ok
+}
+
+test "phase0 spike: Component derive empty tag struct" {
+    let schema = EmptyTag.component_schema()
+    assert schema.name == "EmptyTag"
+    assert schema.stride == 0u32
+    assert schema.align == 1u32
+    assert schema.is_pod
+    assert schema.fields.len() == 0
+
+    let buf: buf<u8> = std.buf.new()
+    EmptyTag.pack_into(EmptyTag {}, mut buf)
+    assert std.buf.len(buf) == 0u64
+    let got = EmptyTag.unpack_from(std.buf.view_of(buf), 0u64)?
+    assert got == EmptyTag {}
+    assert EmptyTag.field_count() == 0u32
+    assert EmptyTag.diff_mask(EmptyTag {}, EmptyTag {}) == 0u64
+    let (u, used) = EmptyTag.unpack_masked(EmptyTag {}, 0u64, std.buf.view_of(buf), 0u64)?
+    assert u == EmptyTag {}
+    assert used == 0u64
+}
+
+@derive(Copy, Eq, Show, std.SoA, cells.derive.Component)
+priv struct Vec2Pod {
+    pub x: f32
+    pub y: f32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn masked_delta_roundtrip_zero_alloc(
+    base: SamplePod,
+    next: SamplePod,
+    mut scratch: buf<u8>,
+) -> (u64, SamplePod, u64) fails { std.Malformed } {
+    let mask = SamplePod.diff_mask(base, next)
+    std.buf.clear(mut scratch)
+    SamplePod.pack_masked(next, mask, mut scratch)
+    let (patched, consumed) = SamplePod.unpack_masked(base, mask, std.buf.view_of(scratch), 0u64)?
+    (mask, patched, consumed)
+}
+
+test "phase2 derive: diff_mask, signed-zero float bits, and zero-alloc masked delta" {
+    assert SamplePod.field_count() == 5u32
+    let base = SamplePod { x: 0.0f32, y: 2.0f32, id: 10u64, flags: 1u16, active: false }
+    let next = SamplePod { x: -0.0f32, y: 2.0f32, id: 10u64, flags: 9u16, active: true }
+    let scratch: buf<u8> = std.buf.new()
+    std.buf.reserve(mut scratch, 32u64)
+
+    // Fields 0 (x: +0.0 vs -0.0), 3 (flags), and 4 (active) differ.
+    let (mask, patched, consumed) = masked_delta_roundtrip_zero_alloc(base, next, mut scratch)?
+    assert mask == ((1u64 << 0u64) | (1u64 << 3u64) | (1u64 << 4u64))
+    assert consumed == 7u64
+    assert std.f32.to_bits(patched.x) == std.f32.to_bits(-0.0f32)
+    assert patched.y == 2.0f32
+    assert patched.id == 10u64
+    assert patched.flags == 9u16
+    assert patched.active
+
+    // Empty mask writes 0 bytes and preserves base.
+    let (m0, p0, c0) = masked_delta_roundtrip_zero_alloc(base, base, mut scratch)?
+    assert m0 == 0u64
+    assert c0 == 0u64
+    assert p0 == base
+
+    // Truncated masked delta fails Malformed.
+    let short: Vec<u8> = [1u8, 2u8]
+    let failed = try {
+        let _ = SamplePod.unpack_masked(base, 1u64, short.view_of(), 0u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert failed
+}
+
+test "phase2 derive: World POD bridge and SoA block sync" {
+    let w = cells.World.new()
+    let c_pos: cells.Comp<Vec2Pod> = register_pod(mut w, "vec2", cells.ComponentFlags.none())?
+    let c_tag: cells.Comp<EmptyTag> = register_pod(mut w, "empty_tag", cells.ComponentFlags.none())?
+    let _ = c_tag
+
+    let scratch: buf<u8> = std.buf.new()
+    std.buf.reserve(mut scratch, 16u64)
+
+    let e0 = w.spawn()
+    let e1 = w.spawn()
+    set_pod(mut w, e0, c_pos, Vec2Pod { x: 1.0f32, y: 2.0f32 }, mut scratch)?
+    set_pod(mut w, e1, c_pos, Vec2Pod { x: 3.0f32, y: 4.0f32 }, mut scratch)?
+
+    assert get_pod(w, e0, c_pos)? == Vec2Pod { x: 1.0f32, y: 2.0f32 }
+    assert get_pod(w, e1, c_pos)? == Vec2Pod { x: 3.0f32, y: 4.0f32 }
+
+    let arch = w.entity_archetype(e0)?
+    let soa = Vec2Pod.SoA.with_capacity(4u64)
+    sync_block_to_soa(w, arch, 0u64, c_pos) { _, v => soa.push(v) }?
+    assert soa.len() == 2u64
+
+    // Modify SoA in place via SIMD and sync back into archetype block.
+    let v = soa.view_of_mut()
+    v.x[0] = 10.0f32
+    v.y[0] = 20.0f32
+    v.x[1] = 30.0f32
+    v.y[1] = 40.0f32
+    sync_soa_to_block(mut w, arch, 0u64, c_pos, { row =>
+        let ro = soa.view_of()
+        Vec2Pod { x: ro.x[row], y: ro.y[row] }
+    }, mut scratch)?
+
+    assert get_pod(w, e0, c_pos)? == Vec2Pod { x: 10.0f32, y: 20.0f32 }
+    assert get_pod(w, e1, c_pos)? == Vec2Pod { x: 30.0f32, y: 40.0f32 }
+}

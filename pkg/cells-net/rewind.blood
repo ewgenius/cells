@@ -1,0 +1,99 @@
+namespace cells.net
+
+/// Quantized historical spatial sample for temporal rewind queries.
+@derive(Copy, Eq, Show)
+pub struct PoseSample {
+    pub tick: u64
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// Bounded per-entity history ring supporting selective candidate rewind without full rollback.
+pub struct HistoryRing {
+    priv capacity: u64
+    priv entries: Map<u32, Vec<PoseSample>>
+}
+
+pub fn HistoryRing.new(capacity: u64) -> HistoryRing fails { cells.Error } {
+    if (capacity == 0u64) {
+        fail cells.Error.InvalidLayout { message: "HistoryRing capacity must be > 0" }
+    }
+    HistoryRing {
+        capacity,
+        entries: Map.new(),
+    }
+}
+
+/// Records `sample` for `entity_index`, evicting the oldest sample when over capacity.
+pub fn HistoryRing.record(mut hr: HistoryRing, entity_index: u32, sample: PoseSample) {
+    let list = hr.entries.remove(entity_index) ?? Vec.with_capacity(hr.capacity)
+    let n = list.len()
+    let inserted = for i in 0..n {
+        if (list[i].tick == sample.tick) {
+            list[i] = sample
+            break true
+        }
+        if (list[i].tick > sample.tick) {
+            list.push(sample)
+            let j = list.len() - 1u64
+            while (j > i) {
+                list.swap(j, j - 1u64)
+                j -= 1u64
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    if (!inserted) {
+        list.push(sample)
+    }
+    if (list.len() > hr.capacity) {
+        let drop_count = list.len() - hr.capacity
+        let keep_count = hr.capacity
+        for k in 0..keep_count {
+            list[k] = list[k + drop_count]
+        }
+        list.truncate(keep_count)
+    }
+    hr.entries.insert(entity_index, move list)
+}
+
+/// Returns the latest recorded sample with `tick <= target_tick`.
+pub fn HistoryRing.sample_at(hr: HistoryRing, entity_index: u32, target_tick: u64) -> Option<PoseSample> {
+    match hr.entries.get_view(entity_index) {
+        .Some(list) => {
+            let best: Option<PoseSample> = .None
+            let n = list.len()
+            for i in 0..n {
+                if (list[i].tick <= target_tick) {
+                    best = .Some(list[i])
+                } else {
+                    break
+                }
+            }
+            best
+        },
+        .None => .None,
+    }
+}
+
+/// Rewinds only the specified candidate entity indices to `target_tick`.
+pub fn HistoryRing.rewind_candidates(
+    hr: HistoryRing,
+    candidates: [u32],
+    target_tick: u64,
+) -> Vec<(u32, PoseSample)> {
+    let out: Vec<(u32, PoseSample)> = []
+    for idx in candidates {
+        if (hr.sample_at(idx, target_tick) is .Some(s)) {
+            out.push((idx, s))
+        }
+    }
+    out
+}
+
+pub fn HistoryRing.remove(mut hr: HistoryRing, entity_index: u32) -> bool {
+    hr.entries.remove(entity_index) is .Some(_)
+}

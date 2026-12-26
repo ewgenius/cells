@@ -1,0 +1,65 @@
+namespace cells
+
+/// Double-buffered deterministic event queue reused across ticks without reallocation.
+pub struct EventQueue<E> {
+    priv buf_a: Vec<E>
+    priv buf_b: Vec<E>
+    priv front_is_a: bool
+}
+
+pub fn EventQueue.new<E>() -> EventQueue<E> {
+    EventQueue { buf_a: [], buf_b: [], front_is_a: true }
+}
+
+pub fn EventQueue.with_capacity<E>(cap: u64) -> EventQueue<E> {
+    EventQueue {
+        buf_a: Vec.with_capacity(cap),
+        buf_b: Vec.with_capacity(cap),
+        front_is_a: true,
+    }
+}
+
+/// Appends an event into the back buffer for the next sync point.
+pub fn EventQueue.push<E>(mut q: EventQueue<E>, move event: E) {
+    if (q.front_is_a) {
+        q.buf_b.push(move event)
+    } else {
+        q.buf_a.push(move event)
+    }
+}
+
+/// Clears the previous front buffer (retaining capacity) and promotes the back buffer.
+pub fn EventQueue.swap<E>(mut q: EventQueue<E>) {
+    if (q.front_is_a) {
+        q.buf_a.clear()
+    } else {
+        q.buf_b.clear()
+    }
+    q.front_is_a = !q.front_is_a
+}
+
+/// Borrows the current tick's readable events in deterministic push order.
+pub fn EventQueue.read<E>(q: EventQueue<E>) -> [E] from { q } {
+    if (q.front_is_a) {
+        q.buf_a.view_of()
+    } else {
+        q.buf_b.view_of()
+    }
+}
+
+pub fn EventQueue.len<E>(q: EventQueue<E>) -> u64 {
+    if (q.front_is_a) { q.buf_a.len() } else { q.buf_b.len() }
+}
+
+pub fn EventQueue.pending_len<E>(q: EventQueue<E>) -> u64 {
+    if (q.front_is_a) { q.buf_b.len() } else { q.buf_a.len() }
+}
+
+pub fn EventQueue.is_empty<E>(q: EventQueue<E>) -> bool {
+    q.len() == 0u64
+}
+
+pub fn EventQueue.clear<E>(mut q: EventQueue<E>) {
+    q.buf_a.clear()
+    q.buf_b.clear()
+}

@@ -1,0 +1,115 @@
+namespace cells
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn command_flush_zero_alloc(
+    mut w: World,
+    mut cb: CommandBuffer,
+    e: EntityId,
+    c_word: ComponentId,
+    val: u64,
+) fails { Error } {
+    cb.clear()
+    cb.push_set_word(e, c_word, val)
+    w.flush_commands_in_place(cb, noop_validator)?
+}
+
+priv fn reject_despawn_validator(w: World, header: CmdHeader, payload: [u8]) -> Option<Error> {
+    let _ = w
+    let _ = payload
+    if (header.kind is CmdKind.Despawn) {
+        .Some(Error.ValidationRejected { reason: "despawn blocked by guard" })
+    } else {
+        .None
+    }
+}
+
+test "commands: flush all variants and merge worker order deterministically" {
+    let w = World.new()
+    let c_tag = w.register_component(ComponentSpec { storage: StorageMode.Tag, layout: ColumnKind.Tag })?
+    let c_word = w.register_component(ComponentSpec {
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let c_bytes = w.register_component(ComponentSpec {
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 4u32, align: 4u32 },
+    })?
+    let c_blob = w.register_component(ComponentSpec { storage: StorageMode.Table, layout: ColumnKind.Blobs })?
+
+    let e = w.spawn()
+    let w2 = CommandBuffer.new(2u32)
+    w2.push_set_word(e, c_word, 200u64)
+    w2.push_set_enabled(e, c_word, false)
+    let w0 = CommandBuffer.new(0u32)
+    w0.push_spawn()
+    w0.push_add_tag(e, c_tag)
+    w0.push_set_word(e, c_word, 100u64)
+    let w1 = CommandBuffer.new(1u32)
+    let four: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    w1.push_set_bytes(e, c_bytes, four)
+    w1.push_set_blob(e, c_blob, "abc")
+    w1.push_set_resource("k", "val")
+
+    let merged = CommandBuffer.new(0u32)
+    merge_command_buffers([w2, w0, w1], mut merged)
+    // worker 0 sets 100, then worker 1 sets bytes/blob/res, then worker 2 sets 200 and disables.
+    let spawned = w.flush_commands(merged)?
+    assert spawned.len() == 1u64
+    assert w.has_component(e, c_tag)
+    assert w.get_word(e, c_word)? == 200u64
+    assert !w.is_enabled(e, c_word)?
+    assert std.text.from_utf8_slice(w.get_blob(e, c_blob)?)? == "abc"
+    assert w.get_resource("k") is .Some(rv) && std.text.from_utf8_slice(rv)? == "val"
+
+    // Steady-state push + flush + clear is zero-alloc.
+    let steady = CommandBuffer.with_capacity(0u32, 8u64, 64u64)
+    let tick_before = w.tick
+    command_flush_zero_alloc(mut w, mut steady, e, c_word, 777u64)?
+    assert w.tick == tick_before + 1u64
+    assert w.get_word(e, c_word)? == 777u64
+
+    // Empty flush does not bump tick.
+    let empty = CommandBuffer.new(0u32)
+    let tick_now = w.tick
+    let _ = w.flush_commands(empty)?
+    assert w.tick == tick_now
+}
+
+test "commands: validator rejection and post-despawn mutation fail atomically" {
+    let w = World.new()
+    let c_word = w.register_component(ComponentSpec { storage: StorageMode.Table, layout: ColumnKind.Words })?
+    let e = w.spawn()
+    w.set_word(e, c_word, 42u64)?
+    let tick_before = w.tick
+
+    let cb = CommandBuffer.new(0u32)
+    cb.push_set_word(e, c_word, 99u64)
+    cb.push_despawn(e)
+    let rejected = try {
+        let _ = w.flush_commands_guarded(cb, reject_despawn_validator)?
+        false
+    } catch {
+        Error.ValidationRejected { .. } => true,
+        other => fail other,
+    }
+    assert rejected
+    assert w.tick == tick_before
+    assert w.is_alive(e)
+    assert w.get_word(e, c_word)? == 42u64
+
+    let bad_seq = CommandBuffer.new(0u32)
+    bad_seq.push_despawn(e)
+    bad_seq.push_set_word(e, c_word, 123u64)
+    let seq_rejected = try {
+        let _ = w.flush_commands(bad_seq)?
+        false
+    } catch {
+        Error.EntityNotFound { .. } => true,
+        other => fail other,
+    }
+    assert seq_rejected
+    assert w.tick == tick_before
+    assert w.is_alive(e)
+    assert w.get_word(e, c_word)? == 42u64
+}

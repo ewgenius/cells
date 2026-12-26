@@ -1,0 +1,85 @@
+namespace cells.tx
+
+/// Read-only overlay helpers resolving `active -> fallback` without duplicating shared entities.
+pub fn overlay_is_alive(active: cells.World, fallback: cells.World, id: cells.EntityId) -> bool {
+    active.is_alive(id) || fallback.is_alive(id)
+}
+
+pub fn overlay_has_component(
+    active: cells.World,
+    fallback: cells.World,
+    id: cells.EntityId,
+    comp: cells.ComponentId,
+) -> bool {
+    active.has_component(id, comp) || fallback.has_component(id, comp)
+}
+
+pub fn overlay_get_word(
+    active: cells.World,
+    fallback: cells.World,
+    id: cells.EntityId,
+    comp: cells.ComponentId,
+) -> u64 fails { cells.Error } {
+    if (active.has_component(id, comp)) {
+        active.get_word(id, comp)?
+    } else {
+        fallback.get_word(id, comp)?
+    }
+}
+
+pub fn overlay_get_bytes(
+    active: cells.World,
+    fallback: cells.World,
+    id: cells.EntityId,
+    comp: cells.ComponentId,
+) -> [u8] from { active, fallback } fails { cells.Error } {
+    if (active.has_component(id, comp)) {
+        active.get_bytes(id, comp)?
+    } else {
+        fallback.get_bytes(id, comp)?
+    }
+}
+
+pub fn overlay_get_blob(
+    active: cells.World,
+    fallback: cells.World,
+    id: cells.EntityId,
+    comp: cells.ComponentId,
+) -> [u8] from { active, fallback } fails { cells.Error } {
+    if (active.has_component(id, comp)) {
+        active.get_blob(id, comp)?
+    } else {
+        fallback.get_blob(id, comp)?
+    }
+}
+
+pub fn overlay_get_resource(
+    active: cells.World,
+    fallback: cells.World,
+    key: str,
+) -> Option<[u8]> from { active, fallback } {
+    match active.get_resource(key) {
+        .Some(v) => .Some(v),
+        .None => fallback.get_resource(key),
+    }
+}
+
+/// Returns the deterministic sorted deduplicated union of live entities across `active` and `fallback`.
+pub fn overlay_live_entities(active: cells.World, fallback: cells.World) -> Vec<cells.EntityId> {
+    let a = active.all_live_entities()
+    let b = fallback.all_live_entities()
+    let out: Vec<cells.EntityId> = Vec.with_capacity(a.len() + b.len())
+    let seen: Set<cells.EntityId> = Set.new()
+    for id in a {
+        if (seen.insert(id)) {
+            out.push(id)
+        }
+    }
+    for id in b {
+        if (seen.insert(id)) {
+            out.push(id)
+        }
+    }
+    out.sort()
+    out
+}

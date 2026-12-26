@@ -1,0 +1,132 @@
+namespace cells.net
+
+/// FNV-1a 64-bit offset basis and prime for deterministic state checksums.
+const HASH_BASIS: u64 = 0xCBF2_9CE4_8422_2325u64
+const HASH_PRIME: u64 = 0x0000_0100_0000_01B3u64
+
+@overflow(wrap)
+pub fn mix_u64(state: u64, value: u64) -> u64 {
+    (state ^ value) * HASH_PRIME
+}
+
+@overflow(wrap)
+pub fn mix_bytes(state: u64, bytes: [u8]) -> u64 {
+    let h = mix_u64(state, bytes.len())
+    for b in bytes {
+        h = (h ^ b.to_u64()) * HASH_PRIME
+    }
+    h
+}
+
+priv fn mix_payload(state: u64, payload: cells.SnapshotPayload) -> u64 {
+    match payload {
+        cells.SnapshotPayload.Tag => mix_u64(state, 0u64),
+        cells.SnapshotPayload.Word { value } => mix_u64(mix_u64(state, 1u64), value),
+        cells.SnapshotPayload.Bytes { data } => mix_bytes(mix_u64(state, 2u64), data.view_of()),
+        cells.SnapshotPayload.Blob { data } => mix_bytes(mix_u64(state, 3u64), data.view_of()),
+    }
+}
+
+/// Computes a deterministic 64-bit checksum over all components flagged `COMP_FLAG_ROLLBACK`.
+pub fn rollback_checksum(w: cells.World) -> u64 fails { cells.Error } {
+    let h = HASH_BASIS
+    let arch_count = w.archetype_count()
+    for ai in 0..arch_count {
+        let aid = cells.ArchetypeId.new(ai.to_u32())
+        let alen = w.archetype_len(aid)?
+        if (alen == 0u64) {
+            continue
+        }
+        let rb_comps: Vec<cells.ComponentId> = []
+        let comp_slice = w.archetype_components(aid)?
+        for cid in comp_slice {
+            if (w.registry.component(cid) is .Some(desc)) {
+                if (desc.flags.is_rollback()) {
+                    rb_comps.push(cid)
+                }
+            }
+        }
+        if (rb_comps.is_empty()) {
+            continue
+        }
+        h = mix_u64(h, ai)
+        let nb = w.archetype_block_count(aid)?
+        for bi in 0..nb {
+            let entities = w.block_entities_view(aid, bi)?
+            let count = entities.len()
+            h = mix_u64(h, bi)
+            h = mix_u64(h, count)
+            for ri in 0..count {
+                h = mix_u64(h, entities[ri].to_u64())
+            }
+            for cid in rb_comps {
+                h = mix_u64(h, cid.raw.to_u64())
+                if (w.registry.component(cid) is .Some(desc)) {
+                    match desc.layout {
+                        cells.ColumnKind.Tag => h = mix_u64(h, count),
+                        cells.ColumnKind.Words => {
+                            let ws = w.block_words_view(aid, bi, cid)?
+                            for ri in 0..count {
+                                h = mix_u64(h, ws[ri])
+                            }
+                        },
+                        cells.ColumnKind.Bytes { stride, .. } => {
+                            let bs = w.block_bytes_view(aid, bi, cid)?
+                            let total = count * stride.to_u64()
+                            h = mix_bytes(h, bs[0..total])
+                        },
+                        cells.ColumnKind.Blobs => {
+                            for ri in 0..count {
+                                let eid = cells.EntityId.from_parts(entities[ri], 1u32)
+                                let _ = eid
+                                // Fall back via live entity lookup below for blob columns.
+                            }
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    // Mix sparse and blob ROLLBACK components in deterministic entity slot order.
+    let live = w.all_live_entities()
+    for eid in live {
+        let comps = w.entity_components(eid)?
+        for sc in comps {
+            if (w.registry.component(sc.id) is .Some(desc)) {
+                let is_sparse_or_blob = desc.storage is cells.StorageMode.Sparse || desc.layout is cells.ColumnKind.Blobs
+                if (desc.flags.is_rollback() && is_sparse_or_blob) {
+                    h = mix_u64(h, eid.raw)
+                    h = mix_u64(h, sc.id.raw.to_u64())
+                    h = mix_u64(h, if (sc.enabled) { 1u64 } else { 0u64 })
+                    h = mix_payload(h, sc.payload)
+                }
+            }
+        }
+    }
+    h
+}
+
+/// Computes a deterministic 64-bit checksum over all live entities, components, and edges.
+pub fn full_checksum(w: cells.World) -> u64 fails { cells.Error } {
+    let h = mix_u64(HASH_BASIS, w.live_count())
+    let live = w.all_live_entities()
+    for eid in live {
+        h = mix_u64(h, eid.raw)
+        let comps = w.entity_components(eid)?
+        h = mix_u64(h, comps.len())
+        for sc in comps {
+            h = mix_u64(h, sc.id.raw.to_u64())
+            h = mix_u64(h, if (sc.enabled) { 1u64 } else { 0u64 })
+            h = mix_payload(h, sc.payload)
+        }
+        let edges = w.entity_edges(eid)?
+        h = mix_u64(h, edges.len())
+        for ed in edges {
+            h = mix_u64(h, ed.src.raw)
+            h = mix_u64(h, ed.rel.raw.to_u64())
+            h = mix_u64(h, ed.dst.raw)
+        }
+    }
+    h
+}

@@ -1,0 +1,88 @@
+namespace cells.spatial
+
+/// Maximum unsigned value representable per axis in a 64-bit 3D Morton code (21 bits).
+pub const MORTON_3D_MAX: u32 = 0x001F_FFFFu32
+
+/// Converts a signed 32-bit coordinate to a monotonically ordered unsigned coordinate.
+@overflow(wrap)
+pub fn bias_coord_2d(c: i32) -> u32 {
+    std.i32.cast_unsigned(c) ^ 0x8000_0000u32
+}
+
+/// Inverse of `bias_coord_2d`.
+@overflow(wrap)
+pub fn unbias_coord_2d(u: u32) -> i32 {
+    std.u32.cast_signed(u ^ 0x8000_0000u32)
+}
+
+priv fn split_by_1(x: u32) -> u64 {
+    let v = x.to_u64()
+    v = (v | (v << 16u64)) & 0x0000_FFFF_0000_FFFFu64
+    v = (v | (v << 8u64)) & 0x00FF_00FF_00FF_00FFu64
+    v = (v | (v << 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+    v = (v | (v << 2u64)) & 0x3333_3333_3333_3333u64
+    v = (v | (v << 1u64)) & 0x5555_5555_5555_5555u64
+    v
+}
+
+priv fn compact_by_1(x: u64) -> u32 {
+    let v = x & 0x5555_5555_5555_5555u64
+    v = (v | (v >> 1u64)) & 0x3333_3333_3333_3333u64
+    v = (v | (v >> 2u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+    v = (v | (v >> 4u64)) & 0x00FF_00FF_00FF_00FFu64
+    v = (v | (v >> 8u64)) & 0x0000_FFFF_0000_FFFFu64
+    v = (v | (v >> 16u64)) & 0x0000_0000_FFFF_FFFFu64
+    v.to_u32()
+}
+
+/// Encodes two 32-bit coordinates into a 64-bit 2D Morton Z-order key.
+pub fn morton_encode_2d(x: u32, y: u32) -> u64 {
+    split_by_1(x) | (split_by_1(y) << 1u64)
+}
+
+/// Decodes a 64-bit 2D Morton Z-order key back into `(x, y)`.
+pub fn morton_decode_2d(code: u64) -> (u32, u32) {
+    (compact_by_1(code), compact_by_1(code >> 1u64))
+}
+
+/// Biases a signed 21-bit coordinate (`-1_048_576..=1_048_575`) into `[0, MORTON_3D_MAX]`.
+@overflow(wrap)
+pub fn bias_coord_3d(c: i32) -> u32 {
+    std.i32.cast_unsigned(c + 0x0010_0000i32) & MORTON_3D_MAX
+}
+
+/// Inverse of `bias_coord_3d`.
+@overflow(wrap)
+pub fn unbias_coord_3d(u: u32) -> i32 {
+    std.u32.cast_signed(u & MORTON_3D_MAX) - 0x0010_0000i32
+}
+
+priv fn split_by_2(x: u32) -> u64 {
+    let v = (x & MORTON_3D_MAX).to_u64()
+    v = (v | (v << 32u64)) & 0x1F_0000_0000_FFFFu64
+    v = (v | (v << 16u64)) & 0x1F_0000_FF00_00FFu64
+    v = (v | (v << 8u64)) & 0x100F_00F0_0F00_F00Fu64
+    v = (v | (v << 4u64)) & 0x10C3_0C30_C30C_30C3u64
+    v = (v | (v << 2u64)) & 0x1249_2492_4924_9249u64
+    v
+}
+
+priv fn compact_by_2(x: u64) -> u32 {
+    let v = x & 0x1249_2492_4924_9249u64
+    v = (v | (v >> 2u64)) & 0x10C3_0C30_C30C_30C3u64
+    v = (v | (v >> 4u64)) & 0x100F_00F0_0F00_F00Fu64
+    v = (v | (v >> 8u64)) & 0x1F_0000_FF00_00FFu64
+    v = (v | (v >> 16u64)) & 0x1F_0000_0000_FFFFu64
+    v = (v | (v >> 32u64)) & 0x0000_0000_001F_FFFFu64
+    v.to_u32()
+}
+
+/// Encodes three 21-bit coordinates into a 63-bit 3D Morton Z-order key.
+pub fn morton_encode_3d(x: u32, y: u32, z: u32) -> u64 {
+    split_by_2(x) | (split_by_2(y) << 1u64) | (split_by_2(z) << 2u64)
+}
+
+/// Decodes a 63-bit 3D Morton Z-order key back into `(x, y, z)`.
+pub fn morton_decode_3d(code: u64) -> (u32, u32, u32) {
+    (compact_by_2(code), compact_by_2(code >> 1u64), compact_by_2(code >> 2u64))
+}

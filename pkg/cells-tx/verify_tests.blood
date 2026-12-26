@@ -1,0 +1,103 @@
+namespace cells.tx
+
+priv fn run_tx_trial(mut tape: std.Tape) -> bool fails { Error } {
+    let w = cells.World.new()
+    let c_val = w.register_component(cells.ComponentSpec {
+        key: "v",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    }) catch { err => fail Error.Core { err } }
+    let e_a = w.spawn()
+    let e_b = w.spawn()
+    w.set_word(e_a, c_val, 0u64) catch { err => fail Error.Core { err } }
+    w.set_word(e_b, c_val, 0u64) catch { err => fail Error.Core { err } }
+
+    let j = Journal.new()
+    let a = ActorId.new(1u64)
+    let b = ActorId.new(2u64)
+    let hist_a: Vec<u64> = [0u64]
+    let hist_b: Vec<u64> = [0u64]
+    let redo_a: Vec<u64> = []
+    let redo_b: Vec<u64> = []
+    let next_op: u64 = 1u64
+
+    let steps = tape.pick(30u64) + 10u64
+    for step in 0..steps {
+        let op = tape.pick(6u64)
+        if (op == 0u64 || op == 1u64) {
+            let is_a = op == 0u64
+            let actor = if (is_a) { a } else { b }
+            let target = if (is_a) { e_a } else { e_b }
+            let val = step + 1u64
+            let oid = OpId.new(next_op)
+            next_op += 1u64
+            let res = j.apply(mut w, Request {
+                op_id: oid,
+                actor,
+                turn: .None,
+                ops: [Op.SetWord { entity: target, comp: c_val, value: val }],
+            })?
+            if (!res.applied) {
+                return false
+            }
+            // Replay must be idempotent.
+            let replay = j.apply(mut w, Request {
+                op_id: oid,
+                actor,
+                turn: .None,
+                ops: [Op.SetWord { entity: target, comp: c_val, value: val + 999u64 }],
+            })?
+            if (replay.applied) {
+                return false
+            }
+            if (is_a) {
+                hist_a.push(val)
+                redo_a.clear()
+            } else {
+                hist_b.push(val)
+                redo_b.clear()
+            }
+        } else if (op == 2u64 && hist_a.len() > 1u64) {
+            j.undo(mut w, a)?
+            let cur = hist_a.pop() catch { std.NotFound => 0u64 }
+            redo_a.push(cur)
+        } else if (op == 3u64 && !redo_a.is_empty()) {
+            j.redo(mut w, a)?
+            let cur = redo_a.pop() catch { std.NotFound => 0u64 }
+            hist_a.push(cur)
+        } else if (op == 4u64 && hist_b.len() > 1u64) {
+            j.undo(mut w, b)?
+            let cur = hist_b.pop() catch { std.NotFound => 0u64 }
+            redo_b.push(cur)
+        } else if (op == 5u64 && !redo_b.is_empty()) {
+            j.redo(mut w, b)?
+            let cur = redo_b.pop() catch { std.NotFound => 0u64 }
+            hist_b.push(cur)
+        }
+
+        let got_a = w.get_word(e_a, c_val) catch { err => fail Error.Core { err } }
+        let got_b = w.get_word(e_b, c_val) catch { err => fail Error.Core { err } }
+        if (got_a != hist_a[hist_a.len() - 1u64]) {
+            return false
+        }
+        if (got_b != hist_b[hist_b.len() - 1u64]) {
+            return false
+        }
+    }
+    true
+}
+
+test "verify: concurrent actor undo/redo isolation and OpId idempotency" {
+    verify.property(verify.TrialOptions { seed: 0u64, trials: 64u64 }) { mut tape =>
+        try {
+            run_tx_trial(mut tape)?
+        } catch {
+            Error.Core { .. } => false,
+            Error.NothingToUndo { .. } => false,
+            Error.NothingToRedo { .. } => false,
+            Error.GuardRejected { .. } => false,
+            Error.InvalidEnum { .. } => false,
+            Error.MalformedCodec { .. } => false,
+        }
+    }
+}

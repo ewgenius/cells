@@ -1,0 +1,94 @@
+namespace cells
+
+test "registry: registers components, relations, and built-ins" {
+    let reg = Registry.new()
+
+    let child_of = reg.relation(RelationId.new(REL_CHILD_OF))
+    assert child_of is .Some(d) && d.exclusive && d.acyclic && !d.fragmenting && d.on_delete_target is .Cascade
+    assert reg.relation_by_key("cells.IsA") == .Some(RelationId.new(REL_IS_A))
+    assert reg.relation_by_key("cells.DependsOn") == .Some(RelationId.new(REL_DEPENDS_ON))
+
+    let flags = ComponentFlags.none().with(COMP_FLAG_ENABLEABLE).with(COMP_FLAG_ROLLBACK)
+    assert flags.is_enableable()
+    assert flags.is_rollback()
+    assert !flags.is_local()
+
+    let pos_id = reg.register_component(ComponentSpec {
+        key: "core.position",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 8u32, align: 4u32 },
+        flags,
+    })?
+    assert pos_id.raw == BUILTIN_ID_LIMIT
+    assert reg.component_by_key("core.position") == .Some(pos_id)
+
+    let tag_id = reg.register_component(ComponentSpec {
+        key: "core.active",
+        storage: StorageMode.Tag,
+        layout: ColumnKind.Tag,
+        required: [pos_id],
+    })?
+    assert tag_id.raw == BUILTIN_ID_LIMIT + 1u32
+    assert reg.component_count() == 2u64
+
+    let rel_id = reg.register_relation(RelationSpec {
+        key: "core.link",
+        acyclic: true,
+    })?
+    assert rel_id.raw == BUILTIN_ID_LIMIT
+    assert reg.relation_by_key("core.link") == .Some(rel_id)
+    assert reg.relation_count() == 1u64
+}
+
+test "registry: rejects duplicate keys, invalid layouts, and missing deps" {
+    let reg = Registry.new()
+    let _ = reg.register_component(ComponentSpec {
+        key: "dup.key",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+    })?
+
+    let dup_ok = try {
+        let _ = reg.register_component(ComponentSpec { key: "dup.key" })?
+        false
+    } catch {
+        Error.DuplicateComponentKey { .. } => true,
+        other => fail other,
+    }
+    assert dup_ok
+
+    let bad_tag_ok = try {
+        let _ = reg.register_component(ComponentSpec {
+            storage: StorageMode.Tag,
+            layout: ColumnKind.Words,
+        })?
+        false
+    } catch {
+        Error.InvalidLayout { .. } => true,
+        other => fail other,
+    }
+    assert bad_tag_ok
+
+    let bad_align_ok = try {
+        let _ = reg.register_component(ComponentSpec {
+            storage: StorageMode.Table,
+            layout: ColumnKind.Bytes { stride: 8u32, align: 3u32 },
+        })?
+        false
+    } catch {
+        Error.InvalidLayout { .. } => true,
+        other => fail other,
+    }
+    assert bad_align_ok
+
+    let bad_req_ok = try {
+        let _ = reg.register_component(ComponentSpec {
+            required: [ComponentId.new(999u32)],
+        })?
+        false
+    } catch {
+        Error.ComponentNotFound { .. } => true,
+        other => fail other,
+    }
+    assert bad_req_ok
+}

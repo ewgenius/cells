@@ -1,0 +1,419 @@
+namespace cells
+
+/// Filter specification for cached and ad-hoc ECS queries.
+pub struct QueryFilter {
+    pub with_comps: Vec<ComponentId> = []
+    pub without_comps: Vec<ComponentId> = []
+    pub changed_since: Option<u64> = .None
+    pub added_since: Option<u64> = .None
+    pub enabled_only: bool = false
+}
+
+/// Copyable handle referencing a cached query registered on a `World`.
+@derive(Copy, Eq, Hash, Show)
+pub struct QueryHandle {
+    pub id: QueryId
+}
+
+/// Cached query state maintained incrementally by `World`.
+pub struct QueryState {
+    pub id: QueryId
+    pub filter: QueryFilter
+    pub table_with: Vec<ComponentId>
+    pub sparse_with: Vec<ComponentId>
+    pub table_without: Vec<ComponentId>
+    pub sparse_without: Vec<ComponentId>
+    pub matched_archetypes: Vec<ArchetypeId>
+    pub non_empty_matched: Vec<ArchetypeId>
+}
+
+priv fn sorted_insert_arch(mut list: Vec<ArchetypeId>, aid: ArchetypeId) {
+    let n = list.len()
+    for i in 0..n {
+        if (list[i] == aid) {
+            return
+        }
+        if (list[i].raw > aid.raw) {
+            list.push(aid)
+            let j = list.len() - 1u64
+            while (j > i) {
+                list.swap(j, j - 1u64)
+                j -= 1u64
+            }
+            return
+        }
+    }
+    list.push(aid)
+}
+
+priv fn sorted_remove_arch(mut list: Vec<ArchetypeId>, aid: ArchetypeId) {
+    let n = list.len()
+    for i in 0..n {
+        if (list[i] == aid) {
+            let _ = list.remove(i) catch { std.NotFound => aid }
+            return
+        }
+    }
+}
+
+priv fn archetype_matches_query(arch: Archetype, table_with: Vec<ComponentId>, table_without: Vec<ComponentId>) -> bool {
+    for cid in table_with {
+        if (!arch.has_component(cid)) {
+            return false
+        }
+    }
+    for cid in table_without {
+        if (arch.has_component(cid)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn query_contains_arch(list: Vec<ArchetypeId>, aid: ArchetypeId) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = list.len()
+    while (lo < hi) {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let cur = list[mid]
+        if (cur == aid) {
+            return true
+        }
+        if (cur.raw < aid.raw) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// Called by `world.blood` when a new archetype is created.
+priv fn notify_queries_new_archetype(mut w: World, arch_id: ArchetypeId) {
+    let arch_idx = arch_id.index()
+    let arch_non_empty = w.archetypes[arch_idx].len > 0u64
+    let na = w.all_queries.len()
+    for i in 0..na {
+        let qidx = w.all_queries[i].index()
+        if (archetype_matches_query(w.archetypes[arch_idx], w.queries[qidx].table_with, w.queries[qidx].table_without)) {
+            sorted_insert_arch(mut w.queries[qidx].matched_archetypes, arch_id)
+            if (arch_non_empty) {
+                sorted_insert_arch(mut w.queries[qidx].non_empty_matched, arch_id)
+            }
+        }
+    }
+    let nc = w.archetypes[arch_idx].components.len()
+    for ci in 0..nc {
+        let cid = w.archetypes[arch_idx].components[ci]
+        if (w.query_by_comp.get_view(cid) is .Some(qids)) {
+            let qn = qids.len()
+            for qi in 0..qn {
+                let qidx = qids[qi].index()
+                if (archetype_matches_query(w.archetypes[arch_idx], w.queries[qidx].table_with, w.queries[qidx].table_without)) {
+                    sorted_insert_arch(mut w.queries[qidx].matched_archetypes, arch_id)
+                    if (arch_non_empty) {
+                        sorted_insert_arch(mut w.queries[qidx].non_empty_matched, arch_id)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Called by `world.blood` when an archetype crosses the empty ↔ non-empty boundary.
+priv fn notify_queries_archetype_non_empty(mut w: World, arch_id: ArchetypeId, is_non_empty: bool) {
+    let na = w.all_queries.len()
+    for i in 0..na {
+        let qidx = w.all_queries[i].index()
+        if (query_contains_arch(w.queries[qidx].matched_archetypes, arch_id)) {
+            if (is_non_empty) {
+                sorted_insert_arch(mut w.queries[qidx].non_empty_matched, arch_id)
+            } else {
+                sorted_remove_arch(mut w.queries[qidx].non_empty_matched, arch_id)
+            }
+        }
+    }
+    let arch_idx = arch_id.index()
+    let nc = w.archetypes[arch_idx].components.len()
+    for ci in 0..nc {
+        let cid = w.archetypes[arch_idx].components[ci]
+        if (w.query_by_comp.get_view(cid) is .Some(qids)) {
+            let qn = qids.len()
+            for qi in 0..qn {
+                let qidx = qids[qi].index()
+                if (query_contains_arch(w.queries[qidx].matched_archetypes, arch_id)) {
+                    if (is_non_empty) {
+                        sorted_insert_arch(mut w.queries[qidx].non_empty_matched, arch_id)
+                    } else {
+                        sorted_remove_arch(mut w.queries[qidx].non_empty_matched, arch_id)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn partition_filter(
+    w: World,
+    filter: QueryFilter,
+) -> (Vec<ComponentId>, Vec<ComponentId>, Vec<ComponentId>, Vec<ComponentId>) fails { Error } {
+    let table_with: Vec<ComponentId> = []
+    let sparse_with: Vec<ComponentId> = []
+    let table_without: Vec<ComponentId> = []
+    let sparse_without: Vec<ComponentId> = []
+    for cid in filter.with_comps {
+        let (storage, _, _) = require_component_meta(w, cid)?
+        if (is_sparse_storage(storage)) {
+            sparse_with.push(cid)
+        } else {
+            table_with.push(cid)
+        }
+    }
+    for cid in filter.without_comps {
+        let (storage, _, _) = require_component_meta(w, cid)?
+        if (is_sparse_storage(storage)) {
+            sparse_without.push(cid)
+        } else {
+            table_without.push(cid)
+        }
+    }
+    (table_with, sparse_with, table_without, sparse_without)
+}
+
+priv fn sparse_predicates_match(
+    w: World,
+    entity_index: u32,
+    sparse_with: Vec<ComponentId>,
+    sparse_without: Vec<ComponentId>,
+    changed_since: Option<u64>,
+    added_since: Option<u64>,
+    enabled_only: bool,
+) -> bool {
+    for cid in sparse_with {
+        let slot = match w.sparse_slot.lookup(cid) {
+            .Some(s) => s,
+            .None => return false,
+        }
+        if (!w.sparse_stores[slot].contains(entity_index)) {
+            return false
+        }
+        if (enabled_only && !w.sparse_stores[slot].is_enabled(entity_index)) {
+            return false
+        }
+        if (changed_since is .Some(since)) {
+            match w.sparse_stores[slot].changed_tick(entity_index) {
+                .Some(t) => if (t <= since) { return false },
+                .None => return false,
+            }
+        }
+        if (added_since is .Some(since)) {
+            match w.sparse_stores[slot].added_tick(entity_index) {
+                .Some(t) => if (t <= since) { return false },
+                .None => return false,
+            }
+        }
+    }
+    for cid in sparse_without {
+        if (w.sparse_slot.lookup(cid) is .Some(slot)) {
+            if (w.sparse_stores[slot].contains(entity_index)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn visit_matching_blocks(
+    w: World,
+    matched_non_empty: [ArchetypeId],
+    table_with: Vec<ComponentId>,
+    sparse_with: Vec<ComponentId>,
+    sparse_without: Vec<ComponentId>,
+    changed_since: Option<u64>,
+    added_since: Option<u64>,
+    enabled_only: bool,
+    f: EntityId -> (),
+) {
+    let has_table_filters = changed_since is .Some(_) || added_since is .Some(_) || enabled_only
+    for aid in matched_non_empty {
+        let a_idx = aid.index()
+        let arch_blocks = w.archetypes[a_idx].blocks.len()
+        for bi in 0..arch_blocks {
+            let count = w.archetypes[a_idx].blocks[bi].count
+            if (count == 0u8) {
+                continue
+            }
+            let row_mask = mask64_all(count)
+            let skip_block = false
+            if (has_table_filters) {
+                for cid in table_with {
+                    if (w.archetypes[a_idx].col_index(cid) is .Some(ci)) {
+                        let meta = w.archetypes[a_idx].blocks[bi].meta[ci]
+                        if (changed_since is .Some(since)) {
+                            if (meta.changed_tick <= since) {
+                                skip_block = true
+                                break
+                            }
+                        }
+                        if (added_since is .Some(since)) {
+                            if (meta.added_tick <= since) {
+                                skip_block = true
+                                break
+                            }
+                        }
+                        if (enabled_only) {
+                            row_mask = row_mask & meta.enabled_mask
+                        }
+                    }
+                }
+            }
+            if (skip_block || row_mask == 0u64) {
+                continue
+            }
+            let rem = row_mask
+            while (rem != 0u64) {
+                let row = std.u64.trailing_zeros(rem)
+                rem = std.u64.clear_lowest(rem)
+                let e_idx = std.buf.get(w.archetypes[a_idx].blocks[bi].entities, row)
+                if (sparse_with.is_empty() && sparse_without.is_empty()) {
+                    f(EntityId.from_parts(e_idx, w.entities[e_idx.to_u64()].gen))
+                } else if (sparse_predicates_match(
+                    w,
+                    e_idx,
+                    sparse_with,
+                    sparse_without,
+                    changed_since,
+                    added_since,
+                    enabled_only,
+                )) {
+                    f(EntityId.from_parts(e_idx, w.entities[e_idx.to_u64()].gen))
+                }
+            }
+        }
+    }
+}
+
+pub fn World.register_query(mut w: World, move filter: QueryFilter) -> QueryHandle fails { Error } {
+    let (table_with, sparse_with, table_without, sparse_without) = partition_filter(w, filter)?
+    let qid = QueryId.new(w.queries.len().to_u32())
+    let matched: Vec<ArchetypeId> = []
+    let non_empty: Vec<ArchetypeId> = []
+    let na = w.archetypes.len()
+    for ai in 0..na {
+        if (archetype_matches_query(w.archetypes[ai], table_with, table_without)) {
+            let aid = w.archetypes[ai].id
+            matched.push(aid)
+            if (w.archetypes[ai].len > 0u64) {
+                non_empty.push(aid)
+            }
+        }
+    }
+    if (table_with.is_empty()) {
+        w.all_queries.push(qid)
+    } else {
+        let anchor = table_with[0]
+        w.query_by_comp.push_entry(anchor, qid)
+    }
+    w.queries.push(QueryState {
+        id: qid,
+        filter,
+        table_with,
+        sparse_with,
+        table_without,
+        sparse_without,
+        matched_archetypes: matched,
+        non_empty_matched: non_empty,
+    })
+    QueryHandle { id: qid }
+}
+
+pub fn World.query_matched_archetypes(w: World, q: QueryHandle) -> [ArchetypeId] from { w } fails { Error } {
+    let idx = q.id.index()
+    if (idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.queries.len() }
+    }
+    w.queries[idx].non_empty_matched.view_of()
+}
+
+pub fn World.query_for_each_entity(w: World, q: QueryHandle, f: EntityId -> ()) fails { Error } {
+    let idx = q.id.index()
+    if (idx >= w.queries.len()) {
+        fail Error.OutOfBounds { index: idx, len: w.queries.len() }
+    }
+    let qs = w.queries[idx]
+    visit_matching_blocks(
+        w,
+        qs.non_empty_matched.view_of(),
+        qs.table_with,
+        qs.sparse_with,
+        qs.sparse_without,
+        qs.filter.changed_since,
+        qs.filter.added_since,
+        qs.filter.enabled_only,
+        f,
+    )
+}
+
+pub fn World.query_count(w: World, q: QueryHandle) -> u64 fails { Error } {
+    let count: u64 = 0u64
+    w.query_for_each_entity(q) { _ => count += 1u64 }?
+    count
+}
+
+pub fn World.query_adhoc_archetypes(w: World, filter: QueryFilter) -> Vec<ArchetypeId> fails { Error } {
+    let (table_with, _, table_without, _) = partition_filter(w, filter)?
+    let out: Vec<ArchetypeId> = []
+    if (table_with.is_empty()) {
+        let na = w.archetypes.len()
+        for ai in 0..na {
+            if (w.archetypes[ai].len > 0u64 && archetype_matches_query(w.archetypes[ai], table_with, table_without)) {
+                out.push(w.archetypes[ai].id)
+            }
+        }
+        return out
+    }
+    let best_comp = table_with[0]
+    let best_len = match w.comp_archetypes.get_view(best_comp) {
+        .Some(v) => v.len(),
+        .None => return out,
+    }
+    for cid in table_with {
+        let cur_len = match w.comp_archetypes.get_view(cid) {
+            .Some(v) => v.len(),
+            .None => return out,
+        }
+        if (cur_len < best_len) {
+            best_len = cur_len
+            best_comp = cid
+        }
+    }
+    if (w.comp_archetypes.get_view(best_comp) is .Some(candidates)) {
+        let cn = candidates.len()
+        for ci in 0..cn {
+            let aid = candidates[ci]
+            let a_idx = aid.index()
+            if (w.archetypes[a_idx].len > 0u64 && archetype_matches_query(w.archetypes[a_idx], table_with, table_without)) {
+                sorted_insert_arch(mut out, aid)
+            }
+        }
+    }
+    out
+}
+
+pub fn World.query_adhoc_entities(w: World, filter: QueryFilter) -> Vec<EntityId> fails { Error } {
+    let (table_with, sparse_with, table_without, sparse_without) = partition_filter(w, filter)?
+    let matched_non_empty = w.query_adhoc_archetypes(filter)?
+    let _ = table_without
+    let out: Vec<EntityId> = []
+    visit_matching_blocks(
+        w,
+        matched_non_empty.view_of(),
+        table_with,
+        sparse_with,
+        sparse_without,
+        filter.changed_since,
+        filter.added_since,
+        filter.enabled_only,
+    ) { eid => out.push(eid) }
+    out
+}

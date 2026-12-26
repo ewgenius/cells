@@ -1,0 +1,653 @@
+namespace cells.derive
+
+/// Returns the version of the linked `cells` core package.
+pub fn core_version() -> str {
+    cells.version()
+}
+
+/// Compile-time field layout metadata emitted by `@derive(cells.derive.Component)`.
+@derive(Eq, Show)
+pub struct FieldSchema {
+    pub name: str
+    pub offset: u32
+    pub size: u32
+}
+
+/// Compile-time component layout metadata emitted by `@derive(cells.derive.Component)`.
+@derive(Eq, Show)
+pub struct ComponentSchema {
+    pub name: str
+    pub stride: u32
+    pub align: u32
+    pub is_pod: bool
+    pub fields: Vec<FieldSchema>
+}
+
+/// Appends one field entry into a schema builder vector.
+pub fn push_field_schema(mut fields: Vec<FieldSchema>, name: str, offset: u32, size: u32) {
+    fields.push(FieldSchema { name: name.clone(), offset, size })
+}
+
+/// Constructs a `ComponentSchema` from accumulated fields.
+pub fn new_component_schema(
+    name: str,
+    stride: u32,
+    align: u32,
+    is_pod: bool,
+    move fields: Vec<FieldSchema>,
+) -> ComponentSchema {
+    ComponentSchema { name: name.clone(), stride, align, is_pod, fields }
+}
+
+/// Verifies that `[at, at + stride)` fits within `bytes`.
+pub fn check_bounds(bytes: [u8], at: u64, stride: u64) fails { std.Malformed } {
+    if (at > bytes.len() || stride > bytes.len() - at) {
+        fail std.Malformed { at }
+    }
+}
+
+pub fn pack_bool(v: bool, mut out: buf<u8>) {
+    let b: u8 = if v { 1u8 } else { 0u8 }
+    std.buf.push(mut out, b)
+}
+
+pub fn unpack_bool(bytes: [u8], at: u64) -> bool fails { std.Malformed } {
+    match bytes[at] {
+        0u8 => false,
+        1u8 => true,
+        _ => fail std.Malformed { at },
+    }
+}
+
+pub fn pack_u8(v: u8, mut out: buf<u8>) {
+    std.buf.push(mut out, v)
+}
+
+pub fn unpack_u8(bytes: [u8], at: u64) -> u8 {
+    bytes[at]
+}
+
+pub fn pack_i8(v: i8, mut out: buf<u8>) {
+    std.buf.push(mut out, std.i8.to_u8(v))
+}
+
+pub fn unpack_i8(bytes: [u8], at: u64) -> i8 {
+    std.u8.to_i8(bytes[at])
+}
+
+pub fn pack_u16_le(v: u16, mut out: buf<u8>) {
+    std.buf.push_le(mut out, v.to_u64(), 2)
+}
+
+pub fn unpack_u16_le(bytes: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(bytes, at)
+}
+
+pub fn pack_i16_le(v: i16, mut out: buf<u8>) {
+    std.buf.push_le(mut out, std.i16.to_u16(v).to_u64(), 2)
+}
+
+pub fn unpack_i16_le(bytes: [u8], at: u64) -> i16 {
+    std.bytes.load_i16_le(bytes, at)
+}
+
+pub fn pack_u32_le(v: u32, mut out: buf<u8>) {
+    std.buf.push_le(mut out, v.to_u64(), 4)
+}
+
+pub fn unpack_u32_le(bytes: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, at)
+}
+
+pub fn pack_i32_le(v: i32, mut out: buf<u8>) {
+    std.buf.push_le(mut out, std.i32.cast_unsigned(v).to_u64(), 4)
+}
+
+pub fn unpack_i32_le(bytes: [u8], at: u64) -> i32 {
+    std.bytes.load_i32_le(bytes, at)
+}
+
+pub fn pack_f32_le(v: f32, mut out: buf<u8>) {
+    std.buf.push_le(mut out, std.f32.to_bits(v).to_u64(), 4)
+}
+
+pub fn unpack_f32_le(bytes: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+}
+
+pub fn pack_u64_le(v: u64, mut out: buf<u8>) {
+    std.buf.push_le(mut out, v, 8)
+}
+
+pub fn unpack_u64_le(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(bytes, at)
+}
+
+pub fn pack_i64_le(v: i64, mut out: buf<u8>) {
+    std.buf.push_le(mut out, std.i64.cast_unsigned(v), 8)
+}
+
+pub fn unpack_i64_le(bytes: [u8], at: u64) -> i64 {
+    std.bytes.load_i64_le(bytes, at)
+}
+
+pub fn pack_f64_le(v: f64, mut out: buf<u8>) {
+    std.buf.push_le(mut out, std.f64.to_bits(v), 8)
+}
+
+pub fn unpack_f64_le(bytes: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
+}
+
+/// Bitwise inequality for `f32` (distinguishes `-0.0` from `+0.0` and compares NaN bit patterns).
+pub fn f32_bits_ne(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) != std.f32.to_bits(b)
+}
+
+/// Bitwise inequality for `f64` (distinguishes `-0.0` from `+0.0` and compares NaN bit patterns).
+pub fn f64_bits_ne(a: f64, b: f64) -> bool {
+    std.f64.to_bits(a) != std.f64.to_bits(b)
+}
+
+/// Returns `true` if bit `index` (`0..64`) is set in `mask`.
+pub fn has_mask_bit(mask: u64, index: u64) -> bool {
+    (mask & (1u64 << index)) != 0u64
+}
+
+/// Trait derived by `@derive(cells.derive.Component)` for fixed-size POD structs.
+@deriver(cells.derive.derive_component, uses: [
+    cells.derive.ComponentSchema,
+    cells.derive.FieldSchema,
+    cells.derive.check_bounds,
+    cells.derive.push_field_schema,
+    cells.derive.new_component_schema,
+    cells.derive.f32_bits_ne,
+    cells.derive.f64_bits_ne,
+    cells.derive.has_mask_bit,
+    cells.derive.pack_bool,
+    cells.derive.unpack_bool,
+    cells.derive.pack_u8,
+    cells.derive.unpack_u8,
+    cells.derive.pack_i8,
+    cells.derive.unpack_i8,
+    cells.derive.pack_u16_le,
+    cells.derive.unpack_u16_le,
+    cells.derive.pack_i16_le,
+    cells.derive.unpack_i16_le,
+    cells.derive.pack_u32_le,
+    cells.derive.unpack_u32_le,
+    cells.derive.pack_i32_le,
+    cells.derive.unpack_i32_le,
+    cells.derive.pack_f32_le,
+    cells.derive.unpack_f32_le,
+    cells.derive.pack_u64_le,
+    cells.derive.unpack_u64_le,
+    cells.derive.pack_i64_le,
+    cells.derive.unpack_i64_le,
+    cells.derive.pack_f64_le,
+    cells.derive.unpack_f64_le,
+    std.Vec,
+    std.Vec.new,
+])
+pub trait Component {
+    fn component_schema() -> ComponentSchema from {};
+    fn field_count() -> u32 from {};
+    fn diff_mask(a: Self, b: Self) -> u64 from {};
+    fn pack_into(x: Self, mut out: buf<u8>);
+    fn unpack_from(bytes: [u8], at: u64) -> Self from {} fails { std.Malformed };
+    fn pack_masked(x: Self, mask: u64, mut out: buf<u8>);
+    fn unpack_masked(base: Self, mask: u64, bytes: [u8], at: u64) -> (Self, u64) from {} fails { std.Malformed };
+}
+
+priv struct ScalarSpec {
+    pub size: u32
+    pub align: u32
+    pub pack_name: str
+    pub unpack_name: str
+    pub fallible_unpack: bool
+}
+
+priv fn scalar_spec(s: std.meta.Schema, f: std.meta.Field) -> ScalarSpec fails { std.meta.Refused } {
+    match std.meta.ty_node(s, f.ty) {
+        std.meta.TyNode.Bool => ScalarSpec {
+            size: 1u32,
+            align: 1u32,
+            pack_name: "cells.derive.pack_bool",
+            unpack_name: "cells.derive.unpack_bool",
+            fallible_unpack: true,
+        },
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.U8 => ScalarSpec {
+                size: 1u32,
+                align: 1u32,
+                pack_name: "cells.derive.pack_u8",
+                unpack_name: "cells.derive.unpack_u8",
+                fallible_unpack: false,
+            },
+            std.meta.Scalar.I8 => ScalarSpec {
+                size: 1u32,
+                align: 1u32,
+                pack_name: "cells.derive.pack_i8",
+                unpack_name: "cells.derive.unpack_i8",
+                fallible_unpack: false,
+            },
+            std.meta.Scalar.U16 => ScalarSpec {
+                size: 2u32,
+                align: 2u32,
+                pack_name: "cells.derive.pack_u16_le",
+                unpack_name: "cells.derive.unpack_u16_le",
+                fallible_unpack: false,
+            },
+            std.meta.Scalar.I16 => ScalarSpec {
+                size: 2u32,
+                align: 2u32,
+                pack_name: "cells.derive.pack_i16_le",
+                unpack_name: "cells.derive.unpack_i16_le",
+                fallible_unpack: false,
+            },
+            std.meta.Scalar.U32 => ScalarSpec {
+                size: 4u32,
+                align: 4u32,
+                pack_name: "cells.derive.pack_u32_le",
+                unpack_name: "cells.derive.unpack_u32_le",
+                fallible_unpack: false,
+            },
+            std.meta.Scalar.I32 => ScalarSpec {
+                size: 4u32,
+                align: 4u32,
+                pack_name: "cells.derive.pack_i32_le",
+                unpack_name: "cells.derive.unpack_i32_le",
+                fallible_unpack: false,
+            },
+            std.meta.Scalar.F32 => ScalarSpec {
+                size: 4u32,
+                align: 4u32,
+                pack_name: "cells.derive.pack_f32_le",
+                unpack_name: "cells.derive.unpack_f32_le",
+                fallible_unpack: false,
+            },
+            std.meta.Scalar.U64 => ScalarSpec {
+                size: 8u32,
+                align: 8u32,
+                pack_name: "cells.derive.pack_u64_le",
+                unpack_name: "cells.derive.unpack_u64_le",
+                fallible_unpack: false,
+            },
+            std.meta.Scalar.I64 => ScalarSpec {
+                size: 8u32,
+                align: 8u32,
+                pack_name: "cells.derive.pack_i64_le",
+                unpack_name: "cells.derive.unpack_i64_le",
+                fallible_unpack: false,
+            },
+            std.meta.Scalar.F64 => ScalarSpec {
+                size: 8u32,
+                align: 8u32,
+                pack_name: "cells.derive.pack_f64_le",
+                unpack_name: "cells.derive.unpack_f64_le",
+                fallible_unpack: false,
+            },
+            _ => fail std.meta.Refused {
+                field: f.name.clone(),
+                reason: "Component currently supports bool and 8/16/32/64-bit scalar POD fields only",
+            },
+        },
+        _ => fail std.meta.Refused {
+            field: f.name.clone(),
+            reason: "Component currently supports bool and 8/16/32/64-bit scalar POD fields only",
+        },
+    }
+}
+
+priv fn u32_lit(mut b: std.meta.Builder, value: u32) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.U32 { value } })
+}
+
+priv fn bool_expr(mut b: std.meta.Builder, value: bool) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Bool { value })
+}
+
+priv fn propagate(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value })
+}
+
+priv fn move_arg(value: std.meta.Expr) -> std.meta.CallArg {
+    std.meta.CallArg { convention: std.meta.Convention.Move, value }
+}
+
+priv fn push_field_entry(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    push_fn: std.meta.Def,
+    make_fn: std.meta.Def,
+    name: str,
+    stride: u32,
+    max_align: u32,
+    field_defs: Vec<FieldSchema>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let vec_def = std.meta.declared_use(s, "std.Vec")?
+    let vec_new = std.meta.declared_use(s, "std.Vec.new")?
+    let field_schema_def = std.meta.declared_use(s, "cells.derive.FieldSchema")?
+    let field_schema_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: field_schema_def, args: [] })
+    let vec_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec_def, args: [field_schema_ty] })
+    let init_vec = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: vec_new,
+        type_args: [field_schema_ty],
+        has_member: false,
+        member: "",
+        args: [],
+    })
+    let stmts: Vec<std.meta.Expr> = []
+    for fd in field_defs {
+        let vec_local = std.meta.local(mut b, "fields")
+        let fd_name = std.meta.str_lit(mut b, fd.name)
+        let fd_off = u32_lit(mut b, fd.offset)
+        let fd_size = u32_lit(mut b, fd.size)
+        stmts.push(std.meta.fn_call(mut b, push_fn, [
+            std.meta.inout_arg(vec_local),
+            std.meta.read_arg(fd_name),
+            std.meta.read_arg(fd_off),
+            std.meta.read_arg(fd_size),
+        ]))
+    }
+    let name_lit = std.meta.str_lit(mut b, name)
+    let stride_lit = u32_lit(mut b, stride)
+    let align_lit = u32_lit(mut b, max_align)
+    let pod_lit = bool_expr(mut b, true)
+    let fields_local = std.meta.local(mut b, "fields")
+    let make_call = std.meta.fn_call(mut b, make_fn, [
+        std.meta.read_arg(name_lit),
+        std.meta.read_arg(stride_lit),
+        std.meta.read_arg(align_lit),
+        std.meta.read_arg(pod_lit),
+        move_arg(fields_local),
+    ])
+    let body = std.meta.block_tail(mut b, stmts, make_call)
+    std.meta.let_expr(mut b, "fields", vec_ty, init_vec, body)
+}
+
+priv fn scalar_ty_node(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field) -> std.meta.Ty {
+    match std.meta.ty_node(s, f.ty) {
+        std.meta.TyNode.Bool => std.meta.push_ty(mut b, std.meta.TyNode.Bool),
+        std.meta.TyNode.Scalar { kind } => std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind }),
+        _ => std.meta.u64_ty(mut b),
+    }
+}
+
+priv fn is_float_field(s: std.meta.Schema, f: std.meta.Field) -> u8 {
+    match std.meta.ty_node(s, f.ty) {
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.F32 => 32u8,
+            std.meta.Scalar.F64 => 64u8,
+            _ => 0u8,
+        },
+        _ => 0u8,
+    }
+}
+
+priv fn assign_expr(mut b: std.meta.Builder, place: std.meta.Expr, value: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Assign { place, value })
+}
+
+priv fn tuple_expr(mut b: std.meta.Builder, items: Vec<std.meta.Expr>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Tuple { items: items.clone() })
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let target_info = std.meta.def_info(s, s.target)
+    match target_info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => try {
+            if (fields.len() > 64u64) {
+                fail std.meta.Refused {
+                    field: "",
+                    reason: "Component supports at most 64 fields for u64 dirty bitmasks",
+                }
+            }
+            let b = std.meta.builder(s)
+            let specs: Vec<ScalarSpec> = []
+            let field_schemas: Vec<FieldSchema> = []
+            let offset: u32 = 0u32
+            let max_align: u32 = 1u32
+            for f in fields {
+                let spec = scalar_spec(s, f)?
+                field_schemas.push(FieldSchema { name: f.name.clone(), offset, size: spec.size })
+                offset += spec.size
+                if (spec.align > max_align) {
+                    max_align = spec.align
+                }
+                specs.push(spec)
+            }
+            let stride: u32 = offset
+            let n = fields.len()
+
+            let push_fn = std.meta.declared_use(s, "cells.derive.push_field_schema")?
+            let make_fn = std.meta.declared_use(s, "cells.derive.new_component_schema")?
+            let check_fn = std.meta.declared_use(s, "cells.derive.check_bounds")?
+            let has_bit_fn = std.meta.declared_use(s, "cells.derive.has_mask_bit")?
+            let f32_ne_fn = std.meta.declared_use(s, "cells.derive.f32_bits_ne")?
+            let f64_ne_fn = std.meta.declared_use(s, "cells.derive.f64_bits_ne")?
+
+            let schema_body = push_field_entry(
+                mut b,
+                s,
+                push_fn,
+                make_fn,
+                target_info.name,
+                stride,
+                max_align,
+                field_schemas,
+            )?
+            let count_body = u32_lit(mut b, n.to_u32())
+
+            // diff_mask(a, b) -> u64
+            let diff_body = if (n == 0u64) {
+                std.meta.u64_lit(mut b, 0u64)
+            } else {
+                let u64_t = std.meta.u64_ty(mut b)
+                let diff_stmts: Vec<std.meta.Expr> = []
+                for i in 0..n {
+                    let f = fields[i]
+                    let a_p = std.meta.param(mut b, 0)
+                    let b_p = std.meta.param(mut b, 1)
+                    let af = std.meta.field_expr(mut b, a_p, f.name)
+                    let bf = std.meta.field_expr(mut b, b_p, f.name)
+                    let fk = is_float_field(s, f)
+                    let cond = if (fk == 32u8) {
+                        std.meta.fn_call(mut b, f32_ne_fn, [std.meta.read_arg(af), std.meta.read_arg(bf)])
+                    } else if (fk == 64u8) {
+                        std.meta.fn_call(mut b, f64_ne_fn, [std.meta.read_arg(af), std.meta.read_arg(bf)])
+                    } else {
+                        std.meta.bin(mut b, std.meta.BinOp.Ne, af, bf)
+                    }
+                    let m_lhs = std.meta.local(mut b, "mask")
+                    let m_rhs = std.meta.local(mut b, "mask")
+                    let bit_lit = std.meta.u64_lit(mut b, 1u64 << i)
+                    let next_m = std.meta.bin(mut b, std.meta.BinOp.BitOr, m_rhs, bit_lit)
+                    let set_bit = assign_expr(mut b, m_lhs, next_m)
+                    let noop = std.meta.unit(mut b)
+                    diff_stmts.push(std.meta.if_expr(mut b, cond, set_bit, noop))
+                }
+                let mask_tail = std.meta.local(mut b, "mask")
+                let diff_block = std.meta.block_tail(mut b, diff_stmts, mask_tail)
+                let zero_u64 = std.meta.u64_lit(mut b, 0u64)
+                std.meta.let_expr(mut b, "mask", u64_t, zero_u64, diff_block)
+            }
+
+            // pack_into(x, mut out)
+            let pack_stmts: Vec<std.meta.Expr> = []
+            for i in 0..n {
+                let f = fields[i]
+                let spec = specs[i]
+                let pack_def = std.meta.declared_use(s, spec.pack_name)?
+                let self_param = std.meta.param(mut b, 0)
+                let out_param = std.meta.param(mut b, 1)
+                let field_val = std.meta.field_expr(mut b, self_param, f.name)
+                pack_stmts.push(std.meta.fn_call(mut b, pack_def, [
+                    std.meta.read_arg(field_val),
+                    std.meta.inout_arg(out_param),
+                ]))
+            }
+            let pack_body = if (pack_stmts.is_empty()) {
+                std.meta.unit(mut b)
+            } else {
+                std.meta.block_stmts(mut b, pack_stmts)
+            }
+
+            // pack_masked(x, mask, mut out)
+            let pm_stmts: Vec<std.meta.Expr> = []
+            for i in 0..n {
+                let f = fields[i]
+                let spec = specs[i]
+                let pack_def = std.meta.declared_use(s, spec.pack_name)?
+                let mask_p = std.meta.param(mut b, 1)
+                let idx_lit = std.meta.u64_lit(mut b, i)
+                let cond = std.meta.fn_call(mut b, has_bit_fn, [
+                    std.meta.read_arg(mask_p),
+                    std.meta.read_arg(idx_lit),
+                ])
+                let self_p = std.meta.param(mut b, 0)
+                let out_p = std.meta.param(mut b, 2)
+                let fv = std.meta.field_expr(mut b, self_p, f.name)
+                let call = std.meta.fn_call(mut b, pack_def, [
+                    std.meta.read_arg(fv),
+                    std.meta.inout_arg(out_p),
+                ])
+                let noop = std.meta.unit(mut b)
+                pm_stmts.push(std.meta.if_expr(mut b, cond, call, noop))
+            }
+            let pack_masked_body = if (pm_stmts.is_empty()) {
+                std.meta.unit(mut b)
+            } else {
+                std.meta.block_stmts(mut b, pm_stmts)
+            }
+
+            // unpack_from(bytes, at) -> Self fails { std.Malformed }
+            let unpack_stmts: Vec<std.meta.Expr> = []
+            let bytes_param0 = std.meta.param(mut b, 0)
+            let at_param0 = std.meta.param(mut b, 1)
+            let stride_u64 = std.meta.u64_lit(mut b, stride.to_u64())
+            let check_call = std.meta.fn_call(mut b, check_fn, [
+                std.meta.read_arg(bytes_param0),
+                std.meta.read_arg(at_param0),
+                std.meta.read_arg(stride_u64),
+            ])
+            unpack_stmts.push(propagate(mut b, check_call))
+
+            let inits: Vec<std.meta.FieldInit> = []
+            let cur_off: u64 = 0u64
+            for i in 0..n {
+                let f = fields[i]
+                let spec = specs[i]
+                let unpack_def = std.meta.declared_use(s, spec.unpack_name)?
+                let bytes_p = std.meta.param(mut b, 0)
+                let at_p = std.meta.param(mut b, 1)
+                let pos_expr = if (cur_off == 0u64) {
+                    at_p
+                } else {
+                    let off_lit = std.meta.u64_lit(mut b, cur_off)
+                    std.meta.bin(mut b, std.meta.BinOp.Add, at_p, off_lit)
+                }
+                let call_expr = std.meta.fn_call(mut b, unpack_def, [
+                    std.meta.read_arg(bytes_p),
+                    std.meta.read_arg(pos_expr),
+                ])
+                let val_expr = if (spec.fallible_unpack) {
+                    propagate(mut b, call_expr)
+                } else {
+                    call_expr
+                }
+                inits.push(std.meta.FieldInit { name: f.name, value: val_expr })
+                cur_off += spec.size.to_u64()
+            }
+            let record_expr = std.meta.quote_record(mut b, s.target, inits)
+            let unpack_body = std.meta.block_tail(mut b, unpack_stmts, record_expr)
+
+            // unpack_masked(base, mask, bytes, at) -> (Self, u64) fails { std.Malformed }
+            let unpack_masked_body = if (n == 0u64) {
+                let empty_rec = std.meta.quote_record(mut b, s.target, [])
+                let zero_u64 = std.meta.u64_lit(mut b, 0u64)
+                tuple_expr(mut b, [empty_rec, zero_u64])
+            } else {
+                let um_inits: Vec<std.meta.FieldInit> = []
+                for i in 0..n {
+                    let f = fields[i]
+                    let local_name = std.meta.numbered("mf_", i)
+                    let local_ref = std.meta.local(mut b, local_name)
+                    um_inits.push(std.meta.FieldInit { name: f.name, value: local_ref })
+                }
+                let um_rec = std.meta.quote_record(mut b, s.target, um_inits)
+                let cur_end = std.meta.local(mut b, "cur")
+                let at_end = std.meta.param(mut b, 3)
+                let consumed = std.meta.bin(mut b, std.meta.BinOp.Sub, cur_end, at_end)
+                let acc = tuple_expr(mut b, [um_rec, consumed])
+
+                let ri = n
+                while (ri > 0u64) {
+                    ri -= 1u64
+                    let f = fields[ri]
+                    let spec = specs[ri]
+                    let f_ty = scalar_ty_node(mut b, s, f)
+                    let unpack_def = std.meta.declared_use(s, spec.unpack_name)?
+                    let mask_p = std.meta.param(mut b, 1)
+                    let idx_lit = std.meta.u64_lit(mut b, ri)
+                    let cond = std.meta.fn_call(mut b, has_bit_fn, [
+                        std.meta.read_arg(mask_p),
+                        std.meta.read_arg(idx_lit),
+                    ])
+                    let bytes_c = std.meta.param(mut b, 2)
+                    let cur_c = std.meta.local(mut b, "cur")
+                    let size_lit = std.meta.u64_lit(mut b, spec.size.to_u64())
+                    let bounds_e = propagate(mut b, std.meta.fn_call(mut b, check_fn, [
+                        std.meta.read_arg(bytes_c),
+                        std.meta.read_arg(cur_c),
+                        std.meta.read_arg(size_lit),
+                    ]))
+                    let bytes_u = std.meta.param(mut b, 2)
+                    let cur_u = std.meta.local(mut b, "cur")
+                    let raw_u = std.meta.fn_call(mut b, unpack_def, [
+                        std.meta.read_arg(bytes_u),
+                        std.meta.read_arg(cur_u),
+                    ])
+                    let val_u = if (spec.fallible_unpack) {
+                        propagate(mut b, raw_u)
+                    } else {
+                        raw_u
+                    }
+                    let cur_lhs = std.meta.local(mut b, "cur")
+                    let cur_rhs = std.meta.local(mut b, "cur")
+                    let size_lit2 = std.meta.u64_lit(mut b, spec.size.to_u64())
+                    let adv = assign_expr(mut b, cur_lhs, std.meta.bin(mut b, std.meta.BinOp.Add, cur_rhs, size_lit2))
+                    let tmp_ref = std.meta.local(mut b, "tmp")
+                    let inner_tail = std.meta.block_tail(mut b, [adv], tmp_ref)
+                    let tmp_let = std.meta.let_expr(mut b, "tmp", f_ty, val_u, inner_tail)
+                    let then_e = std.meta.block_tail(mut b, [bounds_e], tmp_let)
+                    let base_p = std.meta.param(mut b, 0)
+                    let else_e = std.meta.field_expr(mut b, base_p, f.name)
+                    let chosen = std.meta.if_expr(mut b, cond, then_e, else_e)
+                    let lname = std.meta.numbered("mf_", ri)
+                    acc = std.meta.let_expr(mut b, lname, f_ty, chosen, acc)
+                }
+                let u64_t = std.meta.u64_ty(mut b)
+                let at_init = std.meta.param(mut b, 3)
+                std.meta.let_expr(mut b, "cur", u64_t, at_init, acc)
+            }
+
+            std.meta.emit(b, [
+                std.meta.ImplFn { name: "component_schema", overflow: std.meta.OverflowMode.Default, body: schema_body },
+                std.meta.ImplFn { name: "field_count", overflow: std.meta.OverflowMode.Default, body: count_body },
+                std.meta.ImplFn { name: "diff_mask", overflow: std.meta.OverflowMode.Default, body: diff_body },
+                std.meta.ImplFn { name: "pack_into", overflow: std.meta.OverflowMode.Default, body: pack_body },
+                std.meta.ImplFn { name: "unpack_from", overflow: std.meta.OverflowMode.Default, body: unpack_body },
+                std.meta.ImplFn { name: "pack_masked", overflow: std.meta.OverflowMode.Default, body: pack_masked_body },
+                std.meta.ImplFn { name: "unpack_masked", overflow: std.meta.OverflowMode.Default, body: unpack_masked_body },
+            ])
+        } catch {
+            std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+        },
+        _ => std.meta.DerivePlan.Refuse {
+            field: "",
+            reason: "Component expects a non-linear struct",
+        },
+    }
+}

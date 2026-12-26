@@ -1,0 +1,53 @@
+namespace cells
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn sparse_update_and_read_zero_alloc(mut s: SparseStore, entity_idx: u32, val: u64, tick: u64) -> Option<u64> fails { Error } {
+    let _ = s.insert_word(entity_idx, val, tick)?
+    s.get_word(entity_idx)?
+}
+
+test "sparse: lazy paging, ticks, enable flags, and swap_remove back-patch" {
+    let s = SparseStore.new(ComponentId.new(256u32), ColumnKind.Words)
+    assert s.is_empty()
+    assert s.page_count() == 0u64
+
+    let high_entity: u32 = 100_000u32
+    assert s.insert_word(high_entity, 111u64, 1u64)?
+    assert s.page_count() == 1u64
+    assert s.insert_word(2u32, 222u64, 2u64)?
+    assert s.insert_word(3u32, 333u64, 3u64)?
+    assert s.page_count() == 2u64
+    assert s.len() == 3u64
+
+    // Update preserves added_tick and bumps changed_tick, zero allocations
+    let got = sparse_update_and_read_zero_alloc(mut s, high_entity, 999u64, 10u64)?
+    assert got == .Some(999u64)
+    assert s.added_tick(high_entity) == .Some(1u64)
+    assert s.changed_tick(high_entity) == .Some(10u64)
+
+    assert s.is_enabled(high_entity)
+    s.set_enabled(high_entity, false)
+    assert !s.is_enabled(high_entity)
+
+    // Remove first dense entry; entity 3 should swap into slot 0 and stay reachable
+    assert s.remove(high_entity)?
+    assert !s.contains(high_entity)
+    assert s.is_enabled(high_entity)
+    assert s.len() == 2u64
+    assert s.get_word(3u32)? == .Some(333u64)
+    assert s.get_word(2u32)? == .Some(222u64)
+    assert !s.remove(high_entity)?
+}
+
+test "sparse: bytes and blobs storage" {
+    let bstore = SparseStore.new(ComponentId.new(257u32), ColumnKind.Bytes { stride: 4u32, align: 4u32 })
+    let p: [u8; 4] = [9u8, 8u8, 7u8, 6u8]
+    assert bstore.insert_bytes(5u32, p, 1u64)?
+    let got = bstore.get_bytes(5u32)?
+    assert got is .Some(slice) && slice.len() == 4u64 && slice[0] == 9u8 && slice[3] == 6u8
+
+    let blob_store = SparseStore.new(ComponentId.new(258u32), ColumnKind.Blobs)
+    assert blob_store.insert_blob(12u32, "hello", 1u64)?
+    let b = blob_store.get_blob(12u32)?
+    assert b is .Some(slice) && std.text.from_utf8_slice(slice)? == "hello"
+}

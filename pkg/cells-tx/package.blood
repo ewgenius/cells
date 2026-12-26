@@ -1,0 +1,10 @@
+Package {
+    name: "cells.tx"
+    caps: []
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../cells" } }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

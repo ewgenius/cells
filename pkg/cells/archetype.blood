@@ -1,0 +1,244 @@
+namespace cells
+
+pub const BLOCK_SIZE: u8 = 64u8
+pub const BLOCK_SIZE_U64: u64 = 64u64
+
+/// Fixed-capacity (64-entity) SoA block inside an `Archetype` table.
+pub struct ArchetypeBlock {
+    pub count: u8
+    pub entities: buf<u32>
+    pub columns: Vec<ColumnData>
+    pub meta: Vec<BlockMeta>
+}
+
+pub fn ArchetypeBlock.new(kinds: Vec<ColumnKind>, tick: u64) -> ArchetypeBlock {
+    let n = kinds.len()
+    let columns: Vec<ColumnData> = Vec.with_capacity(n)
+    let meta: Vec<BlockMeta> = Vec.with_capacity(n)
+    for k in kinds {
+        columns.push(ColumnData.from_kind(k, BLOCK_SIZE_U64))
+        meta.push(BlockMeta.new(tick))
+    }
+    ArchetypeBlock {
+        count: 0u8,
+        entities: std.buf.filled(BLOCK_SIZE_U64, 0u32),
+        columns,
+        meta,
+    }
+}
+
+pub fn ArchetypeBlock.empty_placeholder() -> ArchetypeBlock {
+    ArchetypeBlock {
+        count: 0u8,
+        entities: std.buf.new(),
+        columns: [],
+        meta: [],
+    }
+}
+
+pub fn ArchetypeBlock.is_full(b: ArchetypeBlock) -> bool {
+    b.count >= BLOCK_SIZE
+}
+
+pub fn ArchetypeBlock.is_empty(b: ArchetypeBlock) -> bool {
+    b.count == 0u8
+}
+
+pub fn ArchetypeBlock.entities_view(b: ArchetypeBlock) -> [u32] from { b } {
+    std.buf.slice(b.entities, 0u64, b.count.to_u64())
+}
+
+/// Archetype table storing entities that share an identical sorted fragmenting component signature.
+pub struct Archetype {
+    pub id: ArchetypeId
+    pub components: Vec<ComponentId>
+    pub col_kinds: Vec<ColumnKind>
+    pub blocks: Vec<ArchetypeBlock>
+    priv free_blocks: Vec<ArchetypeBlock>
+    pub len: u64
+    pub add_edges: Map<ComponentId, ArchetypeId>
+    pub remove_edges: Map<ComponentId, ArchetypeId>
+}
+
+pub fn Archetype.new(
+    id: ArchetypeId,
+    move components: Vec<ComponentId>,
+    move col_kinds: Vec<ColumnKind>,
+) -> Archetype {
+    Archetype {
+        id,
+        components,
+        col_kinds,
+        blocks: [],
+        free_blocks: [],
+        len: 0u64,
+        add_edges: Map.new(),
+        remove_edges: Map.new(),
+    }
+}
+
+pub fn Archetype.empty_placeholder() -> Archetype {
+    Archetype {
+        id: ArchetypeId.new(0u32),
+        components: [],
+        col_kinds: [],
+        blocks: [],
+        free_blocks: [],
+        len: 0u64,
+        add_edges: Map.new(),
+        remove_edges: Map.new(),
+    }
+}
+
+pub fn Archetype.col_index(a: Archetype, comp: ComponentId) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = a.components.len()
+    while (lo < hi) {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let cur = a.components[mid]
+        if (cur == comp) {
+            return .Some(mid)
+        }
+        if (cur.raw < comp.raw) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+pub fn Archetype.has_component(a: Archetype, comp: ComponentId) -> bool {
+    a.col_index(comp) is .Some(_)
+}
+
+/// Appends one zero-initialized row for `entity_index`, reusing a recycled block when possible.
+/// Returns `(block_idx, row_in_block)`.
+pub fn Archetype.push_zeroed_row(mut a: Archetype, entity_index: u32, tick: u64) -> (u32, u8) {
+    let need_block = a.blocks.is_empty() || a.blocks[a.blocks.len() - 1u64].is_full()
+    if (need_block) {
+        let recycled = a.free_blocks.pop() catch {
+            std.NotFound => ArchetypeBlock.new(a.col_kinds, tick),
+        }
+        a.blocks.push(move recycled)
+    }
+    let block_idx_u64 = a.blocks.len() - 1u64
+    let blk = a.blocks.replace(block_idx_u64, ArchetypeBlock.empty_placeholder()) catch {
+        std.NotFound => ArchetypeBlock.empty_placeholder(),
+    }
+    let row = blk.count
+    let row_u64 = row.to_u64()
+    std.buf.set(mut blk.entities, row_u64, entity_index)
+    let nc = blk.columns.len()
+    for ci in 0..nc {
+        blk.columns[ci].push_zeroed(1u64)
+        blk.meta[ci].mark_added(row, tick)
+    }
+    blk.count = row + 1u8
+    let _ = a.blocks.replace(block_idx_u64, move blk) catch {
+        std.NotFound => ArchetypeBlock.empty_placeholder(),
+    }
+    a.len += 1u64
+    (block_idx_u64.to_u32(), row)
+}
+
+/// Removes `(block_idx, row_in_block)` by moving the archetype's last entity into its slot.
+/// Returns `.Some(moved_entity_index)` when another entity was relocated to fill the hole.
+pub fn Archetype.swap_remove(mut a: Archetype, block_idx: u32, row_in_block: u8) -> Option<u32> fails { Error } {
+    let b_idx = block_idx.to_u64()
+    if (b_idx >= a.blocks.len()) {
+        fail Error.OutOfBounds { index: b_idx, len: a.blocks.len() }
+    }
+    let last_b_idx = a.blocks.len() - 1u64
+    if (b_idx == last_b_idx) {
+        let blk = a.blocks.pop() catch {
+            std.NotFound => fail Error.OutOfBounds { index: last_b_idx, len: 0u64 },
+        }
+        let n = blk.count
+        if (row_in_block >= n) {
+            let len_u64 = n.to_u64()
+            a.blocks.push(move blk)
+            fail Error.OutOfBounds { index: row_in_block.to_u64(), len: len_u64 }
+        }
+        let last_row = n - 1u8
+        let moved: Option<u32> = if (row_in_block < last_row) {
+            let moved_ent = std.buf.get(blk.entities, last_row.to_u64())
+            std.buf.set(mut blk.entities, row_in_block.to_u64(), moved_ent)
+            .Some(moved_ent)
+        } else {
+            .None
+        }
+        let nc = blk.columns.len()
+        for ci in 0..nc {
+            blk.columns[ci].swap_remove(row_in_block.to_u64())?
+            blk.meta[ci].swap_remove(row_in_block, last_row)
+        }
+        blk.count = last_row
+        if (blk.count == 0u8) {
+            a.free_blocks.push(move blk)
+        } else {
+            a.blocks.push(move blk)
+        }
+        a.len -= 1u64
+        return moved
+    }
+
+    let last_blk = a.blocks.pop() catch {
+        std.NotFound => fail Error.OutOfBounds { index: last_b_idx, len: 0u64 },
+    }
+    let target_blk = a.blocks.replace(b_idx, ArchetypeBlock.empty_placeholder()) catch {
+        std.NotFound => {
+            a.blocks.push(move last_blk)
+            fail Error.OutOfBounds { index: b_idx, len: a.blocks.len() }
+        },
+    }
+    let target_len = target_blk.count
+    let last_len = last_blk.count
+    if (row_in_block >= target_len) {
+        let len_u64 = target_len.to_u64()
+        let _ = a.blocks.replace(b_idx, move target_blk) catch {
+            std.NotFound => ArchetypeBlock.empty_placeholder(),
+        }
+        a.blocks.push(move last_blk)
+        fail Error.OutOfBounds { index: row_in_block.to_u64(), len: len_u64 }
+    }
+    let last_row = last_len - 1u8
+    let row_u64 = row_in_block.to_u64()
+    let last_u64 = last_row.to_u64()
+    let moved_ent = std.buf.get(last_blk.entities, last_u64)
+    std.buf.set(mut target_blk.entities, row_u64, moved_ent)
+
+    let nc = target_blk.columns.len()
+    for ci in 0..nc {
+        overwrite_row_from(mut target_blk.columns[ci], row_u64, last_blk.columns[ci], last_u64)?
+        last_blk.columns[ci].swap_remove(last_u64)?
+        let src_meta = last_blk.meta[ci]
+        let dst_meta = target_blk.meta[ci]
+        if (src_meta.added_tick > dst_meta.added_tick) {
+            dst_meta.added_tick = src_meta.added_tick
+        }
+        if (src_meta.changed_tick > dst_meta.changed_tick) {
+            dst_meta.changed_tick = src_meta.changed_tick
+        }
+        let dst_bit = mask64_bit(row_in_block)
+        if (src_meta.is_dirty(last_row)) {
+            dst_meta.dirty_mask = dst_meta.dirty_mask | dst_bit
+        } else {
+            dst_meta.dirty_mask = dst_meta.dirty_mask & ~dst_bit
+        }
+        dst_meta.set_enabled(row_in_block, src_meta.is_enabled(last_row))
+        target_blk.meta[ci] = dst_meta
+        last_blk.meta[ci].swap_remove(last_row, last_row)
+    }
+    last_blk.count = last_row
+    let _ = a.blocks.replace(b_idx, move target_blk) catch {
+        std.NotFound => ArchetypeBlock.empty_placeholder(),
+    }
+    if (last_blk.count == 0u8) {
+        a.free_blocks.push(move last_blk)
+    } else {
+        a.blocks.push(move last_blk)
+    }
+    a.len -= 1u64
+    .Some(moved_ent)
+}

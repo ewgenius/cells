@@ -1,0 +1,5 @@
+namespace cells
+
+test "core package boots" {
+    assert version() == "0.0.1"
+}

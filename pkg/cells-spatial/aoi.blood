@@ -1,0 +1,46 @@
+namespace cells.spatial
+
+/// Result of updating one observer's Area-of-Interest (AOI) set.
+pub struct AoiDiff {
+    pub entered: bitmap.Roaring
+    pub left: bitmap.Roaring
+    pub dirty_visible: bitmap.Roaring
+}
+
+/// Tracks previous visible `bitmap.Roaring` sets per observer to compute enter/leave/dirty diffs.
+pub struct AoiTracker {
+    priv observers: Map<u64, bitmap.Roaring>
+}
+
+pub fn AoiTracker.new() -> AoiTracker {
+    AoiTracker { observers: Map.new() }
+}
+
+pub fn AoiTracker.update_observer(
+    mut t: AoiTracker,
+    observer_id: u64,
+    next_visible: bitmap.Roaring,
+    dirty_world: bitmap.Roaring,
+) -> AoiDiff {
+    let (entered, left) = match t.observers.get_view(observer_id) {
+        .Some(prev) => (
+            bitmap.Roaring.difference(next_visible, prev),
+            bitmap.Roaring.difference(prev, next_visible),
+        ),
+        .None => (next_visible.clone(), bitmap.Roaring.new()),
+    }
+    let dirty_visible = bitmap.Roaring.intersection(next_visible, dirty_world)
+    t.observers.insert(observer_id, next_visible.clone())
+    AoiDiff { entered, left, dirty_visible }
+}
+
+pub fn AoiTracker.remove_observer(mut t: AoiTracker, observer_id: u64) -> bool {
+    t.observers.remove(observer_id) is .Some(_)
+}
+
+pub fn AoiTracker.visible_count(t: AoiTracker, observer_id: u64) -> u64 {
+    match t.observers.get_view(observer_id) {
+        .Some(bm) => bm.len(),
+        .None => 0u64,
+    }
+}

@@ -1,0 +1,94 @@
+namespace cells
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn bytes_ops_zero_alloc(mut src: ColumnData, mut dst: ColumnData) -> u32 fails { Error } {
+    let b0: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    src.set_bytes(0u64, b0)?
+    copy_row_into(src, 0u64, mut dst)?
+    let out = std.bytes.load_u32_le(dst.get_bytes(0u64)?, 0u64)
+    dst.swap_remove(0u64)?
+    out
+}
+
+test "column: tag, words, bytes, and block meta" {
+    let tag_col = ColumnData.from_kind(ColumnKind.Tag, 0u64)
+    tag_col.push_tag()?
+    tag_col.push_zeroed(2u64)
+    assert tag_col.len() == 3u64
+    tag_col.swap_remove(1u64)?
+    assert tag_col.len() == 2u64
+
+    let words = ColumnData.from_kind(ColumnKind.Words, 8u64)
+    words.push_word(10u64)?
+    words.push_word(20u64)?
+    words.push_word(30u64)?
+    words.set_word(1u64, 25u64)?
+    assert words.get_word(1u64)? == 25u64
+    words.swap_remove(0u64)?
+    assert words.len() == 2u64
+    assert words.get_word(0u64)? == 30u64
+    assert words.get_word(1u64)? == 25u64
+
+    let src = ColumnData.from_kind(ColumnKind.Bytes { stride: 4u32, align: 4u32 }, 4u64)
+    src.push_zeroed(2u64)
+    let dst = ColumnData.from_kind(ColumnKind.Bytes { stride: 4u32, align: 4u32 }, 4u64)
+    let v = bytes_ops_zero_alloc(mut src, mut dst)?
+    assert v == 0x0403_0201u32
+    assert dst.is_empty()
+
+    let m = BlockMeta.new(1u64)
+    m.mark_added(0u8, 2u64)
+    m.mark_changed(3u8, 3u64)
+    m.set_enabled(3u8, false)
+    assert m.is_dirty(0u8)
+    assert m.is_dirty(3u8)
+    assert !m.is_enabled(3u8)
+    m.swap_remove(0u8, 3u8)
+    assert !m.is_enabled(0u8)
+    assert m.is_enabled(3u8)
+    assert m.is_dirty(0u8)
+    assert !m.is_dirty(3u8)
+    m.clear_dirty()
+    assert m.dirty_mask == 0u64
+}
+
+test "column: blobs set and swap_remove across size transitions" {
+    let col = ColumnData.from_kind(ColumnKind.Blobs, 8u64)
+    col.push_blob("alpha")?
+    col.push_blob("bb")?
+    col.push_blob("ccc")?
+    col.push_blob("dddddd")?
+    assert col.len() == 4u64
+
+    // Same-size overwrite
+    col.set_blob(1u64, "BB")?
+    assert std.text.from_utf8_slice(col.get_blob(1u64)?)? == "BB"
+
+    // Grow middle blob
+    col.set_blob(1u64, "BBBBBB")?
+    assert std.text.from_utf8_slice(col.get_blob(1u64)?)? == "BBBBBB"
+    assert std.text.from_utf8_slice(col.get_blob(2u64)?)? == "ccc"
+
+    // Shrink middle blob
+    col.set_blob(1u64, "x")?
+    assert std.text.from_utf8_slice(col.get_blob(1u64)?)? == "x"
+    assert std.text.from_utf8_slice(col.get_blob(3u64)?)? == "dddddd"
+
+    // swap_remove with longer last replacing shorter row
+    col.swap_remove(1u64)?
+    assert col.len() == 3u64
+    assert std.text.from_utf8_slice(col.get_blob(0u64)?)? == "alpha"
+    assert std.text.from_utf8_slice(col.get_blob(1u64)?)? == "dddddd"
+    assert std.text.from_utf8_slice(col.get_blob(2u64)?)? == "ccc"
+
+    // swap_remove with shorter last replacing longer row
+    col.swap_remove(1u64)?
+    assert col.len() == 2u64
+    assert std.text.from_utf8_slice(col.get_blob(0u64)?)? == "alpha"
+    assert std.text.from_utf8_slice(col.get_blob(1u64)?)? == "ccc"
+
+    // swap_remove last row
+    col.swap_remove(1u64)?
+    assert col.len() == 1u64
+    assert std.text.from_utf8_slice(col.get_blob(0u64)?)? == "alpha"
+}

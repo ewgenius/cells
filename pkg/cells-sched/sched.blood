@@ -1,0 +1,61 @@
+namespace cells.sched
+
+/// Returns the version of the linked `cells` core package.
+pub fn core_version() -> str {
+    cells.version()
+}
+
+/// Applies `f(chunk_index, mut chunk)` across disjoint chunks of `data` using `std.tasks`.
+pub fn par_mutate_chunks<T: std.Portable>(
+    mut data: [T],
+    chunk_len: u64,
+    f: (u64, mut [T]) -> () from {},
+) needs { std.tasks.Tasks } {
+    if (data.is_empty() || chunk_len == 0u64) {
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut data, chunk_len, f)
+}
+
+/// Merges worker `CommandBuffer`s deterministically by `(worker_id, seq)` and flushes atomically.
+pub fn merge_and_flush_guarded(
+    mut w: cells.World,
+    buffers: [cells.CommandBuffer],
+    validator: fn(cells.World, cells.CmdHeader, [u8]) -> Option<cells.Error>,
+) -> Vec<cells.EntityId> fails { cells.Error } {
+    let merged = cells.CommandBuffer.new(0u32)
+    cells.merge_command_buffers(buffers, mut merged)
+    w.flush_commands_guarded(merged, validator)?
+}
+
+/// Merges worker `CommandBuffer`s deterministically and commits with `noop_validator`.
+pub fn merge_and_flush(
+    mut w: cells.World,
+    buffers: [cells.CommandBuffer],
+) -> Vec<cells.EntityId> fails { cells.Error } {
+    merge_and_flush_guarded(mut w, buffers, cells.noop_validator)?
+}
+
+/// Runs `workers` parallel command-recording tasks, merges their `CommandBuffer`s
+/// deterministically by `(worker_id, seq)`, and flushes atomically under `validator`.
+pub fn par_record_and_flush_guarded(
+    mut w: cells.World,
+    workers: u64,
+    record_worker: u64 -> cells.CommandBuffer from {},
+    validator: fn(cells.World, cells.CmdHeader, [u8]) -> Option<cells.Error>,
+) -> Vec<cells.EntityId> needs { std.tasks.Tasks } fails { cells.Error } {
+    if (workers == 0u64) {
+        return []
+    }
+    let buffers = std.tasks.run_workers(workers, record_worker)
+    merge_and_flush_guarded(mut w, buffers.view_of(), validator)?
+}
+
+/// Runs `workers` parallel command-recording tasks and commits deterministically with `noop_validator`.
+pub fn par_record_and_flush(
+    mut w: cells.World,
+    workers: u64,
+    record_worker: u64 -> cells.CommandBuffer from {},
+) -> Vec<cells.EntityId> needs { std.tasks.Tasks } fails { cells.Error } {
+    par_record_and_flush_guarded(mut w, workers, record_worker, cells.noop_validator)?
+}

@@ -1,0 +1,6 @@
+namespace cells.spatial
+
+/// Creates an empty Roaring bitmap for spatial entity sets.
+pub fn empty_entity_set() -> bitmap.Roaring {
+    bitmap.Roaring.new()
+}

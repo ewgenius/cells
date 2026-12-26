@@ -1,0 +1,145 @@
+namespace cells.net
+
+/// Single component change emitted inside a `DeltaPacket`.
+pub struct ComponentDelta {
+    pub entity: cells.EntityId
+    pub comp: cells.ComponentId
+    pub payload: cells.SnapshotPayload
+}
+
+/// Incremental state delta covering `(from_tick, to_tick]`.
+pub struct DeltaPacket {
+    pub from_tick: u64
+    pub to_tick: u64
+    pub changes: Vec<ComponentDelta>
+}
+
+/// Tracks per-observer acknowledged ticks and generates minimal dirty-bitmask deltas.
+pub struct DeltaTracker {
+    priv observer_ack: Map<u64, u64>
+}
+
+pub fn DeltaTracker.new() -> DeltaTracker {
+    DeltaTracker { observer_ack: Map.new() }
+}
+
+pub fn DeltaTracker.ack(mut dt: DeltaTracker, observer_id: u64, tick: u64) {
+    dt.observer_ack.insert(observer_id, tick)
+}
+
+pub fn DeltaTracker.last_ack(dt: DeltaTracker, observer_id: u64) -> u64 {
+    dt.observer_ack.lookup(observer_id) ?? 0u64
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+priv fn read_table_payload(
+    w: cells.World,
+    eid: cells.EntityId,
+    comp: cells.ComponentId,
+    layout: cells.ColumnKind,
+) -> cells.SnapshotPayload fails { cells.Error } {
+    match layout {
+        cells.ColumnKind.Tag => cells.SnapshotPayload.Tag,
+        cells.ColumnKind.Words => cells.SnapshotPayload.Word { value: w.get_word(eid, comp)? },
+        cells.ColumnKind.Bytes { .. } => cells.SnapshotPayload.Bytes { data: clone_bytes(w.get_bytes(eid, comp)?) },
+        cells.ColumnKind.Blobs => cells.SnapshotPayload.Blob { data: clone_bytes(w.get_blob(eid, comp)?) },
+    }
+}
+
+/// Builds a deterministic delta containing all `COMP_FLAG_REPLICATED` components changed
+/// since `observer_id`'s last acknowledged tick (`0` emits a full baseline).
+pub fn DeltaTracker.build_delta(dt: DeltaTracker, w: cells.World, observer_id: u64) -> DeltaPacket fails { cells.Error } {
+    let since = dt.last_ack(observer_id)
+    let changes: Vec<ComponentDelta> = []
+    let live = w.all_live_entities()
+    let live_gen: Map<u32, u32> = Map.new()
+    for eid in live {
+        live_gen.insert(eid.index(), eid.gen())
+    }
+
+    let arch_count = w.archetype_count()
+    for ai in 0..arch_count {
+        let aid = cells.ArchetypeId.new(ai.to_u32())
+        if (w.archetype_len(aid)? == 0u64) {
+            continue
+        }
+        let rep_comps: Vec<(cells.ComponentId, cells.ColumnKind)> = []
+        let comp_slice = w.archetype_components(aid)?
+        for cid in comp_slice {
+            if (w.registry.component(cid) is .Some(desc)) {
+                if (desc.flags.is_replicated()) {
+                    rep_comps.push((cid, desc.layout))
+                }
+            }
+        }
+        if (rep_comps.is_empty()) {
+            continue
+        }
+        let nb = w.archetype_block_count(aid)?
+        for bi in 0..nb {
+            let entities = w.block_entities_view(aid, bi)?
+            let count = entities.len()
+            for (cid, layout) in rep_comps {
+                let changed_tick = w.block_changed_tick(aid, bi, cid)?
+                if (since > 0u64 && changed_tick <= since) {
+                    continue
+                }
+                let mask = if (since == 0u64) {
+                    cells.mask64_all(count.to_u8())
+                } else {
+                    w.block_dirty_mask(aid, bi, cid)? & cells.mask64_all(count.to_u8())
+                }
+                let rem = mask
+                while (rem != 0u64) {
+                    let row = std.u64.trailing_zeros(rem)
+                    rem = std.u64.clear_lowest(rem)
+                    let e_idx = entities[row]
+                    let gen = live_gen.lookup(e_idx) ?? 1u32
+                    let eid = cells.EntityId.from_parts(e_idx, gen)
+                    let payload = read_table_payload(w, eid, cid, layout)?
+                    changes.push(ComponentDelta { entity: eid, comp: cid, payload })
+                }
+            }
+        }
+    }
+
+    // Sparse replicated components.
+    for eid in live {
+        let comps = w.entity_components(eid)?
+        for sc in comps {
+            if (w.registry.component(sc.id) is .Some(desc)) {
+                if (desc.storage is cells.StorageMode.Sparse && desc.flags.is_replicated()) {
+                    let t = w.component_changed_tick(eid, sc.id)?
+                    if (since == 0u64 || t > since) {
+                        changes.push(ComponentDelta { entity: eid, comp: sc.id, payload: sc.payload.clone() })
+                    }
+                }
+            }
+        }
+    }
+
+    DeltaPacket { from_tick: since, to_tick: w.tick, changes }
+}
+
+/// Applies a `DeltaPacket` onto a replica `World`, creating missing entities as needed.
+pub fn apply_delta(mut w: cells.World, packet: DeltaPacket) fails { cells.Error } {
+    for ch in packet.changes {
+        if (!w.is_alive(ch.entity)) {
+            w.restore_entity(ch.entity)?
+        }
+        match ch.payload {
+            cells.SnapshotPayload.Tag => w.add_tag(ch.entity, ch.comp)?,
+            cells.SnapshotPayload.Word { value } => w.set_word(ch.entity, ch.comp, value)?,
+            cells.SnapshotPayload.Bytes { data } => w.set_bytes(ch.entity, ch.comp, data.view_of())?,
+            cells.SnapshotPayload.Blob { data } => w.set_blob(ch.entity, ch.comp, data.view_of())?,
+        }
+    }
+    w.tick = packet.to_tick
+}

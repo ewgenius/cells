@@ -1,0 +1,135 @@
+namespace cells
+
+test "world: spawn, despawn, ABA recycling, and spawn_batch" {
+    let w = World.new()
+    let e1 = w.spawn()
+    let e2 = w.spawn()
+    assert w.live_count() == 2u64
+    assert w.is_alive(e1)
+    assert w.is_alive(e2)
+    assert !w.is_alive(EntityId.null())
+
+    w.despawn(e1)?
+    assert w.live_count() == 1u64
+    assert !w.is_alive(e1)
+    let e3 = w.spawn()
+    assert e3.index() == e1.index()
+    assert e3.gen() != e1.gen()
+    assert !w.is_alive(e1)
+    assert w.is_alive(e3)
+
+    let batch = w.spawn_batch(10u64)
+    assert batch.len() == 10u64
+    assert w.live_count() == 12u64
+}
+
+test "world: table, sparse, tag, required deps, enableable, and ticks" {
+    let w = World.new()
+    let c_pos = w.register_component(ComponentSpec {
+        key: "pos",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 8u32, align: 4u32 },
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let c_vel = w.register_component(ComponentSpec {
+        key: "vel",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+        required: [c_pos],
+    })?
+    let c_meta = w.register_component(ComponentSpec {
+        key: "meta",
+        storage: StorageMode.Sparse,
+        layout: ColumnKind.Blobs,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let c_tag = w.register_component(ComponentSpec {
+        key: "tag",
+        storage: StorageMode.Tag,
+        layout: ColumnKind.Tag,
+        required: [c_vel],
+    })?
+
+    let e = w.spawn()
+    // Transitive required insertion: tag -> vel -> pos
+    w.add_tag(e, c_tag)?
+    assert w.has_component(e, c_tag)
+    assert w.has_component(e, c_vel)
+    assert w.has_component(e, c_pos)
+
+    let arch_before = w.entity_archetype(e)?
+    assert w.is_enabled(e, c_pos)?
+    w.set_enabled(e, c_pos, false)?
+    assert !w.is_enabled(e, c_pos)?
+    // Enableable toggle must not move archetypes.
+    assert w.entity_archetype(e)? == arch_before
+
+    // Sparse blob does not change archetype.
+    w.set_blob(e, c_meta, "payload")?
+    assert w.entity_archetype(e)? == arch_before
+    assert std.text.from_utf8_slice(w.get_blob(e, c_meta)?)? == "payload"
+
+    // Non-enableable component fails NotEnableable.
+    let err_ok = try {
+        w.set_enabled(e, c_vel, false)?
+        false
+    } catch {
+        Error.NotEnableable { .. } => true,
+        other => fail other,
+    }
+    assert err_ok
+
+    // Reads never bump changed_tick; writes do.
+    let t1 = w.component_changed_tick(e, c_vel)?
+    let _ = w.advance_tick()
+    let _ = w.get_word(e, c_vel)?
+    assert w.component_changed_tick(e, c_vel)? == t1
+    w.set_word(e, c_vel, 77u64)?
+    assert w.component_changed_tick(e, c_vel)? == w.tick
+    assert w.get_word(e, c_vel)? == 77u64
+
+    // Resources
+    let res_bytes: [u8; 3] = [1u8, 2u8, 3u8]
+    w.set_resource("cfg", res_bytes)
+    let got_res = w.get_resource("cfg")
+    assert got_res is .Some(b) && b.len() == 3u64 && b[2] == 3u8
+    assert w.remove_resource("cfg")
+    assert w.get_resource("cfg") is .None
+}
+
+test "world: from_snapshot preserves ids, generations, gaps, and components" {
+    let reg = Registry.new()
+    let c_val = reg.register_component(ComponentSpec {
+        key: "val",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let id1 = EntityId.from_parts(1u32, 5u32)
+    let id4 = EntityId.from_parts(4u32, 9u32)
+    let snaps: Vec<SnapshotEntity> = [
+        SnapshotEntity {
+            id: id1,
+            components: [SnapshotComponent { id: c_val, payload: SnapshotPayload.Word { value: 11u64 } }],
+        },
+        SnapshotEntity {
+            id: id4,
+            components: [SnapshotComponent { id: c_val, payload: SnapshotPayload.Word { value: 44u64 }, enabled: false }],
+        },
+    ]
+    let w = World.from_snapshot(move reg, 12u64, snaps)?
+    assert w.tick == 12u64
+    assert w.live_count() == 2u64
+    assert w.is_alive(id1)
+    assert w.is_alive(id4)
+    assert !w.is_alive(EntityId.from_parts(0u32, 1u32))
+    assert w.get_word(id1, c_val)? == 11u64
+    assert w.get_word(id4, c_val)? == 44u64
+    assert w.is_enabled(id1, c_val)?
+    assert !w.is_enabled(id4, c_val)?
+
+    // Spawning reuses one of the gap slots (0, 2, or 3).
+    let fresh = w.spawn()
+    assert fresh.index() < 4u32
+    assert fresh.index() != 1u32
+}

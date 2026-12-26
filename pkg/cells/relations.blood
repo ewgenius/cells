@@ -1,0 +1,791 @@
+namespace cells
+
+/// Intrusive depth-ordered `ChildOf` hierarchy node stored densely by `entity.index()`.
+@derive(Copy, Eq, Show)
+pub struct HierarchyNode {
+    pub parent: EntityId
+    pub depth: u32
+    pub first_child: EntityId
+    pub next_sibling: EntityId
+    pub prev_sibling: EntityId
+}
+
+pub fn HierarchyNode.empty() -> HierarchyNode {
+    let null = EntityId.null()
+    HierarchyNode {
+        parent: null,
+        depth: 0u32,
+        first_child: null,
+        next_sibling: null,
+        prev_sibling: null,
+    }
+}
+
+/// Directed edge record used for snapshot hydration via `World.from_snapshot_with_edges`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SnapshotEdge {
+    pub src: EntityId
+    pub rel: RelationId
+    pub dst: EntityId
+}
+
+/// Non-fragmenting adjacency store and depth-ordered `ChildOf` hierarchy index.
+pub struct RelationStore {
+    priv outgoing: Map<EntityId, Vec<(RelationId, EntityId)>>
+    priv incoming: Map<EntityId, Vec<(RelationId, EntityId)>>
+    priv edge_count: u64
+    priv hierarchy: Vec<HierarchyNode>
+    priv depth_buckets: Vec<Vec<EntityId>>
+    priv in_hierarchy: HiBitSet
+}
+
+pub fn RelationStore.new() -> RelationStore {
+    RelationStore {
+        outgoing: Map.new(),
+        incoming: Map.new(),
+        edge_count: 0u64,
+        hierarchy: [],
+        depth_buckets: [],
+        in_hierarchy: HiBitSet.new(),
+    }
+}
+
+priv fn edge_less(a: (RelationId, EntityId), b: (RelationId, EntityId)) -> bool {
+    if (a.0.raw != b.0.raw) {
+        a.0.raw < b.0.raw
+    } else {
+        a.1.raw < b.1.raw
+    }
+}
+
+priv fn sorted_edge_insert(mut list: Vec<(RelationId, EntityId)>, item: (RelationId, EntityId)) -> bool {
+    let n = list.len()
+    for i in 0..n {
+        let cur = list[i]
+        if (cur.0 == item.0 && cur.1 == item.1) {
+            return false
+        }
+        if (edge_less(item, cur)) {
+            list.push(item)
+            let j = list.len() - 1u64
+            while (j > i) {
+                list.swap(j, j - 1u64)
+                j -= 1u64
+            }
+            return true
+        }
+    }
+    list.push(item)
+    true
+}
+
+priv fn sorted_edge_remove(mut list: Vec<(RelationId, EntityId)>, rel: RelationId, peer: EntityId) -> bool {
+    let n = list.len()
+    for i in 0..n {
+        let cur = list[i]
+        if (cur.0 == rel && cur.1 == peer) {
+            let _ = list.remove(i) catch { std.NotFound => cur }
+            return true
+        }
+    }
+    false
+}
+
+priv fn sorted_entity_insert(mut list: Vec<EntityId>, id: EntityId) {
+    let n = list.len()
+    for i in 0..n {
+        if (list[i] == id) {
+            return
+        }
+        if (list[i].raw > id.raw) {
+            list.push(id)
+            let j = list.len() - 1u64
+            while (j > i) {
+                list.swap(j, j - 1u64)
+                j -= 1u64
+            }
+            return
+        }
+    }
+    list.push(id)
+}
+
+priv fn sorted_entity_remove(mut list: Vec<EntityId>, id: EntityId) {
+    let n = list.len()
+    for i in 0..n {
+        if (list[i] == id) {
+            let _ = list.remove(i) catch { std.NotFound => id }
+            return
+        }
+    }
+}
+
+priv fn require_relation_desc(w: World, rel: RelationId) -> (bool, bool, bool, CleanupPolicy, CleanupPolicy) fails { Error } {
+    match w.registry.relation(rel) {
+        .Some(d) => (d.exclusive, d.symmetric, d.acyclic, d.on_delete, d.on_delete_target),
+        .None => fail Error.RelationNotFound { id: rel },
+    }
+}
+
+priv fn ensure_hierarchy_slot(mut rs: RelationStore, entity_index: u32) {
+    let need = entity_index.to_u64() + 1u64
+    if (need > rs.hierarchy.len()) {
+        rs.hierarchy.reserve(need - rs.hierarchy.len())
+        while (rs.hierarchy.len() < need) {
+            rs.hierarchy.push(HierarchyNode.empty())
+        }
+    }
+}
+
+priv fn bucket_add(mut rs: RelationStore, depth: u32, entity: EntityId) {
+    let d = depth.to_u64()
+    if (d >= rs.depth_buckets.len()) {
+        let extra = d + 1u64 - rs.depth_buckets.len()
+        rs.depth_buckets.reserve(extra)
+        while (rs.depth_buckets.len() <= d) {
+            rs.depth_buckets.push([])
+        }
+    }
+    sorted_entity_insert(mut rs.depth_buckets[d], entity)
+    let _ = rs.in_hierarchy.set(entity.index().to_u64())
+}
+
+priv fn bucket_remove(mut rs: RelationStore, depth: u32, entity: EntityId) {
+    let idx = entity.index().to_u64()
+    if (!rs.in_hierarchy.contains(idx)) {
+        return
+    }
+    let d = depth.to_u64()
+    if (d < rs.depth_buckets.len()) {
+        sorted_entity_remove(mut rs.depth_buckets[d], entity)
+    }
+    let _ = rs.in_hierarchy.clear(idx)
+}
+
+priv fn bucket_move(mut rs: RelationStore, old_depth: u32, new_depth: u32, entity: EntityId) {
+    if (rs.in_hierarchy.contains(entity.index().to_u64()) && old_depth == new_depth) {
+        return
+    }
+    bucket_remove(mut rs, old_depth, entity)
+    bucket_add(mut rs, new_depth, entity)
+}
+
+priv fn recompute_subtree_depths(mut rs: RelationStore, root: EntityId, root_depth: u32) {
+    let stack: Vec<(EntityId, u32)> = [(root, root_depth)]
+    while (!stack.is_empty()) {
+        let (cur, next_d) = stack.pop() catch {
+            std.NotFound => break,
+        }
+        ensure_hierarchy_slot(mut rs, cur.index())
+        let c_idx = cur.index().to_u64()
+        let old_d = rs.hierarchy[c_idx].depth
+        rs.hierarchy[c_idx].depth = next_d
+        bucket_move(mut rs, old_d, next_d, cur)
+
+        let child = rs.hierarchy[c_idx].first_child
+        while (!child.is_null()) {
+            let child_idx = child.index().to_u64()
+            stack.push((child, next_d + 1u32))
+            child = rs.hierarchy[child_idx].next_sibling
+        }
+    }
+}
+
+priv fn hierarchy_attach(mut rs: RelationStore, child: EntityId, parent: EntityId) {
+    ensure_hierarchy_slot(mut rs, child.index())
+    ensure_hierarchy_slot(mut rs, parent.index())
+    let p_idx = parent.index().to_u64()
+    let c_idx = child.index().to_u64()
+
+    // Ensure parent is visible at its current depth level.
+    if (!rs.in_hierarchy.contains(p_idx)) {
+        bucket_add(mut rs, rs.hierarchy[p_idx].depth, parent)
+    }
+
+    let prev_first = rs.hierarchy[p_idx].first_child
+    rs.hierarchy[c_idx].parent = parent
+    rs.hierarchy[c_idx].prev_sibling = EntityId.null()
+    rs.hierarchy[c_idx].next_sibling = prev_first
+    if (!prev_first.is_null()) {
+        rs.hierarchy[prev_first.index().to_u64()].prev_sibling = child
+    }
+    rs.hierarchy[p_idx].first_child = child
+
+    let new_depth = rs.hierarchy[p_idx].depth + 1u32
+    recompute_subtree_depths(mut rs, child, new_depth)
+}
+
+priv fn hierarchy_detach(mut rs: RelationStore, child: EntityId, parent: EntityId) {
+    ensure_hierarchy_slot(mut rs, child.index())
+    ensure_hierarchy_slot(mut rs, parent.index())
+    let p_idx = parent.index().to_u64()
+    let c_idx = child.index().to_u64()
+    if (rs.hierarchy[c_idx].parent != parent) {
+        return
+    }
+    let prev = rs.hierarchy[c_idx].prev_sibling
+    let next = rs.hierarchy[c_idx].next_sibling
+    if (!prev.is_null()) {
+        rs.hierarchy[prev.index().to_u64()].next_sibling = next
+    } else if (rs.hierarchy[p_idx].first_child == child) {
+        rs.hierarchy[p_idx].first_child = next
+    }
+    if (!next.is_null()) {
+        rs.hierarchy[next.index().to_u64()].prev_sibling = prev
+    }
+    rs.hierarchy[c_idx].parent = EntityId.null()
+    rs.hierarchy[c_idx].prev_sibling = EntityId.null()
+    rs.hierarchy[c_idx].next_sibling = EntityId.null()
+
+    if (!rs.hierarchy[c_idx].first_child.is_null()) {
+        recompute_subtree_depths(mut rs, child, 0u32)
+    } else {
+        let old_d = rs.hierarchy[c_idx].depth
+        rs.hierarchy[c_idx].depth = 0u32
+        bucket_remove(mut rs, old_d, child)
+    }
+
+    if (rs.hierarchy[p_idx].parent.is_null() && rs.hierarchy[p_idx].first_child.is_null()) {
+        let pd = rs.hierarchy[p_idx].depth
+        rs.hierarchy[p_idx].depth = 0u32
+        bucket_remove(mut rs, pd, parent)
+    }
+}
+
+priv fn adj_insert_checked(mut map: Map<EntityId, Vec<(RelationId, EntityId)>>, key: EntityId, item: (RelationId, EntityId)) -> bool {
+    if (!map.contains(key)) {
+        map.insert(key, [item])
+        return true
+    }
+    let added = false
+    map.with_value_mut(map.index_of_opt(key) ?? 0u64) { mut list =>
+        added = sorted_edge_insert(mut list, item)
+    }
+    added
+}
+
+priv fn adj_remove_checked(mut map: Map<EntityId, Vec<(RelationId, EntityId)>>, key: EntityId, rel: RelationId, peer: EntityId) -> bool {
+    let idx = match map.index_of_opt(key) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let removed = false
+    let now_empty = false
+    map.with_value_mut(idx) { mut list =>
+        removed = sorted_edge_remove(mut list, rel, peer)
+        now_empty = list.is_empty()
+    }
+    if (now_empty) {
+        let _ = map.remove(key)
+    }
+    removed
+}
+
+priv fn edge_exists(rs: RelationStore, src: EntityId, rel: RelationId, dst: EntityId) -> bool {
+    if (rs.outgoing.get_view(src) is .Some(list)) {
+        let n = list.len()
+        for i in 0..n {
+            if (list[i].0 == rel && list[i].1 == dst) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Iterative DFS checking whether `src` is reachable from `dst` along outgoing `rel` edges.
+priv fn would_create_cycle(rs: RelationStore, src: EntityId, rel: RelationId, dst: EntityId) -> bool {
+    if (src == dst) {
+        return true
+    }
+    let stack: Vec<EntityId> = [dst]
+    let visited: Set<EntityId> = Set.new()
+    while (!stack.is_empty()) {
+        let cur = stack.pop() catch {
+            std.NotFound => break,
+        }
+        if (cur == src) {
+            return true
+        }
+        if (!visited.insert(cur)) {
+            continue
+        }
+        if (rs.outgoing.get_view(cur) is .Some(list)) {
+            let n = list.len()
+            for i in 0..n {
+                if (list[i].0 == rel && !visited.contains(list[i].1)) {
+                    stack.push(list[i].1)
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn remove_directed_edge(mut rs: RelationStore, src: EntityId, rel: RelationId, dst: EntityId, symmetric: bool) -> bool {
+    let removed = adj_remove_checked(mut rs.outgoing, src, rel, dst)
+    if (!removed) {
+        return false
+    }
+    let _ = adj_remove_checked(mut rs.incoming, dst, rel, src)
+    if (symmetric && src != dst) {
+        let _ = adj_remove_checked(mut rs.outgoing, dst, rel, src)
+        let _ = adj_remove_checked(mut rs.incoming, src, rel, dst)
+    }
+    rs.edge_count -= 1u64
+    if (rel.raw == REL_CHILD_OF) {
+        hierarchy_detach(mut rs, src, dst)
+    }
+    true
+}
+
+/// Atomically collects the transitive `Cascade` despawn closure rooted at `root` and verifies
+/// no `OnDelete = Fail` / `OnDeleteTarget = Fail` edge blocks deletion from outside the closure.
+priv fn collect_despawn_closure(w: World, root: EntityId) -> Vec<EntityId> fails { Error } {
+    let to_delete: Vec<EntityId> = [root]
+    let delete_set: Set<EntityId> = Set.new()
+    let _ = delete_set.insert(root)
+    let cursor: u64 = 0u64
+
+    while (cursor < to_delete.len()) {
+        let cur = to_delete[cursor]
+        cursor += 1u64
+
+        if (w.relations.outgoing.get_view(cur) is .Some(out_list)) {
+            let n = out_list.len()
+            for i in 0..n {
+                let rel = out_list[i].0
+                let dst = out_list[i].1
+                if (w.registry.relation(rel) is .Some(desc)) {
+                    if (desc.on_delete is CleanupPolicy.Cascade && !delete_set.contains(dst)) {
+                        let _ = delete_set.insert(dst)
+                        to_delete.push(dst)
+                    }
+                }
+            }
+        }
+        if (w.relations.incoming.get_view(cur) is .Some(in_list)) {
+            let n = in_list.len()
+            for i in 0..n {
+                let rel = in_list[i].0
+                let src = in_list[i].1
+                if (w.registry.relation(rel) is .Some(desc)) {
+                    if (desc.on_delete_target is CleanupPolicy.Cascade && !delete_set.contains(src)) {
+                        let _ = delete_set.insert(src)
+                        to_delete.push(src)
+                    }
+                }
+            }
+        }
+    }
+
+    for cur in to_delete {
+        if (w.relations.outgoing.get_view(cur) is .Some(out_list)) {
+            let n = out_list.len()
+            for i in 0..n {
+                let rel = out_list[i].0
+                let dst = out_list[i].1
+                if (!delete_set.contains(dst)) {
+                    if (w.registry.relation(rel) is .Some(desc)) {
+                        if (desc.on_delete is CleanupPolicy.Fail) {
+                            fail Error.DeleteBlocked { entity: cur }
+                        }
+                    }
+                }
+            }
+        }
+        if (w.relations.incoming.get_view(cur) is .Some(in_list)) {
+            let n = in_list.len()
+            for i in 0..n {
+                let rel = in_list[i].0
+                let src = in_list[i].1
+                if (!delete_set.contains(src)) {
+                    if (w.registry.relation(rel) is .Some(desc)) {
+                        if (desc.on_delete_target is CleanupPolicy.Fail) {
+                            fail Error.DeleteBlocked { entity: cur }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    to_delete
+}
+
+/// Removes all incident outgoing and incoming edges for `entity` and cleans up its hierarchy slot.
+priv fn detach_all_edges_for(mut w: World, entity: EntityId) {
+    let out_copy: Vec<(RelationId, EntityId)> = []
+    if (w.relations.outgoing.get_view(entity) is .Some(list)) {
+        let n = list.len()
+        for i in 0..n {
+            out_copy.push(list[i])
+        }
+    }
+    for edge in out_copy {
+        let sym = match w.registry.relation(edge.0) {
+            .Some(d) => d.symmetric,
+            .None => false,
+        }
+        let _ = remove_directed_edge(mut w.relations, entity, edge.0, edge.1, sym)
+    }
+
+    let in_copy: Vec<(RelationId, EntityId)> = []
+    if (w.relations.incoming.get_view(entity) is .Some(list)) {
+        let n = list.len()
+        for i in 0..n {
+            in_copy.push(list[i])
+        }
+    }
+    for edge in in_copy {
+        let sym = match w.registry.relation(edge.0) {
+            .Some(d) => d.symmetric,
+            .None => false,
+        }
+        let _ = remove_directed_edge(mut w.relations, edge.1, edge.0, entity, sym)
+    }
+
+    let idx = entity.index().to_u64()
+    if (idx < w.relations.hierarchy.len()) {
+        let d = w.relations.hierarchy[idx].depth
+        bucket_remove(mut w.relations, d, entity)
+        w.relations.hierarchy[idx] = HierarchyNode.empty()
+    }
+}
+
+/// Links `(src, rel, dst)`, enforcing `Acyclic`, `Exclusive`, `Symmetric`, and `ChildOf` depth invariants.
+/// Returns `true` if a new edge was inserted, or `false` if the edge already existed.
+pub fn World.link(mut w: World, src: EntityId, rel: RelationId, dst: EntityId) -> bool fails { Error } {
+    let _ = require_alive(w, src)?
+    let _ = require_alive(w, dst)?
+    let (exclusive, symmetric, acyclic, _, _) = require_relation_desc(w, rel)?
+
+    if (acyclic && src == dst) {
+        fail Error.CycleDetected { from: src, to: dst }
+    }
+    if (edge_exists(w.relations, src, rel, dst)) {
+        return false
+    }
+    if (acyclic && would_create_cycle(w.relations, src, rel, dst)) {
+        fail Error.CycleDetected { from: src, to: dst }
+    }
+
+    if (exclusive && !symmetric) {
+        let prev_targets: Vec<EntityId> = []
+        if (w.relations.outgoing.get_view(src) is .Some(list)) {
+            let n = list.len()
+            for i in 0..n {
+                if (list[i].0 == rel) {
+                    prev_targets.push(list[i].1)
+                }
+            }
+        }
+        for prev in prev_targets {
+            let _ = remove_directed_edge(mut w.relations, src, rel, prev, false)
+        }
+    }
+
+    let _ = adj_insert_checked(mut w.relations.outgoing, src, (rel, dst))
+    let _ = adj_insert_checked(mut w.relations.incoming, dst, (rel, src))
+    if (symmetric && src != dst) {
+        let _ = adj_insert_checked(mut w.relations.outgoing, dst, (rel, src))
+        let _ = adj_insert_checked(mut w.relations.incoming, src, (rel, dst))
+    }
+    w.relations.edge_count += 1u64
+
+    if (rel.raw == REL_CHILD_OF) {
+        hierarchy_attach(mut w.relations, src, dst)
+    }
+    true
+}
+
+/// Removes `(src, rel, dst)` and updates `Symmetric` mirror / `ChildOf` depths if present.
+pub fn World.unlink(mut w: World, src: EntityId, rel: RelationId, dst: EntityId) -> bool fails { Error } {
+    let _ = require_alive(w, src)?
+    let _ = require_alive(w, dst)?
+    let (_, symmetric, _, _, _) = require_relation_desc(w, rel)?
+    remove_directed_edge(mut w.relations, src, rel, dst, symmetric)
+}
+
+pub fn World.has_relation(w: World, src: EntityId, rel: RelationId, dst: EntityId) -> bool {
+    edge_exists(w.relations, src, rel, dst)
+}
+
+pub fn World.relation_targets(w: World, src: EntityId, rel: RelationId) -> Vec<EntityId> {
+    let out: Vec<EntityId> = []
+    if (w.relations.outgoing.get_view(src) is .Some(list)) {
+        let n = list.len()
+        for i in 0..n {
+            if (list[i].0 == rel) {
+                out.push(list[i].1)
+            }
+        }
+    }
+    out
+}
+
+pub fn World.relation_sources(w: World, rel: RelationId, dst: EntityId) -> Vec<EntityId> {
+    let out: Vec<EntityId> = []
+    if (w.relations.incoming.get_view(dst) is .Some(list)) {
+        let n = list.len()
+        for i in 0..n {
+            if (list[i].0 == rel) {
+                out.push(list[i].1)
+            }
+        }
+    }
+    out
+}
+
+pub fn World.edge_count(w: World) -> u64 {
+    w.relations.edge_count
+}
+
+pub fn World.parent_of(w: World, child: EntityId) -> Option<EntityId> {
+    if (!w.is_alive(child)) {
+        return .None
+    }
+    let idx = child.index().to_u64()
+    if (idx >= w.relations.hierarchy.len()) {
+        return .None
+    }
+    let p = w.relations.hierarchy[idx].parent
+    if (p.is_null()) { .None } else { .Some(p) }
+}
+
+pub fn World.children_of(w: World, parent: EntityId) -> Vec<EntityId> {
+    w.relation_sources(RelationId.new(REL_CHILD_OF), parent)
+}
+
+pub fn World.hierarchy_depth(w: World, entity: EntityId) -> u32 {
+    if (!w.is_alive(entity)) {
+        return 0u32
+    }
+    let idx = entity.index().to_u64()
+    if (idx >= w.relations.hierarchy.len()) {
+        return 0u32
+    }
+    w.relations.hierarchy[idx].depth
+}
+
+/// Iterates `ChildOf` hierarchy levels in strictly ascending depth order (zero recursion).
+/// Entities within each level are sorted ascending by `EntityId.raw`.
+pub fn World.for_each_depth_level(w: World, f: (u32, [EntityId]) -> ()) {
+    let n = w.relations.depth_buckets.len()
+    for d in 0..n {
+        let level = w.relations.depth_buckets[d].view_of()
+        if (!level.is_empty()) {
+            f(d.to_u32(), level)
+        }
+    }
+}
+
+// --- `IsA` Prefab Inheritance ---
+
+priv fn resolve_component_owner(w: World, id: EntityId, comp: ComponentId) -> Option<EntityId> {
+    if (!w.is_alive(id)) {
+        return .None
+    }
+    let queue: Vec<EntityId> = [id]
+    let visited: Set<EntityId> = Set.new()
+    let cursor: u64 = 0u64
+    let rel_isa = RelationId.new(REL_IS_A)
+
+    while (cursor < queue.len()) {
+        let cur = queue[cursor]
+        cursor += 1u64
+        if (!visited.insert(cur)) {
+            continue
+        }
+        if (w.is_alive(cur) && has_component_by_index(w, cur.index(), comp)) {
+            return .Some(cur)
+        }
+        if (w.relations.outgoing.get_view(cur) is .Some(list)) {
+            let n = list.len()
+            for i in 0..n {
+                if (list[i].0 == rel_isa && !visited.contains(list[i].1)) {
+                    queue.push(list[i].1)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn World.has_component_resolved(w: World, id: EntityId, comp: ComponentId) -> bool {
+    resolve_component_owner(w, id, comp) is .Some(_)
+}
+
+pub fn World.get_word_resolved(w: World, id: EntityId, comp: ComponentId) -> u64 fails { Error } {
+    let _ = require_alive(w, id)?
+    match resolve_component_owner(w, id, comp) {
+        .Some(owner) => w.get_word(owner, comp)?,
+        .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+    }
+}
+
+pub fn World.get_bytes_resolved(w: World, id: EntityId, comp: ComponentId) -> [u8] from { w } fails { Error } {
+    let _ = require_alive(w, id)?
+    match resolve_component_owner(w, id, comp) {
+        .Some(owner) => w.get_bytes(owner, comp)?,
+        .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+    }
+}
+
+pub fn World.get_blob_resolved(w: World, id: EntityId, comp: ComponentId) -> [u8] from { w } fails { Error } {
+    let _ = require_alive(w, id)?
+    match resolve_component_owner(w, id, comp) {
+        .Some(owner) => w.get_blob(owner, comp)?,
+        .None => fail Error.ComponentNotPresent { entity: id, component: comp },
+    }
+}
+
+/// Spawns a new entity linked via `(inst, IsA, prefab)` and copies every component on `prefab`
+/// carrying `COMP_FLAG_AUTO_OVERRIDE` onto `inst`.
+pub fn World.instantiate_prefab(mut w: World, prefab: EntityId) -> EntityId fails { Error } {
+    let _ = require_alive(w, prefab)?
+    let inst = w.spawn()
+    let _ = w.link(inst, RelationId.new(REL_IS_A), prefab)?
+
+    let auto_comps: Vec<(ComponentId, ColumnKind)> = []
+    let p_meta = w.entities[prefab.index().to_u64()]
+    let arch_idx = p_meta.archetype_id.to_u64()
+    let nc = w.archetypes[arch_idx].components.len()
+    for ci in 0..nc {
+        let cid = w.archetypes[arch_idx].components[ci]
+        if (w.registry.component(cid) is .Some(desc)) {
+            if (desc.flags.is_auto_override()) {
+                auto_comps.push((cid, desc.layout))
+            }
+        }
+    }
+    let ns = w.sparse_stores.len()
+    for si in 0..ns {
+        let cid = w.sparse_stores[si].component_id
+        if (w.sparse_stores[si].contains(prefab.index())) {
+            if (w.registry.component(cid) is .Some(desc)) {
+                if (desc.flags.is_auto_override()) {
+                    auto_comps.push((cid, desc.layout))
+                }
+            }
+        }
+    }
+
+    for (cid, layout) in auto_comps {
+        match layout {
+            ColumnKind.Tag => w.add_tag(inst, cid)?,
+            ColumnKind.Words => {
+                let v = w.get_word(prefab, cid)?
+                w.set_word(inst, cid, v)?
+            },
+            ColumnKind.Bytes { .. } => {
+                let owned: Vec<u8> = []
+                let src = w.get_bytes(prefab, cid)?
+                owned.reserve(src.len())
+                for b in src {
+                    owned.push(b)
+                }
+                w.set_bytes(inst, cid, owned.view_of())?
+            },
+            ColumnKind.Blobs => {
+                let owned: Vec<u8> = []
+                let src = w.get_blob(prefab, cid)?
+                owned.reserve(src.len())
+                for b in src {
+                    owned.push(b)
+                }
+                w.set_blob(inst, cid, owned.view_of())?
+            },
+        }
+    }
+    inst
+}
+
+/// Hydrates a `World` from snapshot entities and edges.
+pub fn World.from_snapshot_with_edges(
+    move registry: Registry,
+    tick: u64,
+    entities: Vec<SnapshotEntity>,
+    edges: Vec<SnapshotEdge>,
+) -> World fails { Error } {
+    let w = World.from_snapshot(move registry, tick, entities)?
+    for e in edges {
+        let _ = w.link(e.src, e.rel, e.dst)?
+    }
+    w
+}
+
+/// Returns the transitive `Cascade` despawn closure for `id`, checking `Fail` policies.
+pub fn World.despawn_closure(w: World, id: EntityId) -> Vec<EntityId> fails { Error } {
+    let _ = require_alive(w, id)?
+    collect_despawn_closure(w, id)?
+}
+
+priv fn snapshot_edge_less(a: SnapshotEdge, b: SnapshotEdge) -> bool {
+    if (a.rel.raw != b.rel.raw) {
+        a.rel.raw < b.rel.raw
+    } else if (a.src.raw != b.src.raw) {
+        a.src.raw < b.src.raw
+    } else {
+        a.dst.raw < b.dst.raw
+    }
+}
+
+priv fn sorted_insert_snapshot_edge(mut list: Vec<SnapshotEdge>, edge: SnapshotEdge) {
+    let n = list.len()
+    for i in 0..n {
+        let cur = list[i]
+        if (cur == edge) {
+            return
+        }
+        if (snapshot_edge_less(edge, cur)) {
+            list.push(edge)
+            let j = list.len() - 1u64
+            while (j > i) {
+                list.swap(j, j - 1u64)
+                j -= 1u64
+            }
+            return
+        }
+    }
+    list.push(edge)
+}
+
+/// Returns all incident outgoing and incoming edges of `id` in deterministic sorted order.
+/// Symmetric mirrored edges are canonicalized to `src.raw <= dst.raw`.
+pub fn World.entity_edges(w: World, id: EntityId) -> Vec<SnapshotEdge> fails { Error } {
+    let _ = require_alive(w, id)?
+    let out: Vec<SnapshotEdge> = []
+    if (w.relations.outgoing.get_view(id) is .Some(list)) {
+        let n = list.len()
+        for i in 0..n {
+            let rel = list[i].0
+            let dst = list[i].1
+            let sym = match w.registry.relation(rel) {
+                .Some(d) => d.symmetric,
+                .None => false,
+            }
+            if (sym && id.raw > dst.raw) {
+                sorted_insert_snapshot_edge(mut out, SnapshotEdge { src: dst, rel, dst: id })
+            } else {
+                sorted_insert_snapshot_edge(mut out, SnapshotEdge { src: id, rel, dst })
+            }
+        }
+    }
+    if (w.relations.incoming.get_view(id) is .Some(list)) {
+        let n = list.len()
+        for i in 0..n {
+            let rel = list[i].0
+            let src = list[i].1
+            let sym = match w.registry.relation(rel) {
+                .Some(d) => d.symmetric,
+                .None => false,
+            }
+            if (sym && src.raw > id.raw) {
+                sorted_insert_snapshot_edge(mut out, SnapshotEdge { src: id, rel, dst: src })
+            } else {
+                sorted_insert_snapshot_edge(mut out, SnapshotEdge { src, rel, dst: id })
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,124 @@
+namespace cells.net
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn column_ring_cycle_zero_alloc(
+    mut ring: ColumnRing,
+    tick: u64,
+    src: [u8],
+    mut dst: [u8],
+) -> u64 fails { cells.Error } {
+    ring.capture_bytes(tick, src)?
+    ring.restore_bytes(tick, mut dst)?
+}
+
+test "net package links core" {
+    assert core_version() == "0.0.1"
+}
+
+test "net: selective rollback checksum and RollbackRing restore" {
+    let w = cells.World.new()
+    let c_rb = w.register_component(cells.ComponentSpec {
+        key: "rb",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_ROLLBACK),
+    })?
+    let c_local = w.register_component(cells.ComponentSpec {
+        key: "local",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_LOCAL),
+    })?
+
+    let e = w.spawn()
+    w.set_word(e, c_rb, 10u64)?
+    w.set_word(e, c_local, 100u64)?
+
+    let ring = RollbackRing.new(4u64)?
+    ring.capture(w)?
+    let hash_t1 = rollback_checksum(w)?
+    let tick_t1 = w.tick
+
+    // Non-rollback mutation does not alter rollback_checksum.
+    w.set_word(e, c_local, 999u64)?
+    assert rollback_checksum(w)? == hash_t1
+
+    // Rollback mutation alters checksum and reverts cleanly on restore without touching c_local.
+    let _ = w.advance_tick()
+    w.set_word(e, c_rb, 55u64)?
+    assert rollback_checksum(w)? != hash_t1
+
+    ring.restore(mut w, tick_t1)?
+    assert w.tick == tick_t1
+    assert w.get_word(e, c_rb)? == 10u64
+    assert w.get_word(e, c_local)? == 999u64
+    assert rollback_checksum(w)? == hash_t1
+
+    // Zero-alloc ColumnRing round-trip.
+    let col_ring = ColumnRing.new(8u64, 16u64)?
+    let src: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let dst: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let len = column_ring_cycle_zero_alloc(mut col_ring, 3u64, src, mut dst)?
+    assert len == 4u64
+    assert dst[0] == 1u8 && dst[3] == 4u8
+}
+
+test "net: delta baseline, dirty-bitmask update, and replica parity" {
+    let reg_s = cells.Registry.new()
+    let c_rep = reg_s.register_component(cells.ComponentSpec {
+        key: "rep_w",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_REPLICATED),
+    })?
+    let reg_c = cells.Registry.new()
+    let _ = reg_c.register_component(cells.ComponentSpec {
+        key: "rep_w",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_REPLICATED),
+    })?
+
+    let server = cells.World.with_registry(move reg_s)
+    let client = cells.World.with_registry(move reg_c)
+
+    let e1 = server.spawn()
+    let e2 = server.spawn()
+    server.set_word(e1, c_rep, 10u64)?
+    server.set_word(e2, c_rep, 20u64)?
+
+    let tracker = DeltaTracker.new()
+    let baseline = tracker.build_delta(server, 1u64)?
+    assert baseline.changes.len() == 2u64
+    apply_delta(mut client, baseline)?
+    tracker.ack(1u64, server.tick)
+    assert full_checksum(server)? == full_checksum(client)?
+
+    // Next tick mutates only e2; delta must emit only 1 change.
+    server.clear_all_dirty_masks()
+    let _ = server.advance_tick()
+    server.set_word(e2, c_rep, 99u64)?
+    let inc = tracker.build_delta(server, 1u64)?
+    assert inc.changes.len() == 1u64
+    assert inc.changes[0].entity == e2
+    apply_delta(mut client, inc)?
+    assert full_checksum(server)? == full_checksum(client)?
+    assert client.get_word(e2, c_rep)? == 99u64
+}
+
+test "net: HistoryRing bounded wrap-around and candidate rewind" {
+    let hr = HistoryRing.new(3u64)?
+    hr.record(10u32, PoseSample { tick: 1u64, x: 1i32, y: 0i32, z: 0i32 })
+    hr.record(10u32, PoseSample { tick: 2u64, x: 2i32, y: 0i32, z: 0i32 })
+    hr.record(10u32, PoseSample { tick: 4u64, x: 4i32, y: 0i32, z: 0i32 })
+    hr.record(10u32, PoseSample { tick: 6u64, x: 6i32, y: 0i32, z: 0i32 }) // evicts tick 1
+    assert hr.sample_at(10u32, 1u64) is .None
+    assert hr.sample_at(10u32, 3u64) == .Some(PoseSample { tick: 2u64, x: 2i32, y: 0i32, z: 0i32 })
+    assert hr.sample_at(10u32, 6u64) == .Some(PoseSample { tick: 6u64, x: 6i32, y: 0i32, z: 0i32 })
+
+    let rewound = hr.rewind_candidates([10u32, 99u32], 5u64)
+    assert rewound.len() == 1u64
+    assert rewound[0].0 == 10u32
+    assert rewound[0].1.x == 4i32
+    assert hr.remove(10u32)
+}

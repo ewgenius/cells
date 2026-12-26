@@ -1,0 +1,127 @@
+namespace cells
+
+@derive(Copy)
+priv struct SpikeCounter {
+    pub value: u64
+}
+
+priv fn double_u64(x: u64) -> u64 {
+    x * 2
+}
+
+priv fn add_ten_u64(x: u64) -> u64 {
+    x + 10
+}
+
+priv fn bump_counter(mut c: SpikeCounter, delta: u64) -> bool {
+    c.value += delta
+    true
+}
+
+@derive(Copy)
+priv struct PureHook {
+    pub f: fn(u64) -> u64
+}
+
+@derive(Copy)
+priv struct MutHook {
+    pub f: fn(mut SpikeCounter, u64) -> bool
+}
+
+test "phase0 spike: fn pointers in struct fields and vec" {
+    let hooks: Vec<PureHook> = [
+        PureHook { f: double_u64 },
+        PureHook { f: add_ten_u64 },
+    ]
+    let acc: u64 = 5
+    for h in hooks {
+        let f = h.f
+        acc = f(acc)
+    }
+    assert acc == 20
+
+    let mh = MutHook { f: bump_counter }
+    let counter = SpikeCounter { value: 7 }
+    let mf = mh.f
+    let ok = mf(mut counter, 3)
+    assert ok
+    assert counter.value == 10
+}
+
+priv fn simd_step_bytes(mut pos: buf<u8>, vel: buf<u8>, dt: f32, count: u64) {
+    let dt_v = std.simd.f32x8.splat(dt)
+    let vel_view = std.buf.view_of(vel)
+    let i: u64 = 0
+    while (i + 8 <= count) {
+        let at = i * 4
+        let p = std.simd.f32x8.load(std.buf.view_of(pos), at)
+        let v = std.simd.f32x8.load(vel_view, at)
+        let next = std.simd.f32x8.fma(v, dt_v, p)
+        let pos_mut = std.buf.view_of_mut(mut pos)
+        std.simd.f32x8.store(next, mut pos_mut, at)
+        i += 8
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_simd_bytes_zero_alloc(mut pos: buf<u8>, vel: buf<u8>, dt: f32, count: u64) {
+    simd_step_bytes(mut pos, vel, dt, count)
+}
+
+test "phase0 spike: simd f32x8 on buf<u8> column" {
+    let count: u64 = 64
+    let byte_len: u64 = count * 4
+    let pos = std.buf.filled(byte_len, 0u8)
+    let vel = std.buf.filled(byte_len, 0u8)
+    for i in 0..count {
+        let at = i * 4
+        std.bytes.store_u32_le(mut pos, at, std.f32.to_bits(i.to_f32()))
+        std.bytes.store_u32_le(mut vel, at, std.f32.to_bits(2.0f32))
+    }
+
+    run_simd_bytes_zero_alloc(mut pos, vel, 0.5f32, count)
+
+    let pos_view = std.buf.view_of(pos)
+    for i in 0..count {
+        let got = std.f32.from_bits(std.bytes.load_u32_le(pos_view, i * 4))
+        let want = i.to_f32() + 1.0f32
+        assert got == want
+    }
+}
+
+@derive(Copy, std.SoA)
+priv struct SimVec2 {
+    pub x: f32
+    pub y: f32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_simd_soa_zero_alloc(mut soa: SimVec2.SoA, dx: f32, dy: f32) {
+    let n = soa.len()
+    let dx_v = std.simd.f32x8.splat(dx)
+    let dy_v = std.simd.f32x8.splat(dy)
+    let v = soa.view_of_mut()
+    let i: u64 = 0
+    while (i + 8 <= n) {
+        let xs = std.simd.f32x8.load_slice(v.x, i)
+        let ys = std.simd.f32x8.load_slice(v.y, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(xs, dx_v), mut v.x, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(ys, dy_v), mut v.y, i)
+        i += 8
+    }
+}
+
+test "phase0 spike: simd f32x8 on derived SoA" {
+    let soa = SimVec2.SoA.with_capacity(64)
+    for i in 0..64 {
+        soa.push(SimVec2 { x: i.to_f32(), y: (i * 2).to_f32() })
+    }
+
+    run_simd_soa_zero_alloc(mut soa, 1.5f32, -0.5f32)
+
+    let ro = soa.view_of()
+    for i in 0..64 {
+        assert ro.x[i] == i.to_f32() + 1.5f32
+        assert ro.y[i] == (i * 2).to_f32() - 0.5f32
+    }
+}

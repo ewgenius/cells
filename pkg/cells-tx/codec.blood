@@ -1,0 +1,345 @@
+namespace cells.tx
+
+priv fn push_u8(mut out: buf<u8>, v: u8) {
+    std.buf.push(mut out, v)
+}
+
+priv fn push_u32(mut out: buf<u8>, v: u32) {
+    std.buf.push_le(mut out, v.to_u64(), 4u64)
+}
+
+priv fn push_u64(mut out: buf<u8>, v: u64) {
+    std.buf.push_le(mut out, v, 8u64)
+}
+
+priv fn push_bytes_lp(mut out: buf<u8>, bytes: [u8]) {
+    let n = bytes.len()
+    push_u64(mut out, n)
+    if (n > 0u64) {
+        let off = std.buf.len(out)
+        std.buf.reserve(mut out, n)
+        for _ in 0..n {
+            std.buf.push(mut out, 0u8)
+        }
+        std.buf.copy_from_slice(mut out, off, bytes, 0u64, n)
+    }
+}
+
+priv fn push_str_lp(mut out: buf<u8>, s: str) {
+    let n = s.len()
+    push_u64(mut out, n)
+    if (n > 0u64) {
+        std.buf.push_str(mut out, s)
+    }
+}
+
+priv fn read_u8(bytes: [u8], mut at: u64) -> u8 fails { Error } {
+    if (at >= bytes.len()) {
+        fail Error.MalformedCodec { at }
+    }
+    let v = bytes[at]
+    at += 1u64
+    v
+}
+
+priv fn read_u32(bytes: [u8], mut at: u64) -> u32 fails { Error } {
+    if (at > bytes.len() || 4u64 > bytes.len() - at) {
+        fail Error.MalformedCodec { at }
+    }
+    let v = std.bytes.load_u32_le(bytes, at)
+    at += 4u64
+    v
+}
+
+priv fn read_u64(bytes: [u8], mut at: u64) -> u64 fails { Error } {
+    if (at > bytes.len() || 8u64 > bytes.len() - at) {
+        fail Error.MalformedCodec { at }
+    }
+    let v = std.bytes.load_u64_le(bytes, at)
+    at += 8u64
+    v
+}
+
+priv fn read_bool(bytes: [u8], mut at: u64) -> bool fails { Error } {
+    match read_u8(bytes, mut at)? {
+        0u8 => false,
+        1u8 => true,
+        _ => fail Error.MalformedCodec { at: at - 1u64 },
+    }
+}
+
+priv fn read_bytes_lp(bytes: [u8], mut at: u64) -> Vec<u8> fails { Error } {
+    let n = read_u64(bytes, mut at)?
+    if (at > bytes.len() || n > bytes.len() - at) {
+        fail Error.MalformedCodec { at }
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(bytes[at + i])
+    }
+    at += n
+    out
+}
+
+priv fn read_str_lp(bytes: [u8], mut at: u64) -> str fails { Error } {
+    let raw = read_bytes_lp(bytes, mut at)?
+    std.text.from_utf8_slice(raw.view_of()) catch {
+        std.Malformed { .. } => fail Error.MalformedCodec { at },
+    }
+}
+
+priv fn encode_payload(mut out: buf<u8>, p: cells.SnapshotPayload) {
+    match p {
+        cells.SnapshotPayload.Tag => push_u8(mut out, 0u8),
+        cells.SnapshotPayload.Word { value } => {
+            push_u8(mut out, 1u8)
+            push_u64(mut out, value)
+        },
+        cells.SnapshotPayload.Bytes { data } => {
+            push_u8(mut out, 2u8)
+            push_bytes_lp(mut out, data.view_of())
+        },
+        cells.SnapshotPayload.Blob { data } => {
+            push_u8(mut out, 3u8)
+            push_bytes_lp(mut out, data.view_of())
+        },
+    }
+}
+
+priv fn decode_payload(bytes: [u8], mut at: u64) -> cells.SnapshotPayload fails { Error } {
+    let tag_at = at
+    match read_u8(bytes, mut at)? {
+        0u8 => cells.SnapshotPayload.Tag,
+        1u8 => cells.SnapshotPayload.Word { value: read_u64(bytes, mut at)? },
+        2u8 => cells.SnapshotPayload.Bytes { data: read_bytes_lp(bytes, mut at)? },
+        3u8 => cells.SnapshotPayload.Blob { data: read_bytes_lp(bytes, mut at)? },
+        _ => fail Error.MalformedCodec { at: tag_at },
+    }
+}
+
+priv fn encode_inverse_op(mut out: buf<u8>, op: InverseOp) {
+    match op {
+        InverseOp.Despawn { entity } => {
+            push_u8(mut out, 0u8)
+            push_u64(mut out, entity.raw)
+        },
+        InverseOp.RestoreEntity { entity, components } => {
+            push_u8(mut out, 1u8)
+            push_u64(mut out, entity.raw)
+            push_u64(mut out, components.len())
+            for sc in components {
+                push_u32(mut out, sc.id.raw)
+                push_u8(mut out, if (sc.enabled) { 1u8 } else { 0u8 })
+                encode_payload(mut out, sc.payload)
+            }
+        },
+        InverseOp.RestoreComponent { entity, comp, payload, enabled } => {
+            push_u8(mut out, 2u8)
+            push_u64(mut out, entity.raw)
+            push_u32(mut out, comp.raw)
+            push_u8(mut out, if (enabled) { 1u8 } else { 0u8 })
+            encode_payload(mut out, payload)
+        },
+        InverseOp.RemoveComponent { entity, comp } => {
+            push_u8(mut out, 3u8)
+            push_u64(mut out, entity.raw)
+            push_u32(mut out, comp.raw)
+        },
+        InverseOp.SetEnabled { entity, comp, enabled } => {
+            push_u8(mut out, 4u8)
+            push_u64(mut out, entity.raw)
+            push_u32(mut out, comp.raw)
+            push_u8(mut out, if (enabled) { 1u8 } else { 0u8 })
+        },
+        InverseOp.Link { src, rel, dst } => {
+            push_u8(mut out, 5u8)
+            push_u64(mut out, src.raw)
+            push_u32(mut out, rel.raw)
+            push_u64(mut out, dst.raw)
+        },
+        InverseOp.Unlink { src, rel, dst } => {
+            push_u8(mut out, 6u8)
+            push_u64(mut out, src.raw)
+            push_u32(mut out, rel.raw)
+            push_u64(mut out, dst.raw)
+        },
+        InverseOp.SetResource { key, data } => {
+            push_u8(mut out, 7u8)
+            push_str_lp(mut out, key)
+            push_bytes_lp(mut out, data.view_of())
+        },
+        InverseOp.RemoveResource { key } => {
+            push_u8(mut out, 8u8)
+            push_str_lp(mut out, key)
+        },
+    }
+}
+
+priv fn decode_inverse_op(bytes: [u8], mut at: u64) -> InverseOp fails { Error } {
+    let tag_at = at
+    match read_u8(bytes, mut at)? {
+        0u8 => InverseOp.Despawn { entity: cells.EntityId.from_raw(read_u64(bytes, mut at)?) },
+        1u8 => {
+            let entity = cells.EntityId.from_raw(read_u64(bytes, mut at)?)
+            let count = read_u64(bytes, mut at)?
+            let components: Vec<cells.SnapshotComponent> = Vec.with_capacity(count)
+            for _ in 0..count {
+                let id = cells.ComponentId.new(read_u32(bytes, mut at)?)
+                let enabled = read_bool(bytes, mut at)?
+                let payload = decode_payload(bytes, mut at)?
+                components.push(cells.SnapshotComponent { id, payload, enabled })
+            }
+            InverseOp.RestoreEntity { entity, components }
+        },
+        2u8 => {
+            let entity = cells.EntityId.from_raw(read_u64(bytes, mut at)?)
+            let comp = cells.ComponentId.new(read_u32(bytes, mut at)?)
+            let enabled = read_bool(bytes, mut at)?
+            let payload = decode_payload(bytes, mut at)?
+            InverseOp.RestoreComponent { entity, comp, payload, enabled }
+        },
+        3u8 => InverseOp.RemoveComponent {
+            entity: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
+            comp: cells.ComponentId.new(read_u32(bytes, mut at)?),
+        },
+        4u8 => InverseOp.SetEnabled {
+            entity: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
+            comp: cells.ComponentId.new(read_u32(bytes, mut at)?),
+            enabled: read_bool(bytes, mut at)?,
+        },
+        5u8 => InverseOp.Link {
+            src: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
+            rel: cells.RelationId.new(read_u32(bytes, mut at)?),
+            dst: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
+        },
+        6u8 => InverseOp.Unlink {
+            src: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
+            rel: cells.RelationId.new(read_u32(bytes, mut at)?),
+            dst: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
+        },
+        7u8 => InverseOp.SetResource {
+            key: read_str_lp(bytes, mut at)?,
+            data: read_bytes_lp(bytes, mut at)?,
+        },
+        8u8 => InverseOp.RemoveResource {
+            key: read_str_lp(bytes, mut at)?,
+        },
+        _ => fail Error.MalformedCodec { at: tag_at },
+    }
+}
+
+priv fn encode_stacks(mut out: buf<u8>, stacks: Map<ActorId, Vec<UndoEntry>>) {
+    let actors = stacks.keys()
+    actors.sort()
+    push_u64(mut out, actors.len())
+    for actor in actors {
+        push_u64(mut out, actor.raw)
+        if (stacks.get_view(actor) is .Some(entries)) {
+            let en = entries.len()
+            push_u64(mut out, en)
+            for ei in 0..en {
+                let entry = entries[ei]
+                match entry.turn {
+                    .Some(t) => {
+                        push_u8(mut out, 1u8)
+                        push_u64(mut out, t.raw)
+                    },
+                    .None => push_u8(mut out, 0u8),
+                }
+                let sn = entry.steps.len()
+                push_u64(mut out, sn)
+                for si in 0..sn {
+                    encode_inverse_op(mut out, entry.steps[si])
+                }
+            }
+        } else {
+            push_u64(mut out, 0u64)
+        }
+    }
+}
+
+priv fn decode_stacks(bytes: [u8], mut at: u64) -> Map<ActorId, Vec<UndoEntry>> fails { Error } {
+    let map: Map<ActorId, Vec<UndoEntry>> = Map.new()
+    let actor_count = read_u64(bytes, mut at)?
+    for _ in 0..actor_count {
+        let actor = ActorId.new(read_u64(bytes, mut at)?)
+        let entry_count = read_u64(bytes, mut at)?
+        let entries: Vec<UndoEntry> = Vec.with_capacity(entry_count)
+        for _ in 0..entry_count {
+            let has_turn = read_bool(bytes, mut at)?
+            let turn: Option<TurnId> = if (has_turn) {
+                .Some(TurnId.new(read_u64(bytes, mut at)?))
+            } else {
+                .None
+            }
+            let step_count = read_u64(bytes, mut at)?
+            let steps: Vec<InverseOp> = Vec.with_capacity(step_count)
+            for _ in 0..step_count {
+                steps.push(decode_inverse_op(bytes, mut at)?)
+            }
+            entries.push(UndoEntry { turn, steps })
+        }
+        map.insert(actor, entries)
+    }
+    map
+}
+
+/// Deterministically encodes a `Journal` (sorted by `OpId` and `ActorId`).
+pub fn encode_journal(j: Journal) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new()
+    let magic: [u8; 4] = b"CTXJ"
+    for b in magic {
+        push_u8(mut out, b)
+    }
+    push_u8(mut out, 1u8)
+
+    let seen_slice = j.seen_ops.items_view()
+    let seen: Vec<OpId> = Vec.with_capacity(seen_slice.len())
+    for oid in seen_slice {
+        seen.push(oid)
+    }
+    seen.sort()
+    push_u64(mut out, seen.len())
+    for oid in seen {
+        push_u64(mut out, oid.raw)
+    }
+
+    encode_stacks(mut out, j.undo_stacks)
+    encode_stacks(mut out, j.redo_stacks)
+
+    let n = std.buf.len(out)
+    let vec: Vec<u8> = Vec.with_capacity(n)
+    let v = std.buf.view_of(out)
+    for i in 0..n {
+        vec.push(v[i])
+    }
+    vec
+}
+
+/// Strictly decodes a `Journal` produced by `encode_journal`.
+pub fn decode_journal(bytes: [u8]) -> Journal fails { Error } {
+    if (bytes.len() < 5u64) {
+        fail Error.MalformedCodec { at: 0u64 }
+    }
+    let magic: [u8; 4] = b"CTXJ"
+    for i in 0..4 {
+        if (bytes[i] != magic[i]) {
+            fail Error.MalformedCodec { at: i }
+        }
+    }
+    if (bytes[4] != 1u8) {
+        fail Error.MalformedCodec { at: 4u64 }
+    }
+    let at: u64 = 5u64
+    let seen_count = read_u64(bytes, mut at)?
+    let seen_ops: Set<OpId> = Set.new()
+    for _ in 0..seen_count {
+        let _ = seen_ops.insert(OpId.new(read_u64(bytes, mut at)?))
+    }
+    let undo_stacks = decode_stacks(bytes, mut at)?
+    let redo_stacks = decode_stacks(bytes, mut at)?
+    if (at != bytes.len()) {
+        fail Error.MalformedCodec { at }
+    }
+    Journal { seen_ops, undo_stacks, redo_stacks }
+}

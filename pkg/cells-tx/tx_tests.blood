@@ -1,0 +1,256 @@
+namespace cells.tx
+
+priv fn block_actor_2(w: cells.World, actor: ActorId) -> Option<str> {
+    let _ = w
+    if (actor == ActorId.new(2u64)) {
+        .Some("actor blocked")
+    } else {
+        .None
+    }
+}
+
+test "tx package links core" {
+    assert core_version() == "0.0.1"
+}
+
+test "tx: strict Scope parsing and flag mapping" {
+    assert Scope.from_str("replicated")? == Scope.Replicated
+    assert Scope.from_str("presence")? == Scope.Presence
+    assert Scope.from_str("local")? == Scope.Local
+    assert Scope.Replicated.is_persisted()
+    assert Scope.Replicated.is_undoable()
+    assert Scope.Presence.is_synced()
+    assert !Scope.Presence.is_persisted()
+    assert !Scope.Presence.is_undoable()
+    assert !Scope.Local.is_synced()
+
+    let bad = try {
+        let _ = Scope.from_str("bogus")?
+        false
+    } catch {
+        Error.InvalidEnum { value } => value == "bogus",
+        other => fail other,
+    }
+    assert bad
+}
+
+test "tx: multi-op turn undo/redo, redo-step reversal, and changed_tick" {
+    let w = cells.World.new()
+    let c_val = w.register_component(cells.ComponentSpec {
+        key: "val",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    })?
+    let c_bytes = w.register_component(cells.ComponentSpec {
+        key: "bytes",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 },
+    })?
+    let child_of = cells.RelationId.new(cells.REL_CHILD_OF)
+    let root = w.spawn()
+    let j = Journal.new()
+    let actor = ActorId.new(1u64)
+    let turn = TurnId.new(10u64)
+
+    // Turn 10 part 1: Spawn
+    let r1 = j.apply(mut w, Request {
+        op_id: OpId.new(1u64),
+        actor,
+        turn: .Some(turn),
+        ops: [Op.Spawn],
+    })?
+    assert r1.applied
+    let e = r1.spawned[0]
+
+    // Idempotent replay of OpId(1) does nothing.
+    let replay = j.apply(mut w, Request {
+        op_id: OpId.new(1u64),
+        actor,
+        turn: .Some(turn),
+        ops: [Op.Spawn],
+    })?
+    assert !replay.applied
+    assert w.live_count() == 2u64
+
+    // Turn 10 part 2: SetWord + SetBytes + Link coalesced into same turn.
+    let b4: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let _ = j.apply(mut w, Request {
+        op_id: OpId.new(2u64),
+        actor,
+        turn: .Some(turn),
+        ops: [
+            Op.SetWord { entity: e, comp: c_val, value: 42u64 },
+            Op.SetBytes { entity: e, comp: c_bytes, data: b4 },
+            Op.Link { src: e, rel: child_of, dst: root },
+        ],
+    })?
+    assert j.undo_depth(actor) == 1u64
+
+    // Undo whole turn.
+    j.undo(mut w, actor)?
+    assert !w.is_alive(e)
+    assert !w.has_relation(e, child_of, root)
+    assert j.undo_depth(actor) == 0u64
+    assert j.redo_depth(actor) == 1u64
+
+    // Redo whole turn — verifies redo steps were reversed (Spawn runs before SetWord/Link!).
+    j.redo(mut w, actor)?
+    assert w.is_alive(e)
+    assert w.get_word(e, c_val)? == 42u64
+    assert w.get_bytes(e, c_bytes)?[3] == 4u8
+    assert w.has_relation(e, child_of, root)
+
+    // Despawn cascade undo -> redo updates changed_tick on restore.
+    let t_before = w.tick
+    let _ = j.apply(mut w, Request {
+        op_id: OpId.new(3u64),
+        actor,
+        turn: .Some(TurnId.new(11u64)),
+        ops: [Op.Despawn { entity: root }],
+    })?
+    assert !w.is_alive(root)
+    assert !w.is_alive(e)
+    j.undo(mut w, actor)?
+    assert w.is_alive(root)
+    assert w.is_alive(e)
+    assert w.has_relation(e, child_of, root)
+    assert w.get_word(e, c_val)? == 42u64
+    assert w.component_changed_tick(e, c_val)? > t_before
+
+    j.redo(mut w, actor)?
+    assert !w.is_alive(root)
+    assert !w.is_alive(e)
+}
+
+test "tx: multi-actor isolation, 3-scope atomicity, and symmetric guard" {
+    let w = cells.World.new()
+    let c_rep = w.register_component(cells.ComponentSpec {
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_REPLICATED),
+    })?
+    let c_pres = w.register_component(cells.ComponentSpec {
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_PRESENCE),
+    })?
+    let e = w.spawn()
+    let j = Journal.new()
+    let a1 = ActorId.new(1u64)
+    let a2 = ActorId.new(2u64)
+
+    let _ = j.apply(mut w, Request {
+        op_id: OpId.new(10u64),
+        actor: a1,
+        turn: .None,
+        ops: [Op.SetWord { entity: e, comp: c_rep, value: 100u64 }],
+    })?
+    // Presence op is not recorded on undo stack.
+    let _ = j.apply(mut w, Request {
+        op_id: OpId.new(11u64),
+        actor: a1,
+        turn: .None,
+        ops: [Op.SetWord { entity: e, comp: c_pres, value: 777u64 }],
+    })?
+    assert j.undo_depth(a1) == 1u64
+
+    // Failed batch rolls back BOTH Replicated and Presence writes atomically.
+    let dead = cells.EntityId.from_parts(999u32, 1u32)
+    let failed = try {
+        let _ = j.apply(mut w, Request {
+            op_id: OpId.new(12u64),
+            actor: a1,
+            turn: .None,
+            ops: [
+                Op.SetWord { entity: e, comp: c_pres, value: 888u64 },
+                Op.SetWord { entity: dead, comp: c_rep, value: 1u64 },
+            ],
+        })?
+        false
+    } catch {
+        Error.Core { .. } => true,
+        other => fail other,
+    }
+    assert failed
+    assert !j.has_seen_op(OpId.new(12u64))
+    assert w.get_word(e, c_pres)? == 777u64
+
+    // Symmetric guard rejects actor 2 on apply AND undo.
+    let g_apply = try {
+        let _ = j.apply_guarded(mut w, Request {
+            op_id: OpId.new(13u64),
+            actor: a2,
+            turn: .None,
+            ops: [Op.SetWord { entity: e, comp: c_rep, value: 200u64 }],
+        }, block_actor_2)?
+        false
+    } catch {
+        Error.GuardRejected { .. } => true,
+        other => fail other,
+    }
+    assert g_apply
+
+    let _ = j.apply(mut w, Request {
+        op_id: OpId.new(14u64),
+        actor: a2,
+        turn: .None,
+        ops: [Op.SetWord { entity: e, comp: c_rep, value: 200u64 }],
+    })?
+    let g_undo = try {
+        j.undo_guarded(mut w, a2, block_actor_2)?
+        false
+    } catch {
+        Error.GuardRejected { .. } => true,
+        other => fail other,
+    }
+    assert g_undo
+    assert j.undo_depth(a2) == 1u64
+
+    // Actor 1 undo does not touch actor 2's undo stack.
+    j.undo(mut w, a1)?
+    assert j.undo_depth(a1) == 0u64
+    assert j.undo_depth(a2) == 1u64
+}
+
+test "tx: overlay fallback and deterministic journal codec" {
+    let fallback = cells.World.new()
+    let active = cells.World.new()
+    let c_w = fallback.register_component(cells.ComponentSpec {
+        key: "w",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    })?
+    let c_w2 = active.register_component(cells.ComponentSpec {
+        key: "w",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    })?
+    let _ = fallback.spawn()
+    let e0 = fallback.spawn()
+    let e1 = active.spawn()
+    fallback.set_word(e0, c_w, 55u64)?
+    active.set_word(e1, c_w2, 99u64)?
+    fallback.set_resource("shared", "base")
+
+    assert overlay_is_alive(active, fallback, e0)
+    assert overlay_get_word(active, fallback, e0, c_w)? == 55u64
+    assert overlay_get_word(active, fallback, e1, c_w2)? == 99u64
+    assert overlay_get_resource(active, fallback, "shared") is .Some(rv) && std.text.from_utf8_slice(rv)? == "base"
+    assert overlay_live_entities(active, fallback).len() == 2u64
+
+    let j = Journal.new()
+    let _ = j.apply(mut active, Request {
+        op_id: OpId.new(42u64),
+        actor: ActorId.new(7u64),
+        turn: .Some(TurnId.new(3u64)),
+        ops: [Op.SetWord { entity: e1, comp: c_w2, value: 123u64 }],
+    })?
+    let enc1 = encode_journal(j)
+    let dec = decode_journal(enc1.view_of())?
+    let enc2 = encode_journal(dec)
+    assert enc1 == enc2
+    assert dec.has_seen_op(OpId.new(42u64))
+    assert dec.undo_depth(ActorId.new(7u64)) == 1u64
+    dec.undo(mut active, ActorId.new(7u64))?
+    assert active.get_word(e1, c_w2)? == 99u64
+}

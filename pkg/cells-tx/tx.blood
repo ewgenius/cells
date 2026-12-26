@@ -1,0 +1,617 @@
+namespace cells.tx
+
+/// Returns the version of the linked `cells` core package.
+pub fn core_version() -> str {
+    cells.version()
+}
+
+/// Branded actor identifier owning an isolated undo/redo stack.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ActorId {
+    pub raw: u64
+}
+
+pub fn ActorId.new(raw: u64) -> ActorId {
+    ActorId { raw }
+}
+
+/// Branded turn identifier grouping multiple operations into one atomic undo/redo entry.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TurnId {
+    pub raw: u64
+}
+
+pub fn TurnId.new(raw: u64) -> TurnId {
+    TurnId { raw }
+}
+
+/// Branded idempotency identifier preventing duplicate transaction application.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct OpId {
+    pub raw: u64
+}
+
+pub fn OpId.new(raw: u64) -> OpId {
+    OpId { raw }
+}
+
+/// Typed recoverable errors produced by `cells.tx`.
+@derive(Eq, Show)
+pub enum Error {
+    Core { err: cells.Error },
+    NothingToUndo { actor: ActorId },
+    NothingToRedo { actor: ActorId },
+    GuardRejected { reason: str },
+    InvalidEnum { value: str },
+    MalformedCodec { at: u64 },
+}
+
+/// Transactional mutation operations executed atomically against a `cells.World`.
+pub enum Op {
+    Spawn,
+    Despawn { entity: cells.EntityId },
+    AddTag { entity: cells.EntityId, comp: cells.ComponentId },
+    SetWord { entity: cells.EntityId, comp: cells.ComponentId, value: u64 },
+    SetBytes { entity: cells.EntityId, comp: cells.ComponentId, data: Vec<u8> },
+    SetBlob { entity: cells.EntityId, comp: cells.ComponentId, data: Vec<u8> },
+    RemoveComponent { entity: cells.EntityId, comp: cells.ComponentId },
+    SetEnabled { entity: cells.EntityId, comp: cells.ComponentId, enabled: bool },
+    Link { src: cells.EntityId, rel: cells.RelationId, dst: cells.EntityId },
+    Unlink { src: cells.EntityId, rel: cells.RelationId, dst: cells.EntityId },
+    SetResource { key: str, data: Vec<u8> },
+    RemoveResource { key: str },
+}
+
+/// Reversible delta step stored in undo/redo stacks and rollback logs.
+pub enum InverseOp {
+    Despawn { entity: cells.EntityId },
+    RestoreEntity { entity: cells.EntityId, components: Vec<cells.SnapshotComponent> },
+    RestoreComponent { entity: cells.EntityId, comp: cells.ComponentId, payload: cells.SnapshotPayload, enabled: bool },
+    RemoveComponent { entity: cells.EntityId, comp: cells.ComponentId },
+    SetEnabled { entity: cells.EntityId, comp: cells.ComponentId, enabled: bool },
+    Link { src: cells.EntityId, rel: cells.RelationId, dst: cells.EntityId },
+    Unlink { src: cells.EntityId, rel: cells.RelationId, dst: cells.EntityId },
+    SetResource { key: str, data: Vec<u8> },
+    RemoveResource { key: str },
+}
+
+/// Single undo/redo entry optionally tagged with a `TurnId` for multi-op coalescing.
+pub struct UndoEntry {
+    pub turn: Option<TurnId>
+    pub steps: Vec<InverseOp>
+}
+
+/// Incoming idempotent transaction request.
+pub struct Request {
+    pub op_id: OpId
+    pub actor: ActorId
+    pub turn: Option<TurnId>
+    pub ops: Vec<Op>
+}
+
+/// Outcome of `Journal.apply` / `Journal.apply_guarded`.
+pub struct Result {
+    pub applied: bool
+    pub spawned: Vec<cells.EntityId>
+}
+
+/// Default permissive transaction guard.
+pub fn noop_tx_guard(w: cells.World, actor: ActorId) -> Option<str> {
+    let _ = w
+    let _ = actor
+    .None
+}
+
+/// Actor/turn-scoped undo-redo journal with `OpId` idempotency.
+pub struct Journal {
+    priv seen_ops: Set<OpId>
+    priv undo_stacks: Map<ActorId, Vec<UndoEntry>>
+    priv redo_stacks: Map<ActorId, Vec<UndoEntry>>
+}
+
+pub fn Journal.new() -> Journal {
+    Journal {
+        seen_ops: Set.new(),
+        undo_stacks: Map.new(),
+        redo_stacks: Map.new(),
+    }
+}
+
+pub fn Journal.has_seen_op(j: Journal, op_id: OpId) -> bool {
+    j.seen_ops.contains(op_id)
+}
+
+pub fn Journal.undo_depth(j: Journal, actor: ActorId) -> u64 {
+    match j.undo_stacks.get_view(actor) {
+        .Some(v) => v.len(),
+        .None => 0u64,
+    }
+}
+
+pub fn Journal.redo_depth(j: Journal, actor: ActorId) -> u64 {
+    match j.redo_stacks.get_view(actor) {
+        .Some(v) => v.len(),
+        .None => 0u64,
+    }
+}
+
+priv fn clone_u8_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+priv fn comp_scope(w: cells.World, comp: cells.ComponentId) -> Scope {
+    match w.registry.component(comp) {
+        .Some(desc) => scope_of_flags(desc.flags),
+        .None => Scope.Replicated,
+    }
+}
+
+priv fn capture_component_inverse(w: cells.World, entity: cells.EntityId, comp: cells.ComponentId) -> InverseOp fails { cells.Error } {
+    if (!w.has_component(entity, comp)) {
+        return InverseOp.RemoveComponent { entity, comp }
+    }
+    let enabled = w.is_enabled(entity, comp)?
+    let payload = match w.registry.component(comp) {
+        .Some(desc) => match desc.layout {
+            cells.ColumnKind.Tag => cells.SnapshotPayload.Tag,
+            cells.ColumnKind.Words => cells.SnapshotPayload.Word { value: w.get_word(entity, comp)? },
+            cells.ColumnKind.Bytes { .. } => cells.SnapshotPayload.Bytes { data: clone_u8_slice(w.get_bytes(entity, comp)?) },
+            cells.ColumnKind.Blobs => cells.SnapshotPayload.Blob { data: clone_u8_slice(w.get_blob(entity, comp)?) },
+        },
+        .None => fail cells.Error.ComponentNotFound { id: comp },
+    }
+    InverseOp.RestoreComponent { entity, comp, payload, enabled }
+}
+
+priv fn capture_resource_inverse(w: cells.World, key: str) -> InverseOp {
+    match w.get_resource(key) {
+        .Some(data) => InverseOp.SetResource { key: key.clone(), data: clone_u8_slice(data) },
+        .None => InverseOp.RemoveResource { key: key.clone() },
+    }
+}
+
+priv fn apply_snapshot_payload(
+    mut w: cells.World,
+    entity: cells.EntityId,
+    comp: cells.ComponentId,
+    payload: cells.SnapshotPayload,
+    enabled: bool,
+) fails { cells.Error } {
+    match payload {
+        cells.SnapshotPayload.Tag => w.add_tag(entity, comp)?,
+        cells.SnapshotPayload.Word { value } => w.set_word(entity, comp, value)?,
+        cells.SnapshotPayload.Bytes { data } => w.set_bytes(entity, comp, data.view_of())?,
+        cells.SnapshotPayload.Blob { data } => w.set_blob(entity, comp, data.view_of())?,
+    }
+    if (w.registry.component(comp) is .Some(desc)) {
+        if (desc.flags.is_enableable()) {
+            w.set_enabled(entity, comp, enabled)?
+        }
+    }
+}
+
+priv fn apply_inverse_step(
+    mut w: cells.World,
+    step: InverseOp,
+    mut counter: Vec<InverseOp>,
+) fails { cells.Error } {
+    match step {
+        InverseOp.Despawn { entity } => {
+            if (w.is_alive(entity)) {
+                let closure = w.despawn_closure(entity)?
+                let edges_to_restore: Vec<cells.SnapshotEdge> = []
+                let seen_edges: Set<cells.SnapshotEdge> = Set.new()
+                for ce in closure {
+                    let ces = w.entity_edges(ce)?
+                    for ed in ces {
+                        if (seen_edges.insert(ed)) {
+                            edges_to_restore.push(ed)
+                        }
+                    }
+                }
+                for ed in edges_to_restore {
+                    counter.push(InverseOp.Link { src: ed.src, rel: ed.rel, dst: ed.dst })
+                }
+                for ce in closure {
+                    counter.push(InverseOp.RestoreEntity {
+                        entity: ce,
+                        components: w.entity_components(ce)?,
+                    })
+                }
+                w.despawn(entity)?
+            }
+        },
+        InverseOp.RestoreEntity { entity, components } => {
+            if (!w.is_alive(entity)) {
+                w.restore_entity(entity)?
+                for sc in components {
+                    apply_snapshot_payload(mut w, entity, sc.id, sc.payload, sc.enabled)?
+                }
+                counter.push(InverseOp.Despawn { entity })
+            }
+        },
+        InverseOp.RestoreComponent { entity, comp, payload, enabled } => {
+            counter.push(capture_component_inverse(w, entity, comp)?)
+            apply_snapshot_payload(mut w, entity, comp, payload, enabled)?
+        },
+        InverseOp.RemoveComponent { entity, comp } => {
+            counter.push(capture_component_inverse(w, entity, comp)?)
+            let _ = w.remove_component(entity, comp)?
+        },
+        InverseOp.SetEnabled { entity, comp, enabled } => {
+            let prev = w.is_enabled(entity, comp)?
+            counter.push(InverseOp.SetEnabled { entity, comp, enabled: prev })
+            w.set_enabled(entity, comp, enabled)?
+        },
+        InverseOp.Link { src, rel, dst } => {
+            if (w.link(src, rel, dst)?) {
+                counter.push(InverseOp.Unlink { src, rel, dst })
+            }
+        },
+        InverseOp.Unlink { src, rel, dst } => {
+            if (w.unlink(src, rel, dst)?) {
+                counter.push(InverseOp.Link { src, rel, dst })
+            }
+        },
+        InverseOp.SetResource { key, data } => {
+            counter.push(capture_resource_inverse(w, key))
+            w.set_resource(key, data.view_of())
+        },
+        InverseOp.RemoveResource { key } => {
+            counter.push(capture_resource_inverse(w, key))
+            let _ = w.remove_resource(key)
+        },
+    }
+}
+
+priv fn rollback_steps(mut w: cells.World, steps: Vec<InverseOp>) {
+    let dummy: Vec<InverseOp> = []
+    let i = steps.len()
+    while (i > 0u64) {
+        i -= 1u64
+        let _ = try {
+            apply_inverse_step(mut w, steps[i].clone(), mut dummy)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+    }
+}
+
+priv fn clone_undo_entry_vec(steps: Vec<InverseOp>) -> Vec<InverseOp> {
+    let out: Vec<InverseOp> = Vec.with_capacity(steps.len())
+    for s in steps {
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn push_undo_entry(mut map: Map<ActorId, Vec<UndoEntry>>, actor: ActorId, move entry: UndoEntry) {
+    let stack = map.remove(actor) ?? []
+    if (entry.turn is .Some(tid) && !stack.is_empty()) {
+        let top_idx = stack.len() - 1u64
+        if (stack[top_idx].turn == .Some(tid)) {
+            let merged: Vec<InverseOp> = Vec.with_capacity(entry.steps.len() + stack[top_idx].steps.len())
+            for s in entry.steps {
+                merged.push(s.clone())
+            }
+            for s in stack[top_idx].steps {
+                merged.push(s.clone())
+            }
+            stack[top_idx].steps = move merged
+            map.insert(actor, move stack)
+            return
+        }
+    }
+    stack.push(move entry)
+    map.insert(actor, move stack)
+}
+
+priv fn push_raw_entry(mut map: Map<ActorId, Vec<UndoEntry>>, actor: ActorId, move entry: UndoEntry) {
+    let stack = map.remove(actor) ?? []
+    stack.push(move entry)
+    map.insert(actor, move stack)
+}
+
+priv fn clear_actor_stack(mut map: Map<ActorId, Vec<UndoEntry>>, actor: ActorId) {
+    if (map.index_of_opt(actor) is .Some(idx)) {
+        map.with_value_mut(idx) { mut stack =>
+            stack.clear()
+        }
+    }
+}
+
+priv fn peek_actor_stack(map: Map<ActorId, Vec<UndoEntry>>, actor: ActorId) -> Option<UndoEntry> {
+    match map.get_view(actor) {
+        .Some(stack) => {
+            if (stack.is_empty()) {
+                .None
+            } else {
+                let top = stack[stack.len() - 1u64]
+                .Some(UndoEntry { turn: top.turn, steps: clone_undo_entry_vec(top.steps) })
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn pop_actor_stack(mut map: Map<ActorId, Vec<UndoEntry>>, actor: ActorId) {
+    if (map.index_of_opt(actor) is .Some(idx)) {
+        map.with_value_mut(idx) { mut stack =>
+            let _ = stack.pop() catch { std.NotFound => UndoEntry { turn: .None, steps: [] } }
+        }
+    }
+}
+
+priv fn apply_forward_op(
+    mut w: cells.World,
+    op: Op,
+    mut spawned: Vec<cells.EntityId>,
+    mut rollback: Vec<InverseOp>,
+    mut undo: Vec<InverseOp>,
+) fails { cells.Error } {
+    match op {
+        Op.Spawn => {
+            let eid = w.spawn()
+            spawned.push(eid)
+            rollback.push(InverseOp.Despawn { entity: eid })
+            undo.push(InverseOp.Despawn { entity: eid })
+        },
+        Op.Despawn { entity } => {
+            let closure = w.despawn_closure(entity)?
+            let edges_to_restore: Vec<cells.SnapshotEdge> = []
+            let seen_edges: Set<cells.SnapshotEdge> = Set.new()
+            for ce in closure {
+                let ces = w.entity_edges(ce)?
+                for ed in ces {
+                    if (seen_edges.insert(ed)) {
+                        edges_to_restore.push(ed)
+                    }
+                }
+            }
+            let local_inv: Vec<InverseOp> = []
+            // Push Link first so after reversal RestoreEntity runs before Link.
+            for ed in edges_to_restore {
+                local_inv.push(InverseOp.Link { src: ed.src, rel: ed.rel, dst: ed.dst })
+            }
+            for ce in closure {
+                local_inv.push(InverseOp.RestoreEntity {
+                    entity: ce,
+                    components: w.entity_components(ce)?,
+                })
+            }
+            w.despawn(entity)?
+            for inv in local_inv {
+                rollback.push(inv.clone())
+                undo.push(inv.clone())
+            }
+        },
+        Op.AddTag { entity, comp } => {
+            let inv = capture_component_inverse(w, entity, comp)?
+            let is_undo = comp_scope(w, comp).is_undoable()
+            w.add_tag(entity, comp)?
+            rollback.push(inv.clone())
+            if (is_undo) {
+                undo.push(inv)
+            }
+        },
+        Op.SetWord { entity, comp, value } => {
+            let inv = capture_component_inverse(w, entity, comp)?
+            let is_undo = comp_scope(w, comp).is_undoable()
+            w.set_word(entity, comp, value)?
+            rollback.push(inv.clone())
+            if (is_undo) {
+                undo.push(inv)
+            }
+        },
+        Op.SetBytes { entity, comp, data } => {
+            let inv = capture_component_inverse(w, entity, comp)?
+            let is_undo = comp_scope(w, comp).is_undoable()
+            w.set_bytes(entity, comp, data.view_of())?
+            rollback.push(inv.clone())
+            if (is_undo) {
+                undo.push(inv)
+            }
+        },
+        Op.SetBlob { entity, comp, data } => {
+            let inv = capture_component_inverse(w, entity, comp)?
+            let is_undo = comp_scope(w, comp).is_undoable()
+            w.set_blob(entity, comp, data.view_of())?
+            rollback.push(inv.clone())
+            if (is_undo) {
+                undo.push(inv)
+            }
+        },
+        Op.RemoveComponent { entity, comp } => {
+            let had = w.has_component(entity, comp)
+            let inv = capture_component_inverse(w, entity, comp)?
+            let is_undo = comp_scope(w, comp).is_undoable()
+            let _ = w.remove_component(entity, comp)?
+            if (had) {
+                rollback.push(inv.clone())
+                if (is_undo) {
+                    undo.push(inv)
+                }
+            }
+        },
+        Op.SetEnabled { entity, comp, enabled } => {
+            let prev = w.is_enabled(entity, comp)?
+            let is_undo = comp_scope(w, comp).is_undoable()
+            w.set_enabled(entity, comp, enabled)?
+            let inv = InverseOp.SetEnabled { entity, comp, enabled: prev }
+            rollback.push(inv.clone())
+            if (is_undo) {
+                undo.push(inv)
+            }
+        },
+        Op.Link { src, rel, dst } => {
+            let prev_excl: Option<cells.EntityId> = match w.registry.relation(rel) {
+                .Some(d) => {
+                    if (d.exclusive && !d.symmetric) {
+                        let ts = w.relation_targets(src, rel)
+                        if (ts.is_empty()) { .None } else { .Some(ts[0]) }
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            if (w.link(src, rel, dst)?) {
+                if (prev_excl is .Some(old_dst)) {
+                    if (old_dst != dst) {
+                        let restore_prev = InverseOp.Link { src, rel, dst: old_dst }
+                        rollback.push(restore_prev.clone())
+                        undo.push(restore_prev)
+                    }
+                }
+                let inv = InverseOp.Unlink { src, rel, dst }
+                rollback.push(inv.clone())
+                undo.push(inv)
+            }
+        },
+        Op.Unlink { src, rel, dst } => {
+            if (w.unlink(src, rel, dst)?) {
+                let inv = InverseOp.Link { src, rel, dst }
+                rollback.push(inv.clone())
+                undo.push(inv)
+            }
+        },
+        Op.SetResource { key, data } => {
+            let inv = capture_resource_inverse(w, key)
+            w.set_resource(key, data.view_of())
+            rollback.push(inv.clone())
+            undo.push(inv)
+        },
+        Op.RemoveResource { key } => {
+            let had = w.get_resource(key) is .Some(_)
+            let inv = capture_resource_inverse(w, key)
+            let _ = w.remove_resource(key)
+            if (had) {
+                rollback.push(inv.clone())
+                undo.push(inv)
+            }
+        },
+    }
+}
+
+/// Atomically executes an idempotent transaction under `guard`.
+pub fn Journal.apply_guarded(
+    mut j: Journal,
+    mut w: cells.World,
+    req: Request,
+    guard: fn(cells.World, ActorId) -> Option<str>,
+) -> Result fails { Error } {
+    if (j.seen_ops.contains(req.op_id)) {
+        return Result { applied: false, spawned: [] }
+    }
+    if (guard(w, req.actor) is .Some(reason)) {
+        fail Error.GuardRejected { reason }
+    }
+    let spawned: Vec<cells.EntityId> = []
+    if (req.ops.is_empty()) {
+        let _ = j.seen_ops.insert(req.op_id)
+        return Result { applied: true, spawned }
+    }
+    let old_tick = w.tick
+    w.tick += 1u64
+    let rollback: Vec<InverseOp> = []
+    let undo_steps: Vec<InverseOp> = []
+    let err_opt: Option<cells.Error> = try {
+        for op in req.ops {
+            apply_forward_op(mut w, op, mut spawned, mut rollback, mut undo_steps)?
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if (err_opt is .Some(err)) {
+        rollback_steps(mut w, rollback)
+        w.tick = old_tick
+        fail Error.Core { err }
+    }
+    let _ = j.seen_ops.insert(req.op_id)
+    if (!undo_steps.is_empty()) {
+        undo_steps.reverse()
+        push_undo_entry(mut j.undo_stacks, req.actor, UndoEntry { turn: req.turn, steps: undo_steps })
+        clear_actor_stack(mut j.redo_stacks, req.actor)
+    }
+    Result { applied: true, spawned }
+}
+
+pub fn Journal.apply(mut j: Journal, mut w: cells.World, req: Request) -> Result fails { Error } {
+    j.apply_guarded(mut w, req, noop_tx_guard)?
+}
+
+priv fn execute_stack_transfer(
+    mut w: cells.World,
+    mut src_map: Map<ActorId, Vec<UndoEntry>>,
+    mut dst_map: Map<ActorId, Vec<UndoEntry>>,
+    actor: ActorId,
+    guard: fn(cells.World, ActorId) -> Option<str>,
+    is_undo: bool,
+) fails { Error } {
+    if (guard(w, actor) is .Some(reason)) {
+        fail Error.GuardRejected { reason }
+    }
+    let entry = match peek_actor_stack(src_map, actor) {
+        .Some(e) => e,
+        .None => if (is_undo) {
+            fail Error.NothingToUndo { actor }
+        } else {
+            fail Error.NothingToRedo { actor }
+        },
+    }
+    let old_tick = w.tick
+    w.tick += 1u64
+    let counter_steps: Vec<InverseOp> = []
+    let err_opt: Option<cells.Error> = try {
+        for s in entry.steps {
+            apply_inverse_step(mut w, s, mut counter_steps)?
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if (err_opt is .Some(err)) {
+        rollback_steps(mut w, counter_steps)
+        w.tick = old_tick
+        fail Error.Core { err }
+    }
+    // Mandatory reversal so redo/undo executes counter-steps in inverse order.
+    counter_steps.reverse()
+    pop_actor_stack(mut src_map, actor)
+    push_raw_entry(mut dst_map, actor, UndoEntry { turn: entry.turn, steps: counter_steps })
+}
+
+pub fn Journal.undo_guarded(
+    mut j: Journal,
+    mut w: cells.World,
+    actor: ActorId,
+    guard: fn(cells.World, ActorId) -> Option<str>,
+) fails { Error } {
+    execute_stack_transfer(mut w, mut j.undo_stacks, mut j.redo_stacks, actor, guard, true)?
+}
+
+pub fn Journal.undo(mut j: Journal, mut w: cells.World, actor: ActorId) fails { Error } {
+    j.undo_guarded(mut w, actor, noop_tx_guard)?
+}
+
+pub fn Journal.redo_guarded(
+    mut j: Journal,
+    mut w: cells.World,
+    actor: ActorId,
+    guard: fn(cells.World, ActorId) -> Option<str>,
+) fails { Error } {
+    execute_stack_transfer(mut w, mut j.redo_stacks, mut j.undo_stacks, actor, guard, false)?
+}
+
+pub fn Journal.redo(mut j: Journal, mut w: cells.World, actor: ActorId) fails { Error } {
+    j.redo_guarded(mut w, actor, noop_tx_guard)?
+}

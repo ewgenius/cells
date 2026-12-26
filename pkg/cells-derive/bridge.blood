@@ -1,0 +1,97 @@
+namespace cells.derive
+
+/// Registers a derived `Component` type `T` on `w` as either a zero-byte `Tag`
+/// or a fixed-stride `Table` `Bytes` component.
+pub fn register_pod<T: Component>(
+    mut w: cells.World,
+    key: str,
+    flags: cells.ComponentFlags,
+) -> cells.Comp<T> fails { cells.Error } {
+    let schema = T.component_schema()
+    let id = if (schema.stride == 0u32) {
+        w.register_component(cells.ComponentSpec {
+            key: key.clone(),
+            storage: cells.StorageMode.Tag,
+            layout: cells.ColumnKind.Tag,
+            flags,
+        })?
+    } else {
+        w.register_component(cells.ComponentSpec {
+            key: key.clone(),
+            storage: cells.StorageMode.Table,
+            layout: cells.ColumnKind.Bytes { stride: schema.stride, align: schema.align },
+            flags,
+        })?
+    }
+    cells.Comp.new(id)
+}
+
+/// Packs `value` into `scratch` and writes it to `(id, comp)`.
+/// Zero heap allocations when `scratch` is pre-reserved to `stride` bytes.
+pub fn set_pod<T: Component>(
+    mut w: cells.World,
+    id: cells.EntityId,
+    comp: cells.Comp<T>,
+    value: T,
+    mut scratch: buf<u8>,
+) fails { cells.Error } {
+    std.buf.clear(mut scratch)
+    T.pack_into(value, mut scratch)
+    w.set_bytes(id, comp.id, std.buf.view_of(scratch))?
+}
+
+/// Reads and unpacks a typed `Component` value `T` from `(id, comp)`.
+pub fn get_pod<T: Component>(
+    w: cells.World,
+    id: cells.EntityId,
+    comp: cells.Comp<T>,
+) -> T fails { cells.Error, std.Malformed } {
+    let raw = w.get_bytes(id, comp.id)?
+    T.unpack_from(raw, 0u64)?
+}
+
+/// Streams `(entity_index, value)` rows from an archetype block into a caller's SoA slab.
+pub fn sync_block_to_soa<T: Component>(
+    w: cells.World,
+    arch: cells.ArchetypeId,
+    block_idx: u64,
+    comp: cells.Comp<T>,
+    emit: (u32, T) -> (),
+) fails { cells.Error, std.Malformed } {
+    let schema = T.component_schema()
+    let stride = schema.stride.to_u64()
+    let entities = w.block_entities_view(arch, block_idx)?
+    let bytes = w.block_bytes_view(arch, block_idx, comp.id)?
+    let n = entities.len()
+    for i in 0..n {
+        let value = T.unpack_from(bytes, i * stride)?
+        emit(entities[i], value)
+    }
+}
+
+/// Packs rows produced by `read_row(row_idx)` back into an archetype block's byte column
+/// with zero heap allocation when `scratch` is pre-reserved to `stride` bytes.
+pub fn sync_soa_to_block<T: Component>(
+    mut w: cells.World,
+    arch: cells.ArchetypeId,
+    block_idx: u64,
+    comp: cells.Comp<T>,
+    read_row: u64 -> T,
+    mut scratch: buf<u8>,
+) fails { cells.Error } {
+    let schema = T.component_schema()
+    let stride = schema.stride.to_u64()
+    let count = w.block_len(arch, block_idx)?.to_u64()
+    w.with_block_bytes_mut(arch, block_idx, comp.id) { mut dst =>
+        for i in 0..count {
+            std.buf.clear(mut scratch)
+            let value = read_row(i)
+            T.pack_into(value, mut scratch)
+            let src = std.buf.view_of(scratch)
+            let base = i * stride
+            for k in 0..stride {
+                dst[base + k] = src[k]
+            }
+        }
+    }?
+}

@@ -1,0 +1,219 @@
+namespace cells
+
+test "relations: exclusive, symmetric, and atomic acyclic enforcement" {
+    let w = World.new()
+    let r_excl = w.register_relation(RelationSpec {
+        key: "excl",
+        exclusive: true,
+        acyclic: true,
+    })?
+    let r_sym = w.register_relation(RelationSpec {
+        key: "sym",
+        symmetric: true,
+    })?
+
+    let a = w.spawn()
+    let b = w.spawn()
+    let c = w.spawn()
+
+    assert w.link(a, r_excl, b)?
+    assert !w.link(a, r_excl, b)?
+    assert w.has_relation(a, r_excl, b)
+    assert w.edge_count() == 1u64
+
+    // Linking (b, r_excl, c) succeeds; linking (c, r_excl, a) must fail CycleDetected.
+    assert w.link(b, r_excl, c)?
+    let self_cycle = try {
+        let _ = w.link(a, r_excl, a)?
+        false
+    } catch {
+        Error.CycleDetected { .. } => true,
+        other => fail other,
+    }
+    assert self_cycle
+
+    let deep_cycle = try {
+        let _ = w.link(c, r_excl, a)?
+        false
+    } catch {
+        Error.CycleDetected { .. } => true,
+        other => fail other,
+    }
+    assert deep_cycle
+
+    // Atomic: prior exclusive edge (a -> b) and (b -> c) remain intact.
+    assert w.has_relation(a, r_excl, b)
+    assert w.has_relation(b, r_excl, c)
+    assert w.edge_count() == 2u64
+
+    // Exclusive replaces prior target (a -> b becomes a -> c).
+    assert w.link(a, r_excl, c)?
+    assert !w.has_relation(a, r_excl, b)
+    assert w.has_relation(a, r_excl, c)
+    assert w.edge_count() == 2u64
+
+    // Symmetric mirrors both directions while counting 1 logical edge.
+    assert w.link(a, r_sym, b)?
+    assert w.has_relation(a, r_sym, b)
+    assert w.has_relation(b, r_sym, a)
+    assert w.edge_count() == 3u64
+    assert w.unlink(b, r_sym, a)?
+    assert !w.has_relation(a, r_sym, b)
+    assert !w.has_relation(b, r_sym, a)
+    assert w.edge_count() == 2u64
+}
+
+test "relations: ChildOf depth hierarchy, reparenting, and level-order traversal" {
+    let w = World.new()
+    let child_of = RelationId.new(REL_CHILD_OF)
+    let root = w.spawn()
+    let a = w.spawn()
+    let b = w.spawn()
+    let c = w.spawn()
+
+    assert w.link(a, child_of, root)?
+    assert w.link(b, child_of, a)?
+    assert w.link(c, child_of, b)?
+
+    assert w.parent_of(a) == .Some(root)
+    assert w.parent_of(root) is .None
+    assert w.hierarchy_depth(root) == 0u32
+    assert w.hierarchy_depth(a) == 1u32
+    assert w.hierarchy_depth(b) == 2u32
+    assert w.hierarchy_depth(c) == 3u32
+
+    let levels: Vec<(u32, u64)> = []
+    w.for_each_depth_level { depth, ids => levels.push((depth, ids.len())) }
+    assert levels == [(0u32, 1u64), (1u32, 1u64), (2u32, 1u64), (3u32, 1u64)]
+
+    // Reparent subtree (b -> c) directly under root; c must drop from depth 3 to 2.
+    assert w.link(b, child_of, root)?
+    assert w.hierarchy_depth(b) == 1u32
+    assert w.hierarchy_depth(c) == 2u32
+    assert w.children_of(a).is_empty()
+    assert w.children_of(root).len() == 2u64
+
+    // Unlink leaf a: lone root stays at depth 0 with b, c below.
+    assert w.unlink(a, child_of, root)?
+    assert w.parent_of(a) is .None
+    assert w.hierarchy_depth(a) == 0u32
+    let levels2: Vec<(u32, u64)> = []
+    w.for_each_depth_level { depth, ids => levels2.push((depth, ids.len())) }
+    assert levels2 == [(0u32, 1u64), (1u32, 1u64), (2u32, 1u64)]
+}
+
+test "relations: atomic Cascade and Fail cleanup policies" {
+    let w = World.new()
+    let child_of = RelationId.new(REL_CHILD_OF)
+    let r_guard = w.register_relation(RelationSpec {
+        key: "guard",
+        on_delete_target: CleanupPolicy.Fail,
+    })?
+
+    let root = w.spawn()
+    let child = w.spawn()
+    let grandchild = w.spawn()
+    let external = w.spawn()
+    assert w.link(child, child_of, root)?
+    assert w.link(grandchild, child_of, child)?
+    assert w.link(external, r_guard, grandchild)?
+
+    // Deleting root cascades to child and grandchild, which is blocked by external's Fail edge.
+    let blocked = try {
+        w.despawn(root)?
+        false
+    } catch {
+        Error.DeleteBlocked { entity } => entity == grandchild,
+        other => fail other,
+    }
+    assert blocked
+    assert w.is_alive(root)
+    assert w.is_alive(child)
+    assert w.is_alive(grandchild)
+    assert w.is_alive(external)
+    assert w.edge_count() == 3u64
+
+    // Removing guard allows full atomic cascade delete.
+    assert w.unlink(external, r_guard, grandchild)?
+    w.despawn(root)?
+    assert !w.is_alive(root)
+    assert !w.is_alive(child)
+    assert !w.is_alive(grandchild)
+    assert w.is_alive(external)
+    assert w.edge_count() == 0u64
+}
+
+test "relations: IsA prefab inheritance and AutoOverride instantiation" {
+    let w = World.new()
+    let c_shared = w.register_component(ComponentSpec {
+        key: "shared_word",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+    })?
+    let c_override = w.register_component(ComponentSpec {
+        key: "override_word",
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_AUTO_OVERRIDE),
+    })?
+    let c_blob = w.register_component(ComponentSpec {
+        key: "shared_blob",
+        storage: StorageMode.Sparse,
+        layout: ColumnKind.Blobs,
+    })?
+
+    let base_prefab = w.spawn()
+    let sub_prefab = w.spawn()
+    w.set_word(base_prefab, c_shared, 111u64)?
+    w.set_word(base_prefab, c_override, 222u64)?
+    w.set_blob(base_prefab, c_blob, "prefab_data")?
+    assert w.link(sub_prefab, RelationId.new(REL_IS_A), base_prefab)?
+    w.set_word(sub_prefab, c_override, 333u64)?
+
+    let inst = w.instantiate_prefab(sub_prefab)?
+    // AutoOverride component was materialized on inst; shared components fall back via IsA chain.
+    assert w.has_component(inst, c_override)
+    assert !w.has_component(inst, c_shared)
+    assert w.has_component_resolved(inst, c_shared)
+    assert w.get_word(inst, c_override)? == 333u64
+    assert w.get_word_resolved(inst, c_shared)? == 111u64
+    assert std.text.from_utf8_slice(w.get_blob_resolved(inst, c_blob)?)? == "prefab_data"
+
+    // Writing to inst overrides locally without affecting prefab.
+    w.set_word(inst, c_shared, 999u64)?
+    assert w.get_word_resolved(inst, c_shared)? == 999u64
+    assert w.get_word_resolved(base_prefab, c_shared)? == 111u64
+}
+
+test "relations: CommandBuffer Link, Unlink, and atomic cycle/delete rejection" {
+    let w = World.new()
+    let child_of = RelationId.new(REL_CHILD_OF)
+    let a = w.spawn()
+    let b = w.spawn()
+
+    let cb = CommandBuffer.new(0u32)
+    cb.push_link(b, child_of, a)
+    let _ = w.flush_commands(cb)?
+    assert w.has_relation(b, child_of, a)
+    assert w.parent_of(b) == .Some(a)
+
+    let tick_before = w.tick
+    let bad = CommandBuffer.new(0u32)
+    bad.push_link(a, child_of, b)
+    let cyc_err = try {
+        let _ = w.flush_commands(bad)?
+        false
+    } catch {
+        Error.CycleDetected { .. } => true,
+        other => fail other,
+    }
+    assert cyc_err
+    assert w.tick == tick_before
+    assert !w.has_relation(a, child_of, b)
+
+    let un = CommandBuffer.new(0u32)
+    un.push_unlink(b, child_of, a)
+    let _ = w.flush_commands(un)?
+    assert !w.has_relation(b, child_of, a)
+    assert w.edge_count() == 0u64
+}

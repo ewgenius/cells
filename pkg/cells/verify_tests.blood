@@ -1,0 +1,404 @@
+namespace cells
+
+@derive(Copy)
+priv struct ModelSlot {
+    pub id: EntityId
+    pub alive: bool
+    pub has_tag: bool
+    pub has_tw: bool
+    pub tw: u64
+    pub tw_enabled: bool
+    pub has_tb: bool
+    pub tb: u32
+    pub has_sw: bool
+    pub sw: u64
+}
+
+priv fn u32_bytes(v: u32) -> [u8; 4] {
+    [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+priv fn check_model_invariants(
+    w: World,
+    model: Vec<ModelSlot>,
+    stale_ids: Vec<EntityId>,
+    c_tag: ComponentId,
+    c_tw: ComponentId,
+    c_tb: ComponentId,
+    c_sw: ComponentId,
+    q_tw: QueryHandle,
+    q_tw_enabled: QueryHandle,
+) -> bool fails { Error } {
+    let expected_live: u64 = 0u64
+    let expected_tw: u64 = 0u64
+    let expected_tw_en: u64 = 0u64
+    for s in model {
+        if (w.is_alive(s.id) != s.alive) {
+            return false
+        }
+        if (s.alive) {
+            expected_live += 1u64
+            if (w.has_component(s.id, c_tag) != s.has_tag) {
+                return false
+            }
+            if (w.has_component(s.id, c_tw) != s.has_tw) {
+                return false
+            }
+            if (s.has_tw) {
+                expected_tw += 1u64
+                if (s.tw_enabled) {
+                    expected_tw_en += 1u64
+                }
+                if (w.get_word(s.id, c_tw)? != s.tw) {
+                    return false
+                }
+                if (w.is_enabled(s.id, c_tw)? != s.tw_enabled) {
+                    return false
+                }
+            }
+            if (w.has_component(s.id, c_tb) != s.has_tb) {
+                return false
+            }
+            if (s.has_tb) {
+                let raw = w.get_bytes(s.id, c_tb)?
+                if (std.bytes.load_u32_le(raw, 0u64) != s.tb) {
+                    return false
+                }
+            }
+            if (w.has_component(s.id, c_sw) != s.has_sw) {
+                return false
+            }
+            if (s.has_sw) {
+                if (w.get_word(s.id, c_sw)? != s.sw) {
+                    return false
+                }
+            }
+        }
+    }
+    for sid in stale_ids {
+        if (w.is_alive(sid)) {
+            return false
+        }
+    }
+    if (w.live_count() != expected_live) {
+        return false
+    }
+    if (w.query_count(q_tw)? != expected_tw) {
+        return false
+    }
+    if (w.query_count(q_tw_enabled)? != expected_tw_en) {
+        return false
+    }
+    let adhoc = w.query_adhoc_entities(QueryFilter { with_comps: [c_tw], enabled_only: true })?
+    adhoc.len() == expected_tw_en
+}
+
+priv fn run_model_trial(mut tape: std.Tape) -> bool fails { Error } {
+    let w = World.new()
+    let c_tag = w.register_component(ComponentSpec {
+        storage: StorageMode.Tag,
+        layout: ColumnKind.Tag,
+    })?
+    let c_tw = w.register_component(ComponentSpec {
+        storage: StorageMode.Table,
+        layout: ColumnKind.Words,
+        flags: ComponentFlags.none().with(COMP_FLAG_ENABLEABLE),
+    })?
+    let c_tb = w.register_component(ComponentSpec {
+        storage: StorageMode.Table,
+        layout: ColumnKind.Bytes { stride: 4u32, align: 4u32 },
+    })?
+    let c_sw = w.register_component(ComponentSpec {
+        storage: StorageMode.Sparse,
+        layout: ColumnKind.Words,
+    })?
+
+    let q_tw = w.register_query(QueryFilter { with_comps: [c_tw] })?
+    let q_tw_en = w.register_query(QueryFilter { with_comps: [c_tw], enabled_only: true })?
+
+    let model: Vec<ModelSlot> = []
+    let stale: Vec<EntityId> = []
+    let steps = tape.pick(40u64) + 10u64
+    for step in 0..steps {
+        let op = tape.pick(9u64)
+        if (op == 0u64 || model.is_empty()) {
+            let eid = w.spawn()
+            model.push(ModelSlot {
+                id: eid,
+                alive: true,
+                has_tag: false,
+                has_tw: false,
+                tw: 0u64,
+                tw_enabled: true,
+                has_tb: false,
+                tb: 0u32,
+                has_sw: false,
+                sw: 0u64,
+            })
+        } else {
+            let idx = tape.pick(model.len())
+            if (!model[idx].alive) {
+                continue
+            }
+            let eid = model[idx].id
+            if (op == 1u64) {
+                w.despawn(eid)?
+                model[idx].alive = false
+                stale.push(eid)
+            } else if (op == 2u64) {
+                w.add_tag(eid, c_tag)?
+                model[idx].has_tag = true
+            } else if (op == 3u64) {
+                let val = step * 17u64 + idx
+                w.set_word(eid, c_tw, val)?
+                model[idx].has_tw = true
+                model[idx].tw = val
+            } else if (op == 4u64) {
+                let val = (step * 31u64 + idx).to_u32()
+                let bytes = u32_bytes(val)
+                w.set_bytes(eid, c_tb, bytes)?
+                model[idx].has_tb = true
+                model[idx].tb = val
+            } else if (op == 5u64) {
+                let val = step * 101u64 + idx
+                w.set_word(eid, c_sw, val)?
+                model[idx].has_sw = true
+                model[idx].sw = val
+            } else if (op == 6u64) {
+                let _ = w.remove_component(eid, c_tw)?
+                model[idx].has_tw = false
+                model[idx].tw_enabled = true
+            } else if (op == 7u64 && model[idx].has_tw) {
+                let next_en = !model[idx].tw_enabled
+                w.set_enabled(eid, c_tw, next_en)?
+                model[idx].tw_enabled = next_en
+            } else if (op == 8u64) {
+                let val = step * 7u64 + 3u64
+                let cb = CommandBuffer.new(0u32)
+                cb.push_set_word(eid, c_sw, val)
+                w.flush_commands_in_place(cb, noop_validator)?
+                model[idx].has_sw = true
+                model[idx].sw = val
+            }
+        }
+        if (!check_model_invariants(w, model, stale, c_tag, c_tw, c_tb, c_sw, q_tw, q_tw_en)?) {
+            return false
+        }
+    }
+    true
+}
+
+test "verify: randomized world, sparse, enableable, ABA, and query state machine" {
+    verify.property(verify.TrialOptions { seed: 0u64, trials: 64u64 }) { mut tape =>
+        try {
+            run_model_trial(mut tape)?
+        } catch {
+            Error.EntityNotFound { .. } => false,
+            Error.ComponentNotFound { .. } => false,
+            Error.RelationNotFound { .. } => false,
+            Error.DuplicateComponentKey { .. } => false,
+            Error.ComponentNotPresent { .. } => false,
+            Error.InvalidLayout { .. } => false,
+            Error.InvalidPayloadSize { .. } => false,
+            Error.NotEnableable { .. } => false,
+            Error.CycleDetected { .. } => false,
+            Error.DeleteBlocked { .. } => false,
+            Error.ValidationRejected { .. } => false,
+            Error.InvalidCommand { .. } => false,
+            Error.OutOfBounds { .. } => false,
+        }
+    }
+}
+
+priv fn check_relation_invariants(w: World, live: Vec<EntityId>, child_of: RelationId) -> bool {
+    let seen_edges: u64 = 0u64
+    let sym_extra: u64 = 0u64
+    for e in live {
+        if (!w.is_alive(e)) {
+            continue
+        }
+        if (w.relations.outgoing.get_view(e) is .Some(out_list)) {
+            let n = out_list.len()
+            for i in 0..n {
+                let rel = out_list[i].0
+                let dst = out_list[i].1
+                if (!w.is_alive(dst)) {
+                    return false
+                }
+                if (!w.has_relation(e, rel, dst)) {
+                    return false
+                }
+                if (w.registry.relation(rel) is .Some(desc)) {
+                    if (desc.symmetric && e != dst) {
+                        if (!w.has_relation(dst, rel, e)) {
+                            return false
+                        }
+                        sym_extra += 1u64
+                    }
+                }
+                seen_edges += 1u64
+            }
+        }
+        if (w.relations.incoming.get_view(e) is .Some(in_list)) {
+            let n = in_list.len()
+            for i in 0..n {
+                let rel = in_list[i].0
+                let src = in_list[i].1
+                if (!w.is_alive(src)) {
+                    return false
+                }
+                if (!w.has_relation(src, rel, e)) {
+                    return false
+                }
+            }
+        }
+        // Verify ChildOf depth matches parent depth + 1.
+        match w.parent_of(e) {
+            .Some(p) => {
+                if (!w.is_alive(p) || !w.has_relation(e, child_of, p)) {
+                    return false
+                }
+                if (w.hierarchy_depth(e) != w.hierarchy_depth(p) + 1u32) {
+                    return false
+                }
+            },
+            .None => {
+                if (w.hierarchy_depth(e) != 0u32) {
+                    return false
+                }
+            },
+        }
+    }
+    let expected_count = seen_edges - (sym_extra / 2u64)
+    if (w.edge_count() != expected_count) {
+        return false
+    }
+    // Verify for_each_depth_level reports exact matching depths and only live entities.
+    let ok = true
+    w.for_each_depth_level { d, ids =>
+        for eid in ids {
+            if (!w.is_alive(eid) || w.hierarchy_depth(eid) != d) {
+                ok = false
+            }
+        }
+    }
+    ok
+}
+
+priv fn run_relation_trial(mut tape: std.Tape) -> bool fails { Error } {
+    let w = World.new()
+    let child_of = RelationId.new(REL_CHILD_OF)
+    let r_acyc = w.register_relation(RelationSpec {
+        key: "acyc",
+        acyclic: true,
+    })?
+    let r_sym = w.register_relation(RelationSpec {
+        key: "sym",
+        symmetric: true,
+    })?
+    let r_fail = w.register_relation(RelationSpec {
+        key: "guard",
+        on_delete_target: CleanupPolicy.Fail,
+    })?
+
+    let entities: Vec<EntityId> = []
+    let steps = tape.pick(40u64) + 10u64
+    for _ in 0..steps {
+        let op = tape.pick(8u64)
+        if (op == 0u64 || entities.len() < 2u64) {
+            entities.push(w.spawn())
+        } else if (op <= 4u64) {
+            let a = entities[tape.pick(entities.len())]
+            let b = entities[tape.pick(entities.len())]
+            if (!w.is_alive(a) || !w.is_alive(b)) {
+                continue
+            }
+            let rel = if (op == 1u64) { child_of } else if (op == 2u64) { r_acyc } else if (op == 3u64) { r_sym } else { r_fail }
+            let _ = try {
+                let _ = w.link(a, rel, b)?
+                true
+            } catch {
+                Error.CycleDetected { .. } => false,
+                other => fail other,
+            }
+        } else if (op == 5u64) {
+            let a = entities[tape.pick(entities.len())]
+            let b = entities[tape.pick(entities.len())]
+            if (w.is_alive(a) && w.is_alive(b)) {
+                let _ = w.unlink(a, child_of, b)?
+                let _ = w.unlink(a, r_fail, b)?
+            }
+        } else if (op == 6u64) {
+            let a = entities[tape.pick(entities.len())]
+            if (w.is_alive(a)) {
+                let _ = try {
+                    w.despawn(a)?
+                    true
+                } catch {
+                    Error.DeleteBlocked { .. } => false,
+                    other => fail other,
+                }
+            }
+        } else {
+            // Snapshot round-trip of live entities and edges.
+            let reg2 = Registry.new()
+            let r_acyc2 = reg2.register_relation(RelationSpec { key: "acyc", acyclic: true })?
+            let r_sym2 = reg2.register_relation(RelationSpec { key: "sym", symmetric: true })?
+            let r_fail2 = reg2.register_relation(RelationSpec { key: "guard", on_delete_target: CleanupPolicy.Fail })?
+            let _ = (r_acyc2, r_sym2, r_fail2)
+            let snaps: Vec<SnapshotEntity> = []
+            let edges: Vec<SnapshotEdge> = []
+            for e in entities {
+                if (w.is_alive(e)) {
+                    snaps.push(SnapshotEntity { id: e, components: [] })
+                    if (w.relations.outgoing.get_view(e) is .Some(out_list)) {
+                        let n = out_list.len()
+                        for i in 0..n {
+                            let rel = out_list[i].0
+                            let dst = out_list[i].1
+                            if (rel == r_sym && e.raw > dst.raw) {
+                                continue
+                            }
+                            edges.push(SnapshotEdge { src: e, rel, dst })
+                        }
+                    }
+                }
+            }
+            let restored = World.from_snapshot_with_edges(move reg2, w.tick, snaps, edges)?
+            if (restored.live_count() != w.live_count() || restored.edge_count() != w.edge_count()) {
+                return false
+            }
+        }
+        if (!check_relation_invariants(w, entities, child_of)) {
+            return false
+        }
+    }
+    true
+}
+
+test "verify: randomized relations, DAG cycles, cascade/fail cleanup, and snapshot edges" {
+    verify.property(verify.TrialOptions { seed: 0u64, trials: 64u64 }) { mut tape =>
+        try {
+            run_relation_trial(mut tape)?
+        } catch {
+            Error.EntityNotFound { .. } => false,
+            Error.ComponentNotFound { .. } => false,
+            Error.RelationNotFound { .. } => false,
+            Error.DuplicateComponentKey { .. } => false,
+            Error.ComponentNotPresent { .. } => false,
+            Error.InvalidLayout { .. } => false,
+            Error.InvalidPayloadSize { .. } => false,
+            Error.NotEnableable { .. } => false,
+            Error.CycleDetected { .. } => false,
+            Error.DeleteBlocked { .. } => false,
+            Error.ValidationRejected { .. } => false,
+            Error.InvalidCommand { .. } => false,
+            Error.OutOfBounds { .. } => false,
+        }
+    }
+}

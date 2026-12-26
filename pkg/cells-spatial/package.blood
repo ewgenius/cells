@@ -1,0 +1,8 @@
+Package {
+    name: "cells.spatial"
+    caps: []
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../cells" } }
+        Dep { name: "bitmap", source: .Blood }
+    ]
+}

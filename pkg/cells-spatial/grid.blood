@@ -1,0 +1,291 @@
+namespace cells.spatial
+
+/// Signed 2D grid cell coordinate.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CellCoord2 {
+    pub x: i32
+    pub y: i32
+}
+
+/// Signed 3D grid cell coordinate.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CellCoord3 {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+priv fn floor_cell(value: f32, inv_size: f32) -> i32 {
+    let scaled = value * inv_size
+    let trunc = scaled.to_i32()
+    if (trunc.to_f32() > scaled) {
+        trunc - 1i32
+    } else {
+        trunc
+    }
+}
+
+priv fn key_2d(cx: i32, cy: i32) -> u64 {
+    morton_encode_2d(bias_coord_2d(cx), bias_coord_2d(cy))
+}
+
+priv fn key_3d(cx: i32, cy: i32, cz: i32) -> u64 {
+    morton_encode_3d(bias_coord_3d(cx), bias_coord_3d(cy), bias_coord_3d(cz))
+}
+
+priv fn bucket_insert(mut cells_map: Map<u64, bitmap.Roaring>, key: u64, entity_index: u32) {
+    if (!cells_map.contains(key)) {
+        let bm = bitmap.Roaring.new()
+        let _ = bm.insert(entity_index)
+        cells_map.insert(key, bm)
+        return
+    }
+    let idx = cells_map.index_of_opt(key) ?? 0u64
+    cells_map.with_value_mut(idx) { mut bm =>
+        let _ = bm.insert(entity_index)
+    }
+}
+
+priv fn bucket_remove(mut cells_map: Map<u64, bitmap.Roaring>, key: u64, entity_index: u32) -> bool {
+    let idx = match cells_map.index_of_opt(key) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let removed = false
+    let now_empty = false
+    cells_map.with_value_mut(idx) { mut bm =>
+        removed = bm.remove(entity_index)
+        now_empty = bm.is_empty()
+    }
+    if (now_empty) {
+        let _ = cells_map.remove(key)
+    }
+    removed
+}
+
+/// Uniform 2D Morton-keyed spatial hash grid backed by `bitmap.Roaring` cell sets.
+pub struct Grid2D {
+    pub cell_size: f32
+    priv inv_cell_size: f32
+    priv cells: Map<u64, bitmap.Roaring>
+    priv entity_cell: Map<u32, u64>
+    priv count: u64
+}
+
+pub fn Grid2D.new(cell_size: f32) -> Grid2D fails { cells.Error } {
+    if (!(cell_size > 0.0f32)) {
+        fail cells.Error.InvalidLayout { message: "Grid2D cell_size must be > 0" }
+    }
+    Grid2D {
+        cell_size,
+        inv_cell_size: 1.0f32 / cell_size,
+        cells: Map.new(),
+        entity_cell: Map.new(),
+        count: 0u64,
+    }
+}
+
+pub fn Grid2D.len(g: Grid2D) -> u64 {
+    g.count
+}
+
+pub fn Grid2D.cell_count(g: Grid2D) -> u64 {
+    g.cells.len()
+}
+
+pub fn Grid2D.coord_of(g: Grid2D, x: f32, y: f32) -> CellCoord2 {
+    CellCoord2 {
+        x: floor_cell(x, g.inv_cell_size),
+        y: floor_cell(y, g.inv_cell_size),
+    }
+}
+
+/// Inserts or moves `entity_index` to `(x, y)`. Returns `true` if membership/cell changed.
+pub fn Grid2D.upsert(mut g: Grid2D, entity_index: u32, x: f32, y: f32) -> bool {
+    let coord = g.coord_of(x, y)
+    let new_key = key_2d(coord.x, coord.y)
+    match g.entity_cell.lookup(entity_index) {
+        .Some(old_key) => {
+            if (old_key == new_key) {
+                return false
+            }
+            let _ = bucket_remove(mut g.cells, old_key, entity_index)
+            bucket_insert(mut g.cells, new_key, entity_index)
+            g.entity_cell.insert(entity_index, new_key)
+            true
+        },
+        .None => {
+            bucket_insert(mut g.cells, new_key, entity_index)
+            g.entity_cell.insert(entity_index, new_key)
+            g.count += 1u64
+            true
+        },
+    }
+}
+
+pub fn Grid2D.remove(mut g: Grid2D, entity_index: u32) -> bool {
+    let old_key = match g.entity_cell.remove(entity_index) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    let _ = bucket_remove(mut g.cells, old_key, entity_index)
+    g.count -= 1u64
+    true
+}
+
+/// Unions all cell bitmaps overlapping `[min_x..=max_x] × [min_y..=max_y]` into `out`.
+pub fn Grid2D.query_aabb_into(
+    g: Grid2D,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    mut out: bitmap.Roaring,
+) {
+    let lo = g.coord_of(min_x, min_y)
+    let hi = g.coord_of(max_x, max_y)
+    if (lo.x > hi.x || lo.y > hi.y) {
+        return
+    }
+    let cx = lo.x
+    while (cx <= hi.x) {
+        let cy = lo.y
+        while (cy <= hi.y) {
+            let k = key_2d(cx, cy)
+            if (g.cells.get_view(k) is .Some(bm)) {
+                out.union_with(bm)
+            }
+            cy += 1i32
+        }
+        cx += 1i32
+    }
+}
+
+pub fn Grid2D.query_aabb(
+    g: Grid2D,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> bitmap.Roaring {
+    let out = bitmap.Roaring.new()
+    g.query_aabb_into(min_x, min_y, max_x, max_y, mut out)
+    out
+}
+
+/// Uniform 3D Morton-keyed spatial hash grid backed by `bitmap.Roaring` cell sets.
+pub struct Grid3D {
+    pub cell_size: f32
+    priv inv_cell_size: f32
+    priv cells: Map<u64, bitmap.Roaring>
+    priv entity_cell: Map<u32, u64>
+    priv count: u64
+}
+
+pub fn Grid3D.new(cell_size: f32) -> Grid3D fails { cells.Error } {
+    if (!(cell_size > 0.0f32)) {
+        fail cells.Error.InvalidLayout { message: "Grid3D cell_size must be > 0" }
+    }
+    Grid3D {
+        cell_size,
+        inv_cell_size: 1.0f32 / cell_size,
+        cells: Map.new(),
+        entity_cell: Map.new(),
+        count: 0u64,
+    }
+}
+
+pub fn Grid3D.len(g: Grid3D) -> u64 {
+    g.count
+}
+
+pub fn Grid3D.cell_count(g: Grid3D) -> u64 {
+    g.cells.len()
+}
+
+pub fn Grid3D.coord_of(g: Grid3D, x: f32, y: f32, z: f32) -> CellCoord3 {
+    CellCoord3 {
+        x: floor_cell(x, g.inv_cell_size),
+        y: floor_cell(y, g.inv_cell_size),
+        z: floor_cell(z, g.inv_cell_size),
+    }
+}
+
+pub fn Grid3D.upsert(mut g: Grid3D, entity_index: u32, x: f32, y: f32, z: f32) -> bool {
+    let coord = g.coord_of(x, y, z)
+    let new_key = key_3d(coord.x, coord.y, coord.z)
+    match g.entity_cell.lookup(entity_index) {
+        .Some(old_key) => {
+            if (old_key == new_key) {
+                return false
+            }
+            let _ = bucket_remove(mut g.cells, old_key, entity_index)
+            bucket_insert(mut g.cells, new_key, entity_index)
+            g.entity_cell.insert(entity_index, new_key)
+            true
+        },
+        .None => {
+            bucket_insert(mut g.cells, new_key, entity_index)
+            g.entity_cell.insert(entity_index, new_key)
+            g.count += 1u64
+            true
+        },
+    }
+}
+
+pub fn Grid3D.remove(mut g: Grid3D, entity_index: u32) -> bool {
+    let old_key = match g.entity_cell.remove(entity_index) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    let _ = bucket_remove(mut g.cells, old_key, entity_index)
+    g.count -= 1u64
+    true
+}
+
+pub fn Grid3D.query_aabb_into(
+    g: Grid3D,
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    mut out: bitmap.Roaring,
+) {
+    let lo = g.coord_of(min_x, min_y, min_z)
+    let hi = g.coord_of(max_x, max_y, max_z)
+    if (lo.x > hi.x || lo.y > hi.y || lo.z > hi.z) {
+        return
+    }
+    let cx = lo.x
+    while (cx <= hi.x) {
+        let cy = lo.y
+        while (cy <= hi.y) {
+            let cz = lo.z
+            while (cz <= hi.z) {
+                let k = key_3d(cx, cy, cz)
+                if (g.cells.get_view(k) is .Some(bm)) {
+                    out.union_with(bm)
+                }
+                cz += 1i32
+            }
+            cy += 1i32
+        }
+        cx += 1i32
+    }
+}
+
+pub fn Grid3D.query_aabb(
+    g: Grid3D,
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+) -> bitmap.Roaring {
+    let out = bitmap.Roaring.new()
+    g.query_aabb_into(min_x, min_y, min_z, max_x, max_y, max_z, mut out)
+    out
+}

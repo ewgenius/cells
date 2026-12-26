@@ -1,0 +1,278 @@
+namespace cells
+
+/// Storage strategy for a component.
+@derive(Copy, Eq, Show)
+pub enum StorageMode {
+    Table,
+    Sparse,
+    Tag,
+}
+
+/// Physical column layout for a component.
+@derive(Copy, Eq, Show)
+pub enum ColumnKind {
+    Tag,
+    Words,
+    Bytes { stride: u32, align: u32 },
+    Blobs,
+}
+
+/// Cleanup policy when an entity participating in a relation is deleted.
+@derive(Copy, Eq, Show)
+pub enum CleanupPolicy {
+    Remove,
+    Cascade,
+    Fail,
+}
+
+pub const COMP_FLAG_ENABLEABLE: u32 = 1u32 << 0u32
+pub const COMP_FLAG_ROLLBACK: u32 = 1u32 << 1u32
+pub const COMP_FLAG_REPLICATED: u32 = 1u32 << 2u32
+pub const COMP_FLAG_PRESENCE: u32 = 1u32 << 3u32
+pub const COMP_FLAG_LOCAL: u32 = 1u32 << 4u32
+pub const COMP_FLAG_AUTO_OVERRIDE: u32 = 1u32 << 5u32
+
+/// Bitflag bundle describing optional component behaviors.
+@derive(Copy, Eq, Hash, Show)
+pub struct ComponentFlags {
+    pub bits: u32
+}
+
+pub fn ComponentFlags.none() -> ComponentFlags {
+    ComponentFlags { bits: 0u32 }
+}
+
+pub fn ComponentFlags.from_bits(bits: u32) -> ComponentFlags {
+    ComponentFlags { bits }
+}
+
+pub fn ComponentFlags.has(f: ComponentFlags, flag: u32) -> bool {
+    (f.bits & flag) != 0u32
+}
+
+pub fn ComponentFlags.with(f: ComponentFlags, flag: u32) -> ComponentFlags {
+    ComponentFlags { bits: f.bits | flag }
+}
+
+pub fn ComponentFlags.is_enableable(f: ComponentFlags) -> bool {
+    f.has(COMP_FLAG_ENABLEABLE)
+}
+
+pub fn ComponentFlags.is_rollback(f: ComponentFlags) -> bool {
+    f.has(COMP_FLAG_ROLLBACK)
+}
+
+pub fn ComponentFlags.is_replicated(f: ComponentFlags) -> bool {
+    f.has(COMP_FLAG_REPLICATED)
+}
+
+pub fn ComponentFlags.is_presence(f: ComponentFlags) -> bool {
+    f.has(COMP_FLAG_PRESENCE)
+}
+
+pub fn ComponentFlags.is_local(f: ComponentFlags) -> bool {
+    f.has(COMP_FLAG_LOCAL)
+}
+
+pub fn ComponentFlags.is_auto_override(f: ComponentFlags) -> bool {
+    f.has(COMP_FLAG_AUTO_OVERRIDE)
+}
+
+/// Input specification for registering a component.
+pub struct ComponentSpec {
+    pub key: str = ""
+    pub storage: StorageMode = StorageMode.Table
+    pub layout: ColumnKind = ColumnKind.Words
+    pub flags: ComponentFlags = ComponentFlags { bits: 0u32 }
+    pub required: Vec<ComponentId> = []
+}
+
+/// Registered component descriptor owned by `Registry`.
+pub struct ComponentDesc {
+    pub id: ComponentId
+    pub key: str
+    pub storage: StorageMode
+    pub layout: ColumnKind
+    pub flags: ComponentFlags
+    pub required: Vec<ComponentId>
+}
+
+/// Input specification for registering a relation.
+pub struct RelationSpec {
+    pub key: str = ""
+    pub exclusive: bool = false
+    pub symmetric: bool = false
+    pub acyclic: bool = false
+    pub fragmenting: bool = false
+    pub on_delete: CleanupPolicy = CleanupPolicy.Remove
+    pub on_delete_target: CleanupPolicy = CleanupPolicy.Remove
+}
+
+/// Registered relation descriptor owned by `Registry`.
+pub struct RelationDesc {
+    pub id: RelationId
+    pub key: str
+    pub exclusive: bool
+    pub symmetric: bool
+    pub acyclic: bool
+    pub fragmenting: bool
+    pub on_delete: CleanupPolicy
+    pub on_delete_target: CleanupPolicy
+}
+
+/// Component and relation schema registry with dense IDs.
+/// User-registered IDs start at `BUILTIN_ID_LIMIT` (`256`).
+pub struct Registry {
+    priv components: Vec<ComponentDesc>
+    priv component_keys: Map<str, ComponentId>
+    priv builtin_relations: Vec<RelationDesc>
+    priv relations: Vec<RelationDesc>
+    priv relation_keys: Map<str, RelationId>
+}
+
+pub fn Registry.new() -> Registry {
+    let builtins: Vec<RelationDesc> = [
+        RelationDesc {
+            id: RelationId.new(REL_CHILD_OF),
+            key: "cells.ChildOf",
+            exclusive: true,
+            symmetric: false,
+            acyclic: true,
+            fragmenting: false,
+            on_delete: CleanupPolicy.Remove,
+            on_delete_target: CleanupPolicy.Cascade,
+        },
+        RelationDesc {
+            id: RelationId.new(REL_IS_A),
+            key: "cells.IsA",
+            exclusive: false,
+            symmetric: false,
+            acyclic: true,
+            fragmenting: false,
+            on_delete: CleanupPolicy.Remove,
+            on_delete_target: CleanupPolicy.Remove,
+        },
+        RelationDesc {
+            id: RelationId.new(REL_DEPENDS_ON),
+            key: "cells.DependsOn",
+            exclusive: false,
+            symmetric: false,
+            acyclic: true,
+            fragmenting: false,
+            on_delete: CleanupPolicy.Remove,
+            on_delete_target: CleanupPolicy.Remove,
+        },
+    ]
+    let rel_keys: Map<str, RelationId> = Map.new()
+    rel_keys.insert("cells.ChildOf", RelationId.new(REL_CHILD_OF))
+    rel_keys.insert("cells.IsA", RelationId.new(REL_IS_A))
+    rel_keys.insert("cells.DependsOn", RelationId.new(REL_DEPENDS_ON))
+    Registry {
+        components: [],
+        component_keys: Map.new(),
+        builtin_relations: builtins,
+        relations: [],
+        relation_keys: rel_keys,
+    }
+}
+
+priv fn validate_component_layout(storage: StorageMode, layout: ColumnKind) fails { Error } {
+    if (storage is StorageMode.Tag && !(layout is ColumnKind.Tag)) {
+        fail Error.InvalidLayout { message: "Tag storage requires ColumnKind.Tag layout" }
+    }
+    if (layout is ColumnKind.Tag && !(storage is StorageMode.Tag)) {
+        fail Error.InvalidLayout { message: "ColumnKind.Tag layout requires StorageMode.Tag" }
+    }
+    if (layout is ColumnKind.Bytes { stride, align }) {
+        if (stride == 0u32) {
+            fail Error.InvalidLayout { message: "Bytes column stride must be greater than zero" }
+        }
+        if (align == 0u32 || (align & (align - 1u32)) != 0u32) {
+            fail Error.InvalidLayout { message: "Bytes column align must be a non-zero power of two" }
+        }
+    }
+}
+
+pub fn Registry.component_count(r: Registry) -> u64 {
+    r.components.len()
+}
+
+pub fn Registry.relation_count(r: Registry) -> u64 {
+    r.relations.len()
+}
+
+pub fn Registry.component(r: Registry, id: ComponentId) -> Option<view ComponentDesc> {
+    if (id.raw < BUILTIN_ID_LIMIT) {
+        return .None
+    }
+    let idx = (id.raw - BUILTIN_ID_LIMIT).to_u64()
+    r.components.get_view(idx)
+}
+
+pub fn Registry.component_by_key(r: Registry, key: str) -> Option<ComponentId> {
+    r.component_keys.lookup(key)
+}
+
+pub fn Registry.relation(r: Registry, id: RelationId) -> Option<view RelationDesc> {
+    if (id.raw < BUILTIN_ID_LIMIT) {
+        let nb = r.builtin_relations.len()
+        for i in 0..nb {
+            if (r.builtin_relations[i].id == id) {
+                return r.builtin_relations.get_view(i)
+            }
+        }
+        return .None
+    }
+    let idx = (id.raw - BUILTIN_ID_LIMIT).to_u64()
+    r.relations.get_view(idx)
+}
+
+pub fn Registry.relation_by_key(r: Registry, key: str) -> Option<RelationId> {
+    r.relation_keys.lookup(key)
+}
+
+pub fn Registry.register_component(mut r: Registry, move spec: ComponentSpec) -> ComponentId fails { Error } {
+    validate_component_layout(spec.storage, spec.layout)?
+    if (spec.key != "" && r.component_keys.contains(spec.key)) {
+        fail Error.DuplicateComponentKey { key: spec.key }
+    }
+    for req in spec.required {
+        if (r.component(req) is .None) {
+            fail Error.ComponentNotFound { id: req }
+        }
+    }
+    let id = ComponentId.new(BUILTIN_ID_LIMIT + r.components.len().to_u32())
+    if (spec.key != "") {
+        r.component_keys.insert(spec.key.clone(), id)
+    }
+    r.components.push(ComponentDesc {
+        id,
+        key: spec.key,
+        storage: spec.storage,
+        layout: spec.layout,
+        flags: spec.flags,
+        required: spec.required,
+    })
+    id
+}
+
+pub fn Registry.register_relation(mut r: Registry, move spec: RelationSpec) -> RelationId fails { Error } {
+    if (spec.key != "" && r.relation_keys.contains(spec.key)) {
+        fail Error.DuplicateComponentKey { key: spec.key }
+    }
+    let id = RelationId.new(BUILTIN_ID_LIMIT + r.relations.len().to_u32())
+    if (spec.key != "") {
+        r.relation_keys.insert(spec.key.clone(), id)
+    }
+    r.relations.push(RelationDesc {
+        id,
+        key: spec.key,
+        exclusive: spec.exclusive,
+        symmetric: spec.symmetric,
+        acyclic: spec.acyclic,
+        fragmenting: spec.fragmenting,
+        on_delete: spec.on_delete,
+        on_delete_target: spec.on_delete_target,
+    })
+    id
+}

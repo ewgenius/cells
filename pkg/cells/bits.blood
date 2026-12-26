@@ -1,0 +1,198 @@
+namespace cells
+
+/// Returns a 64-bit mask with the lowest `count` bits set (`count <= 64`).
+pub fn mask64_all(count: u8) -> u64 {
+    let n = count.to_u64()
+    if (n >= 64u64) {
+        std.u64.MAX
+    } else {
+        std.u64.mask_below(n)
+    }
+}
+
+/// Returns a 64-bit mask with bit `row` set (`row < 64`).
+pub fn mask64_bit(row: u8) -> u64 {
+    1u64 << row.to_u64()
+}
+
+/// Copies bit `last` into position `row` and clears bit `last`.
+pub fn mask64_swap_remove(mask: u64, row: u8, last: u8) -> u64 {
+    let last_bit = mask64_bit(last)
+    if (row == last) {
+        return mask & ~last_bit
+    }
+    let row_bit = mask64_bit(row)
+    let cleared = mask & ~row_bit & ~last_bit
+    if ((mask & last_bit) != 0u64) {
+        cleared | row_bit
+    } else {
+        cleared
+    }
+}
+
+/// Visits every set bit index (`0..64`) in `mask` in ascending order.
+pub fn mask64_for_each(mask: u64, f: u64 -> ()) {
+    let rem = mask
+    while (rem != 0u64) {
+        let bit = std.u64.trailing_zeros(rem)
+        f(bit)
+        rem = std.u64.clear_lowest(rem)
+    }
+}
+
+/// Two-level hierarchical `u64` bitset (4096 bits per summary word).
+pub struct HiBitSet {
+    priv summary: Vec<u64>
+    priv words: Vec<u64>
+    priv count: u64
+}
+
+pub fn HiBitSet.new() -> HiBitSet {
+    HiBitSet { summary: [], words: [], count: 0u64 }
+}
+
+pub fn HiBitSet.with_capacity(bits: u64) -> HiBitSet {
+    let word_cap = if (bits == 0u64) { 0u64 } else { ((bits - 1u64) >> 6u64) + 1u64 }
+    let sum_cap = if (word_cap == 0u64) { 0u64 } else { ((word_cap - 1u64) >> 6u64) + 1u64 }
+    HiBitSet {
+        summary: Vec.with_capacity(sum_cap),
+        words: Vec.with_capacity(word_cap),
+        count: 0u64,
+    }
+}
+
+pub fn HiBitSet.len(b: HiBitSet) -> u64 {
+    b.count
+}
+
+pub fn HiBitSet.is_empty(b: HiBitSet) -> bool {
+    b.count == 0u64
+}
+
+pub fn HiBitSet.contains(b: HiBitSet, bit: u64) -> bool {
+    let wi = bit >> 6u64
+    if (wi >= b.words.len()) {
+        return false
+    }
+    (b.words[wi] & (1u64 << (bit & 63u64))) != 0u64
+}
+
+pub fn HiBitSet.set(mut b: HiBitSet, bit: u64) -> bool {
+    let wi = bit >> 6u64
+    let si = wi >> 6u64
+    if (wi >= b.words.len()) {
+        b.words.reserve(wi + 1u64 - b.words.len())
+        while (b.words.len() <= wi) {
+            b.words.push(0u64)
+        }
+    }
+    if (si >= b.summary.len()) {
+        b.summary.reserve(si + 1u64 - b.summary.len())
+        while (b.summary.len() <= si) {
+            b.summary.push(0u64)
+        }
+    }
+    let word_mask = 1u64 << (bit & 63u64)
+    let prev = b.words[wi]
+    if ((prev & word_mask) != 0u64) {
+        return false
+    }
+    b.words[wi] = prev | word_mask
+    b.summary[si] = b.summary[si] | (1u64 << (wi & 63u64))
+    b.count += 1u64
+    true
+}
+
+pub fn HiBitSet.clear(mut b: HiBitSet, bit: u64) -> bool {
+    let wi = bit >> 6u64
+    if (wi >= b.words.len()) {
+        return false
+    }
+    let word_mask = 1u64 << (bit & 63u64)
+    let prev = b.words[wi]
+    if ((prev & word_mask) == 0u64) {
+        return false
+    }
+    let next = prev & ~word_mask
+    b.words[wi] = next
+    if (next == 0u64) {
+        let si = wi >> 6u64
+        b.summary[si] = b.summary[si] & ~(1u64 << (wi & 63u64))
+    }
+    b.count -= 1u64
+    true
+}
+
+/// Clears all set bits in O(active words) without freeing backing storage.
+pub fn HiBitSet.clear_all(mut b: HiBitSet) {
+    let sn = b.summary.len()
+    for si in 0..sn {
+        let sm = b.summary[si]
+        if (sm != 0u64) {
+            let base = si << 6u64
+            let rem = sm
+            while (rem != 0u64) {
+                let offset = std.u64.trailing_zeros(rem)
+                b.words[base + offset] = 0u64
+                rem = std.u64.clear_lowest(rem)
+            }
+            b.summary[si] = 0u64
+        }
+    }
+    b.count = 0u64
+}
+
+/// Returns the smallest set bit `>= from`, skipping empty 4096-bit blocks.
+pub fn HiBitSet.next_set(b: HiBitSet, from: u64) -> Option<u64> {
+    let wn = b.words.len()
+    let wi = from >> 6u64
+    if (wi >= wn) {
+        return .None
+    }
+    let first_masked = b.words[wi] & (std.u64.MAX << (from & 63u64))
+    if (first_masked != 0u64) {
+        return .Some((wi << 6u64) + std.u64.trailing_zeros(first_masked))
+    }
+
+    let sn = b.summary.len()
+    let next_wi = wi + 1u64
+    let si = next_wi >> 6u64
+    if (si >= sn) {
+        return .None
+    }
+    let sum_masked = b.summary[si] & (std.u64.MAX << (next_wi & 63u64))
+    if (sum_masked != 0u64) {
+        let found_wi = (si << 6u64) + std.u64.trailing_zeros(sum_masked)
+        return .Some((found_wi << 6u64) + std.u64.trailing_zeros(b.words[found_wi]))
+    }
+
+    for cur_si in (si + 1u64)..sn {
+        let sm = b.summary[cur_si]
+        if (sm != 0u64) {
+            let found_wi = (cur_si << 6u64) + std.u64.trailing_zeros(sm)
+            return .Some((found_wi << 6u64) + std.u64.trailing_zeros(b.words[found_wi]))
+        }
+    }
+    .None
+}
+
+/// Visits every set bit in ascending order using hardware `trailing_zeros`.
+pub fn HiBitSet.for_each_set(b: HiBitSet, f: u64 -> ()) {
+    let sn = b.summary.len()
+    for si in 0..sn {
+        let sm = b.summary[si]
+        let base = si << 6u64
+        while (sm != 0u64) {
+            let offset = std.u64.trailing_zeros(sm)
+            let wi = base + offset
+            let w_base = wi << 6u64
+            let w = b.words[wi]
+            while (w != 0u64) {
+                let bit = std.u64.trailing_zeros(w)
+                f(w_base + bit)
+                w = std.u64.clear_lowest(w)
+            }
+            sm = std.u64.clear_lowest(sm)
+        }
+    }
+}

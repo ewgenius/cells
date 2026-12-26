@@ -1,0 +1,6 @@
+namespace cells.net
+
+/// Returns the version of the linked `cells` core package.
+pub fn core_version() -> str {
+    cells.version()
+}

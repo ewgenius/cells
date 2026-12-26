@@ -1,0 +1,51 @@
+namespace cells.tx
+
+/// Three-tier persistence, sync, and undo policy for components.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Scope {
+    Replicated,
+    Presence,
+    Local,
+}
+
+pub fn Scope.from_str(s: str) -> Scope fails { Error } {
+    if (s == "replicated") {
+        Scope.Replicated
+    } else if (s == "presence") {
+        Scope.Presence
+    } else if (s == "local") {
+        Scope.Local
+    } else {
+        fail Error.InvalidEnum { value: s.clone() }
+    }
+}
+
+pub fn Scope.as_str(s: Scope) -> str {
+    match s {
+        Scope.Replicated => "replicated",
+        Scope.Presence => "presence",
+        Scope.Local => "local",
+    }
+}
+
+pub fn scope_of_flags(flags: cells.ComponentFlags) -> Scope {
+    if (flags.is_local()) {
+        Scope.Local
+    } else if (flags.is_presence()) {
+        Scope.Presence
+    } else {
+        Scope.Replicated
+    }
+}
+
+pub fn Scope.is_persisted(s: Scope) -> bool {
+    s is Scope.Replicated
+}
+
+pub fn Scope.is_synced(s: Scope) -> bool {
+    !(s is Scope.Local)
+}
+
+pub fn Scope.is_undoable(s: Scope) -> bool {
+    s is Scope.Replicated
+}
