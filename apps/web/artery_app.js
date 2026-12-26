@@ -605,9 +605,12 @@ async function boot() {
       const nextScale = computeDomainScale(params.cellCount);
       if (Math.abs(nextScale - domainScale) > 0.001) {
         const ratio = nextScale / domainScale;
-        zoom = clampZoom(zoom * ratio, nextScale);
-        panX *= ratio;
-        panY *= ratio;
+        if (ratio > 1.0) {
+          zoom = clampZoom(zoom / ratio, nextScale);
+        } else {
+          const cap = Math.max(zoom * ratio, defaultZoomForScale(nextScale));
+          zoom = clampZoom(Math.min(zoom / ratio, cap), nextScale);
+        }
         domainScale = nextScale;
         debugPanel.setZoomBounds(MIN_ZOOM, maxZoomForScale(domainScale), zoom);
         applyView(zoom, panX, panY, false);
