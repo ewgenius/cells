@@ -8,7 +8,7 @@ Entity Component System written in Blood.
 
 - [Agent Skill](.agents/skills/cells/SKILL.md): concise reference for agents using the `cells` ECS framework.
 - [Examples](examples/README.md): runnable examples and WebGPU demos.
-- [Benchmarks](benches/README.md): benchmark suite and results.
+- [Benchmarks](benches/README.md): benchmark suite, results, and [`ecs_bench_suite`](https://github.com/rust-gamedev/ecs_bench_suite) baseline references.
 
 ## Packages
 
