@@ -675,7 +675,7 @@ async function boot() {
     return;
   }
 
-  setBanner('Loading pure-Blood 4D WASM & WebGPU hypercube renderer…');
+  setBanner('Loading Tesseract 4D simulation...');
   let sim = null;
   let renderer = null;
   try {

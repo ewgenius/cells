@@ -1,33 +1,32 @@
 # cells
 
-> General-purpose, pure-Blood (`0.0.23+`), zero-`unsafe`, `caps: []` Entity Component System.
+Entity Component System written in Blood.
 
-`cells` is a general-purpose, high-performance, flexible pure-Blood ECS core with opt-in modular layers (`cells.derive`, `cells.spatial`, `cells.net`, `cells.tx`, `cells.sched`) built on one cohesive, zero-`unsafe` architecture.
+`cells` provides a modular ECS core with optional packages for derive macros, spatial indexing, networking, transactions, scheduling, physics, and scripting.
 
-## Documentation
+## Contents
 
-- [examples/README.md](examples/README.md) — 7 runnable examples covering core & opt-in layers
-- [benches/](benches/) — adopted conventional ECS benchmarks (`blood bench benches`)
+- [Examples](examples/README.md): runnable examples and WebGPU demos.
+- [Benchmarks](benches/README.md): benchmark suite and results.
 
-## Workspace Layout
+## Packages
 
-| Package | Path | Caps | Role |
-|---|---|---|---|
-| `cells` | `pkg/cells` | `[]` | Zero-dep ECS core (`test_dep: verify`) |
-| `cells.derive` | `pkg/cells-derive` | `[]` | `@derive(cells.Component)` compile-time derive macro |
-| `cells.spatial` | `pkg/cells-spatial` | `[]` | 2D/3D spatial hash grid, Morton order, `bitmap.Roaring` AOI |
-| `cells.net` | `pkg/cells-net` | `[]` | Selective rollback snapshots, dirty deltas, rewind, checksum |
-| `cells.tx` | `pkg/cells-tx` | `[]` | Actor/turn undo-redo journal, `OpId` idempotency, overlay view |
-| `cells.sched` | `pkg/cells-sched` | `[.Scheduler]` | Chunk-parallel runner & deterministic `CommandBuffer` merge |
+| Package | Path | Description |
+|---|---|---|
+| `cells` | `pkg/cells` | Core ECS world, archetypes, queries, relations, commands, and events. |
+| `cells.derive` | `pkg/cells-derive` | Compile-time component derive macro. |
+| `cells.spatial` | `pkg/cells-spatial` | 2D and 3D spatial hash grid, Morton order, and area-of-interest tracking. |
+| `cells.net` | `pkg/cells-net` | Rollback snapshots, delta sync, rewind, and world checksums. |
+| `cells.tx` | `pkg/cells-tx` | Multi-actor undo/redo journal, operation deduplication, and overlays. |
+| `cells.sched` | `pkg/cells-sched` | Chunk-parallel runner and deterministic command buffer merge. |
+| `cells.physics` | `pkg/cells-physics` | 3D and 4D XPBD rigid-body and articulated physics engine. |
+| `plasmascript` | `pkg/plasmascript` | Embedded scripting VM with ECS hooks and coroutines. |
 
 ## Quickstart
 
-Install Blood `0.0.23+` from [anomalyco/blood](https://github.com/anomalyco/blood), link the bundled skill, lock dependencies, and run the checks:
+Install [Blood](https://github.com/anomalyco/blood), lock dependencies, and run the tests:
 
 ```sh
-mkdir -p .agents/skills
-ln -sfn ~/.blood/default/share/skill .agents/skills/blood
-
 blood pkg lock
 blood load .
 blood check && blood test --release && blood lint

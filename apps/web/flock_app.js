@@ -535,7 +535,7 @@ async function boot() {
     return;
   }
 
-  setBanner('Loading pure-Blood WASM & WebGPU shaders…');
+  setBanner('Loading Flock 3D simulation...');
   let sim;
   let renderer;
   try {

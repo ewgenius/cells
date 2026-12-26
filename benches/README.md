@@ -1,29 +1,29 @@
 # Benchmarks
 
-19 release-mode (`-O3`) benchmarks covering strict `ecs_bench_suite` parity workloads, explicit ECS SIMD / planar SoA / bulk variants, and `cells` subsystem layers.
+19 release-mode (`-O3`) benchmarks for `ecs_bench_suite` workloads, SIMD and SoA variants, and `cells` subsystems.
 
-## Running & Comparing
+## Run and Compare
 
-Tracked baseline snapshots live in [`benches/baselines/`](baselines/) (see [`HISTORY.md`](baselines/HISTORY.md)). Lock files (`benches/baselines/*.lock`) are gitignored.
+Baseline snapshots are in [`benches/baselines/`](baselines/) (see [`HISTORY.md`](baselines/HISTORY.md)). Lock files (`benches/baselines/*.lock`) are gitignored.
 
 ```bash
 # Run the full suite
 blood bench benches --samples 10 --min-ms 100
 
-# Save a named git-tracked snapshot under benches/baselines/
+# Save a snapshot under benches/baselines/
 blood bench benches --samples 10 --min-ms 100 --save benches/baselines/<tag>.json
 
-# Compare current performance against the latest tracked baseline
+# Compare against the latest baseline
 blood bench benches --samples 10 --min-ms 100 --compare benches/baselines/latest.json
 ```
 
-## Suite Overview & Latest Results (`-O3`)
+## Latest Results (`-O3`)
 
-All numbers below are from `benches/baselines/latest.json` (`blood bench benches --samples 10 --min-ms 100`, `peak RSS: 1.27 GiB`). No cross-machine external framework numbers are claimed here.
+All numbers are from `benches/baselines/latest.json` (`blood bench benches --samples 10 --min-ms 100`, peak RSS `1.27 GiB`). No cross-machine numbers for other frameworks are included.
 
-### Strict `ecs_bench_suite` Parity
+### `ecs_bench_suite` Workloads
 
-Exact dataset sizes, component layouts, operations, and post-loop readback checksums to prevent dead-code elimination.
+Each test uses the exact dataset sizes, component layouts, operations, and readback checksums.
 
 | Benchmark | Workload | Median (ns/iter) | p95 (ns/iter) |
 |---|---|---:|---:|
@@ -48,7 +48,7 @@ Exact dataset sizes, component layouts, operations, and post-loop readback check
 
 ### `cells` Subsystem Benchmarks
 
-Internal regression benchmarks for `cells` features (not `ecs_bench_suite` `schedule`/`serialize` equivalents).
+Internal benchmarks for `cells` features (not `ecs_bench_suite` `schedule` or `serialize` equivalents).
 
 | Benchmark | Workload | Median (ns/iter) | p95 (ns/iter) |
 |---|---|---:|---:|
@@ -59,9 +59,9 @@ Internal regression benchmarks for `cells` features (not `ecs_bench_suite` `sche
 | `bench_spatial_aoi_10k` | 10,000 entities in `Grid2D` + 32 `AoiTracker` observer updates + active query (90% dormant) | **135,503** | 136,476 |
 | `bench_tx_turn_undo_redo` | Multi-op turn apply + undo + redo cycle with `Acyclic` relation checks | **70,261** | 102,445 |
 
-## Key Takeaways
+## Summary
 
-- **Planar `ColumnKind.Floats` matches raw SoA floor:** Clean auto-vectorizable loops over planar `[f32]` lanes (`bench_simple_iter_ecs_soa_100k`: **23.96 µs**) outperform packed `Bytes` (`25.47 µs`) and manual packed `f32x8` (`31.09 µs`), and land within **3.5%** of the raw `@derive(std.SoA)` + `f32x8` floor (**23.14 µs**).
-- **`@inline`/`@cold` + compact `ComponentMeta` wins:** Relative to `pre-blood-opts.json`, `bench_toggle_enableable_10k` improved **−29.1%** (`227.6 → 161.5 µs`), `bench_tx_turn_undo_redo` **−18.6%** (`86.3 → 70.3 µs`), `bench_frag_iter_10k` **−12.9%** (`1.27 → 1.10 µs`), `bench_frag_iter_520` **−9.9%** (`466.6 → 420.2 ns`), `bench_simple_insert_scatter_10k` **−3.9%** (`648.1 → 622.8 µs`), and `bench_add_remove_sparse_10k` **−3.6%** (`412.2 → 397.5 µs`).
-- **Bulk vs scatter insert:** Pre-creating the archetype with `spawn_batch_with` + column-major fill (**50.9 µs**) is ~12× faster than per-entity checked `set_bytes` scatter (**623 µs**).
-- **Zero-alloc steady state:** Every iteration, fragment, add/remove, enable-toggle, and rollback benchmark runs at **0 heap allocs / 0 buffer copies** per iteration.
+- **Planar `ColumnKind.Floats` matches raw SoA:** Loops over planar `[f32]` lanes (`bench_simple_iter_ecs_soa_100k`: **23.96 µs**) beat packed `Bytes` (**25.47 µs**) and manual packed `f32x8` (**31.09 µs**). They are within **3.5%** of the raw `@derive(std.SoA)` + `f32x8` baseline (**23.14 µs**).
+- **`@inline`/`@cold` and compact `ComponentMeta` gains:** Compared to `pre-blood-opts.json`, `bench_toggle_enableable_10k` dropped **−29.1%** (`227.6 → 161.5 µs`), `bench_tx_turn_undo_redo` **−18.6%** (`86.3 → 70.3 µs`), `bench_frag_iter_10k` **−12.9%** (`1.27 → 1.10 µs`), `bench_frag_iter_520` **−9.9%** (`466.6 → 420.2 ns`), `bench_simple_insert_scatter_10k` **−3.9%** (`648.1 → 622.8 µs`), and `bench_add_remove_sparse_10k` **−3.6%** (`412.2 → 397.5 µs`).
+- **Bulk vs scatter insert:** `spawn_batch_with` with column-major writes (**50.9 µs**) is ~12× faster than per-entity checked `set_bytes` scatter (**623 µs**).
+- **No steady-state allocations:** Iteration, fragment, add/remove, enable-toggle, and rollback benchmarks run with **0 heap allocs and 0 buffer copies** per iteration.

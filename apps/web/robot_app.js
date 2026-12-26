@@ -628,7 +628,7 @@ async function boot() {
     return;
   }
 
-  setBanner('Loading pure-Blood WASM & WebGPU robotics bay…');
+  setBanner('Loading Robot 3D simulation...');
   let sim = null;
   let renderer = null;
   try {
@@ -1291,7 +1291,7 @@ async function boot() {
     lastViewProj = viewProj;
     lastInvViewProj = invViewProj;
 
-    // Step pure-Blood ECS physics simulation
+    // Step Blood ECS physics simulation
     const t0 = performance.now();
     if (!state.paused) {
       sim.step(dt);

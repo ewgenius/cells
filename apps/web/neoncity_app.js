@@ -845,7 +845,7 @@ async function boot() {
     return;
   }
 
-  setBanner('Loading pure-Blood WASM & WebGPU city shaders…');
+  setBanner('Loading Neon City simulation...');
   let sim;
   let renderer;
   try {
@@ -1346,7 +1346,7 @@ async function boot() {
       sim.setViewport(fx, fz, lod.radius, lod.tier);
     }
 
-    // Step pure-Blood ECS simulation at fixed 60 Hz
+    // Step Blood ECS simulation at fixed 60 Hz
     if (!state.paused) {
       const t0 = performance.now();
       state.simAccum += dt;

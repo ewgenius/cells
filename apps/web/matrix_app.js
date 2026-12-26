@@ -1570,7 +1570,7 @@ async function boot() {
       sim.setThrowCharge(state.throwCharge);
     }
 
-    // Step pure-Blood ECS simulation
+    // Step Blood ECS simulation
     const t0 = performance.now();
     if (!state.paused && !state.scrubbing) {
       sim.step(dt);

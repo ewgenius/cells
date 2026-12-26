@@ -1,33 +1,38 @@
 # cells
 
-General-purpose, pure-Blood (`0.0.23+`), zero-`unsafe`, `caps: []` Entity Component System.
+Entity Component System written in Blood.
 
-## Context Pointers
+## Setup
 
-- Blood language skill: `.agents/skills/blood/SKILL.md` (machine-local symlink; on a fresh clone after installing Blood, run `mkdir -p .agents/skills && ln -sfn ~/.blood/default/share/skill .agents/skills/blood`)
+Link the Blood language skill on a fresh clone:
 
-## Hard Invariants
+```sh
+mkdir -p .agents/skills
+ln -sfn ~/.blood/default/share/skill .agents/skills/blood
+```
 
-- **Zero `unsafe` workspace-wide.** Use safe Blood stdlib intrinsics (`std.buf.*`, `std.bytes.*`, `std.simd.*`).
-- **`pkg/cells` is `caps: []` and zero-dep** (runtime). Keep `cells-derive`, `cells-spatial`, `cells-net`, and `cells-tx` at `caps: []` as well.
-- **Deterministic by construction.** Fixed iteration order and explicit `@overflow(wrap)` on wrapping arithmetic.
-- **Zero-allocation steady-state loops.** Enforce hot-loop budgets with `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` in `*_tests.blood` wrapper functions.
-- **No domain leakage into core.** `pkg/cells` stays strictly application-agnostic—no rendering, transport, persistence, or domain-specific assumptions.
+## Rules
+
+- Keep `pkg/cells` application-agnostic. Do not add rendering, transport, persistence, or domain code to `pkg/cells`.
+- Keep iteration order deterministic. Mark wrapping arithmetic explicitly where wrap behavior is intended.
+- Keep steady-state hot loops free of heap allocations and buffer copies. Verify hot loops in `*_tests.blood`.
 
 ## Workspace Packages
 
 ```text
 workspace.blood
-├── pkg/cells          # caps: []           — zero-dep ECS core (test_dep: verify)
-├── pkg/cells-derive   # caps: []           — @derive(cells.Component) via std.meta.DerivePlan
-├── pkg/cells-spatial  # caps: []           — spatial hash grid, Morton order, Roaring AOI (dep: bitmap)
-├── pkg/cells-net      # caps: []           — rollback snapshots, deltas, lag-comp rewind, checksum
-├── pkg/cells-tx       # caps: []           — actor/turn undo-redo, OpId idempotency, 3-scope policy, overlay
-└── pkg/cells-sched    # caps: [.Scheduler] — chunk-parallel runner & deterministic CommandBuffer merge
+├── pkg/cells          : core ECS
+├── pkg/cells-derive   : component derive macro
+├── pkg/cells-spatial  : spatial hash grid, Morton order, Roaring AOI
+├── pkg/cells-net      : rollback snapshots, deltas, rewind, checksum
+├── pkg/cells-tx       : undo/redo journal, OpId deduplication, overlay
+├── pkg/cells-sched    : chunk-parallel runner and deterministic CommandBuffer merge
+├── pkg/cells-physics  : 3D and 4D XPBD physics engine
+└── pkg/plasmascript   : embedded scripting VM
 ```
 
-## Build & Verification
+## Build and Verification
 
-- **Inner loop:** `blood test --release` (or `blood test --engine vm` for pure-logic tests; note Linux `blood 0.0.19` default `--dev` native tests can hit a precompiled `std-store` TLS mismatch with `ld.bfd` on multi-package workspaces).
-- **Finish gate:** `blood check && blood test --release && blood lint`
-- **Inspect workspace:** `blood map --sig ...`, `blood show <sym>`
+- Run tests: `blood test --release` (or `blood test --engine vm` for logic-only tests).
+- Run the full check before finishing: `blood check && blood test --release && blood lint`.
+- Inspect workspace symbols: `blood map --sig ...`, `blood show <sym>`.
