@@ -34,6 +34,24 @@ priv fn run_headless(creatures: u32, show_browser_hint: bool) -> u8 needs { std.
     }
     let baseline = sim.telemetry()?
     print_telemetry("baseline+30", baseline)
+    let base_planes = RenderPlanes.new()
+    sim.pack_planes(mut base_planes)?
+    let h_total: u64 = 0u64
+    let h_solo: u64 = 0u64
+    let h_pair: u64 = 0u64
+    let h_tri: u64 = 0u64
+    let hi: u64 = 0u64
+    while (hi < base_planes.organs.len()) {
+        if (base_planes.organs[hi + 3u64] == KIND_HEART.to_f32()) {
+            h_total += 1u64
+            let sc = base_planes.organs[hi + 10u64].to_i64()
+            if (sc <= 1) { h_solo += 1u64 }
+            else if (sc == 2) { h_pair += 1u64 }
+            else { h_tri += 1u64 }
+        }
+        hi += ORGAN_STRIDE
+    }
+    write_line("  hearts: total=$h_total solo=$h_solo shared_2=$h_pair shared_3=$h_tri")
 
     // Dynamic topology: graft a cube (4 -> 5) and excise it (5 -> 4).
     let add_res = sim.add_cube_at(-1.0, -1.0)?
@@ -85,6 +103,16 @@ priv fn run_headless(creatures: u32, show_browser_hint: bool) -> u8 needs { std.
     }
     let surged = sim.telemetry()?
     print_telemetry("surge+60", surged)
+
+    // Cauterize active wounds & sterilize nearby bacteria (seals cuts, raises local temp).
+    let caut_res = sim.apply_tool(TOOL_CAUTERIZE, 600.0, 360.0)?
+    let after_caut = sim.telemetry()?
+    write_line("[cauterize] res=$caut_res (expected $TOOL_RES_OK) wounds=${after_caut.wounds} bac=${after_caut.bacteria} clots=${after_caut.clots_sealed} kills=${after_caut.bacteria_killed} temp=${after_caut.avg_temp_c}C")
+
+    // Defibrillate a living lobe (cardiac jolt +85px antibacterial pulse).
+    let defib_res = sim.apply_tool(TOOL_DEFIB, 532.0, 288.0)?
+    let after_defib = sim.telemetry()?
+    write_line("[defib] res=$defib_res (expected $TOOL_RES_OK) bpm=${after_defib.heart_bpm} bac=${after_defib.bacteria} kills=${after_defib.bacteria_killed}")
 
     // Verify deterministic rollback rewind restores an earlier snapshot.
     let rewound = sim.rewind_to_index(2u64)?

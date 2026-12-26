@@ -1,5 +1,14 @@
-// Bloodstream ("Them") — Zero-dependency HTML5 Canvas 2D renderer + WASM bridge
+// Bloodstream ("Them") — WebGPU + Canvas 2D renderer, BioAudioEngine & WASM bridge
 // Matches examples/bloodstream/sim.blood ABI_VERSION = 2 float strides byte-for-byte.
+
+import { createWebGpuRenderer } from './renderer_webgpu.js';
+import { BioAudioEngine } from './audio.js';
+import {
+  EcsDebugPanel,
+  drawEcsDebugOverlays,
+  findNearestEntity,
+  DEFAULT_DEBUG_LAYERS,
+} from './debug_panel.js';
 
 const ABI_VERSION = 2;
 
@@ -45,6 +54,8 @@ const TOOL_BREATH = 3;
 const TOOL_SURGE = 4;
 const TOOL_GRAFT = 5;
 const TOOL_SEVER = 6;
+const TOOL_DEFIB = 7;
+const TOOL_CAUTERIZE = 8;
 
 // Tool return codes
 const TOOL_RES_NONE = 0;
@@ -71,12 +82,77 @@ const smoothstep = (e0, e1, x) => {
   return t * t * (3 - 2 * t);
 };
 
+// Contextual 1-line tool hints + matching accent colors
+const TOOL_HINTS = {
+  [TOOL_SCALPEL]: {
+    text: 'Drag across tissue to slice bleeding cuts & sever veins',
+    accent: '#ff5263',
+    border: 'rgba(255, 96, 108, 0.42)',
+  },
+  [TOOL_BACTERIA]: {
+    text: 'Inject into an open cut — bacteria march toward the nearest heart',
+    accent: '#88ff3c',
+    border: 'rgba(136, 255, 60, 0.42)',
+  },
+  [TOOL_BREATH]: {
+    text: 'Tap a lung hole to pinch/open O₂, or tap body for a deep inhale',
+    accent: '#59e3f5',
+    border: 'rgba(89, 227, 245, 0.42)',
+  },
+  [TOOL_SURGE]: {
+    text: 'Marrow burst — floods nearby veins with fresh RBCs, platelets & WBCs',
+    accent: '#f5c852',
+    border: 'rgba(245, 200, 82, 0.42)',
+  },
+  [TOOL_GRAFT]: {
+    text: 'Tap a glowing socket to slurp-fuse a new unique creature cube',
+    accent: '#38f29c',
+    border: 'rgba(56, 242, 156, 0.44)',
+  },
+  [TOOL_SEVER]: {
+    text: 'Tap a cube to amputate it (leaves bleeding vein stumps)',
+    accent: '#ff426c',
+    border: 'rgba(255, 88, 122, 0.44)',
+  },
+  [TOOL_DEFIB]: {
+    text: 'Electric shock — revives dead cubes (≥18% blood), jolts hearts & zaps bacteria',
+    accent: '#48e8ff',
+    border: 'rgba(84, 232, 255, 0.48)',
+  },
+  [TOOL_CAUTERIZE]: {
+    text: 'Thermal cauterizer — instantly seals open cuts & sterilizes bacteria (+heat)',
+    accent: '#ff9636',
+    border: 'rgba(255, 156, 62, 0.46)',
+  },
+};
+
+// 6 distinct iris hue palettes (matches eye.extra1 = 0..5)
+const IRIS_PALETTES = [
+  { c0: '#f7c55c', c1: '#c97622', c2: '#662b10', c3: '#260b06', fiber: 'rgba(255, 228, 146, 0.36)' }, // 0: warm amber
+  { c0: '#d8d26b', c1: '#8b882e', c2: '#474a15', c3: '#1d1f07', fiber: 'rgba(232, 236, 152, 0.36)' }, // 1: olive hazel
+  { c0: '#ffae5c', c1: '#cc5820', c2: '#6e220c', c3: '#290903', fiber: 'rgba(255, 206, 142, 0.38)' }, // 2: fiery copper
+  { c0: '#ffea94', c1: '#d9a93d', c2: '#7d5614', c3: '#2d1b04', fiber: 'rgba(255, 245, 196, 0.40)' }, // 3: pale honey-gold
+  { c0: '#b2e07c', c1: '#5e9938', c2: '#2e5718', c3: '#112407', fiber: 'rgba(202, 245, 156, 0.36)' }, // 4: moss green
+  { c0: '#fcf6b8', c1: '#c7be6e', c2: '#6e6830', c3: '#28250e', fiber: 'rgba(255, 252, 214, 0.42)' }, // 5: icy pale yellow
+];
+
+function decodeLobeFlags(raw) {
+  const flags = (raw || 0) >>> 0;
+  return {
+    flags,
+    accessoryId: flags & 0xF,
+    mouthStyle: (flags >> 4) & 0x7,
+    contourSeed: (flags >> 7) & 0x3F,
+  };
+}
+
 function spawnBounceScale(spawnAnim) {
   if (spawnAnim === undefined || spawnAnim >= 0.999) return 1.0;
   const t = clamp(spawnAnim, 0, 1);
-  const c1 = 1.70158;
-  const c3 = c1 + 1;
-  return Math.max(0.08, 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2));
+  // Elastic damped-jelly overshoot (~1.16x peak around t~0.33, viscous settle to 1.0)
+  const env = Math.exp(-5.0 * t);
+  const tail = 1 - Math.pow(t, 4);
+  return Math.max(0.12, 1 - 0.86 * env * Math.cos(t * 9.5) * tail);
 }
 
 function deathCauseLabel(code) {
@@ -630,7 +706,8 @@ class SpraySystem {
       for (let i = 0; i < nVessels; i++) {
         if (this.particles.length >= 140) break;
         const o = i * STRIDE_VESSEL;
-        if (vessels[o + 11] <= 0.5) continue; // not severed
+        const sevVal = vessels[o + 11];
+        if (sevVal <= 0.5 || sevVal >= 1.5) continue; // intact or quarantined clot dam
 
         const x0 = vessels[o], y0 = vessels[o + 1];
         const x1 = vessels[o + 2], y1 = vessels[o + 3];
@@ -743,12 +820,360 @@ class SpraySystem {
 }
 
 // =============================================================================
+// Sludgy / slurpy graft attachment VFX (tendrils, slime globs, popping bubbles)
+// =============================================================================
+class SludgeGraftSystem {
+  constructor() {
+    this.rng = mulberry32(0xc09e55);
+    this.globs = [];
+    this.bubbles = [];
+    this.seenAnim = new Float32Array(MAX_LOBES);
+    this.seenAnim.fill(1);
+  }
+
+  triggerBurst(cx, cy, nx = 0, ny = 0) {
+    const baseAngle = nx || ny ? Math.atan2(ny, nx) : 0;
+    const hasDir = Math.abs(nx) + Math.abs(ny) > 0.01;
+    // Glossy crimson-pink slime globs bursting outward from seam
+    const globCount = 12 + ((this.rng() * 6) | 0);
+    for (let i = 0; i < globCount; i++) {
+      if (this.globs.length >= 120) this.globs.shift();
+      const ang = hasDir
+        ? baseAngle + (this.rng() - 0.5) * 2.2
+        : this.rng() * TWO_PI;
+      const spd = 45 + this.rng() * 145;
+      const maxLife = 0.45 + this.rng() * 0.48;
+      this.globs.push({
+        x: cx + Math.cos(ang) * (10 + this.rng() * 24),
+        y: cy + Math.sin(ang) * (10 + this.rng() * 24),
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - (22 + this.rng() * 42),
+        r: 3.2 + this.rng() * 6.0,
+        life: maxLife,
+        maxLife,
+        pale: this.rng() < 0.38,
+      });
+    }
+    // Popping wet slime bubbles around the fusion seam
+    const bubbleCount = 8 + ((this.rng() * 5) | 0);
+    for (let i = 0; i < bubbleCount; i++) {
+      if (this.bubbles.length >= 64) this.bubbles.shift();
+      const ang = this.rng() * TWO_PI;
+      const dist = 24 + this.rng() * 68;
+      const maxLife = 0.36 + this.rng() * 0.46;
+      this.bubbles.push({
+        x: cx + Math.cos(ang) * dist,
+        y: cy + Math.sin(ang) * dist,
+        vy: -14 - this.rng() * 32,
+        r0: 2.5 + this.rng() * 4.5,
+        r1: 8.5 + this.rng() * 11.5,
+        life: maxLife,
+        maxLife,
+      });
+    }
+  }
+
+  update(dt, lobes, nLobes) {
+    // Auto-trigger wet splatter whenever a lobe starts animating fresh (< 0.99)
+    for (let i = 0; i < nLobes && i < MAX_LOBES; i++) {
+      const o = i * STRIDE_LOBE;
+      const sa = lobes[o + 17] ?? 1;
+      const prev = this.seenAnim[i];
+      if (sa < 0.99 && (prev >= 0.99 || sa + 0.25 < prev)) {
+        const cx = lobes[o];
+        const cy = lobes[o + 1];
+        let nx = 0;
+        let ny = 0;
+        let bestD = 1e9;
+        for (let j = 0; j < nLobes; j++) {
+          if (i === j) continue;
+          const jo = j * STRIDE_LOBE;
+          const dx = cx - lobes[jo];
+          const dy = cy - lobes[jo + 1];
+          const d = Math.hypot(dx, dy);
+          if (d > 1 && d < bestD) {
+            bestD = d;
+            nx = dx / d;
+            ny = dy / d;
+          }
+        }
+        const sx = nx ? cx - nx * lobes[o + 2] * 0.72 : cx;
+        const sy = ny ? cy - ny * lobes[o + 3] * 0.72 : cy;
+        this.triggerBurst(sx, sy, nx, ny);
+      }
+      this.seenAnim[i] = sa;
+    }
+    for (let i = nLobes; i < MAX_LOBES; i++) this.seenAnim[i] = 1;
+
+    for (let i = this.globs.length - 1; i >= 0; i--) {
+      const g = this.globs[i];
+      g.life -= dt;
+      if (g.life <= 0) {
+        this.globs.splice(i, 1);
+        continue;
+      }
+      g.vy += 260 * dt;
+      g.vx *= Math.max(0, 1 - dt * 1.4);
+      g.x += g.vx * dt;
+      g.y += g.vy * dt;
+    }
+
+    for (let i = this.bubbles.length - 1; i >= 0; i--) {
+      const b = this.bubbles[i];
+      b.life -= dt;
+      if (b.life <= 0) {
+        this.bubbles.splice(i, 1);
+        continue;
+      }
+      b.y += b.vy * dt;
+    }
+  }
+
+  _drawMucusTendrils(ctx, lobes, nLobes, time) {
+    for (let i = 0; i < nLobes; i++) {
+      const o = i * STRIDE_LOBE;
+      const sa = lobes[o + 17] ?? 1;
+      if (sa >= 0.99) continue;
+      const t = clamp(sa, 0, 1);
+      const cx = lobes[o];
+      const cy = lobes[o + 1];
+      const hw = lobes[o + 2];
+      const hh = lobes[o + 3];
+
+      // Find up to 2 closest neighboring lobes
+      const neighbors = [];
+      for (let j = 0; j < nLobes; j++) {
+        if (i === j) continue;
+        const jo = j * STRIDE_LOBE;
+        const d = Math.hypot(lobes[jo] - cx, lobes[jo + 1] - cy);
+        if (d > 10 && d < LOBE_PITCH * 1.55) {
+          neighbors.push({ j, d });
+        }
+      }
+      neighbors.sort((a, b) => a.d - b.d);
+      const maxNbr = Math.min(2, neighbors.length);
+
+      // Subtle glossy wet jelly ripple ringing the freshly fused lobe
+      const rimAlpha = Math.sin(clamp(t, 0, 1) * Math.PI) * 0.55;
+      if (rimAlpha > 0.02) {
+        const sc = spawnBounceScale(t);
+        const rx = hw * sc * 0.96;
+        const ry = hh * sc * 0.96;
+        ctx.save();
+        ctx.strokeStyle = `rgba(255, 168, 188, ${rimAlpha.toFixed(3)})`;
+        ctx.lineWidth = 2.6 + (1 - t) * 4.2;
+        ctx.beginPath();
+        ctx.roundRect(cx - rx, cy - ry, rx * 2, ry * 2, Math.min(rx, ry) * 0.44);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      for (let ni = 0; ni < maxNbr; ni++) {
+        const jo = neighbors[ni].j * STRIDE_LOBE;
+        const ncx = lobes[jo];
+        const ncy = lobes[jo + 1];
+        const dx = ncx - cx;
+        const dy = ncy - cy;
+        const dist = Math.hypot(dx, dy) || 1;
+        const ux = dx / dist;
+        const uy = dy / dist;
+        const px = -uy;
+        const py = ux;
+
+        // Seam midpoint & endpoints anchored slightly inside each facing edge
+        const sc = spawnBounceScale(t);
+        const ax = cx + ux * (Math.abs(ux) > Math.abs(uy) ? hw : hh) * Math.min(sc, 0.98) * 0.72;
+        const ay = cy + uy * (Math.abs(ux) > Math.abs(uy) ? hw : hh) * Math.min(sc, 0.98) * 0.72;
+        const bx = ncx - ux * (Math.abs(ux) > Math.abs(uy) ? lobes[jo + 2] : lobes[jo + 3]) * 0.72;
+        const by = ncy - uy * (Math.abs(ux) > Math.abs(uy) ? lobes[jo + 2] : lobes[jo + 3]) * 0.72;
+        const mx = (ax + bx) * 0.5;
+        const my = (ay + by) * 0.5;
+
+        const span = Math.min(hw, hh) * 0.72;
+        const strandCount = 6;
+        const snapped = t > 0.72;
+        const fade = snapped ? clamp(1 - (t - 0.72) / 0.27, 0, 1) : 1;
+
+        for (let s = 0; s < strandCount; s++) {
+          const frac = (s / (strandCount - 1)) * 2 - 1;
+          const off = frac * span + Math.sin(time * 9 + s * 2.1 + i) * 3.5;
+          const sway = Math.sin(time * 13 + s * 1.7 + ni * 2.4) * (1 - t * 0.6) * 8.5;
+          const x0 = ax + px * off;
+          const y0 = ay + py * off;
+          const x1 = bx + px * (off * 0.92);
+          const y1 = by + py * (off * 0.92);
+          const thickness = (6.8 - Math.abs(frac) * 2.4) * Math.max(0.18, 1 - t * 0.82);
+
+          if (!snapped) {
+            const cpx = (x0 + x1) * 0.5 + px * sway;
+            const cpy = (y0 + y1) * 0.5 + py * sway + 4 * (1 - t);
+            ctx.lineCap = 'round';
+            // Deep wet crimson outer mucus sheath
+            ctx.strokeStyle = `rgba(148, 22, 48, ${(0.88 * fade).toFixed(3)})`;
+            ctx.lineWidth = thickness + 2.4;
+            ctx.beginPath();
+            ctx.moveTo(x0, y0);
+            ctx.quadraticCurveTo(cpx, cpy, x1, y1);
+            ctx.stroke();
+
+            // Bright wet pink-crimson core strand
+            ctx.strokeStyle = `rgba(255, 118, 148, ${(0.82 * fade).toFixed(3)})`;
+            ctx.lineWidth = Math.max(1.2, thickness * 0.56);
+            ctx.beginPath();
+            ctx.moveTo(x0, y0);
+            ctx.quadraticCurveTo(cpx, cpy, x1, y1);
+            ctx.stroke();
+
+            // Specular slime glint line
+            ctx.strokeStyle = `rgba(255, 232, 236, ${(0.62 * fade).toFixed(3)})`;
+            ctx.lineWidth = Math.max(0.6, thickness * 0.22);
+            ctx.beginPath();
+            ctx.moveTo(x0 - px * 0.8, y0 - py * 0.8);
+            ctx.quadraticCurveTo(cpx - px * 0.8, cpy - py * 0.8, x1 - px * 0.8, y1 - py * 0.8);
+            ctx.stroke();
+          } else {
+            // Snapped past t = 0.72: two retracting stubs + glossy snapped droplets
+            const retract = clamp((t - 0.72) / 0.27, 0, 1);
+            const stubFrac = 0.34 * (1 - retract * 0.72);
+            const sx0 = lerp(x0, x1, stubFrac);
+            const sy0 = lerp(y0, y1, stubFrac);
+            const sx1 = lerp(x1, x0, stubFrac);
+            const sy1 = lerp(y1, y0, stubFrac);
+
+            ctx.strokeStyle = `rgba(180, 32, 62, ${(0.82 * fade).toFixed(3)})`;
+            ctx.lineWidth = Math.max(1.1, thickness * 1.15);
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.moveTo(x0, y0);
+            ctx.lineTo(sx0, sy0);
+            ctx.moveTo(x1, y1);
+            ctx.lineTo(sx1, sy1);
+            ctx.stroke();
+
+            // Rounded snapped slime tips + falling mid-droplet
+            ctx.fillStyle = `rgba(255, 134, 158, ${(0.88 * fade).toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(sx0, sy0, 2.2 * fade + 0.8, 0, TWO_PI);
+            ctx.arc(sx1, sy1, 2.2 * fade + 0.8, 0, TWO_PI);
+            ctx.fill();
+
+            const dropX = mx + px * off * 0.96;
+            const dropY = my + py * off * 0.96 + retract * 18;
+            ctx.fillStyle = `rgba(235, 62, 92, ${(0.9 * fade).toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(dropX, dropY, 2.6 + (s % 2) * 1.1, 0, TWO_PI);
+            ctx.fill();
+            ctx.fillStyle = `rgba(255, 232, 236, ${(0.75 * fade).toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(dropX - 0.8, dropY - 0.8, 0.9, 0, TWO_PI);
+            ctx.fill();
+          }
+        }
+
+        // 3 pulsing wet seam bubbles sitting along the fusion line
+        for (let b = 0; b < 3; b++) {
+          const bp = clamp((t * 1.45 - b * 0.16), 0, 1);
+          if (bp <= 0.02 || bp >= 0.98) continue;
+          const bOff = (b - 1) * span * 0.62;
+          const bxPos = mx + px * bOff;
+          const byPos = my + py * bOff;
+          const br = lerp(2.5, 10.5, bp);
+          const ba = (1 - bp) * 0.78;
+          ctx.fillStyle = `rgba(255, 136, 162, ${(ba * 0.35).toFixed(3)})`;
+          ctx.strokeStyle = `rgba(255, 206, 218, ${ba.toFixed(3)})`;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(bxPos, byPos, br, 0, TWO_PI);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = `rgba(255, 248, 250, ${(ba * 0.9).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(bxPos - br * 0.32, byPos - br * 0.32, Math.max(0.8, br * 0.22), 0, TWO_PI);
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  draw(ctx, lobes, nLobes, time) {
+    ctx.save();
+    this._drawMucusTendrils(ctx, lobes, nLobes, time);
+
+    // Flying glossy slime globs
+    for (let i = 0; i < this.globs.length; i++) {
+      const g = this.globs[i];
+      const a = clamp(g.life / g.maxLife, 0, 1);
+      const r = g.r * (0.45 + 0.55 * a);
+      const spd = Math.hypot(g.vx, g.vy);
+      if (spd > 32) {
+        const nx = g.vx / spd;
+        const ny = g.vy / spd;
+        ctx.strokeStyle = g.pale
+          ? `rgba(255, 146, 174, ${(a * 0.52).toFixed(3)})`
+          : `rgba(176, 24, 52, ${(a * 0.58).toFixed(3)})`;
+        ctx.lineWidth = r * 1.15;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(g.x - nx * Math.min(spd * 0.06, 18), g.y - ny * Math.min(spd * 0.06, 18));
+        ctx.lineTo(g.x, g.y);
+        ctx.stroke();
+      }
+      ctx.fillStyle = g.pale
+        ? `rgba(255, 148, 174, ${(a * 0.9).toFixed(3)})`
+        : `rgba(218, 38, 68, ${(a * 0.92).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(g.x, g.y, r, 0, TWO_PI);
+      ctx.fill();
+      ctx.fillStyle = `rgba(255, 236, 240, ${(a * 0.72).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(g.x - r * 0.28, g.y - r * 0.28, Math.max(0.8, r * 0.3), 0, TWO_PI);
+      ctx.fill();
+    }
+
+    // Popping translucent wet bubbles
+    for (let i = 0; i < this.bubbles.length; i++) {
+      const b = this.bubbles[i];
+      const u = clamp(1 - b.life / b.maxLife, 0, 1);
+      const r = lerp(b.r0, b.r1, u);
+      const a = (1 - u) * 0.85;
+      if (u < 0.78) {
+        ctx.fillStyle = `rgba(255, 152, 176, ${(a * 0.22).toFixed(3)})`;
+        ctx.strokeStyle = `rgba(255, 214, 224, ${a.toFixed(3)})`;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, r, 0, TWO_PI);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = `rgba(255, 250, 252, ${(a * 0.88).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(b.x - r * 0.3, b.y - r * 0.3, Math.max(0.8, r * 0.2), 0, TWO_PI);
+        ctx.fill();
+      } else {
+        // Burst ring right as the bubble pops
+        const burst = (u - 0.78) / 0.22;
+        ctx.strokeStyle = `rgba(255, 198, 212, ${((1 - burst) * 0.85).toFixed(3)})`;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([3, 4]);
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, r * (1 + burst * 0.45), 0, TWO_PI);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+    ctx.restore();
+  }
+}
+
+// =============================================================================
 // Interactive tool trail & shockwave FX
 // =============================================================================
 class FxSystem {
   constructor() {
     this.slashTrail = [];
     this.ripples = [];
+    this.bolts = [];
+    this.embers = [];
+    this.rng = mulberry32(0x7d3f1a);
   }
 
   addSlash(x, y) {
@@ -758,6 +1183,79 @@ class FxSystem {
 
   addRipple(x, y, color, maxR = 64, life = 0.52, width = 2.6) {
     this.ripples.push({ x, y, r: 6, maxR, color, life, maxLife: life, width });
+  }
+
+  addLightning(x, y) {
+    // Bright electric cyan-white discharge flash ring
+    this.addRipple(x, y, 'rgba(130, 246, 255, 0.96)', 76, 0.32, 3.6);
+    this.addRipple(x, y, 'rgba(240, 254, 255, 0.98)', 38, 0.18, 2.6);
+
+    const boltCount = 5 + ((this.rng() * 3) | 0);
+    for (let i = 0; i < boltCount; i++) {
+      const baseAngle = (i / boltCount) * TWO_PI + (this.rng() - 0.5) * 0.55;
+      const len = 46 + this.rng() * 58;
+      const segs = 5 + ((this.rng() * 3) | 0);
+      const pts = [[x, y]];
+      const branches = [];
+      let px = x;
+      let py = y;
+      let ang = baseAngle;
+      for (let s = 1; s <= segs; s++) {
+        ang += (this.rng() - 0.5) * 0.95;
+        const step = (len / segs) * (0.72 + this.rng() * 0.58);
+        px += Math.cos(ang) * step;
+        py += Math.sin(ang) * step;
+        pts.push([px, py]);
+        if (s >= 2 && s < segs && this.rng() < 0.48) {
+          let bx = px;
+          let by = py;
+          let bang = ang + (this.rng() < 0.5 ? -1 : 1) * (0.52 + this.rng() * 0.55);
+          const bPts = [[bx, by]];
+          const bSegs = 2 + ((this.rng() * 2) | 0);
+          for (let bs = 0; bs < bSegs; bs++) {
+            bang += (this.rng() - 0.5) * 0.72;
+            const bStep = 10 + this.rng() * 14;
+            bx += Math.cos(bang) * bStep;
+            by += Math.sin(bang) * bStep;
+            bPts.push([bx, by]);
+          }
+          branches.push(bPts);
+        }
+      }
+      const maxLife = 0.24 + this.rng() * 0.16;
+      this.bolts.push({
+        pts,
+        branches,
+        life: maxLife,
+        maxLife,
+        width: 1.6 + this.rng() * 1.4,
+      });
+    }
+    if (this.bolts.length > 24) this.bolts.splice(0, this.bolts.length - 24);
+  }
+
+  addEmbers(x, y) {
+    // Sizzling heat-wave ring
+    this.addRipple(x, y, 'rgba(255, 146, 42, 0.88)', 44, 0.34, 2.5);
+    this.addRipple(x, y, 'rgba(255, 224, 128, 0.9)', 20, 0.2, 1.8);
+
+    const count = 12 + ((this.rng() * 6) | 0);
+    for (let i = 0; i < count; i++) {
+      const ang = this.rng() * TWO_PI;
+      const spd = 48 + this.rng() * 145;
+      const maxLife = 0.28 + this.rng() * 0.38;
+      this.embers.push({
+        x: x + (this.rng() - 0.5) * 8,
+        y: y + (this.rng() - 0.5) * 8,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - (35 + this.rng() * 45),
+        r: 1.2 + this.rng() * 2.1,
+        life: maxLife,
+        maxLife,
+        hot: this.rng() < 0.45,
+      });
+    }
+    if (this.embers.length > 140) this.embers.splice(0, this.embers.length - 140);
   }
 
   update(dt) {
@@ -772,6 +1270,22 @@ class FxSystem {
       rp.r = lerp(8, rp.maxR, 1 - (1 - t) * (1 - t));
       if (rp.life <= 0) this.ripples.splice(i, 1);
     }
+    for (let i = this.bolts.length - 1; i >= 0; i--) {
+      this.bolts[i].life -= dt;
+      if (this.bolts[i].life <= 0) this.bolts.splice(i, 1);
+    }
+    for (let i = this.embers.length - 1; i >= 0; i--) {
+      const em = this.embers[i];
+      em.life -= dt;
+      if (em.life <= 0) {
+        this.embers.splice(i, 1);
+        continue;
+      }
+      em.vx *= 1 - Math.min(1, dt * 2.6);
+      em.vy += (-95 + 140 * (1 - em.life / em.maxLife)) * dt;
+      em.x += em.vx * dt;
+      em.y += em.vy * dt;
+    }
   }
 
   draw(ctx) {
@@ -785,6 +1299,75 @@ class FxSystem {
       ctx.beginPath();
       ctx.arc(rp.x, rp.y, rp.r, 0, TWO_PI);
       ctx.stroke();
+      ctx.restore();
+    }
+
+    if (this.bolts.length > 0) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      const strokePath = (pts) => {
+        if (pts.length < 2) return;
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let k = 1; k < pts.length; k++) {
+          ctx.lineTo(pts[k][0], pts[k][1]);
+        }
+        ctx.stroke();
+      };
+      for (let i = 0; i < this.bolts.length; i++) {
+        const b = this.bolts[i];
+        const a = clamp(b.life / b.maxLife, 0, 1);
+        const flicker = 0.7 + 0.3 * Math.sin(a * 38 + i * 7);
+        const alpha = a * flicker;
+
+        // Outer electric cyan glow
+        ctx.strokeStyle = `rgba(38, 224, 255, ${(alpha * 0.72).toFixed(3)})`;
+        ctx.lineWidth = b.width * 3.1 * a + 1.2;
+        strokePath(b.pts);
+        for (let bi = 0; bi < b.branches.length; bi++) {
+          ctx.lineWidth = b.width * 2.0 * a + 0.8;
+          strokePath(b.branches[bi]);
+        }
+
+        // Crisp white-cyan plasma core
+        ctx.strokeStyle = `rgba(238, 253, 255, ${(alpha * 0.98).toFixed(3)})`;
+        ctx.lineWidth = Math.max(0.85, b.width * 0.95 * a);
+        strokePath(b.pts);
+        for (let bi = 0; bi < b.branches.length; bi++) {
+          ctx.lineWidth = Math.max(0.6, b.width * 0.62 * a);
+          strokePath(b.branches[bi]);
+        }
+      }
+      ctx.restore();
+    }
+
+    if (this.embers.length > 0) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      for (let i = 0; i < this.embers.length; i++) {
+        const em = this.embers[i];
+        const a = clamp(em.life / em.maxLife, 0, 1);
+        const r = em.r * (0.45 + 0.55 * a);
+        // Sizzle tail streak
+        const spd = Math.hypot(em.vx, em.vy);
+        if (spd > 28) {
+          const tail = Math.min(spd * 0.04, 10);
+          ctx.strokeStyle = `rgba(255, 118, 22, ${(a * 0.75).toFixed(3)})`;
+          ctx.lineWidth = Math.max(0.8, r * 0.9);
+          ctx.beginPath();
+          ctx.moveTo(em.x - (em.vx / spd) * tail, em.y - (em.vy / spd) * tail);
+          ctx.lineTo(em.x, em.y);
+          ctx.stroke();
+        }
+        // Molten ember head
+        ctx.fillStyle = em.hot
+          ? `rgba(255, 240, 168, ${(a * 0.96).toFixed(3)})`
+          : `rgba(255, 134, 34, ${(a * 0.92).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(em.x, em.y, r, 0, TWO_PI);
+        ctx.fill();
+      }
       ctx.restore();
     }
 
@@ -1125,13 +1708,15 @@ function buildMarchingSquaresHull(lobes, nLobes) {
     };
   }
 
-  // Extract lobe specs once (scaled by elastic spawn_anim bounce curve)
+  // Extract lobe specs once (scaled by elastic spawn_anim bounce curve + contour seed)
   const specs = new Array(nLobes);
   for (let i = 0; i < nLobes; i++) {
     const o = i * STRIDE_LOBE;
     const sc = spawnBounceScale(lobes[o + 17]);
     const hw = Math.max(12, lobes[o + 2] * sc + 3);
     const hh = Math.max(12, lobes[o + 3] * sc + 3);
+    const contourSeed = ((lobes[o + 11] >>> 0) >> 7) & 0x3F;
+    const rFactor = 0.35 + ((contourSeed * 17) % 14) / 100; // 0.35..0.48 per-lobe jitter
     specs[i] = {
       idx: i,
       cx: lobes[o],
@@ -1140,8 +1725,9 @@ function buildMarchingSquaresHull(lobes, nLobes) {
       hh,
       rawHw: lobes[o + 2],
       rawHh: lobes[o + 3],
-      r: Math.min(hw, hh) * 0.42,
+      r: Math.min(hw, hh) * rFactor,
       sc,
+      contourSeed,
     };
   }
 
@@ -1203,7 +1789,17 @@ function buildMarchingSquaresHull(lobes, nLobes) {
       let dMin = 1e9;
       for (let i = 0; i < nLobes; i++) {
         const s = specs[i];
-        const d = roundedBoxSdf(wx, wy, s.cx, s.cy, s.hw, s.hh, s.r);
+        const dx = wx - s.cx;
+        const dy = wy - s.cy;
+        const dist = Math.hypot(dx, dy);
+        const seed = s.contourSeed;
+        const a = Math.atan2(dy, dx);
+        const warp =
+          (Math.cos(a * 3 + seed) * 7.0 +
+            Math.sin(a * 5 - seed * 1.7) * 4.5 +
+            Math.cos(a * 2 + seed * 0.6) * 5.8) *
+          smoothstep(0, 32, dist);
+        const d = roundedBoxSdf(wx, wy, s.cx, s.cy, s.hw, s.hh, s.r) + warp;
         dMin = i === 0 ? d : softMin(dMin, d, filletK);
       }
       // Positive inside, negative outside
@@ -1361,7 +1957,7 @@ class HullCache {
     let animating = false;
     for (let i = 0; i < nLobes; i++) {
       const o = i * STRIDE_LOBE;
-      key += `|${Math.round(lobes[o])},${Math.round(lobes[o + 1])},${Math.round(lobes[o + 2])},${Math.round(lobes[o + 3])}`;
+      key += `|${Math.round(lobes[o])},${Math.round(lobes[o + 1])},${Math.round(lobes[o + 2])},${Math.round(lobes[o + 3])},${(lobes[o + 11] || 0) >>> 0}`;
       if ((lobes[o + 17] ?? 1) < 0.999) animating = true;
     }
     if (!animating && this.hull && this.key === key) {
@@ -1439,37 +2035,53 @@ class BloodstreamRenderer {
     this.hullCache = new HullCache();
     this.drips = new DripSystem();
     this.spray = new SpraySystem();
+    this.sludge = new SludgeGraftSystem();
     this.fx = new FxSystem();
 
     this.vw = 1280;
     this.vh = 800;
     this.dpr = 1;
+    this.baseScale = 1;
     this.scale = 1;
+    this.camX = WORLD_W * 0.5;
+    this.camY = WORLD_H * 0.5;
+    this.camZoom = 1.0;
     this.offsetX = 0;
     this.offsetY = 0;
 
     this._hull = null;
     this._vesselCache = [];
     this._eyeGroups = new Map();
+    this._lobeEyes = new Map();
+    this._lobeMouths = new Map();
     this._singleEyes = [];
     this._wounds = [];
     this._mouths = [];
   }
 
-  resize() {
+  setCamera(camX, camY, camZoom) {
+    this.camX = camX;
+    this.camY = camY;
+    this.camZoom = Math.max(0.1, camZoom);
+    this.scale = this.baseScale * this.camZoom;
+    this.offsetX = this.vw * 0.5 - this.camX * this.scale;
+    this.offsetY = this.vh * 0.5 - this.camY * this.scale;
+  }
+
+  resize(width, height) {
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.vw = Math.max(window.innerWidth, 1);
-    this.vh = Math.max(window.innerHeight, 1);
+    const w = typeof width === 'number' && width > 0 ? width : window.innerWidth;
+    const h = typeof height === 'number' && height > 0 ? height : window.innerHeight;
+    this.vw = Math.max(w, 1);
+    this.vh = Math.max(h, 1);
     this.canvas.width = Math.round(this.vw * this.dpr);
     this.canvas.height = Math.round(this.vh * this.dpr);
     this.canvas.style.width = `${this.vw}px`;
     this.canvas.style.height = `${this.vh}px`;
 
-    const usableW = this.vw * 0.96;
-    const usableH = Math.max(this.vh - 110, this.vh * 0.78);
-    this.scale = Math.min(usableW / WORLD_W, usableH / WORLD_H);
-    this.offsetX = (this.vw - WORLD_W * this.scale) * 0.5;
-    this.offsetY = (this.vh - WORLD_H * this.scale) * 0.5 - 4;
+    // Matches shaders.wgsl world_to_ndc pixel-for-pixel!
+    this.baseScale = Math.min(this.vw / WORLD_W, this.vh / WORLD_H);
+    this.setCamera(this.camX, this.camY, this.camZoom);
   }
 
   clientToWorld(clientX, clientY) {
@@ -1494,6 +2106,7 @@ class BloodstreamRenderer {
     const hull = this._hull || this.hullCache.get(sim.lobes, sim.nLobes);
     this.drips.update(dt, sim.lobes, sim.nLobes, hull);
     this.spray.emitFromSevered(dt, sim.vessels, sim.nVessels, sim.lobes, sim.nLobes, time);
+    this.sludge.update(dt, sim.lobes, sim.nLobes);
     this.fx.update(dt);
   }
 
@@ -1546,14 +2159,33 @@ class BloodstreamRenderer {
     // Rising amber heat-shimmer rings & spawn graft blooms outside the clip
     this.drawLobeAuras(ctx, sim.lobes, sim.nLobes, time);
 
-    // LAYER 5: Surface features (wounds, mouths, eyes, unified gold glasses)
-    this.drawSurfaceOrgans(ctx, sim.organs, sim.nOrgans, sim.lobes, sim.nLobes, time);
+    // LAYER 5: Surface features (wounds, mouths, eyes) + crisp lobe accessories
+    this.drawSurfaceOrgans(ctx, sim.organs, sim.nOrgans, sim.lobes, sim.nLobes, time, state);
+    this.drawLobeAccessories(ctx, sim.lobes, sim.nLobes, sim.organs, sim.nOrgans, time, state);
+
+    // Viscous slurpy graft mucus tendrils, globs & popping bubbles
+    this.sludge.draw(ctx, sim.lobes, sim.nLobes, time);
 
     // Pressure-driven arterial spray arcs/droplets flying from severed vessels
     this.spray.draw(ctx);
 
     // Subtle "● Them" badge near bottom-left of creature
     this.drawThemBadge(ctx, bounds, time);
+
+    // Optional live ECS debug overlays (Grid2D, vessels, ChildOf, AOI, labels)
+    if (state.debugOpen) {
+      drawEcsDebugOverlays(
+        ctx,
+        sim,
+        hull,
+        state.debugLayers || DEFAULT_DEBUG_LAYERS,
+        this.camZoom,
+        state.cursorX,
+        state.cursorY,
+        state.pointerInCanvas,
+        time,
+      );
+    }
 
     // Interactive graft ghosts / sever surgical outline
     if (state.tool === TOOL_GRAFT) {
@@ -1565,9 +2197,74 @@ class BloodstreamRenderer {
       }
     }
 
-    // LAYER 6: Interactive FX, hover inspector tooltip & active cursor reticle
+    // LAYER 6: Interactive FX, hover inspector tooltip & active cursor reticle (hidden on touch)
     this.fx.draw(ctx);
-    if (state.pointerInCanvas && !state.scrubbing) {
+    if (state.pointerInCanvas && !state.scrubbing && state.lastPointerType !== 'touch') {
+      const hIdx = findHoveredLobe(sim.lobes, sim.nLobes, state.cursorX, state.cursorY);
+      if (hIdx >= 0) {
+        this.drawLobeInspector(ctx, sim.lobes, hIdx, sim.organs, sim.nOrgans, state.cursorX, state.cursorY);
+      }
+      this.drawReticle(ctx, state.cursorX, state.cursorY, state.tool, state.pointerDown, time);
+    }
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  renderOverlayOnly(sim, state, time) {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.clearRect(0, 0, this.vw, this.vh);
+
+    ctx.save();
+    ctx.translate(this.offsetX, this.offsetY);
+    ctx.scale(this.scale, this.scale);
+
+    const hull = this.hullCache.get(sim.lobes, sim.nLobes);
+    this._hull = hull;
+    const bounds = hull.bounds;
+
+    // Crisp lobe accessories (identical over WebGPU & Canvas2D!)
+    this.drawLobeAccessories(ctx, sim.lobes, sim.nLobes, sim.organs, sim.nOrgans, time, state);
+
+    // Viscous slurpy graft mucus tendrils, globs & popping bubbles
+    this.sludge.draw(ctx, sim.lobes, sim.nLobes, time);
+
+    // Pressure-driven arterial spray arcs/droplets from severed vessels
+    this.spray.draw(ctx);
+
+    // Subtle "● Them" badge near bottom-left of creature
+    this.drawThemBadge(ctx, bounds, time);
+
+    // Optional live ECS debug overlays (Grid2D, vessels, ChildOf, AOI, labels)
+    if (state.debugOpen) {
+      drawEcsDebugOverlays(
+        ctx,
+        sim,
+        hull,
+        state.debugLayers || DEFAULT_DEBUG_LAYERS,
+        this.camZoom,
+        state.cursorX,
+        state.cursorY,
+        state.pointerInCanvas,
+        time,
+      );
+    }
+
+    // Interactive graft ghosts / sever surgical outline
+    if (state.tool === TOOL_GRAFT) {
+      this.drawGraftGhosts(ctx, hull.openSlots, state.cursorX, state.cursorY, state.pointerInCanvas, time);
+    } else if (state.tool === TOOL_SEVER && state.pointerInCanvas) {
+      const hIdx = findHoveredLobe(sim.lobes, sim.nLobes, state.cursorX, state.cursorY);
+      if (hIdx >= 0) {
+        this.drawSeverHighlight(ctx, sim.lobes, hIdx, sim.nLobes <= 1, time);
+      }
+    }
+
+    // Interactive FX, hover inspector tooltip & active cursor reticle (hidden on touch)
+    this.fx.draw(ctx);
+    if (state.pointerInCanvas && !state.scrubbing && state.lastPointerType !== 'touch') {
       const hIdx = findHoveredLobe(sim.lobes, sim.nLobes, state.cursorX, state.cursorY);
       if (hIdx >= 0) {
         this.drawLobeInspector(ctx, sim.lobes, hIdx, sim.organs, sim.nOrgans, state.cursorX, state.cursorY);
@@ -1936,7 +2633,9 @@ class BloodstreamRenderer {
       const isBridge = vessels[o + 8] > 0.5;
       const woundSev = vessels[o + 9];
       const flowRate = Number.isFinite(vessels[o + 10]) ? clamp(vessels[o + 10], 0, 2) : 1;
-      const severed = vessels[o + 11] > 0.5;
+      const sevVal = vessels[o + 11];
+      const isQuarantined = sevVal >= 1.5;
+      const severed = sevVal >= 0.5 && sevVal < 1.5;
 
       const nx = -dy / len;
       const ny = dx / len;
@@ -1958,7 +2657,7 @@ class BloodstreamRenderer {
 
       segs.push({
         x0, y0, cpx, cpy, x1, y1, nx, ny,
-        r, cr, cg, cb, inflam, isBridge, flowPulse, woundSev, flowRate, severed, h, parts,
+        r, cr, cg, cb, inflam, isBridge, flowPulse, woundSev, flowRate, severed, isQuarantined, h, parts,
       });
     }
 
@@ -2032,7 +2731,72 @@ class BloodstreamRenderer {
       ctx.lineWidth = Math.max(0.6, s.r * 0.22);
       strokeParts(s.parts, s.nx * s.r * 0.28, s.ny * s.r * 0.28);
 
-      if (s.severed) {
+      if (s.isQuarantined) {
+        // Dense shimmering golden-amber cross-hatched fibrin clot dam plugging the bridge lumen
+        const qProg = clamp(Number.isFinite(s.woundSev) ? s.woundSev : 1.0, 0.25, 1.0);
+        const mid = quadPointAndTangent(s.x0, s.y0, s.cpx, s.cpy, s.x1, s.y1, 0.5);
+        const pnx = -mid.ty;
+        const pny = mid.tx;
+        const damLen = Math.max(10, s.r * (2.6 + qProg * 1.8));
+        const damRad = Math.max(5.5, s.r * (1.28 + qProg * 0.42));
+        const shimmer = 0.78 + 0.22 * Math.sin(time * 4.4 + s.h * TWO_PI);
+
+        // Warm golden-amber fibrin glow halo
+        const dg = ctx.createRadialGradient(mid.x, mid.y, damRad * 0.15, mid.x, mid.y, damLen * 0.95);
+        dg.addColorStop(0, `rgba(255, 214, 88, ${(0.52 * shimmer * qProg).toFixed(3)})`);
+        dg.addColorStop(0.55, `rgba(218, 146, 32, ${(0.34 * shimmer * qProg).toFixed(3)})`);
+        dg.addColorStop(1, 'rgba(140, 82, 12, 0)');
+        ctx.fillStyle = dg;
+        ctx.beginPath();
+        ctx.arc(mid.x, mid.y, damLen * 0.95, 0, TWO_PI);
+        ctx.fill();
+
+        // Thick amber-gold fibrin plug body aligned to vessel tangent
+        ctx.save();
+        ctx.translate(mid.x, mid.y);
+        ctx.rotate(Math.atan2(mid.ty, mid.tx));
+
+        const plugGrad = ctx.createRadialGradient(-damLen * 0.12, -damRad * 0.25, 1, 0, 0, damLen * 0.65);
+        plugGrad.addColorStop(0, '#ffe896');
+        plugGrad.addColorStop(0.48, '#e39e2b');
+        plugGrad.addColorStop(0.86, '#7a450d');
+        plugGrad.addColorStop(1, '#3b1e05');
+        ctx.fillStyle = plugGrad;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, damLen * 0.52, damRad, 0, 0, TWO_PI);
+        ctx.fill();
+
+        ctx.strokeStyle = `rgba(255, 232, 142, ${(0.88 * shimmer).toFixed(3)})`;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+
+        // Cross-hatched fibrous fibrin mesh strands
+        const strands = 4 + Math.round(qProg * 3);
+        ctx.lineCap = 'round';
+        for (let k = 0; k < strands; k++) {
+          const u = (k / Math.max(1, strands - 1) - 0.5) * 0.85;
+          const sx0 = u * damLen * 0.72;
+          ctx.strokeStyle = k % 2 === 0
+            ? `rgba(255, 240, 174, ${(0.76 * shimmer).toFixed(3)})`
+            : `rgba(196, 122, 24, ${(0.82 * qProg).toFixed(3)})`;
+          ctx.lineWidth = k % 2 === 0 ? 1.35 : 1.05;
+          ctx.beginPath();
+          ctx.moveTo(sx0 - damLen * 0.16, -damRad * 0.88);
+          ctx.lineTo(sx0 + damLen * 0.16, damRad * 0.88);
+          ctx.moveTo(sx0 + damLen * 0.16, -damRad * 0.88);
+          ctx.lineTo(sx0 - damLen * 0.16, damRad * 0.88);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        // Subtle longitudinal anchor fibers binding dam into vessel cuffs
+        ctx.strokeStyle = `rgba(255, 212, 92, ${(0.55 * qProg).toFixed(3)})`;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(mid.x - mid.tx * damLen * 0.75 + pnx * damRad * 0.55, mid.y - mid.ty * damLen * 0.75 + pny * damRad * 0.55);
+        ctx.lineTo(mid.x + mid.tx * damLen * 0.75 - pnx * damRad * 0.55, mid.y + mid.ty * damLen * 0.75 - pny * damRad * 0.55);
+        ctx.stroke();
+      } else if (s.severed) {
         // Dark torn open vessel cuffs at t=0.42 and t=0.58
         const endA = s.parts[0];
         const endB = s.parts[1];
@@ -2067,7 +2831,7 @@ class BloodstreamRenderer {
         }
       }
 
-      if (s.woundSev > 0.08 && !s.severed) {
+      if (s.woundSev > 0.08 && !s.severed && !s.isQuarantined) {
         const mx = 0.25 * s.x0 + 0.5 * s.cpx + 0.25 * s.x1;
         const my = 0.25 * s.y0 + 0.5 * s.cpy + 0.25 * s.y1;
         const wr = s.r * (1.1 + s.woundSev * 1.0);
@@ -2108,81 +2872,301 @@ class BloodstreamRenderer {
     const x = organs[o];
     const y = organs[o + 1];
     const r = Math.max(organs[o + 2], 8);
-    const phase = organs[o + 5];
-    const contract = isDead ? 0 : clamp(organs[o + 8], 0, 1);
-    const inflam = isDead ? 0 : clamp(organs[o + 9], 0, 1.5);
+    const phase = Number.isFinite(organs[o + 5]) ? organs[o + 5] : 0;
+    const lookAngle = Number.isFinite(organs[o + 7]) ? organs[o + 7] : -0.18;
+    const rawBpm = organs[o + 11];
+    const actualBpm = Number.isFinite(rawBpm) ? rawBpm : (isDead ? 0 : 72);
+    const stopped = actualBpm <= 0.5;
+    const sharedCount = clamp(Math.round(organs[o + 10] || 1), 1, 3);
+    const contract = stopped ? 0 : clamp(organs[o + 8], 0, 1);
+    const inflam = stopped ? 0 : clamp(organs[o + 9], 0, 1.5);
+    const endocarditis = !stopped && inflam > 0.12;
+    const endoNorm = endocarditis ? clamp((inflam - 0.12) / 0.88, 0, 1) : 0;
+    const phaseRad = phase * TWO_PI;
 
-    const scaleX = isDead ? 0.96 : (1 - contract * 0.14 + Math.sin(phase) * 0.025);
-    const scaleY = isDead ? 0.96 : (1 - contract * 0.1);
+    // Systolic muscular bulge wave: expands crisply outward with slight fleshy anisotropy
+    const scaleX = stopped ? 0.94 : (1 + contract * 0.145 - Math.sin(phaseRad) * 0.022);
+    const scaleY = stopped ? 0.94 : (1 + contract * 0.105 + Math.cos(phaseRad) * 0.018);
+
+    // Subtle arrhythmia micro-jitter when infected with endocarditis
+    const jitMag = endocarditis ? (0.6 + endoNorm * 2.1) : 0;
+    const jitX = jitMag ? Math.sin(time * 43 + o * 1.7) * jitMag : 0;
+    const jitY = jitMag ? Math.cos(time * 37 + o * 2.3) * jitMag * 0.85 : 0;
 
     ctx.save();
-    ctx.translate(x, y);
+    ctx.translate(x + jitX, y + jitY);
 
-    if (!isDead) {
-      const glowR = r * (1.55 + (1 - contract) * 0.25 + contract * 0.45);
-      const hg = ctx.createRadialGradient(0, 0, r * 0.2, 0, 0, glowR);
-      hg.addColorStop(0, `rgba(255, 62, 82, ${0.28 + contract * 0.26})`);
-      hg.addColorStop(0.55, `rgba(255, 42, 62, ${0.08 + inflam * 0.14})`);
-      hg.addColorStop(1, 'rgba(200, 0, 30, 0)');
+    // 1. Subsurface systolic pulse halo (brightens sharply at peak systole)
+    if (!stopped) {
+      const hubBoost = 1 + (sharedCount - 1) * 0.16;
+      const glowR = r * (1.62 + contract * 0.58) * hubBoost;
+      const hg = ctx.createRadialGradient(0, 0, r * 0.18, 0, 0, glowR);
+      const glowRCol = Math.round(lerp(255, 255, clamp(inflam, 0, 1)));
+      const glowGCol = Math.round(lerp(48, 108, clamp(inflam * 0.7, 0, 1)));
+      const glowBCol = Math.round(lerp(72, 36, clamp(inflam * 0.7, 0, 1)));
+      hg.addColorStop(0, `rgba(${glowRCol}, ${glowGCol}, ${glowBCol}, ${(0.28 + contract * 0.34).toFixed(3)})`);
+      hg.addColorStop(0.5, `rgba(215, 22, 48, ${(0.11 + contract * 0.14 + inflam * 0.12).toFixed(3)})`);
+      hg.addColorStop(1, 'rgba(120, 0, 20, 0)');
       ctx.fillStyle = hg;
       ctx.beginPath();
       ctx.arc(0, 0, glowR, 0, TWO_PI);
       ctx.fill();
+
+      // Pulsing toxic lime-amber septic endocarditis aura
+      if (endocarditis) {
+        const septicPulse = 0.65 + 0.35 * Math.sin(time * 8.4 + o);
+        const septicR = r * (1.72 + endoNorm * 0.55 + contract * 0.25) * hubBoost;
+        const sg = ctx.createRadialGradient(0, 0, r * 0.25, 0, 0, septicR);
+        sg.addColorStop(0, `rgba(176, 245, 58, ${((0.2 + endoNorm * 0.28) * septicPulse).toFixed(3)})`);
+        sg.addColorStop(0.52, `rgba(222, 168, 32, ${((0.14 + endoNorm * 0.2) * septicPulse).toFixed(3)})`);
+        sg.addColorStop(1, 'rgba(120, 140, 20, 0)');
+        ctx.fillStyle = sg;
+        ctx.beginPath();
+        ctx.arc(0, 0, septicR, 0, TWO_PI);
+        ctx.fill();
+      }
     }
 
+    ctx.rotate(stopped ? lookAngle : (lookAngle + Math.sin(phaseRad) * 0.024 + contract * 0.018));
     ctx.scale(scaleX, scaleY);
-    ctx.rotate(isDead ? -0.14 : (-0.14 + Math.sin(time * 1.6 + phase) * 0.03));
 
-    ctx.fillStyle = isDead ? '#3d2830' : '#a0132a';
-    ctx.beginPath();
-    ctx.roundRect(-r * 0.34, -r * 1.08, r * 0.28, r * 0.56, r * 0.12);
-    ctx.fill();
-    ctx.fillStyle = isDead ? '#31232c' : '#6c1646';
-    ctx.beginPath();
-    ctx.roundRect(r * 0.06, -r * 1.02, r * 0.26, r * 0.52, r * 0.12);
-    ctx.fill();
-
-    const bodyGrad = ctx.createRadialGradient(-r * 0.28, -r * 0.28, r * 0.12, 0, r * 0.1, r * 1.25);
-    if (isDead) {
-      bodyGrad.addColorStop(0, '#6e525b');
-      bodyGrad.addColorStop(0.38, '#4a333b');
-      bodyGrad.addColorStop(0.8, '#2d1e25');
-      bodyGrad.addColorStop(1, '#1a1116');
+    // 2. Dark fleshy vascular root collar blending incoming/outgoing veins straight into the bulge
+    const collarR = r * (1.36 + (sharedCount - 1) * 0.06);
+    const collarGrad = ctx.createRadialGradient(0, 0, r * 0.42, 0, 0, collarR);
+    if (stopped) {
+      collarGrad.addColorStop(0, 'rgba(30, 22, 28, 0.94)');
+      collarGrad.addColorStop(0.58, 'rgba(24, 16, 22, 0.56)');
+      collarGrad.addColorStop(1, 'rgba(16, 10, 14, 0)');
     } else {
-      bodyGrad.addColorStop(0, '#ff8e98');
-      bodyGrad.addColorStop(0.28, '#e8253e');
-      bodyGrad.addColorStop(0.7, '#990d22');
-      bodyGrad.addColorStop(1, '#4c0512');
+      collarGrad.addColorStop(0, 'rgba(54, 4, 16, 0.92)');
+      collarGrad.addColorStop(0.55, 'rgba(72, 8, 22, 0.50)');
+      collarGrad.addColorStop(1, 'rgba(42, 4, 14, 0)');
     }
-    ctx.fillStyle = bodyGrad;
+    ctx.fillStyle = collarGrad;
     ctx.beginPath();
-    ctx.moveTo(0, r * 0.96);
-    ctx.bezierCurveTo(r * 0.95, r * 0.42, r * 1.12, -r * 0.52, r * 0.52, -r * 0.72);
-    ctx.bezierCurveTo(r * 0.22, -r * 0.82, r * 0.05, -r * 0.54, 0, -r * 0.42);
-    ctx.bezierCurveTo(-r * 0.05, -r * 0.54, -r * 0.22, -r * 0.82, -r * 0.52, -r * 0.72);
-    ctx.bezierCurveTo(-r * 1.12, -r * 0.52, -r * 0.95, r * 0.42, 0, r * 0.96);
-    ctx.closePath();
+    ctx.arc(0, 0, collarR, 0, TWO_PI);
     ctx.fill();
 
-    ctx.strokeStyle = isDead ? 'rgba(20, 12, 16, 0.85)' : 'rgba(48, 4, 12, 0.72)';
-    ctx.lineWidth = 1.8;
-    ctx.stroke();
-
-    ctx.strokeStyle = isDead ? 'rgba(24, 14, 18, 0.6)' : 'rgba(72, 6, 18, 0.55)';
-    ctx.lineWidth = Math.max(1.2, r * 0.06);
-    ctx.beginPath();
-    ctx.moveTo(-r * 0.06, -r * 0.36);
-    ctx.quadraticCurveTo(r * 0.16, r * 0.12, -r * 0.04, r * 0.76);
-    ctx.stroke();
-
-    if (!isDead) {
-      ctx.fillStyle = 'rgba(255, 224, 220, 0.56)';
+    // Muscular vascular root tendons radiating into connected vessels
+    const rootCount = sharedCount === 3 ? 6 : sharedCount === 2 ? 4 : 3;
+    const rootAngles = sharedCount === 3
+      ? [-2.6, -1.52, -0.52, 0.58, 1.62, 2.55]
+      : sharedCount === 2
+        ? [-2.42, -0.78, 0.72, 2.38]
+        : [-2.28, -0.62, 1.48];
+    for (let i = 0; i < rootCount; i++) {
+      const a = rootAngles[i];
+      const baseW = r * (0.34 + (i % 2) * 0.08);
+      const reach = r * (1.18 + (sharedCount - 1) * 0.06 + (i % 2) * 0.14);
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      const px = -sa;
+      const py = ca;
+      const rg = ctx.createLinearGradient(ca * r * 0.4, sa * r * 0.4, ca * reach, sa * reach);
+      if (stopped) {
+        rg.addColorStop(0, 'rgba(42, 30, 38, 0.9)');
+        rg.addColorStop(1, 'rgba(24, 16, 22, 0)');
+      } else {
+        rg.addColorStop(0, 'rgba(116, 12, 32, 0.92)');
+        rg.addColorStop(0.6, 'rgba(72, 8, 22, 0.62)');
+        rg.addColorStop(1, 'rgba(44, 4, 14, 0)');
+      }
+      ctx.fillStyle = rg;
       ctx.beginPath();
-      ctx.ellipse(-r * 0.38, -r * 0.28, r * 0.2, r * 0.32, -0.5, 0, TWO_PI);
+      ctx.moveTo(ca * r * 0.35 + px * baseW, sa * r * 0.35 + py * baseW);
+      ctx.quadraticCurveTo(ca * r * 0.92 + px * baseW * 0.42, sa * r * 0.92 + py * baseW * 0.42, ca * reach + px * baseW * 0.22, sa * reach + py * baseW * 0.22);
+      ctx.lineTo(ca * reach - px * baseW * 0.22, sa * reach - py * baseW * 0.22);
+      ctx.quadraticCurveTo(ca * r * 0.92 - px * baseW * 0.42, sa * r * 0.92 - py * baseW * 0.42, ca * r * 0.35 - px * baseW, sa * r * 0.35 - py * baseW);
+      ctx.closePath();
       ctx.fill();
-      ctx.fillStyle = 'rgba(255, 210, 208, 0.28)';
+    }
+
+    // Helper for wet fleshy muscular chamber fill
+    const makeChamberGrad = (gx, gy, gr) => {
+      const g = ctx.createRadialGradient(gx - gr * 0.32, gy - gr * 0.30, gr * 0.08, gx + gr * 0.08, gy + gr * 0.12, gr * 1.18);
+      if (stopped) {
+        g.addColorStop(0, '#5e4e57');
+        g.addColorStop(0.35, '#3b2e37');
+        g.addColorStop(0.76, '#231820');
+        g.addColorStop(1, '#120b11');
+      } else {
+        const hiR = Math.round(lerp(255, 255, contract));
+        const hiG = Math.round(lerp(106, 168, contract) + clamp(inflam, 0, 1) * 24);
+        const hiB = Math.round(lerp(116, 146, contract) - clamp(inflam, 0, 1) * 38);
+        const midR = Math.round(lerp(208, 248, contract));
+        const midG = Math.round(lerp(28, 56, contract) + clamp(inflam, 0, 1) * 30);
+        const midB = Math.round(lerp(48, 66, contract) - clamp(inflam, 0, 1) * 24);
+        g.addColorStop(0, `rgb(${hiR}, ${clamp(hiG, 0, 255)}, ${clamp(hiB, 0, 255)})`);
+        g.addColorStop(0.34, `rgb(${midR}, ${clamp(midG, 0, 255)}, ${clamp(midB, 0, 255)})`);
+        g.addColorStop(0.74, '#7d0a1f');
+        g.addColorStop(1, '#36030d');
+      }
+      return g;
+    };
+
+    // 3. Extra muscular chamber bulges for shared hubs (drawn behind/fused with primary sac)
+    const drawChamberLobe = (lx, ly, lrx, lry, rot, phaseOffset) => {
+      const subPulse = stopped ? 1 : (1 + Math.max(0, Math.sin(phaseRad + phaseOffset)) * 0.065 + contract * 0.06);
+      ctx.save();
+      ctx.translate(lx, ly);
+      ctx.rotate(rot);
+      ctx.scale(subPulse, 1 / Math.sqrt(subPulse));
+      ctx.fillStyle = makeChamberGrad(0, 0, Math.max(lrx, lry));
       ctx.beginPath();
-      ctx.ellipse(r * 0.36, -r * 0.24, r * 0.14, r * 0.24, 0.45, 0, TWO_PI);
+      ctx.moveTo(-lrx * 0.96, -lry * 0.08);
+      ctx.bezierCurveTo(-lrx * 0.88, -lry * 0.92, -lrx * 0.12, -lry * 1.12, lrx * 0.42, -lry * 0.78);
+      ctx.bezierCurveTo(lrx * 1.06, -lry * 0.42, lrx * 1.08, lry * 0.48, lrx * 0.36, lry * 0.86);
+      ctx.bezierCurveTo(-lrx * 0.24, lry * 1.08, -lrx * 0.94, lry * 0.74, -lrx * 0.96, -lry * 0.08);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = stopped ? 'rgba(18, 12, 16, 0.82)' : 'rgba(42, 3, 12, 0.76)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // Subtle glossy highlight on accessory chamber
+      if (!stopped) {
+        ctx.fillStyle = `rgba(255, 224, 218, ${(0.24 + contract * 0.18).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.ellipse(-lrx * 0.24, -lry * 0.28, lrx * 0.22, lry * 0.14, -0.42, 0, TWO_PI);
+        ctx.fill();
+      }
+      ctx.restore();
+    };
+
+    if (sharedCount >= 2) {
+      // Twin-chamber accessory muscular bulge
+      drawChamberLobe(r * 0.50, -r * 0.26, r * 0.58, r * 0.50, 0.48, 0.9);
+    }
+    if (sharedCount >= 3) {
+      // Third massive hub chamber bulge on opposite flank
+      drawChamberLobe(-r * 0.46, r * 0.32, r * 0.56, r * 0.48, -0.62, 1.9);
+    }
+
+    // 4. Primary sculpted irregular multi-lobed muscular vascular sac (NOT a Valentine cardioid)
+    const rx = r * (sharedCount === 1 ? 1.06 : 0.98);
+    const ry = r * (sharedCount === 1 ? 0.78 : 0.84);
+    const traceMainSac = () => {
+      ctx.beginPath();
+      ctx.moveTo(-rx * 1.02, -ry * 0.06);
+      // Upper swollen muscular ridge with slight organic indentation
+      ctx.bezierCurveTo(-rx * 0.96, -ry * 0.86, -rx * 0.34, -ry * 1.08, rx * 0.12, -ry * 0.84);
+      ctx.bezierCurveTo(rx * 0.38, -ry * 0.72, rx * 0.68, -ry * 0.82, rx * 0.92, -ry * 0.36);
+      // Tapered muscular aortic outflow nose
+      ctx.bezierCurveTo(rx * 1.12, 0.02 * ry, rx * 1.04, ry * 0.54, rx * 0.64, ry * 0.80);
+      // Deep belly / lower muscular lobe
+      ctx.bezierCurveTo(rx * 0.24, ry * 1.06, -rx * 0.28, ry * 0.98, -rx * 0.62, ry * 0.74);
+      ctx.bezierCurveTo(-rx * 0.98, ry * 0.48, -rx * 1.08, ry * 0.24, -rx * 1.02, -ry * 0.06);
+      ctx.closePath();
+    };
+
+    ctx.fillStyle = makeChamberGrad(-r * 0.06, -r * 0.02, r);
+    traceMainSac();
+    ctx.fill();
+
+    // Inner deep crimson rim contour
+    ctx.strokeStyle = stopped ? 'rgba(18, 12, 16, 0.88)' : 'rgba(46, 4, 14, 0.78)';
+    ctx.lineWidth = 1.9;
+    traceMainSac();
+    ctx.stroke();
+
+    // 5. Clip interior for fibrous muscular striations & inter-chamber sulcus
+    ctx.save();
+    traceMainSac();
+    ctx.clip();
+
+    // Warm arterial core flash pulsing inside the muscular wall
+    if (!stopped && contract > 0.05) {
+      const pulseCore = ctx.createRadialGradient(-rx * 0.12, -ry * 0.04, r * 0.06, 0, 0, r * 0.95);
+      pulseCore.addColorStop(0, `rgba(255, 198, 186, ${(contract * 0.34).toFixed(3)})`);
+      pulseCore.addColorStop(0.45, `rgba(255, 62, 74, ${(contract * 0.22).toFixed(3)})`);
+      pulseCore.addColorStop(1, 'rgba(160, 0, 24, 0)');
+      ctx.fillStyle = pulseCore;
+      ctx.fillRect(-rx * 1.2, -ry * 1.2, rx * 2.4, ry * 2.4);
+    }
+
+    // Curved myocardial fiber striations wrapping across the sac
+    const fiberCount = sharedCount >= 2 ? 8 : 6;
+    ctx.lineCap = 'round';
+    for (let i = 0; i < fiberCount; i++) {
+      const u = (i / (fiberCount - 1)) * 2 - 1;
+      const yShift = u * ry * 0.76;
+      const flex = stopped ? 0 : contract * ry * 0.14 * (u < 0 ? -1 : 1);
+      ctx.strokeStyle = stopped
+        ? 'rgba(20, 14, 18, 0.45)'
+        : (i % 2 === 0 ? 'rgba(64, 4, 16, 0.44)' : `rgba(255, 126, 128, ${(0.14 + contract * 0.12).toFixed(3)})`);
+      ctx.lineWidth = Math.max(0.85, r * (i % 2 === 0 ? 0.052 : 0.032));
+      ctx.beginPath();
+      ctx.moveTo(-rx * 1.05, yShift + ry * 0.14);
+      ctx.bezierCurveTo(
+        -rx * 0.32, yShift - ry * 0.22 + flex,
+        rx * 0.36, yShift + ry * 0.26 + flex,
+        rx * 1.06, yShift - ry * 0.10
+      );
+      ctx.stroke();
+    }
+
+    // Deep muscular sulcus groove separating belly lobes
+    ctx.strokeStyle = stopped ? 'rgba(16, 10, 15, 0.62)' : 'rgba(54, 4, 14, 0.56)';
+    ctx.lineWidth = Math.max(1.2, r * 0.072);
+    ctx.beginPath();
+    ctx.moveTo(rx * 0.10, -ry * 0.86);
+    ctx.quadraticCurveTo(rx * 0.22 + (stopped ? 0 : contract * 2.0), -ry * 0.04, -rx * 0.08, ry * 0.90);
+    ctx.stroke();
+
+    // Faint greenish septic endocarditis veins creeping across the myocardium
+    if (endocarditis) {
+      const vAlpha = (0.28 + endoNorm * 0.42) * (0.72 + 0.28 * Math.sin(time * 6.5 + o));
+      ctx.strokeStyle = `rgba(176, 248, 66, ${vAlpha.toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.85, r * 0.042);
+      for (let v = 0; v < 4; v++) {
+        const va = -1.9 + v * 1.15;
+        const sx0 = Math.cos(va) * rx * 0.18;
+        const sy0 = Math.sin(va) * ry * 0.18;
+        const sx1 = Math.cos(va + 0.28) * rx * 0.58;
+        const sy1 = Math.sin(va - 0.18) * ry * 0.55;
+        const sx2 = Math.cos(va - 0.16) * rx * 0.92;
+        const sy2 = Math.sin(va + 0.14) * ry * 0.88;
+        ctx.beginPath();
+        ctx.moveTo(sx0, sy0);
+        ctx.quadraticCurveTo(sx1, sy1, sx2, sy2);
+        ctx.stroke();
+      }
+    }
+
+    // Subtle dark wet underside AO
+    const shadeGrad = ctx.createLinearGradient(0, -ry, 0, ry);
+    shadeGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    shadeGrad.addColorStop(0.68, 'rgba(0, 0, 0, 0.08)');
+    shadeGrad.addColorStop(1, 'rgba(18, 2, 8, 0.52)');
+    ctx.fillStyle = shadeGrad;
+    ctx.fillRect(-rx * 1.2, -ry * 1.2, rx * 2.4, ry * 2.4);
+
+    ctx.restore();
+
+    // 6. Crisp wet specular catchlights
+    if (!stopped) {
+      const specA = 0.44 + contract * 0.28;
+      ctx.fillStyle = `rgba(255, 232, 226, ${specA.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(-rx * 0.34, -ry * 0.34, rx * (0.28 - contract * 0.03), ry * 0.15, -0.46, 0, TWO_PI);
+      ctx.fill();
+
+      // Pinpoint wet sheen bead
+      ctx.fillStyle = `rgba(255, 248, 245, ${(0.56 + contract * 0.30).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(-rx * 0.50, -ry * 0.42, rx * 0.09, ry * 0.06, -0.35, 0, TWO_PI);
+      ctx.fill();
+
+      // Faint opposite rim reflection
+      ctx.fillStyle = `rgba(255, 190, 192, ${(0.18 + contract * 0.14).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(rx * 0.38, ry * 0.38, rx * 0.20, ry * 0.08, -0.42, 0, TWO_PI);
+      ctx.fill();
+    } else {
+      // Faint matte cold sheen when stopped
+      ctx.fillStyle = 'rgba(180, 168, 178, 0.14)';
+      ctx.beginPath();
+      ctx.ellipse(-rx * 0.32, -ry * 0.30, rx * 0.22, ry * 0.11, -0.46, 0, TWO_PI);
       ctx.fill();
     }
 
@@ -2962,6 +3946,27 @@ class BloodstreamRenderer {
           ctx.stroke();
         }
       }
+
+      // Subtle slow rising dark toxic green-plum decay wisps around dead cubes
+      if (deathCause > 0) {
+        for (let k = 0; k < 3; k++) {
+          const p = ((time * 0.28 + k * 0.33 + i * 0.41) % 1 + 1) % 1;
+          const fade = Math.sin(p * Math.PI);
+          const wx = cx + Math.sin(time * 0.95 + k * 2.1 + i * 1.3) * hw * 0.52 + (k - 1) * hw * 0.34;
+          const wy = cy - hh * 0.18 - p * (hh * 0.92 + 28);
+          const wr = (10 + p * 22) * (0.78 + 0.22 * (k % 2));
+          const wg = ctx.createRadialGradient(wx, wy, 1, wx, wy, wr);
+          wg.addColorStop(0, k % 2 === 0
+            ? `rgba(74, 118, 56, ${(fade * 0.22).toFixed(3)})`
+            : `rgba(82, 42, 92, ${(fade * 0.24).toFixed(3)})`);
+          wg.addColorStop(0.58, `rgba(42, 52, 40, ${(fade * 0.12).toFixed(3)})`);
+          wg.addColorStop(1, 'rgba(26, 20, 30, 0)');
+          ctx.fillStyle = wg;
+          ctx.beginPath();
+          ctx.arc(wx, wy, wr, 0, TWO_PI);
+          ctx.fill();
+        }
+      }
     }
     ctx.restore();
   }
@@ -2981,15 +3986,19 @@ class BloodstreamRenderer {
     return [0, 0];
   }
 
-  drawSurfaceOrgans(ctx, organs, nOrgans, lobes, nLobes, time) {
+  drawSurfaceOrgans(ctx, organs, nOrgans, lobes, nLobes, time, state = null) {
     const wounds = this._wounds;
     const mouths = this._mouths;
-    const eyeGroups = this._eyeGroups;
     const singleEyes = this._singleEyes;
     wounds.length = 0;
     mouths.length = 0;
-    eyeGroups.clear();
     singleEyes.length = 0;
+
+    const threatActive = Boolean(
+      state && state.pointerInCanvas && (state.tool === TOOL_SCALPEL || state.tool === TOOL_CAUTERIZE),
+    );
+    const threatX = threatActive ? state.cursorX : 0;
+    const threatY = threatActive ? state.cursorY : 0;
 
     for (let i = 0; i < nOrgans; i++) {
       const o = i * STRIDE_ORGAN;
@@ -2999,17 +4008,6 @@ class BloodstreamRenderer {
       } else if (kind === ORG_MOUTH) {
         mouths.push(o);
       } else if (kind === ORG_EYE) {
-        const gCode = Math.round(organs[o + 10]);
-        if (gCode === 1 || gCode === 2) {
-          const lobeIdx = Math.round(organs[o + 4]);
-          let grp = eyeGroups.get(lobeIdx);
-          if (!grp) {
-            grp = { left: -1, right: -1, lobeIdx };
-            eyeGroups.set(lobeIdx, grp);
-          }
-          if (gCode === 1) grp.left = o;
-          else grp.right = o;
-        }
         singleEyes.push(o);
       }
     }
@@ -3031,31 +4029,170 @@ class BloodstreamRenderer {
       const lobeIdx = Math.round(organs[o + 4]);
       const isDead = this._lobeIsDead(lobes, nLobes, lobeIdx);
       const [sx, sy] = this._shudderOffset(lobes, nLobes, lobeIdx, time);
-      this.drawEye(ctx, organs, o, time, isDead, sx, sy);
-    }
-
-    eyeGroups.forEach((grp) => {
-      const isDead = this._lobeIsDead(lobes, nLobes, grp.lobeIdx);
-      const [sx, sy] = this._shudderOffset(lobes, nLobes, grp.lobeIdx, time);
-      if (grp.left >= 0 && grp.right >= 0) {
-        this.drawUnifiedGlasses(ctx, organs, grp.left, grp.right, time, isDead, sx, sy);
-      } else {
-        const only = grp.left >= 0 ? grp.left : grp.right;
-        if (only >= 0) this.drawSingleGlassesFallback(ctx, organs, only, time, isDead, sx, sy);
+      let terror = 0;
+      if (!isDead && threatActive && lobeIdx >= 0 && lobeIdx < nLobes) {
+        const lo = lobeIdx * STRIDE_LOBE;
+        const d = Math.hypot(threatX - lobes[lo], threatY - lobes[lo + 1]);
+        if (d < 160) terror = 1 - d / 160;
       }
-    });
+      this.drawEye(ctx, organs, o, time, isDead, sx, sy, terror);
+    }
   }
 
-  drawEye(ctx, organs, o, time, isDead = false, sx = 0, sy = 0) {
+  drawLobeAccessories(ctx, lobes, nLobes, organs, nOrgans, time, state = null) {
+    if (nLobes <= 0) return;
+
+    const lobeEyes = this._lobeEyes;
+    const lobeMouths = this._lobeMouths;
+    lobeEyes.clear();
+    lobeMouths.clear();
+
+    for (let i = 0; i < nOrgans; i++) {
+      const o = i * STRIDE_ORGAN;
+      const kind = Math.round(organs[o + 3]);
+      if (kind === ORG_EYE) {
+        const lobeIdx = Math.round(organs[o + 4]);
+        let grp = lobeEyes.get(lobeIdx);
+        if (!grp) {
+          grp = { left: -1, right: -1, monocle: -1, patch: -1, all: [] };
+          lobeEyes.set(lobeIdx, grp);
+        }
+        const gCode = Math.round(organs[o + 10] || 0);
+        if (gCode === 1) grp.left = o;
+        else if (gCode === 2) grp.right = o;
+        else if (gCode === 3) grp.monocle = o;
+        else if (gCode === 4) grp.patch = o;
+        grp.all.push(o);
+      } else if (kind === ORG_MOUTH) {
+        const lobeIdx = Math.round(organs[o + 4]);
+        lobeMouths.set(lobeIdx, o);
+      }
+    }
+
+    const threatActive = Boolean(
+      state && state.pointerInCanvas && (state.tool === TOOL_SCALPEL || state.tool === TOOL_CAUTERIZE),
+    );
+    const threatX = threatActive ? state.cursorX : 0;
+    const threatY = threatActive ? state.cursorY : 0;
+
+    for (let i = 0; i < nLobes; i++) {
+      const lo = i * STRIDE_LOBE;
+      const { accessoryId } = decodeLobeFlags(lobes[lo + 11]);
+      if (accessoryId === 0 || accessoryId > 11) continue;
+
+      const cx = lobes[lo];
+      const cy = lobes[lo + 1];
+      const sc = spawnBounceScale(lobes[lo + 17]);
+      const hw = lobes[lo + 2] * sc;
+      const hh = lobes[lo + 3] * sc;
+      const isDead = Math.round(lobes[lo + 15] || 0) > 0;
+      const [sx, sy] = this._shudderOffset(lobes, nLobes, i, time);
+      const grp = lobeEyes.get(i) || { left: -1, right: -1, monocle: -1, patch: -1, all: [] };
+      const mouthIdx = lobeMouths.has(i) ? lobeMouths.get(i) : -1;
+      const mood = isDead ? -0.95 : (mouthIdx >= 0 ? clamp(organs[mouthIdx + 6] || 0, -1, 1) : 0);
+
+      let panic = 0;
+      if (!isDead && threatActive) {
+        const d = Math.hypot(threatX - cx, threatY - cy);
+        if (d < 190) panic = clamp(1 - d / 190, 0, 1);
+      }
+
+      // Pair helper for glasses / reading specs
+      const pair = () => {
+        if (grp.left >= 0 && grp.right >= 0) return [grp.left, grp.right];
+        if (grp.all.length >= 2) {
+          const a = grp.all[0];
+          const b = grp.all[1];
+          return organs[a] <= organs[b] ? [a, b] : [b, a];
+        }
+        return [grp.left, grp.right];
+      };
+
+      switch (accessoryId) {
+        case 1: {
+          // Gold Wireframe Glasses
+          const [lEye, rEye] = pair();
+          if (lEye >= 0 && rEye >= 0) {
+            this.drawUnifiedGlasses(ctx, organs, lEye, rEye, time, isDead, sx, sy);
+          } else {
+            const only = lEye >= 0 ? lEye : (rEye >= 0 ? rEye : (grp.all[0] ?? -1));
+            if (only >= 0) this.drawSingleGlassesFallback(ctx, organs, only, time, isDead, sx, sy);
+          }
+          break;
+        }
+        case 2: {
+          // Brass Monocle + dangling chain
+          let target = grp.monocle;
+          if (target < 0 && grp.all.length > 0) {
+            target = grp.all.reduce((best, cur) => (organs[cur] > organs[best] ? cur : best), grp.all[0]);
+          }
+          this.drawMonocle(ctx, organs, target, cx + sx + hw * 0.28, cy + sy - hh * 0.14, time, isDead, sx, sy);
+          break;
+        }
+        case 3:
+          // Tilted Surgical Band-Aid
+          this.drawBandAid(ctx, cx + sx + hw * 0.26, cy + sy - hh * 0.56, hw, hh, isDead, i);
+          break;
+        case 4:
+          // Bent Mini Gold Crown
+          this.drawMiniCrown(ctx, cx + sx - hw * 0.06, cy + sy - hh * 0.88, hw, hh, time, isDead);
+          break;
+        case 5:
+          // Forehead Surgical Sutures
+          this.drawSurgicalSutures(ctx, cx + sx, cy + sy - hh * 0.54, hw, hh, isDead, i);
+          break;
+        case 6:
+          // Twin Glowing Bio-Antennae
+          this.drawBioAntennae(ctx, cx + sx, cy + sy - hh * 0.86, hw, hh, time, isDead, i);
+          break;
+        case 7:
+          // Bushy Fleshy Eyebrows
+          this.drawFleshyEyebrows(ctx, organs, grp.all, cx + sx, cy + sy, hw, hh, mood, panic, isDead, sx, sy);
+          break;
+        case 8: {
+          // Half-Moon Silver Reading Specs
+          const [lEye, rEye] = pair();
+          this.drawHalfMoonSpecs(ctx, organs, lEye, rEye, cx + sx, cy + sy - hh * 0.12, hw, time, isDead, sx, sy);
+          break;
+        }
+        case 9:
+          // Twin Stubby Fleshy Bio-Horns
+          this.drawBioHorns(ctx, cx + sx, cy + sy - hh * 0.84, hw, hh, isDead);
+          break;
+        case 10: {
+          // Stitched Dark Eye Patch + strap
+          let target = grp.patch;
+          if (target < 0 && grp.all.length > 0) {
+            target = grp.all.reduce((best, cur) => (organs[cur] < organs[best] ? cur : best), grp.all[0]);
+          }
+          this.drawEyePatch(ctx, organs, target, cx + sx, cy + sy, hw, hh, isDead, sx, sy);
+          break;
+        }
+        case 11: {
+          // Metallic Bio-Collar / Bow-Clip below mouth
+          const mx = mouthIdx >= 0 ? organs[mouthIdx] + sx : cx + sx;
+          const my = mouthIdx >= 0 ? organs[mouthIdx + 1] + sy + Math.max(organs[mouthIdx + 2], 10) * 1.45 : cy + sy + hh * 0.56;
+          this.drawBioBowCollar(ctx, mx, my, hw, time, isDead);
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
+  drawEye(ctx, organs, o, time, isDead = false, sx = 0, sy = 0, terror = 0) {
     const x = organs[o] + sx;
     const y = organs[o + 1] + sy;
     const baseR = Math.max(organs[o + 2], 7);
-    const pupilVal = clamp(organs[o + 6], 0.15, 1.0);
+    const rawPupil = clamp(organs[o + 6], 0.15, 1.0);
+    const pupilVal = !isDead && terror > 0 ? clamp(rawPupil + terror * 0.36, 0.15, 1.0) : rawPupil;
     const lookAngle = organs[o + 7];
     const rawEyelid = clamp(organs[o + 8], 0, 1);
     const eyelid = isDead ? Math.max(rawEyelid, 0.38) : Math.max(rawEyelid, 0.18);
-    const sizeVariant = organs[o + 11];
-    const r = baseR * (sizeVariant > 0.2 ? clamp(0.88 + sizeVariant * 0.14, 0.85, 1.25) : 1.0);
+    const irisIdx = ((Math.round(organs[o + 11] || 0) % 6) + 6) % 6;
+    const irisPal = IRIS_PALETTES[irisIdx];
+    const r = baseR;
 
     ctx.save();
     ctx.translate(x, y);
@@ -3118,16 +4255,16 @@ class BloodstreamRenderer {
       const irisR = r * 0.47;
 
       const irisGrad = ctx.createRadialGradient(gazeX, gazeY, irisR * 0.08, gazeX, gazeY, irisR);
-      irisGrad.addColorStop(0, '#f7c55c');
-      irisGrad.addColorStop(0.45, '#c97622');
-      irisGrad.addColorStop(0.84, '#662b10');
-      irisGrad.addColorStop(1, '#260b06');
+      irisGrad.addColorStop(0, irisPal.c0);
+      irisGrad.addColorStop(0.45, irisPal.c1);
+      irisGrad.addColorStop(0.84, irisPal.c2);
+      irisGrad.addColorStop(1, irisPal.c3);
       ctx.fillStyle = irisGrad;
       ctx.beginPath();
       ctx.arc(gazeX, gazeY, irisR, 0, TWO_PI);
       ctx.fill();
 
-      ctx.strokeStyle = 'rgba(255, 228, 146, 0.36)';
+      ctx.strokeStyle = irisPal.fiber;
       ctx.lineWidth = Math.max(0.55, r * 0.024);
       for (let k = 0; k < 14; k++) {
         const a = (k / 14) * TWO_PI;
@@ -3292,48 +4429,827 @@ class BloodstreamRenderer {
     ctx.restore();
   }
 
-  drawMouth(ctx, organs, o, time, isDead = false, sx = 0, sy = 0) {
-    const x = organs[o] + sx;
-    const y = organs[o + 1] + sy;
-    const r = Math.max(organs[o + 2], 8);
-    const mood = isDead ? -0.95 : clamp(organs[o + 6], -1, 1);
+  drawMonocle(ctx, organs, targetIdx, fallbackX, fallbackY, time, isDead = false, sx = 0, sy = 0) {
+    const x = targetIdx >= 0 ? organs[targetIdx] + sx : fallbackX;
+    const y = targetIdx >= 0 ? organs[targetIdx + 1] + sy : fallbackY;
+    const r = targetIdx >= 0 ? Math.max(organs[targetIdx + 2], 8) * 1.28 : 22;
 
     ctx.save();
     ctx.translate(x, y);
 
-    const w = r * lerp(0.95, 1.42, (mood + 1) * 0.5);
-    const curve = isDead ? -r * 0.46 : mood * r * 0.52;
-    const openH = isDead ? r * 0.34 : (lerp(r * 0.54, r * 0.12, smoothstep(-0.8, 0.4, mood)) + Math.sin(time * 2.8) * 0.8);
-
-    ctx.fillStyle = '#140208';
+    // Subtle glass drop shadow
+    ctx.strokeStyle = 'rgba(22, 3, 5, 0.45)';
+    ctx.lineWidth = 4.2;
     ctx.beginPath();
-    ctx.moveTo(-w, -curve * 0.25);
-    ctx.quadraticCurveTo(0, curve - openH * 0.45, w, -curve * 0.25);
-    ctx.quadraticCurveTo(0, curve + openH * 1.15, -w, -curve * 0.25);
+    ctx.arc(1.8, 3.0, r, 0, TWO_PI);
+    ctx.stroke();
+
+    // Tinted glass disc + diagonal reflection
+    ctx.fillStyle = isDead ? 'rgba(170, 180, 188, 0.14)' : 'rgba(210, 242, 232, 0.14)';
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, TWO_PI);
+    ctx.fill();
+    ctx.strokeStyle = isDead ? 'rgba(210, 218, 224, 0.25)' : 'rgba(255, 250, 224, 0.48)';
+    ctx.lineWidth = 2.1;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.72, -2.55, -1.78);
+    ctx.stroke();
+
+    // Beveled brass rim
+    const shimmer = isDead ? 0.62 : 0.9 + 0.1 * Math.sin(time * 2.4);
+    ctx.strokeStyle = '#5c3c12';
+    ctx.lineWidth = 5.0;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, TWO_PI);
+    ctx.stroke();
+    ctx.strokeStyle = isDead ? `rgba(148, 128, 92, ${shimmer})` : `rgba(224, 174, 72, ${shimmer})`;
+    ctx.lineWidth = 2.8;
+    ctx.stroke();
+
+    // Lug + dangling beaded brass chain
+    const lugX = r * 0.96;
+    const lugY = r * 0.26;
+    ctx.fillStyle = isDead ? '#907c58' : '#e0ae48';
+    ctx.strokeStyle = '#4e310c';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(lugX, lugY, 3.4, 0, TWO_PI);
+    ctx.fill();
+    ctx.stroke();
+
+    const sway = isDead ? 0 : Math.sin(time * 2.6) * 4.2;
+    const cpx = lugX + 18 + sway * 0.6;
+    const cpy = lugY + 26;
+    const ex = lugX + 6 + sway;
+    const ey = lugY + 52;
+    ctx.strokeStyle = '#593a12';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(lugX, lugY);
+    ctx.quadraticCurveTo(cpx, cpy, ex, ey);
+    ctx.stroke();
+    ctx.strokeStyle = isDead ? '#a69168' : '#f2c864';
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([2.2, 3.2]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.restore();
+  }
+
+  drawBandAid(ctx, x, y, hw, hh, isDead = false, seed = 0) {
+    const w = clamp(hw * 0.56, 36, 62);
+    const h = clamp(hh * 0.22, 16, 25);
+    const rot = -0.28 + ((seed % 3) - 1) * 0.08;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+
+    // Shadow
+    ctx.fillStyle = 'rgba(20, 2, 6, 0.42)';
+    ctx.beginPath();
+    ctx.roundRect(-w * 0.5 + 2, -h * 0.5 + 3, w, h, h * 0.42);
+    ctx.fill();
+
+    // Flesh-beige strip
+    ctx.fillStyle = isDead ? '#a2928a' : '#e2b99b';
+    ctx.strokeStyle = isDead ? '#5a4e4a' : '#8a5842';
+    ctx.lineWidth = 1.7;
+    ctx.beginPath();
+    ctx.roundRect(-w * 0.5, -h * 0.5, w, h, h * 0.42);
+    ctx.fill();
+    ctx.stroke();
+
+    // Center stitched gauze pad
+    const pw = w * 0.36;
+    const ph = h * 0.72;
+    ctx.fillStyle = isDead ? '#b8b0ac' : '#f2dfd0';
+    ctx.strokeStyle = isDead ? '#756864' : '#b2856c';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.roundRect(-pw * 0.5, -ph * 0.5, pw, ph, 3);
+    ctx.fill();
+    ctx.stroke();
+
+    // Tiny breathing air holes
+    ctx.fillStyle = isDead ? 'rgba(62, 54, 54, 0.55)' : 'rgba(130, 82, 60, 0.52)';
+    for (const side of [-1, 1]) {
+      for (const row of [-0.22, 0.22]) {
+        for (const col of [0.28, 0.38]) {
+          ctx.beginPath();
+          ctx.arc(side * w * col, h * row, 1.25, 0, TWO_PI);
+          ctx.fill();
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  drawMiniCrown(ctx, x, y, hw, hh, time, isDead = false) {
+    const w = clamp(hw * 0.52, 42, 62);
+    const h = clamp(hh * 0.3, 24, 34);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(-0.14 + (isDead ? 0.26 : Math.sin(time * 1.4) * 0.025));
+
+    // Soft shadow onto top forehead
+    ctx.fillStyle = 'rgba(20, 4, 8, 0.45)';
+    ctx.beginPath();
+    ctx.moveTo(-w * 0.46 + 2, 6);
+    ctx.lineTo(-w * 0.56 + 2, -h + 4);
+    ctx.lineTo(-w * 0.2 + 2, -h * 0.38 + 4);
+    ctx.lineTo(2, -h * 1.12 + 4);
+    ctx.lineTo(w * 0.2 + 2, -h * 0.38 + 4);
+    ctx.lineTo(w * 0.56 + 2, -h * 0.92 + 4);
+    ctx.lineTo(w * 0.46 + 2, 6);
     ctx.closePath();
     ctx.fill();
 
-    if (!isDead && openH > r * 0.2) {
-      ctx.fillStyle = 'rgba(130, 24, 40, 0.75)';
+    // Metallic gold body
+    const grad = ctx.createLinearGradient(-w * 0.5, -h, w * 0.5, 4);
+    if (isDead) {
+      grad.addColorStop(0, '#a6966e');
+      grad.addColorStop(0.5, '#7c6e4e');
+      grad.addColorStop(1, '#544834');
+    } else {
+      grad.addColorStop(0, '#ffe884');
+      grad.addColorStop(0.45, '#f2b830');
+      grad.addColorStop(1, '#9e670e');
+    }
+    ctx.fillStyle = grad;
+    ctx.strokeStyle = isDead ? '#3d3426' : '#643d06';
+    ctx.lineWidth = 2.0;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-w * 0.46, 3);
+    ctx.lineTo(-w * 0.56, -h);
+    ctx.lineTo(-w * 0.2, -h * 0.38);
+    ctx.lineTo(0, -h * 1.14);
+    ctx.lineTo(w * 0.2, -h * 0.38);
+    ctx.lineTo(w * 0.56, -h * 0.9);
+    ctx.lineTo(w * 0.46, 3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Tiny tip balls
+    ctx.fillStyle = isDead ? '#a6966e' : '#ffea94';
+    for (const [tx, ty] of [[-w * 0.56, -h], [0, -h * 1.14], [w * 0.56, -h * 0.9]]) {
       ctx.beginPath();
-      ctx.ellipse(0, curve + openH * 0.36, w * 0.48, openH * 0.28, 0, 0, TWO_PI);
+      ctx.arc(tx, ty, 3.0, 0, TWO_PI);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Ruby & emerald studs
+    const jewels = [
+      [-w * 0.24, -4, isDead ? '#75464c' : '#ff2e4c'],
+      [0, -5, isDead ? '#486e5e' : '#26f092'],
+      [w * 0.24, -4, isDead ? '#75464c' : '#ff2e4c'],
+    ];
+    for (const [jx, jy, col] of jewels) {
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(jx, jy, 2.7, 0, TWO_PI);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.75)';
+      ctx.beginPath();
+      ctx.arc(jx - 0.8, jy - 0.8, 0.9, 0, TWO_PI);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  drawSurgicalSutures(ctx, x, y, hw, hh, isDead = false, seed = 0) {
+    const len = clamp(hw * 0.62, 42, 68);
+    const tilt = ((seed % 2) === 0 ? -0.18 : 0.16);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(tilt);
+
+    // Bruised surgical halo
+    ctx.strokeStyle = isDead ? 'rgba(48, 38, 52, 0.45)' : 'rgba(92, 12, 24, 0.42)';
+    ctx.lineWidth = 10;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-len * 0.5, 2);
+    ctx.quadraticCurveTo(0, -hh * 0.08, len * 0.5, 2);
+    ctx.stroke();
+
+    // Dark recessed incision seam
+    ctx.strokeStyle = isDead ? '#241a26' : '#3d0710';
+    ctx.lineWidth = 3.0;
+    ctx.beginPath();
+    ctx.moveTo(-len * 0.5, 2);
+    ctx.quadraticCurveTo(0, -hh * 0.08, len * 0.5, 2);
+    ctx.stroke();
+
+    // 6 metallic surgical staple stitches
+    const count = 6;
+    for (let k = 0; k < count; k++) {
+      const t = (k + 0.5) / count;
+      const sx = lerp(-len * 0.44, len * 0.44, t);
+      const sy = (1 - 4 * (t - 0.5) * (t - 0.5)) * (-hh * 0.06) + 2;
+      // Puncture dimples
+      ctx.fillStyle = 'rgba(26, 4, 8, 0.72)';
+      ctx.beginPath();
+      ctx.arc(sx, sy - 6.5, 1.5, 0, TWO_PI);
+      ctx.arc(sx, sy + 6.5, 1.5, 0, TWO_PI);
+      ctx.fill();
+      // Staple bar
+      ctx.strokeStyle = '#383d46';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - 6.5);
+      ctx.lineTo(sx, sy + 6.5);
+      ctx.stroke();
+      ctx.strokeStyle = isDead ? '#969da6' : '#e4eef8';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  drawBioAntennae(ctx, x, y, hw, hh, time, isDead = false, seed = 0) {
+    const spread = clamp(hw * 0.34, 24, 38);
+    const stalkH = clamp(hh * 0.44, 36, 52);
+    const pulse = isDead ? 0.25 : 0.75 + 0.25 * Math.sin(time * 5.2 + seed);
+    ctx.save();
+    ctx.translate(x, y);
+
+    for (const side of [-1, 1]) {
+      const sway = isDead ? side * 12 : Math.sin(time * 3.1 + seed + side * 0.9) * 5.5;
+      const bx = side * spread;
+      const cx = side * (spread + 18) + sway * 0.4;
+      const cy = -stalkH * 0.65;
+      const tx = side * (spread + 14) + sway;
+      const ty = -stalkH + (isDead ? 14 : 0);
+
+      // Fleshy root collar
+      ctx.fillStyle = isDead ? '#4f3e48' : '#8a1c2d';
+      ctx.beginPath();
+      ctx.ellipse(bx, 4, 8, 4.5, 0, 0, TWO_PI);
+      ctx.fill();
+
+      // Curved stalk
+      ctx.strokeStyle = isDead ? '#3d3038' : '#58121f';
+      ctx.lineWidth = 6.2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(bx, 3);
+      ctx.quadraticCurveTo(cx, cy, tx, ty);
+      ctx.stroke();
+      ctx.strokeStyle = isDead ? '#6f5c68' : '#c94c62';
+      ctx.lineWidth = 2.8;
+      ctx.stroke();
+
+      // Glowing emerald bio-tip bulb
+      if (!isDead) {
+        const glow = ctx.createRadialGradient(tx, ty, 1, tx, ty, 16);
+        glow.addColorStop(0, `rgba(92, 255, 178, ${(0.85 * pulse).toFixed(3)})`);
+        glow.addColorStop(0.5, `rgba(38, 224, 134, ${(0.35 * pulse).toFixed(3)})`);
+        glow.addColorStop(1, 'rgba(38, 224, 134, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(tx, ty, 16, 0, TWO_PI);
+        ctx.fill();
+      }
+      ctx.fillStyle = isDead ? '#3e5e4f' : '#4effae';
+      ctx.strokeStyle = isDead ? '#1e2e26' : '#0b6e40';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(tx, ty, 5.5 + pulse * 0.9, 0, TWO_PI);
+      ctx.fill();
+      ctx.stroke();
+      if (!isDead) {
+        ctx.fillStyle = 'rgba(235, 255, 246, 0.9)';
+        ctx.beginPath();
+        ctx.arc(tx - 1.8, ty - 1.8, 1.8, 0, TWO_PI);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  drawFleshyEyebrows(ctx, organs, eyeIndices, cx, cy, hw, hh, mood, panic, isDead, sx, sy) {
+    const eyes = eyeIndices && eyeIndices.length > 0
+      ? eyeIndices.slice(0, 2).map((o) => ({ x: organs[o] + sx, y: organs[o + 1] + sy, r: Math.max(organs[o + 2], 8) }))
+      : [
+        { x: cx - hw * 0.28, y: cy - hh * 0.14, r: 16 },
+        { x: cx + hw * 0.28, y: cy - hh * 0.14, r: 16 },
+      ];
+    eyes.sort((a, b) => a.x - b.x);
+    const furrow = isDead ? -0.16 : clamp(panic * 0.42 - mood * 0.26, -0.34, 0.44);
+    const lift = isDead ? 4 : -panic * 5 + mood * 2.5;
+
+    ctx.save();
+    for (let i = 0; i < eyes.length; i++) {
+      const e = eyes[i];
+      const side = i === 0 ? -1 : 1;
+      const bw = e.r * 1.48;
+      const bh = Math.max(7, e.r * 0.44);
+      ctx.save();
+      ctx.translate(e.x, e.y - e.r * 1.18 + lift);
+      ctx.rotate(side * -furrow);
+
+      // Thick bushy fleshy brow silhouette
+      ctx.fillStyle = isDead ? '#3d3038' : '#420a14';
+      ctx.beginPath();
+      ctx.moveTo(-bw * 0.56, bh * 0.35);
+      ctx.quadraticCurveTo(-bw * 0.1, -bh * 1.05, bw * 0.56, bh * 0.1);
+      ctx.quadraticCurveTo(bw * 0.12, bh * 0.58, -bw * 0.56, bh * 0.35);
+      ctx.closePath();
+      ctx.fill();
+
+      // Inner warm highlight ridge
+      ctx.strokeStyle = isDead ? '#6e5c66' : '#9c3642';
+      ctx.lineWidth = 2.0;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-bw * 0.4, 0);
+      ctx.quadraticCurveTo(0, -bh * 0.52, bw * 0.4, -bh * 0.08);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  drawHalfMoonSpecs(ctx, organs, lo, ro, fallbackCx, fallbackCy, hw, time, isDead = false, sx = 0, sy = 0) {
+    let lx, ly, rx, ry, rAvg;
+    if (lo >= 0 && ro >= 0) {
+      lx = organs[lo] + sx; ly = organs[lo + 1] + sy;
+      rx = organs[ro] + sx; ry = organs[ro + 1] + sy;
+      if (lx > rx) { const tx = lx, ty = ly; lx = rx; ly = ry; rx = tx; ry = ty; }
+      rAvg = (Math.max(organs[lo + 2], 7) + Math.max(organs[ro + 2], 7)) * 0.5;
+    } else {
+      lx = fallbackCx - hw * 0.28; ly = fallbackCy;
+      rx = fallbackCx + hw * 0.28; ry = fallbackCy;
+      rAvg = 15;
+    }
+    const mx = (lx + rx) * 0.5;
+    const my = (ly + ry) * 0.5 + rAvg * 0.34;
+    const sep = Math.max(Math.hypot(rx - lx, ry - ly), rAvg * 2.1);
+    const angle = clamp(Math.atan2(ry - ly, rx - lx), -0.22, 0.22) + (isDead ? 0.07 : 0);
+    const lensR = clamp(sep * 0.26, rAvg * 0.82, rAvg * 1.15);
+    const offset = sep * 0.5;
+    const silver = isDead ? '#9aa2a8' : '#e4eef6';
+
+    const drawHalf = (cx) => {
+      ctx.beginPath();
+      ctx.moveTo(cx - lensR, -lensR * 0.14);
+      ctx.lineTo(cx + lensR, -lensR * 0.14);
+      ctx.arc(cx, -lensR * 0.14, lensR, 0, Math.PI, false);
+      ctx.closePath();
+    };
+
+    ctx.save();
+    ctx.translate(mx, my);
+    ctx.rotate(angle);
+
+    // Shadow
+    ctx.save();
+    ctx.translate(1.2, 2.5);
+    ctx.strokeStyle = 'rgba(18, 4, 8, 0.42)';
+    ctx.lineWidth = 3.2;
+    drawHalf(-offset); ctx.stroke();
+    drawHalf(offset); ctx.stroke();
+    ctx.restore();
+
+    // Tinted glass
+    for (const cx of [-offset, offset]) {
+      drawHalf(cx);
+      ctx.fillStyle = isDead ? 'rgba(170, 180, 190, 0.1)' : 'rgba(208, 238, 255, 0.16)';
       ctx.fill();
     }
 
-    ctx.strokeStyle = isDead ? '#48353f' : '#6c0d1b';
-    ctx.lineWidth = Math.max(2.6, r * 0.14);
+    // Silver top bar + bridge + half-moon rims
+    ctx.strokeStyle = '#3a424c';
+    ctx.lineWidth = 3.8;
     ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.moveTo(-w, -curve * 0.25);
-    ctx.quadraticCurveTo(0, curve - openH * 0.45, w, -curve * 0.25);
+    ctx.moveTo(-offset + lensR, -lensR * 0.14);
+    ctx.quadraticCurveTo(0, -lensR * 0.42, offset - lensR, -lensR * 0.14);
+    ctx.stroke();
+    ctx.strokeStyle = silver;
+    ctx.lineWidth = 2.0;
     ctx.stroke();
 
-    ctx.strokeStyle = isDead ? 'rgba(148, 128, 140, 0.28)' : 'rgba(255, 152, 150, 0.48)';
-    ctx.lineWidth = Math.max(1.6, r * 0.09);
+    for (const cx of [-offset, offset]) {
+      drawHalf(cx);
+      ctx.strokeStyle = '#3a424c';
+      ctx.lineWidth = 3.8;
+      ctx.stroke();
+      ctx.strokeStyle = silver;
+      ctx.lineWidth = 2.0;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  drawBioHorns(ctx, x, y, hw, hh, isDead = false) {
+    const spread = clamp(hw * 0.48, 36, 56);
+    const h = clamp(hh * 0.34, 26, 38);
+    ctx.save();
+    ctx.translate(x, y);
+
+    for (const side of [-1, 1]) {
+      ctx.save();
+      ctx.translate(side * spread, 8);
+      ctx.scale(side, 1);
+
+      // Fleshy dark root socket
+      ctx.fillStyle = isDead ? '#40323a' : '#6c1422';
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 12, 6.5, 0.25, 0, TWO_PI);
+      ctx.fill();
+
+      // Stubby curved bone-ivory horn
+      const grad = ctx.createLinearGradient(-8, 4, 16, -h);
+      if (isDead) {
+        grad.addColorStop(0, '#6a5b58');
+        grad.addColorStop(0.6, '#968b84');
+        grad.addColorStop(1, '#bbb2aa');
+      } else {
+        grad.addColorStop(0, '#a84e4c');
+        grad.addColorStop(0.35, '#dec8b2');
+        grad.addColorStop(1, '#fff6e8');
+      }
+      ctx.fillStyle = grad;
+      ctx.strokeStyle = isDead ? '#362c2c' : '#582022';
+      ctx.lineWidth = 1.9;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-10, 4);
+      ctx.quadraticCurveTo(-8, -h * 0.65, 16, -h);
+      ctx.quadraticCurveTo(10, -h * 0.35, 9, 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Subtle growth ridges
+      ctx.strokeStyle = 'rgba(110, 62, 52, 0.42)';
+      ctx.lineWidth = 1.2;
+      for (let r = 0; r < 2; r++) {
+        const yy = -4 - r * 7;
+        ctx.beginPath();
+        ctx.moveTo(-7 + r * 3, yy);
+        ctx.quadraticCurveTo(1 + r * 3, yy - 2, 7 + r * 2, yy + 1);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  drawEyePatch(ctx, organs, targetIdx, cx, cy, hw, hh, isDead = false, sx = 0, sy = 0) {
+    const px = targetIdx >= 0 ? organs[targetIdx] + sx : cx - hw * 0.28;
+    const py = targetIdx >= 0 ? organs[targetIdx + 1] + sy : cy - hh * 0.12;
+    const pr = targetIdx >= 0 ? Math.max(organs[targetIdx + 2], 12) * 1.24 : 21;
+
+    ctx.save();
+    // Diagonal dark leather strap stretching across lobe forehead
+    const x0 = cx - hw * 0.9;
+    const y0 = py - hh * 0.42;
+    const x1 = cx + hw * 0.88;
+    const y1 = py + hh * 0.08;
+    ctx.strokeStyle = 'rgba(12, 4, 6, 0.45)';
+    ctx.lineWidth = 9.5;
+    ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.moveTo(-w * 0.62, curve * 0.48 + openH * 0.62);
-    ctx.quadraticCurveTo(0, curve + openH * 1.15 + 1.5, w * 0.62, curve * 0.48 + openH * 0.62);
+    ctx.moveTo(x0, y0 + 2.5);
+    ctx.lineTo(x1, y1 + 2.5);
     ctx.stroke();
+
+    ctx.strokeStyle = isDead ? '#242026' : '#1e161c';
+    ctx.lineWidth = 6.8;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+
+    // Domed stitched dark leather patch
+    ctx.translate(px, py);
+    ctx.rotate(-0.12);
+    ctx.fillStyle = 'rgba(12, 2, 4, 0.55)';
+    ctx.beginPath();
+    ctx.ellipse(1.5, 3, pr * 1.12, pr * 0.96, 0, 0, TWO_PI);
+    ctx.fill();
+
+    const grad = ctx.createRadialGradient(-pr * 0.3, -pr * 0.3, pr * 0.1, 0, 0, pr * 1.15);
+    grad.addColorStop(0, isDead ? '#48424a' : '#4a323c');
+    grad.addColorStop(0.65, '#1d1419');
+    grad.addColorStop(1, '#0b0709');
+    ctx.fillStyle = grad;
+    ctx.strokeStyle = '#090608';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, pr * 1.12, pr * 0.96, 0, 0, TWO_PI);
+    ctx.fill();
+    ctx.stroke();
+
+    // Pale whipstitch thread dashes around the rim
+    ctx.strokeStyle = isDead ? 'rgba(160, 154, 160, 0.45)' : 'rgba(222, 194, 168, 0.65)';
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([3.5, 4.0]);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, pr * 0.88, pr * 0.72, 0, 0, TWO_PI);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  drawBioBowCollar(ctx, x, y, hw, time, isDead = false) {
+    const w = clamp(hw * 0.24, 18, 28);
+    const h = w * 0.56;
+    ctx.save();
+    ctx.translate(x, y);
+
+    // Shadow
+    ctx.fillStyle = 'rgba(16, 4, 8, 0.44)';
+    ctx.beginPath();
+    ctx.moveTo(0, 3);
+    ctx.lineTo(-w, -h + 3);
+    ctx.lineTo(-w, h + 3);
+    ctx.closePath();
+    ctx.moveTo(0, 3);
+    ctx.lineTo(w, -h + 3);
+    ctx.lineTo(w, h + 3);
+    ctx.closePath();
+    ctx.fill();
+
+    // Metallic bow wings
+    const grad = ctx.createLinearGradient(0, -h, 0, h);
+    if (isDead) {
+      grad.addColorStop(0, '#787e86');
+      grad.addColorStop(1, '#3b3e44');
+    } else {
+      grad.addColorStop(0, '#ced8e4');
+      grad.addColorStop(0.5, '#6d7a8a');
+      grad.addColorStop(1, '#323a44');
+    }
+    ctx.fillStyle = grad;
+    ctx.strokeStyle = '#1b2026';
+    ctx.lineWidth = 1.8;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(-w, -h);
+    ctx.quadraticCurveTo(-w * 1.18, 0, -w, h);
+    ctx.closePath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(w, -h);
+    ctx.quadraticCurveTo(w * 1.18, 0, w, h);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Corner rivets
+    ctx.fillStyle = isDead ? '#2c2e32' : '#181c22';
+    for (const rx of [-w * 0.72, w * 0.72]) {
+      for (const ry of [-h * 0.45, h * 0.45]) {
+        ctx.beginPath();
+        ctx.arc(rx, ry, 1.5, 0, TWO_PI);
+        ctx.fill();
+      }
+    }
+
+    // Center clasp node with tiny warm pulsing bio-gem
+    ctx.fillStyle = isDead ? '#4d525a' : '#8a96a4';
+    ctx.beginPath();
+    ctx.roundRect(-h * 0.46, -h * 0.56, h * 0.92, h * 1.12, 3);
+    ctx.fill();
+    ctx.stroke();
+
+    const pulse = isDead ? 0.3 : 0.7 + 0.3 * Math.sin(time * 3.8);
+    ctx.fillStyle = isDead ? '#48504c' : `rgba(56, 242, 156, ${pulse.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(0, 0, h * 0.22, 0, TWO_PI);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  drawMouth(ctx, organs, o, time, isDead = false, sx = 0, sy = 0) {
+    const x = organs[o] + sx;
+    const y = organs[o + 1] + sy;
+    const r = Math.max(organs[o + 2], 8);
+    const mood = isDead ? -0.95 : clamp(organs[o + 6] || 0, -1, 1);
+    const openVal = clamp(organs[o + 7] || 0, 0, 1);
+    const style = ((Math.round(organs[o + 10] || 0) % 6) + 6) % 6;
+    const tilt = clamp(organs[o + 11] || 0, -0.22, 0.22) + (isDead ? 0.08 : 0);
+
+    const lipDark = isDead ? '#48353f' : '#6c0d1b';
+    const lipRim = isDead ? 'rgba(148, 128, 140, 0.28)' : 'rgba(255, 152, 150, 0.48)';
+    const w = r * lerp(0.95, 1.42, (mood + 1) * 0.5);
+    const curve = isDead ? -r * 0.46 : mood * r * 0.52;
+    const baseOpen = lerp(r * 0.54, r * 0.12, smoothstep(-0.8, 0.4, mood));
+    const openH = isDead
+      ? r * 0.34
+      : Math.max(r * 0.08, lerp(baseOpen, r * 0.62, openVal * 0.65) + Math.sin(time * 2.8) * 0.8);
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(tilt);
+
+    if (isDead) {
+      // Dead slack frown across all styles
+      ctx.fillStyle = '#140208';
+      ctx.beginPath();
+      ctx.moveTo(-w, -curve * 0.25);
+      ctx.quadraticCurveTo(0, curve - openH * 0.45, w, -curve * 0.25);
+      ctx.quadraticCurveTo(0, curve + openH * 1.15, -w, -curve * 0.25);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = lipDark;
+      ctx.lineWidth = Math.max(2.6, r * 0.14);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-w, -curve * 0.25);
+      ctx.quadraticCurveTo(0, curve - openH * 0.45, w, -curve * 0.25);
+      ctx.stroke();
+
+      ctx.strokeStyle = lipRim;
+      ctx.lineWidth = Math.max(1.6, r * 0.09);
+      ctx.beginPath();
+      ctx.moveTo(-w * 0.62, curve * 0.48 + openH * 0.62);
+      ctx.quadraticCurveTo(0, curve + openH * 1.15 + 1.5, w * 0.62, curve * 0.48 + openH * 0.62);
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+
+    switch (style) {
+      case 1: {
+        // Crooked grin + tiny ivory fang
+        const lw = w * 0.86;
+        const rw = w * 1.16;
+        ctx.fillStyle = '#140208';
+        ctx.beginPath();
+        ctx.moveTo(-lw, r * 0.08);
+        ctx.quadraticCurveTo(r * 0.12, curve * 0.7 - openH * 0.42, rw, -r * 0.34 - mood * r * 0.12);
+        ctx.quadraticCurveTo(r * 0.16, curve * 0.8 + openH * 1.25, -lw, r * 0.08);
+        ctx.closePath();
+        ctx.fill();
+
+        // Tiny sharp ivory fang peeking down on the smirk side
+        const fx = rw * 0.42;
+        const fy = -r * 0.08 + curve * 0.18;
+        ctx.fillStyle = '#fff5e0';
+        ctx.beginPath();
+        ctx.moveTo(fx - r * 0.14, fy);
+        ctx.lineTo(fx, fy + Math.max(r * 0.32, openH * 0.68));
+        ctx.lineTo(fx + r * 0.14, fy - r * 0.04);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = lipDark;
+        ctx.lineWidth = Math.max(2.6, r * 0.14);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-lw, r * 0.08);
+        ctx.quadraticCurveTo(r * 0.12, curve * 0.7 - openH * 0.42, rw, -r * 0.34 - mood * r * 0.12);
+        ctx.stroke();
+        break;
+      }
+      case 2: {
+        // Wavy squiggle "~"
+        const sw = w * 0.96;
+        const amp = r * 0.24 + openVal * r * 0.16;
+        if (openVal > 0.3) {
+          ctx.fillStyle = 'rgba(20, 2, 8, 0.85)';
+          ctx.beginPath();
+          ctx.ellipse(0, 0, sw * 0.6, openH * 0.65, 0, 0, TWO_PI);
+          ctx.fill();
+        }
+        ctx.strokeStyle = lipDark;
+        ctx.lineWidth = Math.max(3.0, r * 0.16);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-sw, -amp * 0.3);
+        ctx.bezierCurveTo(-sw * 0.45, -amp * 1.35, -sw * 0.12, amp * 1.15, 0, 0);
+        ctx.bezierCurveTo(sw * 0.18, -amp * 1.15, sw * 0.5, amp * 1.35, sw, -amp * 0.15 + Math.sin(time * 3.4) * 1.2);
+        ctx.stroke();
+        ctx.strokeStyle = lipRim;
+        ctx.lineWidth = Math.max(1.2, r * 0.07);
+        ctx.beginPath();
+        ctx.moveTo(-sw * 0.35, amp * 0.45);
+        ctx.quadraticCurveTo(sw * 0.25, amp * 0.95, sw * 0.62, amp * 0.38);
+        ctx.stroke();
+        break;
+      }
+      case 3: {
+        // Small round "o" pout
+        const rx = r * (0.34 + openVal * 0.22);
+        const ry = r * (0.38 + openVal * 0.34 + (mood < -0.2 ? 0.12 : 0));
+        ctx.fillStyle = '#140208';
+        ctx.strokeStyle = lipDark;
+        ctx.lineWidth = Math.max(2.8, r * 0.15);
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rx, ry, 0, 0, TWO_PI);
+        ctx.fill();
+        ctx.stroke();
+        if (ry > r * 0.32) {
+          ctx.fillStyle = 'rgba(130, 24, 40, 0.78)';
+          ctx.beginPath();
+          ctx.ellipse(0, ry * 0.38, rx * 0.56, ry * 0.26, 0, 0, TWO_PI);
+          ctx.fill();
+        }
+        ctx.strokeStyle = lipRim;
+        ctx.lineWidth = Math.max(1.4, r * 0.08);
+        ctx.beginPath();
+        ctx.arc(0, ry * 0.15, rx * 0.85, 0.45, Math.PI - 0.45);
+        ctx.stroke();
+        break;
+      }
+      case 4: {
+        // Wide toothy grin
+        const gw = w * 1.18;
+        const gh = Math.max(r * 0.42, openH * 1.05 + r * 0.22);
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(-gw, -r * 0.14);
+        ctx.quadraticCurveTo(0, -gh * 0.42, gw, -r * 0.14);
+        ctx.quadraticCurveTo(0, gh * 1.48 + mood * r * 0.18, -gw, -r * 0.14);
+        ctx.closePath();
+        ctx.fillStyle = '#1c030a';
+        ctx.fill();
+        ctx.save();
+        ctx.clip();
+        // Upper ivory tooth row
+        const nTeeth = 5;
+        const tw = (gw * 1.72) / nTeeth;
+        ctx.fillStyle = '#fff3de';
+        ctx.strokeStyle = '#9c6e6a';
+        ctx.lineWidth = 1.0;
+        for (let k = 0; k < nTeeth; k++) {
+          const tx = -gw * 0.86 + k * tw;
+          ctx.beginPath();
+          ctx.roundRect(tx + 0.8, -gh * 0.26, tw - 1.6, gh * 0.62, 2.5);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+        ctx.strokeStyle = lipDark;
+        ctx.lineWidth = Math.max(2.6, r * 0.14);
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 5: {
+        // Shy off-center smirk + tiny cheek dimple
+        ctx.translate(r * 0.26, 0);
+        const sw = w * 0.68;
+        ctx.strokeStyle = lipDark;
+        ctx.lineWidth = Math.max(2.8, r * 0.15);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-sw, r * 0.08);
+        ctx.quadraticCurveTo(sw * 0.08, curve * 0.48 + r * 0.16, sw, -r * 0.22 - mood * r * 0.16);
+        ctx.stroke();
+        // Tiny cheek dimple
+        ctx.strokeStyle = lipRim;
+        ctx.lineWidth = Math.max(1.5, r * 0.08);
+        ctx.beginPath();
+        ctx.arc(sw + r * 0.12, -r * 0.24 - mood * r * 0.14, r * 0.14, 2.0, 4.1);
+        ctx.stroke();
+        break;
+      }
+      default: {
+        // Style 0: Classic wide smirk
+        ctx.fillStyle = '#140208';
+        ctx.beginPath();
+        ctx.moveTo(-w, -curve * 0.25);
+        ctx.quadraticCurveTo(0, curve - openH * 0.45, w, -curve * 0.25);
+        ctx.quadraticCurveTo(0, curve + openH * 1.15, -w, -curve * 0.25);
+        ctx.closePath();
+        ctx.fill();
+
+        if (openH > r * 0.2) {
+          ctx.fillStyle = 'rgba(130, 24, 40, 0.75)';
+          ctx.beginPath();
+          ctx.ellipse(0, curve + openH * 0.36, w * 0.48, openH * 0.28, 0, 0, TWO_PI);
+          ctx.fill();
+        }
+
+        ctx.strokeStyle = lipDark;
+        ctx.lineWidth = Math.max(2.6, r * 0.14);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-w, -curve * 0.25);
+        ctx.quadraticCurveTo(0, curve - openH * 0.45, w, -curve * 0.25);
+        ctx.stroke();
+
+        ctx.strokeStyle = lipRim;
+        ctx.lineWidth = Math.max(1.6, r * 0.09);
+        ctx.beginPath();
+        ctx.moveTo(-w * 0.62, curve * 0.48 + openH * 0.62);
+        ctx.quadraticCurveTo(0, curve + openH * 1.15 + 1.5, w * 0.62, curve * 0.48 + openH * 0.62);
+        ctx.stroke();
+        break;
+      }
+    }
 
     ctx.restore();
   }
@@ -3692,6 +5608,63 @@ class BloodstreamRenderer {
       ctx.moveTo(-7, -7); ctx.lineTo(7, 7);
       ctx.moveTo(7, -7); ctx.lineTo(-7, 7);
       ctx.stroke();
+    } else if (tool === TOOL_DEFIB) {
+      // Electric cyan twin-paddle arc reticle
+      const jitter = Math.sin(time * 28) * 1.4;
+      ctx.strokeStyle = 'rgba(72, 236, 255, 0.95)';
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(0, 0, 16, Math.PI * 0.62, Math.PI * 1.38);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 0, 16, -Math.PI * 0.38, Math.PI * 0.38);
+      ctx.stroke();
+
+      // Tiny crackling electric arc bridge between paddles
+      ctx.strokeStyle = 'rgba(232, 253, 255, 0.95)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(-11, 0);
+      ctx.lineTo(-4, -3.5 + jitter);
+      ctx.lineTo(2, 3.8 - jitter * 0.9);
+      ctx.lineTo(11, 0);
+      ctx.stroke();
+
+      // Subtle paddle glow bars
+      ctx.strokeStyle = 'rgba(42, 212, 255, 0.65)';
+      ctx.lineWidth = 4.2;
+      ctx.beginPath();
+      ctx.moveTo(-16, -6); ctx.lineTo(-16, 6);
+      ctx.moveTo(16, -6); ctx.lineTo(16, 6);
+      ctx.stroke();
+    } else if (tool === TOOL_CAUTERIZE) {
+      // Glowing molten orange thermal tip ring
+      const pulse = 1 + Math.sin(time * 14) * 0.08;
+      const tipGrad = ctx.createRadialGradient(0, 0, 1, 0, 0, 14 * pulse);
+      tipGrad.addColorStop(0, 'rgba(255, 244, 176, 0.95)');
+      tipGrad.addColorStop(0.35, 'rgba(255, 134, 28, 0.68)');
+      tipGrad.addColorStop(1, 'rgba(255, 68, 12, 0)');
+      ctx.fillStyle = tipGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, 14 * pulse, 0, TWO_PI);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255, 164, 52, 0.95)';
+      ctx.lineWidth = 2.1;
+      ctx.beginPath();
+      ctx.arc(0, 0, 12.5 * pulse, 0, TWO_PI);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(255, 232, 160, 0.9)';
+      ctx.lineWidth = 1.4;
+      for (let k = 0; k < 4; k++) {
+        const a = time * 2.2 + (k * Math.PI) / 2;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * 14.5, Math.sin(a) * 14.5);
+        ctx.lineTo(Math.cos(a) * 19.5, Math.sin(a) * 19.5);
+        ctx.stroke();
+      }
     }
 
     ctx.restore();
@@ -3705,6 +5678,9 @@ function bootBrowser() {
   const el = (id) => document.getElementById(id);
 
   const ui = {
+    viewportWrap: el('viewport-wrap'),
+    debugPanelEl: el('debug-panel'),
+    stageWebgpu: el('stage-webgpu'),
     stage: el('stage'),
     brandOrb: el('brand-orb'),
     ekgBox: el('ekg-box'),
@@ -3731,6 +5707,14 @@ function bootBrowser() {
     btnPlay: el('btn-play'),
     btnSpeed: el('btn-speed'),
     btnReset: el('btn-reset'),
+    btnGpu: el('btn-gpu'),
+    btnAudio: el('btn-audio'),
+    btnZoomOut: el('btn-zoom-out'),
+    btnZoomReset: el('btn-zoom-reset'),
+    btnZoomIn: el('btn-zoom-in'),
+    btnDebug: el('btn-debug'),
+    btnMore: el('btn-more'),
+    bottomDock: el('bottom-dock'),
     btnCubeAdd: el('btn-cube-add'),
     btnCubeRemove: el('btn-cube-remove'),
     btnRew: el('btn-rew'),
@@ -3744,6 +5728,7 @@ function bootBrowser() {
     legend: el('legend'),
     legendToggle: el('legend-toggle'),
     legendChevron: el('legend-chevron'),
+    toolHint: el('tool-hint'),
     toast: el('toast'),
     statusOverlay: el('status-overlay'),
     statusSpinner: el('status-spinner'),
@@ -3771,7 +5756,35 @@ function bootBrowser() {
     lastApplyY: -9999,
     lastApplyAt: 0,
     scrubbing: false,
+    camX: WORLD_W * 0.5,
+    camY: WORLD_H * 0.5,
+    camZoom: 1.0,
+    targetCamX: WORLD_W * 0.5,
+    targetCamY: WORLD_H * 0.5,
+    targetCamZoom: 1.0,
+    panning: false,
+    panStartClientX: 0,
+    panStartClientY: 0,
+    panStartCamX: 0,
+    panStartCamY: 0,
+    debugOpen: false,
+    debugLayers: { ...DEFAULT_DEBUG_LAYERS },
+    lastPointerType: 'mouse',
+    pinching: false,
+    pinchDist0: 0,
+    pinchZoom0: 1.0,
+    pinchMidX: 0,
+    pinchMidY: 0,
+    pinchCamX0: WORLD_W * 0.5,
+    pinchCamY0: WORLD_H * 0.5,
   };
+
+  function defaultZoomForViewport(vw, vh) {
+    if (vw > 0 && vh > vw) {
+      return clamp((vh / vw) * 0.68, 1.0, 1.65);
+    }
+    return 1.0;
+  }
 
   let toastTimer = 0;
   function showToast(msg, durationMs = 1800) {
@@ -3787,8 +5800,131 @@ function bootBrowser() {
 
   const renderer = new BloodstreamRenderer(ui.stage);
   const ekg = new EkgScope(ui.ekgCanvas);
-  renderer.resize();
-  window.addEventListener('resize', () => renderer.resize());
+  const audio = new BioAudioEngine();
+  let webgpu = null;
+  let webgpuAvailable = false;
+  let useWebGpu = false;
+  let rewindSfxUntil = 0;
+
+  function syncGpuButton() {
+    if (!ui.btnGpu) return;
+    if (!webgpuAvailable) {
+      ui.btnGpu.textContent = '2D';
+      ui.btnGpu.disabled = true;
+      ui.btnGpu.classList.remove('gpu-on');
+      ui.btnGpu.title = 'WebGPU unavailable in this browser — using Canvas2D';
+    } else if (useWebGpu) {
+      ui.btnGpu.textContent = 'WebGPU';
+      ui.btnGpu.disabled = false;
+      ui.btnGpu.classList.add('gpu-on');
+      ui.btnGpu.title = 'Switch to Canvas2D renderer';
+    } else {
+      ui.btnGpu.textContent = '2D';
+      ui.btnGpu.disabled = false;
+      ui.btnGpu.classList.remove('gpu-on');
+      ui.btnGpu.title = 'Switch to WebGPU renderer';
+    }
+    if (ui.stageWebgpu) {
+      ui.stageWebgpu.style.display = useWebGpu ? 'block' : 'none';
+    }
+  }
+
+  function syncAudioButton() {
+    if (!ui.btnAudio) return;
+    const muted = audio.isMuted();
+    ui.btnAudio.textContent = muted ? 'MUTE' : 'SFX';
+    ui.btnAudio.classList.toggle('audio-off', muted);
+    ui.btnAudio.title = muted ? 'Unmute bio-audio SFX (M)' : 'Mute bio-audio SFX (M)';
+  }
+
+  function syncResize() {
+    const w = ui.viewportWrap ? ui.viewportWrap.clientWidth : window.innerWidth;
+    const h = ui.viewportWrap ? ui.viewportWrap.clientHeight : window.innerHeight;
+    renderer.resize(w, h);
+    if (webgpu) {
+      webgpu.resize(w, h, Math.min(window.devicePixelRatio || 1, 2));
+    }
+  }
+
+  function syncZoomButton() {
+    if (ui.btnZoomReset) {
+      ui.btnZoomReset.textContent = `${state.targetCamZoom.toFixed(1)}x`;
+    }
+  }
+
+  function resetCamera(instant = false) {
+    state.targetCamX = WORLD_W * 0.5;
+    state.targetCamY = WORLD_H * 0.5;
+    state.targetCamZoom = defaultZoomForViewport(renderer.vw, renderer.vh);
+    if (instant) {
+      state.camX = state.targetCamX;
+      state.camY = state.targetCamY;
+      state.camZoom = state.targetCamZoom;
+      renderer.setCamera(state.camX, state.camY, state.camZoom);
+    }
+    syncZoomButton();
+  }
+
+  function zoomByFactor(factor, anchorClientX = null, anchorClientY = null) {
+    const prevTarget = state.targetCamZoom;
+    const nextZoom = clamp(prevTarget * factor, 0.6, 4.5);
+    if (anchorClientX !== null && anchorClientY !== null) {
+      const rect = ui.stage.getBoundingClientRect();
+      const lx = anchorClientX - rect.left;
+      const ly = anchorClientY - rect.top;
+      const prevEff = renderer.baseScale * state.camZoom;
+      const worldX = state.camX + (lx - renderer.vw * 0.5) / prevEff;
+      const worldY = state.camY + (ly - renderer.vh * 0.5) / prevEff;
+      const nextEff = renderer.baseScale * nextZoom;
+      state.targetCamX = clamp(worldX - (lx - renderer.vw * 0.5) / nextEff, -240, WORLD_W + 240);
+      state.targetCamY = clamp(worldY - (ly - renderer.vh * 0.5) / nextEff, -180, WORLD_H + 180);
+    }
+    state.targetCamZoom = nextZoom;
+    syncZoomButton();
+  }
+
+  const debugPanel = ui.debugPanelEl
+    ? new EcsDebugPanel(ui.debugPanelEl, {
+      onToggleLayer: (layerKey) => {
+        if (Object.prototype.hasOwnProperty.call(state.debugLayers, layerKey)) {
+          state.debugLayers[layerKey] = !state.debugLayers[layerKey];
+        }
+      },
+      onFocusLobe: (cx, cy) => {
+        state.targetCamX = cx;
+        state.targetCamY = cy;
+        state.targetCamZoom = 2.2;
+        syncZoomButton();
+      },
+      onZoomReset: () => resetCamera(false),
+    })
+    : null;
+
+  function setDebugOpen(open) {
+    state.debugOpen = open;
+    if (ui.debugPanelEl) {
+      ui.debugPanelEl.classList.toggle('open', open);
+    }
+    if (ui.btnDebug) {
+      ui.btnDebug.classList.toggle('debug-on', open);
+    }
+    syncResize();
+  }
+
+  syncResize();
+  resetCamera(true);
+  if (window.innerWidth <= 768 && ui.legend) {
+    ui.legend.classList.add('collapsed');
+    if (ui.legendChevron) ui.legendChevron.textContent = '▸';
+  }
+  syncGpuButton();
+  syncAudioButton();
+  syncZoomButton();
+  window.addEventListener('resize', () => syncResize());
+  const resizeObserver = typeof ResizeObserver === 'function' && ui.viewportWrap
+    ? new ResizeObserver(() => syncResize())
+    : null;
+  if (resizeObserver) resizeObserver.observe(ui.viewportWrap);
 
   let sim = null;
 
@@ -3797,7 +5933,16 @@ function bootBrowser() {
     document.querySelectorAll('.btn.tool').forEach((b) => {
       b.classList.toggle('active', Number(b.dataset.tool) === t);
     });
+    if (ui.toolHint) {
+      const hint = TOOL_HINTS[t];
+      if (hint) {
+        ui.toolHint.textContent = hint.text;
+        ui.toolHint.style.setProperty('--hint-accent', hint.accent);
+        ui.toolHint.style.setProperty('--hint-border', hint.border);
+      }
+    }
   }
+  setActiveTool(state.tool);
 
   function syncPresetActive(count) {
     state.creatureCount = count;
@@ -3830,10 +5975,13 @@ function bootBrowser() {
       syncPresetActive(sim.nLobes);
       const tx = wx >= 0 ? wx : renderer._hull.bounds.cx;
       const ty = wy >= 0 ? wy : renderer._hull.bounds.cy;
+      renderer.sludge.triggerBurst(tx, ty);
       renderer.fx.addRipple(tx, ty, 'rgba(56, 242, 156, 0.92)', 90, 0.56, 3.0);
+      audio.playGraft(tx);
       showToast(`Grafted cube (${sim.nLobes}/${MAX_LOBES})`, 1400);
       updateHud(sim, 60);
     } else if (res === TOOL_RES_BLOCKED) {
+      audio.playBlockedSkin(wx >= 0 ? wx : WORLD_W * 0.5);
       showToast(`Cannot graft (max ${MAX_LOBES} fused cubes or invalid slot)`, 1900);
     }
     return res;
@@ -3848,12 +5996,14 @@ function bootBrowser() {
       if (wx >= 0 && wy >= 0) {
         renderer.fx.addRipple(wx, wy, 'rgba(255, 68, 92, 0.92)', 86, 0.52, 2.8);
       }
+      audio.playSeverCube(wx >= 0 ? wx : WORLD_W * 0.5);
       showToast(`Severed cube (${sim.nLobes} left)`, 1400);
       updateHud(sim, 60);
     } else if (res === TOOL_RES_BLOCKED) {
       if (wx >= 0 && wy >= 0) {
         renderer.fx.addRipple(wx, wy, 'rgba(255, 200, 72, 0.85)', 52, 0.4, 2.4);
       }
+      audio.playBlockedSkin(wx >= 0 ? wx : WORLD_W * 0.5);
       showToast('Cannot sever the last remaining cube!', 1900);
     }
     return res;
@@ -3876,6 +6026,7 @@ function bootBrowser() {
         renderer.fx.addSlash(wx, wy);
         renderer.fx.addRipple(wx, wy, 'rgba(255, 76, 86, 0.7)', 28, 0.28, 1.8);
         res = sim.applyCutSegment(state.prevCutX, state.prevCutY, wx, wy);
+        if (res === TOOL_RES_OK) audio.playCut(0.85, wx);
         state.prevCutX = wx;
         state.prevCutY = wy;
       } else {
@@ -3885,15 +6036,18 @@ function bootBrowser() {
         renderer.fx.addSlash(wx, wy);
         renderer.fx.addRipple(wx, wy, 'rgba(255, 76, 86, 0.85)', 36, 0.34, 2.2);
         res = sim.applyTool(TOOL_SCALPEL, wx, wy);
+        if (res === TOOL_RES_OK) audio.playCut(1.0, wx);
       }
     } else if (state.tool === TOOL_BACTERIA) {
       if (isDrag && now - state.lastApplyAt < 90 && Math.hypot(wx - state.lastApplyX, wy - state.lastApplyY) < 18) return;
       res = sim.applyTool(TOOL_BACTERIA, wx, wy) >>> 0;
       if (res === TOOL_RES_BLOCKED) {
         renderer.fx.addRipple(wx, wy, 'rgba(255, 226, 188, 0.82)', 32, 0.34, 2.1);
+        audio.playBlockedSkin(wx);
         showToast('Skin intact — slice an open cut first!', 1800);
       } else if (res === TOOL_RES_OK) {
         renderer.fx.addRipple(wx, wy, 'rgba(136, 255, 60, 0.88)', 44, 0.46, 2.2);
+        audio.playInfect(wx);
       } else {
         renderer.fx.addRipple(wx, wy, 'rgba(136, 255, 60, 0.45)', 28, 0.32, 1.6);
       }
@@ -3901,10 +6055,12 @@ function bootBrowser() {
       if (isDrag) return;
       renderer.fx.addRipple(wx, wy, 'rgba(89, 227, 245, 0.88)', 64, 0.56, 2.4);
       res = sim.applyTool(TOOL_BREATH, wx, wy);
+      audio.playBreath(false, wx);
     } else if (state.tool === TOOL_SURGE) {
       if (isDrag && now - state.lastApplyAt < 220) return;
       renderer.fx.addRipple(wx, wy, 'rgba(245, 200, 82, 0.92)', 92, 0.6, 3.0);
       res = sim.applyTool(TOOL_SURGE, wx, wy);
+      audio.playSurge(wx);
     } else if (state.tool === TOOL_GRAFT) {
       if (isDrag) return;
       const slots = renderer._hull ? renderer._hull.openSlots : [];
@@ -3921,6 +6077,28 @@ function bootBrowser() {
     } else if (state.tool === TOOL_SEVER) {
       if (isDrag) return;
       return doRemoveCube(wx, wy);
+    } else if (state.tool === TOOL_DEFIB) {
+      if (isDrag) return;
+      res = sim.applyTool(TOOL_DEFIB, wx, wy) >>> 0;
+      if (res === TOOL_RES_OK) {
+        renderer.fx.addLightning(wx, wy);
+        audio.playDefib(wx);
+      } else if (res === TOOL_RES_BLOCKED) {
+        renderer.fx.addRipple(wx, wy, 'rgba(255, 168, 56, 0.85)', 46, 0.38, 2.4);
+        audio.playBlockedSkin(wx);
+        showToast('Too little blood to revive — surge or rewind!', 2200);
+      } else {
+        renderer.fx.addRipple(wx, wy, 'rgba(72, 224, 255, 0.42)', 28, 0.24, 1.5);
+      }
+    } else if (state.tool === TOOL_CAUTERIZE) {
+      if (isDrag && now - state.lastApplyAt < 75 && Math.hypot(wx - state.lastApplyX, wy - state.lastApplyY) < 12) return;
+      res = sim.applyTool(TOOL_CAUTERIZE, wx, wy) >>> 0;
+      if (res === TOOL_RES_OK) {
+        renderer.fx.addEmbers(wx, wy);
+        audio.playCauterize(wx);
+      } else {
+        renderer.fx.addRipple(wx, wy, 'rgba(255, 142, 42, 0.38)', 24, 0.22, 1.4);
+      }
     }
 
     state.lastApplyX = wx;
@@ -3951,8 +6129,41 @@ function bootBrowser() {
     ui.btnSpeed.textContent = `${state.speeds[state.speedIdx]}x`;
   });
   ui.btnReset.addEventListener('click', () => setCreatureCount(sim ? sim.nLobes || state.creatureCount : state.creatureCount));
+  if (ui.btnZoomIn) ui.btnZoomIn.addEventListener('click', () => zoomByFactor(1.25));
+  if (ui.btnZoomOut) ui.btnZoomOut.addEventListener('click', () => zoomByFactor(0.8));
+  if (ui.btnZoomReset) ui.btnZoomReset.addEventListener('click', () => resetCamera(false));
+  if (ui.btnDebug) ui.btnDebug.addEventListener('click', () => setDebugOpen(!state.debugOpen));
+  if (ui.btnMore && ui.bottomDock) {
+    ui.btnMore.addEventListener('click', () => {
+      const open = ui.bottomDock.classList.toggle('drawer-open');
+      ui.btnMore.textContent = open ? 'Less' : '⋯ More';
+      ui.btnMore.classList.toggle('active', open);
+      syncResize();
+    });
+  }
+
+  if (ui.btnGpu) {
+    ui.btnGpu.addEventListener('click', () => {
+      if (!webgpuAvailable) return;
+      useWebGpu = !useWebGpu;
+      if (useWebGpu && webgpu) {
+        syncResize();
+      }
+      syncGpuButton();
+      showToast(useWebGpu ? 'Renderer: WebGPU (WGSL)' : 'Renderer: Canvas2D', 1200);
+    });
+  }
+  if (ui.btnAudio) {
+    ui.btnAudio.addEventListener('click', () => {
+      audio.unlock();
+      audio.setMuted(!audio.isMuted());
+      syncAudioButton();
+    });
+  }
   ui.btnRew.addEventListener('click', () => {
     if (!sim) return;
+    audio.unlock();
+    rewindSfxUntil = performance.now() + 260;
     sim.rewindOne();
     sim.pullFrame();
     updateHud(sim, 60);
@@ -3991,24 +6202,84 @@ function bootBrowser() {
   ui.scrubSlider.addEventListener('change', () => {
     state.scrubbing = false;
   });
-  window.addEventListener('pointerup', () => {
-    state.scrubbing = false;
-    state.pointerDown = false;
-    state.hasCutStart = false;
-  });
+  const activePointers = new Map();
+
+  function releasePointer(pointerId) {
+    activePointers.delete(pointerId);
+    if (activePointers.size < 2) {
+      state.pinching = false;
+    }
+    if (activePointers.size === 0) {
+      state.scrubbing = false;
+      state.pointerDown = false;
+      state.panning = false;
+      state.hasCutStart = false;
+    }
+  }
+
+  window.addEventListener('pointerup', (ev) => releasePointer(ev.pointerId));
+  window.addEventListener('pointercancel', (ev) => releasePointer(ev.pointerId));
 
   ui.legendToggle.addEventListener('click', () => {
     const collapsed = ui.legend.classList.toggle('collapsed');
     ui.legendChevron.textContent = collapsed ? '▸' : '▾';
   });
 
-  ui.stage.addEventListener('pointerenter', () => { state.pointerInCanvas = true; });
-  ui.stage.addEventListener('pointerleave', () => {
+  ui.stage.addEventListener('contextmenu', (ev) => ev.preventDefault());
+  ui.stage.addEventListener('wheel', (ev) => {
+    ev.preventDefault();
+    const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+    zoomByFactor(factor, ev.clientX, ev.clientY);
+  }, { passive: false });
+
+  ui.stage.addEventListener('pointerenter', (ev) => {
+    state.lastPointerType = ev.pointerType || 'mouse';
+    state.pointerInCanvas = true;
+  });
+  ui.stage.addEventListener('pointerleave', (ev) => {
+    if (activePointers.has(ev.pointerId) && ev.pointerType === 'touch') return;
     state.pointerInCanvas = false;
     state.pointerDown = false;
+    state.panning = false;
     state.hasCutStart = false;
   });
   ui.stage.addEventListener('pointermove', (ev) => {
+    state.lastPointerType = ev.pointerType || 'mouse';
+    if (activePointers.has(ev.pointerId)) {
+      activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    }
+    if (state.pinching && activePointers.size >= 2) {
+      const pts = Array.from(activePointers.values());
+      const dx = pts[1].x - pts[0].x;
+      const dy = pts[1].y - pts[0].y;
+      const dist = Math.max(Math.hypot(dx, dy), 8);
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      const nextZoom = clamp(state.pinchZoom0 * (dist / Math.max(state.pinchDist0, 8)), 0.6, 4.5);
+      const eff = Math.max(renderer.baseScale * nextZoom, 0.05);
+      const panDx = midX - state.pinchMidX;
+      const panDy = midY - state.pinchMidY;
+      state.targetCamZoom = nextZoom;
+      state.targetCamX = clamp(state.pinchCamX0 - panDx / eff, -240, WORLD_W + 240);
+      state.targetCamY = clamp(state.pinchCamY0 - panDy / eff, -180, WORLD_H + 180);
+      state.camZoom = state.targetCamZoom;
+      state.camX = state.targetCamX;
+      state.camY = state.targetCamY;
+      renderer.setCamera(state.camX, state.camY, state.camZoom);
+      syncZoomButton();
+      return;
+    }
+    if (state.panning) {
+      const dx = ev.clientX - state.panStartClientX;
+      const dy = ev.clientY - state.panStartClientY;
+      const eff = Math.max(renderer.baseScale * state.camZoom, 0.05);
+      state.targetCamX = clamp(state.panStartCamX - dx / eff, -240, WORLD_W + 240);
+      state.targetCamY = clamp(state.panStartCamY - dy / eff, -180, WORLD_H + 180);
+      state.camX = state.targetCamX;
+      state.camY = state.targetCamY;
+      renderer.setCamera(state.camX, state.camY, state.camZoom);
+      return;
+    }
     const [wx, wy] = renderer.clientToWorld(ev.clientX, ev.clientY);
     state.cursorX = wx;
     state.cursorY = wy;
@@ -4017,7 +6288,35 @@ function bootBrowser() {
     if (state.pointerDown) triggerTool(wx, wy, true);
   });
   ui.stage.addEventListener('pointerdown', (ev) => {
-    if (ev.button !== 0) return;
+    audio.unlock();
+    state.lastPointerType = ev.pointerType || 'mouse';
+    if (ev.pointerType === 'touch') {
+      activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      if (activePointers.size === 2) {
+        const pts = Array.from(activePointers.values());
+        state.pinching = true;
+        state.pointerDown = false;
+        state.hasCutStart = false;
+        state.pinchDist0 = Math.max(Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y), 8);
+        state.pinchZoom0 = state.camZoom;
+        state.pinchMidX = (pts[0].x + pts[1].x) * 0.5;
+        state.pinchMidY = (pts[0].y + pts[1].y) * 0.5;
+        state.pinchCamX0 = state.camX;
+        state.pinchCamY0 = state.camY;
+        return;
+      }
+      if (activePointers.size > 2) return;
+    }
+    if (ev.button === 1 || ev.button === 2 || (ev.button === 0 && ev.shiftKey)) {
+      ev.preventDefault();
+      state.panning = true;
+      state.panStartClientX = ev.clientX;
+      state.panStartClientY = ev.clientY;
+      state.panStartCamX = state.camX;
+      state.panStartCamY = state.camY;
+      return;
+    }
+    if (ev.button !== 0 && ev.pointerType !== 'touch') return;
     const [wx, wy] = renderer.clientToWorld(ev.clientX, ev.clientY);
     state.cursorX = wx;
     state.cursorY = wy;
@@ -4029,17 +6328,32 @@ function bootBrowser() {
 
   window.addEventListener('keydown', (ev) => {
     if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'TEXTAREA')) return;
+    audio.unlock();
     if (ev.key === '1') setActiveTool(TOOL_SCALPEL);
     else if (ev.key === '2') setActiveTool(TOOL_BACTERIA);
     else if (ev.key === '3') setActiveTool(TOOL_BREATH);
     else if (ev.key === '4') setActiveTool(TOOL_SURGE);
     else if (ev.key === '5') setActiveTool(TOOL_GRAFT);
     else if (ev.key === '6') setActiveTool(TOOL_SEVER);
-    else if (ev.code === 'Space') {
+    else if (ev.key === '7') setActiveTool(TOOL_DEFIB);
+    else if (ev.key === '8') setActiveTool(TOOL_CAUTERIZE);
+    else if (ev.key === 'd' || ev.key === 'D') {
+      setDebugOpen(!state.debugOpen);
+    } else if (ev.key === '=' || ev.key === '+') {
+      zoomByFactor(1.25);
+    } else if (ev.key === '-') {
+      zoomByFactor(0.8);
+    } else if (ev.key === '0') {
+      resetCamera(false);
+    } else if (ev.key === 'm' || ev.key === 'M') {
+      audio.setMuted(!audio.isMuted());
+      syncAudioButton();
+    } else if (ev.code === 'Space') {
       ev.preventDefault();
       togglePlay();
     } else if (ev.key === 'r' || ev.key === 'R') {
       if (!sim) return;
+      rewindSfxUntil = performance.now() + 260;
       sim.rewindOne();
       sim.pullFrame();
       updateHud(sim, 60);
@@ -4124,6 +6438,23 @@ function bootBrowser() {
       sim.pullFrame();
       updateHud(sim, 60);
 
+      if (ui.stageWebgpu) {
+        try {
+          webgpu = await createWebGpuRenderer(ui.stageWebgpu);
+          if (webgpu) {
+            webgpuAvailable = true;
+            useWebGpu = true;
+            syncResize();
+          }
+        } catch (gpuErr) {
+          console.warn('WebGPU init skipped:', gpuErr);
+          webgpu = null;
+          webgpuAvailable = false;
+          useWebGpu = false;
+        }
+        syncGpuButton();
+      }
+
       ui.statusOverlay.classList.add('hidden');
 
       let lastTime = performance.now();
@@ -4133,9 +6464,18 @@ function bootBrowser() {
       let fps = 60;
       const FIXED_DT = 1 / 60;
 
+      let lastWasmMs = 0;
+      let lastRenderMs = 0;
       function frame(now) {
         const dt = Math.min((now - lastTime) * 0.001, 0.05);
         lastTime = now;
+
+        // Smooth camera interpolation
+        const camLerp = 1 - Math.exp(-14 * Math.max(dt, 0.001));
+        state.camX += (state.targetCamX - state.camX) * camLerp;
+        state.camY += (state.targetCamY - state.camY) * camLerp;
+        state.camZoom += (state.targetCamZoom - state.camZoom) * camLerp;
+        renderer.setCamera(state.camX, state.camY, state.camZoom);
 
         fpsFrames++;
         fpsAccum += dt;
@@ -4153,11 +6493,13 @@ function bootBrowser() {
             steps++;
           }
           if (steps > 0) {
+            const tw0 = performance.now();
             sim.step(steps);
             sim.pullFrame();
+            lastWasmMs = performance.now() - tw0;
             ekg.push(sim.telemetry[6] || 0);
           }
-          if (state.pointerDown && (state.tool === TOOL_BACTERIA || state.tool === TOOL_SURGE)) {
+          if (state.pointerDown && (state.tool === TOOL_BACTERIA || state.tool === TOOL_SURGE || state.tool === TOOL_CAUTERIZE)) {
             triggerTool(state.cursorX, state.cursorY, true);
           }
         } else if (sim) {
@@ -4166,8 +6508,57 @@ function bootBrowser() {
 
         const timeS = now * 0.001;
         renderer.updateAmbient(dt, sim, timeS);
-        renderer.render(sim, state, timeS);
+        const rewindingNow = state.scrubbing || now < rewindSfxUntil;
+        audio.updateFromEcs(sim.lobes, sim.nLobes, sim.organs, sim.nOrgans, sim.telemetry, dt, rewindingNow);
+
+        const tr0 = performance.now();
+        if (useWebGpu && webgpu) {
+          const ok = webgpu.render({
+            lobes: sim.lobes,
+            nLobes: sim.nLobes,
+            vessels: sim.vessels,
+            nVessels: sim.nVessels,
+            organs: sim.organs,
+            nOrgans: sim.nOrgans,
+            cells: sim.cells,
+            nCells: sim.nCells,
+            links: sim.links,
+            nLinks: sim.nLinks,
+            telemetry: sim.telemetry,
+            timeSec: timeS,
+            skinOpacity: state.skinOpacity,
+            camX: state.camX,
+            camY: state.camY,
+            camZoom: state.camZoom,
+          });
+          if (ok === false) {
+            useWebGpu = false;
+            syncGpuButton();
+            renderer.render(sim, state, timeS);
+          } else {
+            renderer.renderOverlayOnly(sim, state, timeS);
+          }
+        } else {
+          renderer.render(sim, state, timeS);
+        }
+        lastRenderMs = performance.now() - tr0;
         ekg.draw(sim.telemetry[2] || 0.85, sim.telemetry[4] || 0, (sim.telemetry[29] || 0) > 0);
+
+        if (state.debugOpen && debugPanel) {
+          const hovered = state.pointerInCanvas
+            ? findNearestEntity(sim, state.cursorX, state.cursorY, 36)
+            : null;
+          debugPanel.update(sim, {
+            wasmStepMs: lastWasmMs,
+            renderMs: lastRenderMs,
+            fps,
+            rendererMode: useWebGpu ? 'WebGPU' : 'Canvas2D',
+            layers: state.debugLayers,
+            hoveredEntity: hovered,
+            camZoom: state.camZoom,
+            force: false,
+          });
+        }
 
         if (now - lastHudAt > 90) {
           lastHudAt = now;
@@ -4184,6 +6575,16 @@ function bootBrowser() {
   }
 
   window.addEventListener('beforeunload', () => {
+    if (resizeObserver) {
+      try { resizeObserver.disconnect(); } catch {}
+    }
+    if (debugPanel) {
+      try { debugPanel.destroy(); } catch {}
+    }
+    if (webgpu) {
+      try { webgpu.destroy(); } catch {}
+    }
+    try { audio.dispose(); } catch {}
     if (sim) {
       try { sim.close(); } catch {}
     }
@@ -4216,7 +6617,12 @@ export {
   TOOL_SURGE,
   TOOL_GRAFT,
   TOOL_SEVER,
+  TOOL_DEFIB,
+  TOOL_CAUTERIZE,
   DEATH_CAUSES,
+  TOOL_HINTS,
+  IRIS_PALETTES,
+  decodeLobeFlags,
   spawnBounceScale,
   buildMarchingSquaresHull,
   HullCache,
@@ -4225,6 +6631,7 @@ export {
   findHoveredLobe,
   splitQuadSub,
   SpraySystem,
+  SludgeGraftSystem,
   EkgScope,
   BloodstreamRenderer,
 };

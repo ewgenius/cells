@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <title>Them — Bloodstream // cells ECS</title>
   <style>
     :root {
@@ -35,6 +35,7 @@
       padding: 0;
       width: 100vw;
       height: 100vh;
+      height: 100dvh;
       overflow: hidden;
       background: var(--bg-void);
       color: var(--text-main);
@@ -42,16 +43,58 @@
       user-select: none;
       -webkit-user-select: none;
       -webkit-font-smoothing: antialiased;
+      overscroll-behavior: none;
+    }
+
+    body {
+      display: flex;
+      flex-direction: column;
+    }
+
+    #viewport-wrap {
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 260px;
+      width: 100%;
+      overflow: hidden;
+    }
+
+    #debug-panel {
+      display: none;
+      flex: 0 0 236px;
+      width: 100%;
+      padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+      border-top: 1px solid var(--hud-border-hi);
+      background: linear-gradient(180deg, rgba(16, 4, 7, 0.96), rgba(8, 2, 4, 0.99));
+      box-shadow: 0 -10px 28px rgba(0, 0, 0, 0.65);
+      overflow: hidden;
+      z-index: 25;
+    }
+
+    #debug-panel.open {
+      display: flex;
+    }
+
+    #stage-webgpu {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      pointer-events: none;
+      z-index: 0;
     }
 
     #stage {
-      position: fixed;
+      position: absolute;
       inset: 0;
-      width: 100vw;
-      height: 100vh;
+      width: 100%;
+      height: 100%;
       display: block;
       cursor: none;
       touch-action: none;
+      background: transparent;
+      z-index: 1;
     }
 
     #stage.ui-fallback-cursor {
@@ -71,7 +114,7 @@
 
     /* TOP HUD */
     #top-hud {
-      position: fixed;
+      position: absolute;
       top: 10px;
       left: 12px;
       right: 12px;
@@ -330,7 +373,7 @@
 
     /* Compact floating legend */
     #legend {
-      position: fixed;
+      position: absolute;
       left: 12px;
       bottom: 72px;
       display: flex;
@@ -431,7 +474,7 @@
 
     /* BOTTOM CONTROL DOCK */
     #bottom-dock {
-      position: fixed;
+      position: absolute;
       left: 12px;
       right: 12px;
       bottom: 10px;
@@ -547,6 +590,20 @@
       box-shadow: 0 0 14px rgba(255, 58, 92, 0.26);
     }
 
+    .btn.tool[data-tool="7"].active {
+      background: rgba(34, 218, 255, 0.22);
+      border-color: rgba(96, 240, 255, 0.8);
+      box-shadow: 0 0 16px rgba(56, 232, 255, 0.34);
+      color: #e6fbff;
+    }
+
+    .btn.tool[data-tool="8"].active {
+      background: rgba(255, 112, 24, 0.24);
+      border-color: rgba(255, 162, 56, 0.82);
+      box-shadow: 0 0 16px rgba(255, 120, 28, 0.34);
+      color: #fff2e0;
+    }
+
     .btn.count-btn.pm-btn {
       padding: 5px 8px;
       min-width: 26px;
@@ -567,7 +624,7 @@
 
     /* Whole-Organism Flatline Death Banner (non-blocking to canvas & scrubber) */
     #death-banner {
-      position: fixed;
+      position: absolute;
       top: 66px;
       left: 50%;
       transform: translateX(-50%) translateY(-10px);
@@ -687,6 +744,44 @@
       padding: 5px 8px;
     }
 
+    .btn.gpu-on {
+      background: rgba(56, 242, 156, 0.16);
+      border-color: rgba(56, 242, 156, 0.56);
+      color: #d6ffec;
+      box-shadow: 0 0 12px rgba(56, 242, 156, 0.18);
+    }
+
+    .btn.audio-off {
+      background: rgba(255, 58, 76, 0.14);
+      border-color: rgba(255, 92, 108, 0.35);
+      color: #d69698;
+    }
+
+    .btn.debug-on {
+      background: rgba(89, 227, 245, 0.18);
+      border-color: rgba(89, 227, 245, 0.62);
+      color: #defaff;
+      box-shadow: 0 0 12px rgba(89, 227, 245, 0.22);
+    }
+
+    .btn.zoom-btn {
+      padding: 5px 6px;
+      min-width: 24px;
+      justify-content: center;
+    }
+
+    .btn.zoom-readout {
+      min-width: 40px;
+      padding: 5px 6px;
+      justify-content: center;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
     /* Skin X-Ray slider */
     .slider-wrap {
       display: flex;
@@ -799,11 +894,54 @@
       font-weight: 600;
     }
 
+    /* Contextual tool hint micro-pill above bottom dock (zero layout shift) */
+    #tool-hint {
+      position: absolute;
+      left: 50%;
+      bottom: 64px;
+      transform: translateX(-50%);
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      max-width: calc(100% - 28px);
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: linear-gradient(180deg, rgba(20, 6, 9, 0.78), rgba(10, 3, 5, 0.82));
+      border: 1px solid var(--hint-border, rgba(255, 112, 102, 0.28));
+      box-shadow:
+        0 6px 20px rgba(0, 0, 0, 0.48),
+        inset 0 1px 0 rgba(255, 220, 210, 0.08);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      color: rgba(248, 232, 228, 0.92);
+      font-family: var(--sans);
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.01em;
+      line-height: 1.25;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      pointer-events: none;
+      z-index: 19;
+      transition: border-color 180ms ease, box-shadow 180ms ease, color 180ms ease;
+    }
+
+    #tool-hint::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      flex: 0 0 auto;
+      background: var(--hint-accent, #ff5f6d);
+      box-shadow: 0 0 8px var(--hint-accent, #ff5f6d);
+    }
+
     /* Floating status toast (zero layout shift) */
     #toast {
-      position: fixed;
+      position: absolute;
       left: 50%;
-      bottom: 74px;
+      bottom: 98px;
       transform: translateX(-50%) translateY(8px);
       padding: 8px 15px;
       border-radius: 999px;
@@ -906,6 +1044,19 @@
       to { transform: rotate(360deg); }
     }
 
+    #btn-more {
+      display: none;
+    }
+
+    .mobile-scroll-hide {
+      scrollbar-width: none;
+      -ms-overflow-style: none;
+    }
+
+    .mobile-scroll-hide::-webkit-scrollbar {
+      display: none;
+    }
+
     /* Responsive tightening on narrower viewports */
     @media (max-width: 1180px) {
       .counters .opt { display: none; }
@@ -918,10 +1069,145 @@
       #bottom-dock { flex-wrap: wrap; gap: 6px; }
       .dock-sep { display: none; }
       #legend { bottom: 112px; }
+      #tool-hint { bottom: 108px; }
+      #toast { bottom: 142px; }
+    }
+
+    /* Mobile phones & narrow tablets */
+    @media (max-width: 860px) {
+      #top-hud {
+        top: max(6px, env(safe-area-inset-top));
+        left: max(6px, env(safe-area-inset-left));
+        right: max(6px, env(safe-area-inset-right));
+        flex-wrap: nowrap;
+        gap: 6px;
+        padding: 5px 8px;
+        border-radius: 12px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+      }
+      #top-hud::-webkit-scrollbar { display: none; }
+      .brand { padding-right: 7px; gap: 6px; }
+      .brand-sub { display: none; }
+      .brand-title { font-size: 12px; }
+      .ekg-box { padding: 2px 5px 2px 3px; gap: 5px; }
+      #ekg-canvas { width: 74px; height: 24px; }
+      .bpm-readout { min-width: 28px; }
+      .bpm-val { font-size: 12px; }
+      .vitals { gap: 6px; padding-right: 6px; }
+      .vital { width: 46px; }
+      .vital-chip { min-width: 38px; padding: 2px 4px; }
+
+      #bottom-dock {
+        left: max(6px, env(safe-area-inset-left));
+        right: max(6px, env(safe-area-inset-right));
+        bottom: max(6px, env(safe-area-inset-bottom));
+        flex-wrap: wrap;
+        justify-content: flex-start;
+        gap: 5px;
+        padding: 6px 8px;
+        border-radius: 12px;
+      }
+      .dock-group {
+        max-width: 100%;
+        overflow-x: auto;
+        overflow-y: hidden;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+      }
+      .dock-group::-webkit-scrollbar { display: none; }
+      .dock-tools {
+        flex: 1 1 100%;
+      }
+      .dock-actions-primary {
+        flex: 1 1 100%;
+        justify-content: space-between;
+      }
+      .btn {
+        min-height: 36px;
+        padding: 6px 9px;
+        font-size: 11px;
+      }
+      .btn.kbd-hide .kbd,
+      .btn .kbd { display: none; }
+      #btn-more {
+        display: inline-flex;
+      }
+      #bottom-dock .mobile-extra {
+        display: none;
+      }
+      #bottom-dock.drawer-open .mobile-extra {
+        display: flex;
+        flex: 1 1 auto;
+      }
+      #bottom-dock.drawer-open .scrubber-group.mobile-extra {
+        flex: 1 1 100%;
+        min-width: 0;
+      }
+      #legend {
+        left: max(8px, env(safe-area-inset-left));
+        bottom: calc(96px + env(safe-area-inset-bottom));
+        padding: 5px 8px;
+      }
+      #tool-hint {
+        bottom: calc(98px + env(safe-area-inset-bottom));
+        max-width: calc(100% - 16px);
+        white-space: normal;
+        text-align: center;
+        font-size: 10px;
+        line-height: 1.25;
+        padding: 4px 10px;
+        border-radius: 12px;
+      }
+      #toast {
+        bottom: calc(134px + env(safe-area-inset-bottom));
+        max-width: calc(100% - 20px);
+        white-space: normal;
+        text-align: center;
+        font-size: 11px;
+        padding: 7px 12px;
+      }
+      #death-banner {
+        top: calc(50px + env(safe-area-inset-top));
+        max-width: calc(100% - 16px);
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+        padding: 8px 12px;
+      }
+    }
+
+    @media (max-width: 768px) {
+      #debug-panel {
+        flex: 0 0 38dvh;
+        min-height: 185px;
+        max-height: 280px;
+      }
+    }
+
+    @media (max-width: 680px) {
+      .counters { display: none; }
+      .vitals { border-right: none; padding-right: 0; }
+    }
+
+    @media (max-height: 520px) {
+      #top-hud { top: 4px; padding: 3px 7px; }
+      #bottom-dock { bottom: 4px; padding: 4px 7px; }
+      .btn { min-height: 30px; padding: 4px 7px; }
+      #debug-panel { flex: 0 0 42dvh; }
+    }
+
+    @media (hover: none) and (pointer: coarse) {
+      #stage { cursor: default; }
+      .btn .kbd { display: none; }
     }
   </style>
 </head>
 <body>
+  <div id="viewport-wrap">
+  <canvas id="stage-webgpu" aria-hidden="true"></canvas>
   <canvas id="stage" aria-label="Them bloodstream simulation canvas"></canvas>
 
   <!-- Top Telemetry HUD -->
@@ -1006,9 +1292,12 @@
     </div>
   </aside>
 
+  <!-- Contextual Tool Hint Micro-Pill -->
+  <div id="tool-hint" role="status" aria-live="polite"></div>
+
   <!-- Bottom Control Dock -->
   <footer id="bottom-dock" class="hud-surface">
-    <div class="dock-group" role="group" aria-label="Tools">
+    <div class="dock-group dock-tools" role="group" aria-label="Tools">
       <button class="btn tool active" data-tool="1" title="Slice tissue and vessels (click & drag)">
         <span class="kbd">1</span>Scalpel
       </button>
@@ -1027,11 +1316,13 @@
       <button class="btn tool" data-tool="6" title="Sever a fused cube from the organism">
         <span class="kbd">6</span>-Sever
       </button>
+      <button class="btn tool" data-tool="7" title="Defibrillator shock: revive dead heart/cube & zap bacteria"><span class="kbd">7</span>⚡Defib</button>
+      <button class="btn tool" data-tool="8" title="Thermal cauterizer: sear open cuts & sterilize bacteria"><span class="kbd">8</span>🔥Sear</button>
     </div>
 
     <span class="dock-sep"></span>
 
-    <div class="dock-group" role="group" aria-label="Fused creatures">
+    <div class="dock-group mobile-extra" role="group" aria-label="Fused creatures">
       <span class="group-label">Fused</span>
       <button class="btn count-btn" data-count="1">1</button>
       <button class="btn count-btn" data-count="2">2</button>
@@ -1044,7 +1335,7 @@
 
     <span class="dock-sep"></span>
 
-    <div class="dock-group slider-wrap" title="Skin opacity / X-Ray depth">
+    <div class="dock-group slider-wrap mobile-extra" title="Skin opacity / X-Ray depth">
       <span class="group-label">Skin</span>
       <input id="xray-slider" type="range" min="0" max="100" value="48" aria-label="Skin opacity">
       <span class="slider-val" id="xray-val">48%</span>
@@ -1052,15 +1343,22 @@
 
     <span class="dock-sep"></span>
 
-    <div class="dock-group" role="group" aria-label="Playback">
+    <div class="dock-group dock-actions-primary" role="group" aria-label="Playback and quick controls">
       <button class="btn icon-btn" id="btn-play" title="Play / Pause (Space)">Pause</button>
-      <button class="btn icon-btn" id="btn-speed" title="Simulation speed">1x</button>
-      <button class="btn icon-btn" id="btn-reset" title="Reset creature">Reset</button>
+      <button class="btn icon-btn mobile-extra" id="btn-speed" title="Simulation speed">1x</button>
+      <button class="btn icon-btn mobile-extra" id="btn-reset" title="Reset creature">Reset</button>
+      <button class="btn icon-btn mobile-extra" id="btn-gpu" title="Switch WebGPU / Canvas2D renderer">2D</button>
+      <button class="btn icon-btn" id="btn-audio" title="Toggle bio-audio SFX (M)">SFX</button>
+      <button class="btn icon-btn zoom-btn mobile-extra" id="btn-zoom-out" title="Zoom out (-)">&minus;</button>
+      <button class="btn icon-btn zoom-readout" id="btn-zoom-reset" title="Reset camera view (0)">1.0x</button>
+      <button class="btn icon-btn zoom-btn mobile-extra" id="btn-zoom-in" title="Zoom in (+)">+</button>
+      <button class="btn icon-btn" id="btn-debug" title="Toggle realtime ECS debug panel & overlays (D)">ECS</button>
+      <button class="btn icon-btn" id="btn-more" title="Show/hide extra controls">&ctdot; More</button>
     </div>
 
     <span class="dock-sep"></span>
 
-    <div class="scrubber-group" role="group" aria-label="Rollback timeline">
+    <div class="scrubber-group mobile-extra" role="group" aria-label="Rollback timeline">
       <button class="btn icon-btn" id="btn-rew" title="Rewind one snapshot (R)">&laquo; REW</button>
       <input id="scrub-slider" type="range" min="0" max="0" value="0" aria-label="Rollback snapshot scrubber">
       <div class="scrub-meta">
@@ -1072,6 +1370,10 @@
 
   <!-- Floating Status Toast -->
   <div id="toast" role="status" aria-live="polite"></div>
+  </div>
+
+  <!-- Optional Realtime ECS Debug Panel (below game screen) -->
+  <section id="debug-panel" aria-label="Realtime ECS debug panel"></section>
 
   <!-- Loading / Error Banner -->
   <div id="status-overlay">

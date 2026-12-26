@@ -84,12 +84,12 @@ test "ABI v2 strides, dense blood cells, intact skin gate, severed veins, bleedi
     }
     assert droplets >= 1u64
 
-    // 4. Every emitted link in planes.links must have length <= 26.0.
+    // 4. Every emitted link in planes.links must have length <= 24.0.
     let li: u64 = 0u64
     while (li < planes.links.len()) {
         let dx = planes.links[li + 2u64] - planes.links[li]
         let dy = planes.links[li + 3u64] - planes.links[li + 1u64]
-        assert dx * dx + dy * dy <= 26.0 * 26.0
+        assert dx * dx + dy * dy <= 24.0 * 24.0
         li += LINK_STRIDE
     }
 
@@ -141,16 +141,19 @@ test "severe lethal bleeding causes cube death and rewind revives" {
     assert sim.apply_cut_segment(560.0, 440.0, 720.0, 440.0)?
     assert sim.apply_cut_segment(640.0, 310.0, 640.0, 480.0)?
 
-    let saw_dead = for _ in 0..360 {
+    let death_tick: u64 = 0u64
+    let saw_dead = for step_i in 0..1080u64 {
         sim.step()?
         let t = sim.telemetry()?
         if (t.dead_lobes >= 1u32) {
+            death_tick = step_i + 1u64
             break true
         }
     } else {
         false
     }
     assert saw_dead
+    assert death_tick >= 180u64
 
     let dead_tel = sim.telemetry()?
     assert dead_tel.alive_lobes == 0u32
@@ -170,6 +173,137 @@ test "severe lethal bleeding causes cube death and rewind revives" {
     assert revived.alive_lobes == 1u32
     assert revived.dead_lobes == 0u32
     assert revived.organism_death_cause == DEATH_NONE
+}
+
+priv fn assert_heart_invariants(sim: BloodSim) fails { cells.Error } {
+    let live = sim.w.all_live_entities()
+    let lobes: Vec<cells.EntityId> = []
+    let hearts: Vec<cells.EntityId> = []
+    let by_idx: Map<u32, cells.EntityId> = Map.new()
+    for e in live {
+        by_idx.insert(e.index(), e)
+        if (sim.w.has_component(e, sim.c_lobe)) {
+            lobes.push(e)
+        } else if (sim.w.has_component(e, sim.c_organ)) {
+            let bs = sim.w.get_bytes(e, sim.c_meta)?
+            if (bs[0] == KIND_HEART) {
+                hearts.push(e)
+            }
+        }
+    }
+
+    // Every lobe must be served by exactly 1 heart via r_pumps_for
+    for le in lobes {
+        let srcs = sim.w.relation_sources(sim.r_pumps_for, le)
+        assert srcs.len() == 1u64
+    }
+
+    // Every heart hub vessel node must have >= 1 incoming AND >= 1 outgoing r_flows_into edge
+    for he in hearts {
+        let served = sim.w.relation_targets(he, sim.r_pumps_for)
+        assert served.len() >= 1u64 && served.len() <= 3u64
+        let bs = sim.w.get_bytes(he, sim.c_meta)?
+        let hub_idx = std.bytes.load_u32_le(bs, 4u64)
+        let hub_opt = by_idx.lookup(hub_idx)
+        assert hub_opt is .Some(_)
+        if (hub_opt is .Some(hub)) {
+            let outs = sim.w.relation_targets(hub, sim.r_flows_into)
+            let ins = sim.w.relation_sources(sim.r_flows_into, hub)
+            assert outs.len() >= 1u64
+            assert ins.len() >= 1u64
+        }
+    }
+}
+
+test "shared hearts partitioning, vascular hub wiring, per-heart phase, death stop, rollback, and graft/excise" {
+    let sim = BloodSim.new(0x4EA2_7001u64, 4u32)?
+    assert_heart_invariants(sim)?
+
+    let p0 = RenderPlanes.new()
+    sim.pack_planes(mut p0)?
+    let heart_count: u64 = 0u64
+    let shared_max: f32 = 0.0
+    let first_phase: f32 = -1.0
+    let first_bpm: f32 = 0.0
+    let oi: u64 = 0u64
+    while (oi < p0.organs.len()) {
+        if (p0.organs[oi + 3u64] == KIND_HEART.to_f32()) {
+            heart_count += 1u64
+            let sc = p0.organs[oi + 10u64]
+            if (sc > shared_max) { shared_max = sc }
+            if (first_phase < 0.0) {
+                first_phase = p0.organs[oi + 5u64]
+                first_bpm = p0.organs[oi + 11u64]
+            }
+        }
+        oi += ORGAN_STRIDE
+    }
+    assert heart_count >= 1u64 && heart_count <= 3u64
+    assert shared_max >= 2.0
+    assert first_bpm > 60.0
+
+    // Step and confirm heart phase advances according to actual_bpm
+    for _ in 0..10 {
+        sim.step()?
+    }
+    let p1 = RenderPlanes.new()
+    sim.pack_planes(mut p1)?
+    let next_phase: f32 = -1.0
+    let next_bpm: f32 = 0.0
+    let oj: u64 = 0u64
+    while (oj < p1.organs.len()) {
+        if (p1.organs[oj + 3u64] == KIND_HEART.to_f32()) {
+            next_phase = p1.organs[oj + 5u64]
+            next_bpm = p1.organs[oj + 11u64]
+            break
+        }
+        oj += ORGAN_STRIDE
+    }
+    assert next_bpm > 60.0
+    assert next_phase != first_phase
+
+    // Dynamic graft and excision preserve the 1-heart-per-live-lobe and hub wiring invariants
+    assert sim.add_cube_at(-1.0, -1.0)? == TOOL_RES_OK
+    assert_heart_invariants(sim)?
+    assert sim.add_cube_at(-1.0, -1.0)? == TOOL_RES_OK
+    assert_heart_invariants(sim)?
+    assert sim.remove_cube_at(-1.0, -1.0)? == TOOL_RES_OK
+    assert_heart_invariants(sim)?
+
+    // Rollback restores shared hearts and r_pumps_for edges cleanly
+    assert sim.rewind_to_index(0u64)?
+    assert sim.creature_count() == 4u32
+    assert_heart_invariants(sim)?
+
+    // When all lobes served by a solo heart die, its actual_bpm drops to 0.0 and systolic contraction stops
+    let solo = BloodSim.new(0xDEAD_BEEFu64, 1u32)?
+    assert_heart_invariants(solo)?
+    assert solo.apply_cut_segment(560.0, 320.0, 720.0, 320.0)?
+    assert solo.apply_cut_segment(560.0, 380.0, 720.0, 380.0)?
+    assert solo.apply_cut_segment(560.0, 440.0, 720.0, 440.0)?
+    assert solo.apply_cut_segment(640.0, 310.0, 640.0, 480.0)?
+    let died = for _ in 0..1080 {
+        solo.step()?
+        let t = solo.telemetry()?
+        if (t.dead_lobes >= 1u32) { break true }
+    } else {
+        false
+    }
+    assert died
+    let sp = RenderPlanes.new()
+    solo.pack_planes(mut sp)?
+    let si: u64 = 0u64
+    let saw_stopped = false
+    while (si < sp.organs.len()) {
+        if (sp.organs[si + 3u64] == KIND_HEART.to_f32()) {
+            assert sp.organs[si + 11u64] == 0.0
+            assert sp.organs[si + 8u64] == 0.0
+            assert sp.organs[si + 6u64] == 0.0
+            saw_stopped = true
+        }
+        si += ORGAN_STRIDE
+    }
+    assert saw_stopped
 }
 
 test "variable fused creature counts 1, 2, 4, 6, 9" {
@@ -216,4 +350,399 @@ test "wasm export handle lifecycle smoke" {
 
     assert bloodstream_close(h) == 1u32
     assert bloodstream_close(h) == 0u32
+}
+
+priv fn dist_to_segment(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len2 = dx * dx + dy * dy
+    if (len2 < 0.0001) {
+        let ex = px - x0
+        let ey = py - y0
+        return std.f32.sqrt(ex * ex + ey * ey)
+    }
+    let t = (px - x0) * dx + (py - y0) * dy
+    let u = t / len2
+    let c = if (u < 0.0) { 0.0 } else if (u > 1.0) { 1.0 } else { u }
+    let ex = px - (x0 + dx * c)
+    let ey = py - (y0 + dy * c)
+    std.f32.sqrt(ex * ex + ey * ey)
+}
+
+test "all blood cells (RBC, PLT, WBC) stay strictly bound to vessel segments" {
+    let sim = BloodSim.new(0xCE11_B00Du64, 4u32)?
+    assert sim.apply_cut_segment(500.0, 270.0, 740.0, 480.0)?
+    let _ = sim.apply_tool(TOOL_BACTERIA, 600.0, 355.0)?
+
+    for _ in 0..80 {
+        sim.step()?
+    }
+
+    let by_idx: Map<u32, cells.EntityId> = Map.new()
+    for e in sim.w.all_live_entities() {
+        by_idx.insert(e.index(), e)
+    }
+
+    let cell_ids: Vec<cells.EntityId> = []
+    sim.w.query_for_each_entity(sim.q_cells) { eid => cell_ids.push(eid) }?
+    assert cell_ids.len() >= 400u64
+
+    for ce in cell_ids {
+        let bs = sim.w.get_bytes(ce, sim.c_meta)?
+        let kind = bs[0]
+        assert kind == KIND_ERYTHROCYTE || kind == KIND_THROMBOCYTE || kind == KIND_LEUKOCYTE
+        let aux = std.bytes.load_u32_le(bs, 4u64)
+        let src_idx = aux & 0xFFFFu32
+        let dst_idx = (aux >> 16u32) & 0xFFFFu32
+        let src_opt = by_idx.lookup(src_idx)
+        let dst_opt = by_idx.lookup(dst_idx)
+        assert src_opt is .Some(_)
+        assert dst_opt is .Some(_)
+        if (src_opt is .Some(src) && dst_opt is .Some(dst)) {
+            let sx = sim.w.get_float_lane(src, sim.c_pos, 0u64)?
+            let sy = sim.w.get_float_lane(src, sim.c_pos, 1u64)?
+            let dx = sim.w.get_float_lane(dst, sim.c_pos, 0u64)?
+            let dy = sim.w.get_float_lane(dst, sim.c_pos, 1u64)?
+            let sr = sim.w.get_float_lane(src, sim.c_phys, 2u64)?
+            let dr = sim.w.get_float_lane(dst, sim.c_phys, 2u64)?
+            let seg_t = sim.w.get_float_lane(ce, sim.c_flow, 0u64)?
+            assert seg_t >= 0.0 && seg_t <= 1.0
+            let max_r = if (sr > dr) { sr } else { dr }
+            let cx = sim.w.get_float_lane(ce, sim.c_pos, 0u64)?
+            let cy = sim.w.get_float_lane(ce, sim.c_pos, 1u64)?
+            let d = dist_to_segment(cx, cy, sx, sy, dx, dy)
+            // Strict lumen offset <= v_rad * 0.35 (allow tiny f32 rounding epsilon)
+            assert d <= max_r * 0.35 + 0.05
+        }
+    }
+}
+
+test "bacteria follow vessels toward closest live heart and trigger endocarditis" {
+    let sim = BloodSim.new(0xE4D0_CA2Du64, 1u32)?
+    let p_base = RenderPlanes.new()
+    sim.pack_planes(mut p_base)?
+    let heart_x: f32 = 640.0
+    let heart_y: f32 = 396.0
+    let heart_r: f32 = 18.0
+    let base_bpm: f32 = 0.0
+    let oi: u64 = 0u64
+    while (oi < p_base.organs.len()) {
+        if (p_base.organs[oi + 3u64] == KIND_HEART.to_f32()) {
+            heart_x = p_base.organs[oi]
+            heart_y = p_base.organs[oi + 1u64]
+            heart_r = p_base.organs[oi + 2u64]
+            base_bpm = p_base.organs[oi + 11u64]
+            assert p_base.organs[oi + 9u64] == 0.0
+            break
+        }
+        oi += ORGAN_STRIDE
+    }
+    assert base_bpm > 60.0
+
+    // Place bacteria on the heart hub vessel edge directly by slashing near the heart and infecting it
+    assert sim.apply_cut_segment(heart_x - 16.0, heart_y, heart_x + 16.0, heart_y)?
+    assert sim.apply_tool(TOOL_BACTERIA, heart_x, heart_y)? == TOOL_RES_OK
+
+    // Check every bacterium has a live vessel edge in aux_u32
+    let by_idx: Map<u32, cells.EntityId> = Map.new()
+    for e in sim.w.all_live_entities() {
+        by_idx.insert(e.index(), e)
+    }
+    let bac_ids: Vec<cells.EntityId> = []
+    sim.w.query_for_each_entity(sim.q_bacteria) { eid => bac_ids.push(eid) }?
+    assert bac_ids.len() >= 1u64
+    for be in bac_ids {
+        let bs = sim.w.get_bytes(be, sim.c_meta)?
+        let aux = std.bytes.load_u32_le(bs, 4u64)
+        assert by_idx.lookup(aux & 0xFFFFu32) is .Some(_)
+        assert by_idx.lookup((aux >> 16u32) & 0xFFFFu32) is .Some(_)
+    }
+
+    for _ in 0..35 {
+        sim.step()?
+    }
+
+    let p_inf = RenderPlanes.new()
+    sim.pack_planes(mut p_inf)?
+    let heart_infl: f32 = 0.0
+    let inf_bpm: f32 = 0.0
+    let oj: u64 = 0u64
+    while (oj < p_inf.organs.len()) {
+        if (p_inf.organs[oj + 3u64] == KIND_HEART.to_f32()) {
+            heart_infl = p_inf.organs[oj + 9u64]
+            inf_bpm = p_inf.organs[oj + 11u64]
+            break
+        }
+        oj += ORGAN_STRIDE
+    }
+    let _ = heart_r
+    assert heart_infl > 0.1
+    assert inf_bpm > base_bpm
+}
+
+test "dead lobe generates necrotic bacteria and living neighbor forms quarantine clot dam" {
+    // 2 fused lobes side-by-side: kill lobe 0 via hypoxia while keeping blood_vol >= 0.18
+    let sim = BloodSim.new(0x0A12_A001u64, 2u32)?
+    let planes0 = RenderPlanes.new()
+    sim.pack_planes(mut planes0)?
+    let lx0 = planes0.lobes[0u64]
+    let ly0 = planes0.lobes[1u64]
+
+    // Force lobe 0 into hypoxia death while keeping blood_vol healthy (>= 0.18) so neighbor is alive
+    // and we can also test TOOL_DEFIB revival & recanalization cleanly.
+    let lobe_list: Vec<cells.EntityId> = []
+    sim.w.query_for_each_entity(sim.q_lobes) { eid => lobe_list.push(eid) }?
+    for le in lobe_list {
+        let bs = sim.w.get_bytes(le, sim.c_meta)?
+        if (bs[1] == 0u8) {
+            let aux = std.bytes.load_u32_le(bs, 4u64)
+            let new_aux = (aux & 0xFFFFu32) | (DEATH_HYPOXIA.to_u32() << 16u32)
+            let nb: [u8; 8] = [
+                bs[0], bs[1], bs[2], bs[3],
+                (new_aux & 0xFFu32).to_u8(),
+                ((new_aux >> 8u32) & 0xFFu32).to_u8(),
+                ((new_aux >> 16u32) & 0xFFu32).to_u8(),
+                ((new_aux >> 24u32) & 0xFFu32).to_u8(),
+            ]
+            sim.w.set_bytes(le, sim.c_meta, nb)?
+            sim.w.set_floats(le, sim.c_phys, [0.1, 0.72, 0.0, 0.0])?
+            sim.w.set_floats(le, sim.c_vitals, [0.0, 32.5, 0.0, 0.0])?
+        }
+    }
+
+    // Step long enough for necrotic bacteria spawning (~48 ticks) AND intrinsic+PLT quarantine dam (>= 0.65)
+    for _ in 0..160 {
+        sim.step()?
+    }
+
+    let tel = sim.telemetry()?
+    assert tel.dead_lobes == 1u32
+    assert tel.alive_lobes == 1u32
+    assert tel.bacteria >= 1u32
+
+    let planes = RenderPlanes.new()
+    sim.pack_planes(mut planes)?
+    let dams: u64 = 0u64
+    let vi: u64 = 0u64
+    while (vi < planes.vessels.len()) {
+        if (planes.vessels[vi + 11u64] == 2.0) {
+            assert planes.vessels[vi + 9u64] >= 0.65
+            dams += 1u64
+        }
+        vi += VESSEL_STRIDE
+    }
+    assert dams >= 1u64
+
+    // Revive lobe 0 with TOOL_DEFIB (blood_vol >= 0.18) -> clears quarantine dams & restores lobe
+    assert sim.apply_tool(TOOL_DEFIB, lx0, ly0)? == TOOL_RES_OK
+    let revived = sim.telemetry()?
+    assert revived.dead_lobes == 0u32
+    assert revived.alive_lobes == 2u32
+
+    let p_after = RenderPlanes.new()
+    sim.pack_planes(mut p_after)?
+    assert p_after.lobes[15u64] == 0.0
+    assert p_after.lobes[14u64] >= 0.35
+    let dams_after: u64 = 0u64
+    let vj: u64 = 0u64
+    while (vj < p_after.vessels.len()) {
+        if (p_after.vessels[vj + 11u64] == 2.0) {
+            dams_after += 1u64
+        }
+        vj += VESSEL_STRIDE
+    }
+    assert dams_after == 0u64
+}
+
+test "TOOL_DEFIB blocks when blood_vol < 0.18 and TOOL_CAUTERIZE seals wounds, kills bacteria, and spikes temp" {
+    let sim = BloodSim.new(0xCA07_E212u64, 1u32)?
+    let p0 = RenderPlanes.new()
+    sim.pack_planes(mut p0)?
+    let lx = p0.lobes[0u64]
+    let ly = p0.lobes[1u64]
+    let temp_before = p0.lobes[13u64]
+
+    // Outside body must fail for both new tools
+    assert sim.apply_tool(TOOL_DEFIB, 20.0, 20.0)? == TOOL_RES_FAIL
+    assert sim.apply_tool(TOOL_CAUTERIZE, 20.0, 20.0)? == TOOL_RES_FAIL
+
+    // Cut + infect right near center, then cauterize: wounds sealed, bacteria killed, temp +1.8C
+    assert sim.apply_cut_segment(lx - 10.0, ly, lx + 10.0, ly)?
+    assert sim.apply_tool(TOOL_BACTERIA, lx, ly)? == TOOL_RES_OK
+    let pre = sim.telemetry()?
+    assert pre.wounds >= 1u32
+    assert pre.bacteria >= 1u32
+
+    assert sim.apply_tool(TOOL_CAUTERIZE, lx, ly)? == TOOL_RES_OK
+    let post = sim.telemetry()?
+    assert post.wounds < pre.wounds
+    assert post.clots_sealed > pre.clots_sealed
+    assert post.bacteria < pre.bacteria
+    assert post.bacteria_killed > pre.bacteria_killed
+    assert post.avg_temp_c >= temp_before + 1.5
+    assert post.avg_temp_c <= 42.5
+
+    // Dead lobe with blood_vol < 0.18 must return TOOL_RES_BLOCKED on TOOL_DEFIB
+    let lobe_list: Vec<cells.EntityId> = []
+    sim.w.query_for_each_entity(sim.q_lobes) { eid => lobe_list.push(eid) }?
+    for le in lobe_list {
+        let bs = sim.w.get_bytes(le, sim.c_meta)?
+        let aux = std.bytes.load_u32_le(bs, 4u64)
+        let new_aux = (aux & 0xFFFFu32) | (DEATH_EXSANGUINATION.to_u32() << 16u32)
+        let nb: [u8; 8] = [
+            bs[0], bs[1], bs[2], bs[3],
+            (new_aux & 0xFFu32).to_u8(),
+            ((new_aux >> 8u32) & 0xFFu32).to_u8(),
+            ((new_aux >> 16u32) & 0xFFu32).to_u8(),
+            ((new_aux >> 24u32) & 0xFFu32).to_u8(),
+        ]
+        sim.w.set_bytes(le, sim.c_meta, nb)?
+        sim.w.set_floats(le, sim.c_phys, [0.1, 0.10, 0.0, 0.0])?
+        sim.w.set_floats(le, sim.c_vitals, [0.0, 31.5, 0.0, 0.0])?
+    }
+    assert sim.apply_tool(TOOL_DEFIB, lx, ly)? == TOOL_RES_BLOCKED
+    let still_dead = sim.telemetry()?
+    assert still_dead.dead_lobes == 1u32
+}
+
+priv fn assert_unique_u32(vals: [u32]) {
+    let n = vals.len()
+    for i in 0..n {
+        for j in (i + 1u64)..n {
+            assert vals[i] != vals[j]
+        }
+    }
+}
+
+test "unique non-repeating faces, accessories, mouth styles, and chaotic contours" {
+    let sim = BloodSim.new(0xFACE_5EEDu64, 4u32)?
+    let p4 = RenderPlanes.new()
+    sim.pack_planes(mut p4)?
+    assert p4.lobes.len() == 4u64 * LOBE_STRIDE
+
+    let accs4: Vec<u32> = []
+    let mouths4: Vec<u32> = []
+    let seeds4: Vec<u32> = []
+    let hws4: Vec<f32> = []
+    let hhs4: Vec<f32> = []
+    let li: u64 = 0u64
+    let lobe_num: u64 = 0u64
+    while (li < p4.lobes.len()) {
+        let hw = p4.lobes[li + 2u64]
+        let hh = p4.lobes[li + 3u64]
+        assert hw >= 106.0 && hw <= 126.0
+        assert hh >= 106.0 && hh <= 126.0
+        hws4.push(hw)
+        hhs4.push(hh)
+
+        let pf = (p4.lobes[li + 11u64] + 0.5).to_i32().to_u32()
+        let acc = pf & 0xFu32
+        let ms = (pf >> 4u32) & 0x7u32
+        let cs = (pf >> 7u32) & 0x3Fu32
+        assert acc <= 11u32
+        assert ms <= 5u32
+        assert cs <= 63u32
+        if (lobe_num == 1u64) {
+            assert acc == 1u32
+        }
+        accs4.push(acc)
+        mouths4.push(ms)
+        seeds4.push(cs)
+        li += LOBE_STRIDE
+        lobe_num += 1u64
+    }
+
+    assert_unique_u32(accs4.view_of())
+    assert_unique_u32(mouths4.view_of())
+    assert_unique_u32(seeds4.view_of())
+
+    // Lobe dimensions must vary organically across the 4 lobes
+    let dims_vary = false
+    for i in 1..hws4.len() {
+        if (hws4[i] != hws4[0] || hhs4[i] != hhs4[0]) {
+            dims_vary = true
+        }
+    }
+    assert dims_vary
+
+    // Verify eyes & mouths carry valid accessory tags, iris hues, mouth styles, and tilts
+    let saw_left_spec = false
+    let saw_right_spec = false
+    let oi: u64 = 0u64
+    while (oi < p4.organs.len()) {
+        let kind = p4.organs[oi + 3u64]
+        let owner = (p4.organs[oi + 4u64] + 0.5).to_i32().to_u64()
+        let ex0 = p4.organs[oi + 10u64]
+        let ex1 = p4.organs[oi + 11u64]
+        if (kind == KIND_EYE.to_f32()) {
+            assert ex0 >= 0.0 && ex0 <= 4.0
+            assert ex1 >= 0.0 && ex1 <= 5.0
+            if (owner == 1u64 && ex0 == 1.0) { saw_left_spec = true }
+            if (owner == 1u64 && ex0 == 2.0) { saw_right_spec = true }
+        } else if (kind == KIND_MOUTH.to_f32()) {
+            assert ex0 == mouths4[owner].to_f32()
+            assert ex1 >= -0.225 && ex1 <= 0.225
+        }
+        oi += ORGAN_STRIDE
+    }
+    assert saw_left_spec && saw_right_spec
+
+    // Graft a 5th and 6th cube and verify zero duplicate accessories, mouth styles, and contour seeds
+    assert sim.add_cube_at(-1.0, -1.0)? == TOOL_RES_OK
+    assert sim.add_cube_at(-1.0, -1.0)? == TOOL_RES_OK
+    assert sim.creature_count() == 6u32
+
+    let p6 = RenderPlanes.new()
+    sim.pack_planes(mut p6)?
+    assert p6.lobes.len() == 6u64 * LOBE_STRIDE
+    let accs6: Vec<u32> = []
+    let mouths6: Vec<u32> = []
+    let seeds6: Vec<u32> = []
+    let lj: u64 = 0u64
+    while (lj < p6.lobes.len()) {
+        let pf = (p6.lobes[lj + 11u64] + 0.5).to_i32().to_u32()
+        accs6.push(pf & 0xFu32)
+        mouths6.push((pf >> 4u32) & 0x7u32)
+        seeds6.push((pf >> 7u32) & 0x3Fu32)
+        lj += LOBE_STRIDE
+    }
+    assert_unique_u32(accs6.view_of())
+    assert_unique_u32(mouths6.view_of())
+    assert_unique_u32(seeds6.view_of())
+
+    // Newly grafted 6th cube starts with slow graft animation (spawn_anim == 0.0 -> < 0.05 after 1 tick)
+    assert p6.lobes[5u64 * LOBE_STRIDE + 17u64] == 0.0
+    sim.step()?
+    let p6_step = RenderPlanes.new()
+    sim.pack_planes(mut p6_step)?
+    let sa = p6_step.lobes[5u64 * LOBE_STRIDE + 17u64]
+    assert sa > 0.01 && sa < 0.025
+
+    // Rewinding restores the original 4 unique lobes cleanly
+    assert sim.rewind_to_index(0u64)?
+    assert sim.creature_count() == 4u32
+    let p_rew = RenderPlanes.new()
+    sim.pack_planes(mut p_rew)?
+    assert p_rew.lobes.len() == 4u64 * LOBE_STRIDE
+    for k in 0..4u64 {
+        let orig_f = (p4.lobes[k * LOBE_STRIDE + 11u64] + 0.5).to_i32().to_u32()
+        let rew_f = (p_rew.lobes[k * LOBE_STRIDE + 11u64] + 0.5).to_i32().to_u32()
+        assert rew_f == orig_f
+    }
+}
+
+test "moderate cut bleeds visibly and heals naturally via thrombocytes without killing lobes" {
+    let sim = BloodSim.new(0x5AFE_C075u64, 4u32)?
+    for _ in 0..30 {
+        sim.step()?
+    }
+    assert sim.apply_cut_segment(500.0, 290.0, 620.0, 340.0)?
+    for _ in 0..600 {
+        sim.step()?
+    }
+    let after = sim.telemetry()?
+    assert after.dead_lobes == 0u32
+    assert after.alive_lobes == 4u32
+    assert after.clots_sealed >= 1u32
+    assert after.avg_health > 0.70
 }
