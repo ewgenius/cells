@@ -18,8 +18,6 @@ export default defineConfig({
 				"/health",
 				"/bloodstream",
 				"/bloodstream/",
-				"/game",
-				"/game/",
 				"/flock",
 				"/flock/",
 				"/neoncity",

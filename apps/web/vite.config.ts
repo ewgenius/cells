@@ -14,7 +14,6 @@ export default defineConfig({
 					input: {
 						main: resolve(rootDir, "index.html"),
 						bloodstream: resolve(rootDir, "bloodstream/index.html"),
-						game: resolve(rootDir, "game/index.html"),
 						flock: resolve(rootDir, "flock/index.html"),
 						neoncity: resolve(rootDir, "neoncity/index.html"),
 						robot: resolve(rootDir, "robot/index.html"),
