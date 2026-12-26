@@ -120,8 +120,7 @@
     }
 
     #site-nav a,
-    #site-nav button,
-    #site-nav .nav-disabled {
+    #site-nav button {
       pointer-events: auto;
     }
 
@@ -190,27 +189,6 @@
 
     .nav-links a:hover {
       color: #ffffff;
-    }
-
-    .nav-disabled {
-      color: rgba(255, 178, 186, 0.42);
-      cursor: default;
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      user-select: none;
-      -webkit-user-select: none;
-    }
-
-    .nav-soon {
-      font-family: var(--mono);
-      font-size: 9px;
-      line-height: 1;
-      padding: 2px 5px;
-      border-radius: 999px;
-      border: 1px solid rgba(255, 68, 84, 0.22);
-      color: rgba(255, 178, 186, 0.45);
-      letter-spacing: 0.03em;
     }
 
     .nav-utils {
@@ -1116,7 +1094,7 @@
         <a href="/robot">Robot 3D</a>
         <a href="/tesseract">Tesseract 4D</a>
         <a href="/matrix">Matrix Time</a>
-        <span class="nav-disabled" aria-disabled="true" title="Coming soon">GitHub <span class="nav-soon">soon</span></span>
+        <a href="https://github.com/ewgenius/cells" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://github.com/anomalyco/blood" target="_blank" rel="noopener noreferrer">Blood</a>
       </div>
 
