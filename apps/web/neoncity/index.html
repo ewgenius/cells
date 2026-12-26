@@ -21,7 +21,41 @@
   <meta name="twitter:image" content="/og.png">
   <meta name="twitter:image:alt" content="Cells ECS framework arterial blood-flow simulation">
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <link rel="preload" href="/fonts/OpenMonoKinky-Regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/OpenMonoKinky-Medium.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/OpenMonoKinky-Bold.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/fonts/fonts.css">
+  <script>
+    (function () {
+      var d = document.documentElement;
+      d.classList.add('fonts-loading');
+      var done = false;
+      function reveal() {
+        if (done) return;
+        done = true;
+        requestAnimationFrame(function () {
+          d.classList.add('fonts-revealing');
+          d.classList.remove('fonts-loading');
+          setTimeout(function () {
+            d.classList.remove('fonts-revealing');
+            d.classList.add('fonts-ready');
+          }, 720);
+        });
+      }
+      var timer = setTimeout(reveal, 1500);
+      if (document.fonts && document.fonts.load) {
+        Promise.all([
+          document.fonts.load('400 1em OpenMono'),
+          document.fonts.load('500 1em OpenMono'),
+          document.fonts.load('700 1em OpenMono'),
+          document.fonts.ready
+        ]).then(function () { clearTimeout(timer); reveal(); }, function () { clearTimeout(timer); reveal(); });
+      } else {
+        clearTimeout(timer);
+        reveal();
+      }
+    })();
+  </script>
   <style>
     :root {
       --bg: #03040a;
@@ -35,8 +69,8 @@
       --magenta: #ff4dc4;
       --amber: #ffb84d;
       --debug-h: 268px;
-      --mono: "OpenMono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: "OpenMono", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --mono: "OpenMono", "OpenMono Fallback", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: "OpenMono", "OpenMono Fallback", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
 
     *, *::before, *::after { box-sizing: border-box; }

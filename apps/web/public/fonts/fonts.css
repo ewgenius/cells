@@ -33,3 +33,65 @@
   font-style: normal;
   font-display: swap;
 }
+
+@font-face {
+  font-family: "OpenMono Fallback";
+  src: local("Menlo"), local("Consolas"), local("DejaVu Sans Mono"), local("Courier New");
+  size-adjust: 99.66%;
+  ascent-override: 92%;
+  descent-override: 24%;
+  line-gap-override: 0%;
+}
+
+html.fonts-loading #site-nav,
+html.fonts-loading #hero-overlay,
+html.fonts-loading #site-footer,
+html.fonts-loading #top-bar,
+html.fonts-loading #top-hud,
+html.fonts-loading #control-panel,
+html.fonts-loading #menu-overlay {
+  opacity: 0 !important;
+}
+
+html.fonts-loading #site-nav,
+html.fonts-loading #hero-overlay,
+html.fonts-loading #site-footer {
+  translate: 0 6px;
+}
+
+html.fonts-revealing #site-nav,
+html.fonts-revealing #hero-overlay,
+html.fonts-revealing #site-footer,
+html.fonts-revealing #top-bar,
+html.fonts-revealing #top-hud,
+html.fonts-revealing #control-panel,
+html.fonts-revealing #menu-overlay {
+  transition: opacity 480ms cubic-bezier(0.22, 1, 0.36, 1),
+              translate 480ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+
+html.fonts-revealing #hero-overlay {
+  transition-delay: 70ms !important;
+}
+
+html.fonts-revealing #site-footer {
+  transition-delay: 150ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.fonts-loading #site-nav,
+  html.fonts-loading #hero-overlay,
+  html.fonts-loading #site-footer {
+    translate: none;
+  }
+  html.fonts-revealing #site-nav,
+  html.fonts-revealing #hero-overlay,
+  html.fonts-revealing #site-footer,
+  html.fonts-revealing #top-bar,
+  html.fonts-revealing #top-hud,
+  html.fonts-revealing #control-panel,
+  html.fonts-revealing #menu-overlay {
+    transition-duration: 1ms !important;
+    transition-delay: 0ms !important;
+  }
+}
