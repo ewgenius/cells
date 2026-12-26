@@ -313,10 +313,18 @@
     .hero-inner::before {
       content: "";
       position: absolute;
-      inset: -90px -120px -90px -80px;
+      inset: -220px -260px -220px -260px;
       z-index: -1;
       pointer-events: none;
-      background: radial-gradient(ellipse 72% 68% at 38% 48%, rgba(4, 0, 1, 0.62) 0%, rgba(4, 0, 1, 0.28) 54%, rgba(4, 0, 1, 0) 100%);
+      background: radial-gradient(
+        ellipse 46% 48% at 46% 50%,
+        rgba(4, 0, 1, 0.58) 0%,
+        rgba(4, 0, 1, 0.46) 24%,
+        rgba(4, 0, 1, 0.28) 48%,
+        rgba(4, 0, 1, 0.12) 70%,
+        rgba(4, 0, 1, 0.03) 86%,
+        rgba(4, 0, 1, 0) 100%
+      );
     }
 
     .hero-lockup {
@@ -1019,8 +1027,16 @@
         max-width: 100%;
       }
       .hero-inner::before {
-        inset: -44px -28px auto -28px;
-        height: 220px;
+        inset: -110px -20px auto -20px;
+        height: 320px;
+        background: linear-gradient(
+          to bottom,
+          rgba(4, 0, 1, 0.68) 0%,
+          rgba(4, 0, 1, 0.48) 38%,
+          rgba(4, 0, 1, 0.20) 68%,
+          rgba(4, 0, 1, 0.04) 88%,
+          rgba(4, 0, 1, 0) 100%
+        );
       }
       .hero-desc {
         position: relative;
@@ -1031,10 +1047,17 @@
       .hero-desc::before {
         content: "";
         position: absolute;
-        inset: -28px -20px -52px -20px;
+        inset: -72px -20px -80px -20px;
         z-index: -1;
         pointer-events: none;
-        background: linear-gradient(to top, rgba(4, 0, 1, 0.74) 0%, rgba(4, 0, 1, 0.42) 62%, rgba(4, 0, 1, 0) 100%);
+        background: linear-gradient(
+          to top,
+          rgba(4, 0, 1, 0.72) 0%,
+          rgba(4, 0, 1, 0.50) 36%,
+          rgba(4, 0, 1, 0.22) 66%,
+          rgba(4, 0, 1, 0.05) 86%,
+          rgba(4, 0, 1, 0) 100%
+        );
       }
     }
   </style>
