@@ -1,0 +1,11 @@
+Package {
+    name: "example-neoncity"
+    entry: "examples.neoncity.main"
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+        Dep { name: "plasmascript", source: .Path { path: "../../pkg/plasmascript" } }
+    ]
+    ffi: Ffi {
+        symbols: ["neon_*"]
+    }
+}

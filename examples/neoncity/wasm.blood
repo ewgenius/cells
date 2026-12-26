@@ -1,0 +1,363 @@
+namespace examples.neoncity
+
+const MAX_STEP_BATCH: u32 = 128u32
+
+struct WasmNeonCityApp {
+    sim: NeonCitySim
+    planes: NeonCityPlanes
+}
+
+priv fn copy_f32_slice(src: [f32], mut dst: [f32]) -> u32 {
+    let n = if (src.len() < dst.len()) { src.len() } else { dst.len() }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    n.to_u32()
+}
+
+priv fn copy_str_to_slice(src: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(src)
+    let total = bytes.len()
+    if (out.len() == 0u64) {
+        return total.to_u32()
+    }
+    let n = if (total < out.len()) { total } else { out.len() }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_u32()
+}
+
+@export("neon_open")
+pub fn neon_open(seed: u64) -> u64 {
+    let sim = NeonCitySim.new(seed) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let planes = NeonCityPlanes.new()
+    sim.pack_planes(mut planes)
+    let app = WasmNeonCityApp { sim: move sim, planes: move planes }
+    std.hot.box_new<WasmNeonCityApp>(move app)
+}
+
+@export("neon_close")
+pub fn neon_close(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    if (std.hot.try_box_drop<WasmNeonCityApp>(handle)) { 1u32 } else { 0u32 }
+}
+
+@export("neon_reset")
+pub fn neon_reset(handle: u64, seed: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    app.sim.reset(seed) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}
+
+@export("neon_step")
+pub fn neon_step(handle: u64, steps: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    let count = if (steps > MAX_STEP_BATCH) { MAX_STEP_BATCH } else { steps }
+    for _ in 0..count.to_u64() {
+        app.sim.step() catch {
+            err => {
+                let _ = err
+                return 0u32
+            },
+        }
+    }
+    1u32
+}
+
+@export("neon_set_viewport")
+pub fn neon_set_viewport(
+    handle: u64,
+    focus_x: f32,
+    focus_z: f32,
+    view_radius: f32,
+    lod_tier: u32,
+) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    app.sim.set_viewport(focus_x, focus_z, view_radius, lod_tier)
+    1u32
+}
+
+@export("neon_set_params")
+pub fn neon_set_params(
+    handle: u64,
+    rain_on: u32,
+    rush_hour: u32,
+    neon_intensity: f32,
+    speed_mul: f32,
+) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    app.sim.set_params(CityParams {
+        rain_on: rain_on != 0u32,
+        rush_hour: rush_hour != 0u32,
+        neon_intensity,
+        speed_mul,
+    })
+    1u32
+}
+
+@export("neon_toggle_signal")
+pub fn neon_toggle_signal(handle: u64, x: f32, z: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    if (app.sim.toggle_signal(x, z)) { 1u32 } else { 0u32 }
+}
+
+@export("neon_trigger_surge")
+pub fn neon_trigger_surge(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    app.sim.trigger_surge()
+    1u32
+}
+
+@export("neon_set_listener")
+pub fn neon_set_listener(handle: u64, x: f32, y: f32, z: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    app.sim.set_listener(x, y, z)
+    1u32
+}
+
+@export("neon_frame_counts")
+pub fn neon_frame_counts(handle: u64, mut out_counts: [u32]) -> u32 {
+    if (handle == 0u64 || out_counts.len() < 6u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    app.sim.pack_planes(mut app.planes)
+    out_counts[0] = app.planes.buildings.len().to_u32()
+    out_counts[1] = app.planes.signals.len().to_u32()
+    out_counts[2] = app.planes.cars.len().to_u32()
+    out_counts[3] = app.planes.flyers.len().to_u32()
+    out_counts[4] = app.planes.peds.len().to_u32()
+    out_counts[5] = app.planes.telemetry.len().to_u32()
+    if (out_counts.len() >= 9u64) {
+        out_counts[6] = app.sim.buildings_rev()
+        out_counts[7] = app.sim.chunk_mask_lo()
+        out_counts[8] = app.sim.chunk_mask_hi()
+        return 9u32
+    }
+    6u32
+}
+
+@export("neon_read_buildings")
+pub fn neon_read_buildings(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    copy_f32_slice(app.planes.buildings.view_of(), mut out)
+}
+
+@export("neon_read_signals")
+pub fn neon_read_signals(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    copy_f32_slice(app.planes.signals.view_of(), mut out)
+}
+
+@export("neon_read_cars")
+pub fn neon_read_cars(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    copy_f32_slice(app.planes.cars.view_of(), mut out)
+}
+
+@export("neon_read_flyers")
+pub fn neon_read_flyers(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    copy_f32_slice(app.planes.flyers.view_of(), mut out)
+}
+
+@export("neon_read_peds")
+pub fn neon_read_peds(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    copy_f32_slice(app.planes.peds.view_of(), mut out)
+}
+
+@export("neon_read_telemetry")
+pub fn neon_read_telemetry(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    copy_f32_slice(app.planes.telemetry.view_of(), mut out)
+}
+
+@export("neon_read_layout")
+pub fn neon_read_layout(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    if (out.len() == 0u64) {
+        return app.planes.layout.len().to_u32()
+    }
+    copy_f32_slice(app.planes.layout.view_of(), mut out)
+}
+
+@export("neon_drain_audio_cues")
+pub fn neon_drain_audio_cues(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    if (out.len() == 0u64) {
+        return app.sim.peek_audio_cue_len()
+    }
+    let cues = app.sim.drain_audio_cues()
+    copy_f32_slice(cues.view_of(), mut out)
+}
+
+@export("neon_script_count")
+pub fn neon_script_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    app.sim.script_count()
+}
+
+@export("neon_script_set_enabled")
+pub fn neon_script_set_enabled(handle: u64, slot_id: u32, enabled: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    if (app.sim.script_set_enabled(slot_id, enabled != 0u32)) { 1u32 } else { 0u32 }
+}
+
+@export("neon_script_upsert")
+pub fn neon_script_upsert(handle: u64, slot_id: u32, enabled: u32, src: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let text = std.text.from_utf8_slice(src) catch {
+        std.Malformed { .. } => return 0u32,
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    if (app.sim.script_upsert(slot_id, enabled != 0u32, text)) { 1u32 } else { 0u32 }
+}
+
+@export("neon_script_read_source")
+pub fn neon_script_read_source(handle: u64, slot_id: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_read_source(slot_id), mut out)
+}
+
+@export("neon_script_read_status")
+pub fn neon_script_read_status(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmNeonCityApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmNeonCityApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_status_json(), mut out)
+}

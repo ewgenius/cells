@@ -15,6 +15,7 @@ export default defineConfig({
 						main: resolve(rootDir, "index.html"),
 						game: resolve(rootDir, "game/index.html"),
 						flock: resolve(rootDir, "flock/index.html"),
+						neoncity: resolve(rootDir, "neoncity/index.html"),
 					},
 				},
 			},

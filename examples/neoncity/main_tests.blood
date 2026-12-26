@@ -1,0 +1,427 @@
+namespace examples.neoncity
+
+priv fn dist_to_nearest_road(v: f32) -> f32 {
+    let best: f32 = 1.0e9
+    for r in 0..ROAD_COUNT {
+        let d = abs_f32(v - road_pos(r))
+        if (d < best) {
+            best = d
+        }
+    }
+    best
+}
+
+test "neoncity coastal 1536m metropolis geometry, wide boulevards, districts, and invariants" {
+    assert CITY_SIZE == 1536.0
+    assert HALF_CITY == 768.0
+    assert CHUNK_SIZE == 192.0
+    assert BLOCK_SIZE == 48.0
+    assert ROAD_WIDTH == 16.0
+    assert SIDEWALK_WIDTH == 3.8
+
+    let sim = NeonCitySim.new(0xC177_0001u64)?
+    let l = sim.layout()
+    assert sim.contains_point(0.0, 0.0)
+    assert !sim.contains_point(l.bay_x, l.bay_z)
+    assert !sim.contains_point(l.inlet_x, l.inlet_z)
+    assert sim.building_count() >= 550u32 && sim.building_count() <= 1450u32
+    assert sim.signal_count() >= 300u32 && sim.signal_count() <= 680u32
+    assert sim.car_count() == DEFAULT_CARS
+    assert sim.flyer_count() == DEFAULT_FLYERS
+    assert sim.ped_count() == DEFAULT_PEDS
+    assert sim.w.live_count() >= 5000u64
+
+    sim.set_viewport(0.0, 0.0, 1180.0, 3u32)
+    let planes = NeonCityPlanes.new()
+    sim.pack_planes(mut planes)
+    assert planes.buildings.len() == sim.building_count().to_u64() * BUILDING_STRIDE
+    assert planes.telemetry.len() == TELEMETRY_LEN
+    assert planes.layout.len() == LAYOUT_LEN
+
+    // Check buildings sit inside coastal mask, inset >= 11.8m from road centerlines, with >= 220m Corpo skyscraper
+    let max_h: f32 = 0.0
+    let seen_style_0 = false
+    let seen_style_1 = false
+    let seen_style_2 = false
+    let seen_style_3 = false
+    for i in 0..sim.building_count().to_u64() {
+        let b = i * BUILDING_STRIDE
+        let x = planes.buildings[b]
+        let z = planes.buildings[b + 1u64]
+        let w = planes.buildings[b + 2u64]
+        let d = planes.buildings[b + 3u64]
+        let h = planes.buildings[b + 4u64]
+        let st = planes.buildings[b + 5u64]
+        let cid = planes.buildings[b + 10u64]
+        assert x == x && z == z && h == h
+        assert x >= -HALF_CITY && x <= HALF_CITY
+        assert z >= -HALF_CITY && z <= HALF_CITY
+        assert w > 0.0 && d > 0.0 && h > 0.0
+        assert sim.contains_point(x, z)
+        assert cid >= 0.0 && cid < 64.0
+        // Building edges must clear road centerlines by >= ROAD_WIDTH*0.5 + SIDEWALK_WIDTH (11.8m)
+        let rx_clear = dist_to_nearest_road(x) - w * 0.5
+        let rz_clear = dist_to_nearest_road(z) - d * 0.5
+        assert rx_clear >= 11.79 || rz_clear >= 11.79
+        if (h > max_h) {
+            max_h = h
+        }
+        if (st == 0.0) { seen_style_0 = true }
+        if (st == 1.0) { seen_style_1 = true }
+        if (st == 2.0) { seen_style_2 = true }
+        if (st == 3.0) { seen_style_3 = true }
+    }
+    assert max_h >= 220.0
+    assert seen_style_0 && seen_style_1 && seen_style_2 && seen_style_3
+
+    // Check signals sit strictly on valid land intersections
+    sim.set_viewport(0.0, 0.0, 1180.0, 1u32)
+    sim.pack_planes(mut planes)
+    assert planes.signals.len() == sim.signal_count().to_u64() * SIGNAL_STRIDE
+    for i in 0..(planes.signals.len() / SIGNAL_STRIDE) {
+        let s = i * SIGNAL_STRIDE
+        assert sim.contains_point(planes.signals[s], planes.signals[s + 1u64])
+    }
+}
+
+test "neoncity strict collision avoidance, flyer canyon alignment, VTOL, and ped AI states" {
+    let sim = NeonCitySim.new(0xC177_0010u64)?
+    let planes = NeonCityPlanes.new()
+
+    // Check initial pedestrian states include >= 3 behavioral states
+    sim.set_viewport(0.0, 0.0, 1180.0, 0u32)
+    sim.pack_planes(mut planes)
+    assert planes.peds.len() == DEFAULT_PEDS.to_u64() * PED_STRIDE
+    let state_mask: u32 = 0u32
+    for i in 0..(planes.peds.len() / PED_STRIDE) {
+        let flags = planes.peds[i * PED_STRIDE + 6u64].to_u32()
+        let st = flags % 16u32
+        if (st <= 5u32) {
+            state_mask = state_mask | (1u32 << st)
+        }
+    }
+    let distinct_states: u32 = 0u32
+    for b in 0..6u32 {
+        if ((state_mask & (1u32 << b)) != 0u32) {
+            distinct_states += 1u32
+        }
+    }
+    assert distinct_states >= 3u32
+
+    // Run 600 ticks to exercise traffic queuing, water turnarounds, and VTOL round-trips
+    for _ in 0..600 {
+        sim.step()?
+    }
+    assert sim.vtol_transitions() >= 2u32
+
+    sim.set_viewport(0.0, 0.0, 1180.0, 0u32)
+    sim.pack_planes(mut planes)
+    assert (planes.cars.len() % CAR_STRIDE) == 0u64
+    assert (planes.flyers.len() % FLYER_STRIDE) == 0u64
+    assert (planes.peds.len() % PED_STRIDE) == 0u64
+    assert planes.cars.len() > 0u64
+    assert planes.flyers.len() > 0u64
+
+    // Every ground car must sit strictly on land (never in harbor bay water)
+    let ncars = planes.cars.len() / CAR_STRIDE
+    let car_bound = HALF_CITY + ROAD_WIDTH * 0.5
+    for i in 0..ncars {
+        let c = i * CAR_STRIDE
+        let x = planes.cars[c]
+        let z = planes.cars[c + 2u64]
+        assert x >= -car_bound && x <= car_bound
+        assert z >= -car_bound && z <= car_bound
+        assert sim.contains_point(x, z)
+    }
+
+    // Zero same-lane ground car overlaps (center_gap >= self_len*0.5 + other_len*0.5 + 2.8 - 0.1)
+    for i in 0..ncars {
+        let ci = i * CAR_STRIDE
+        let xi = planes.cars[ci]
+        let zi = planes.cars[ci + 2u64]
+        let yawi = planes.cars[ci + 3u64]
+        let leni = planes.cars[ci + 5u64]
+        for j in (i + 1u64)..ncars {
+            let cj = j * CAR_STRIDE
+            let yawj = planes.cars[cj + 3u64]
+            if (abs_f32(yawi - yawj) > 0.05) {
+                continue
+            }
+            let xj = planes.cars[cj]
+            let zj = planes.cars[cj + 2u64]
+            // Same lane iff same yaw and aligned laterally (< 0.5m)
+            let ns = abs_f32(yawi) < 0.1 || abs_f32(yawi - 3.1415927) < 0.1
+            let lat_d = if (ns) { abs_f32(xi - xj) } else { abs_f32(zi - zj) }
+            if (lat_d > 0.5) {
+                continue
+            }
+            let fwd_d = if (ns) { abs_f32(zi - zj) } else { abs_f32(xi - xj) }
+            let min_gap = leni * 0.5 + planes.cars[cj + 5u64] * 0.5 + 2.8
+            assert fwd_d >= min_gap - 0.1
+        }
+    }
+
+    // Every cruising flyer (level < 3.0) must lie strictly on a road canyon centerline (±4.6m)
+    let nfly = planes.flyers.len() / FLYER_STRIDE
+    for i in 0..nfly {
+        let f = i * FLYER_STRIDE
+        let x = planes.flyers[f]
+        let y = planes.flyers[f + 1u64]
+        let z = planes.flyers[f + 2u64]
+        let lvl = planes.flyers[f + 7u64]
+        if (lvl < 2.5) {
+            assert y >= 30.0 && y <= 165.0
+            let dx = dist_to_nearest_road(x)
+            let dz = dist_to_nearest_road(z)
+            let on_canyon = abs_f32(dx - 4.6) < 0.15 || abs_f32(dz - 4.6) < 0.15
+            assert on_canyon
+        } else {
+            assert y >= 0.0 && y <= 38.0
+        }
+    }
+}
+
+test "neoncity LOD 0..3 chunk culling, layer offloading, and buildings_rev tracking" {
+    let sim = NeonCitySim.new(0xC177_0002u64)?
+    let planes = NeonCityPlanes.new()
+
+    // LOD 0 street close-up: all 6 layers, fewer than 64 chunks
+    sim.set_viewport(0.0, 0.0, 110.0, 0u32)
+    sim.pack_planes(mut planes)
+    let rev0 = sim.buildings_rev()
+    let chunks0 = planes.telemetry[2]
+    assert chunks0 > 0.0 && chunks0 < 64.0
+    assert planes.telemetry[15] == 63.0
+    assert planes.peds.len() > 0u64
+    assert planes.signals.len() > 0u64
+    assert planes.cars.len() > 0u64
+    assert planes.flyers.len() > 0u64
+
+    // Calling set_viewport with identical mask & lod must NOT bump buildings_rev
+    sim.set_viewport(1.0, -1.0, 110.0, 0u32)
+    sim.pack_planes(mut planes)
+    assert sim.buildings_rev() == rev0
+
+    // LOD 1 district: peds offloaded, signals still active
+    sim.set_viewport(0.0, 0.0, 240.0, 1u32)
+    sim.pack_planes(mut planes)
+    let rev1 = sim.buildings_rev()
+    assert rev1 > rev0
+    assert planes.telemetry[15] == 31.0
+    assert planes.peds.len() == 0u64
+    assert planes.signals.len() > 0u64
+
+    // LOD 2 skyline: peds and signals offloaded
+    sim.set_viewport(0.0, 0.0, 420.0, 2u32)
+    sim.pack_planes(mut planes)
+    let rev2 = sim.buildings_rev()
+    assert rev2 > rev1
+    assert planes.telemetry[15] == 29.0
+    assert planes.peds.len() == 0u64
+    assert planes.signals.len() == 0u64
+
+    // LOD 3 whole city: all 64 chunks, arterial cars only, level-0 flyers offloaded
+    sim.set_viewport(0.0, 0.0, 760.0, 3u32)
+    sim.pack_planes(mut planes)
+    let rev3 = sim.buildings_rev()
+    assert rev3 > rev2
+    assert planes.telemetry[2] == 64.0
+    assert planes.telemetry[15] == 21.0
+    assert planes.peds.len() == 0u64
+    assert planes.signals.len() == 0u64
+    let car_vis_lod3 = planes.cars.len() / CAR_STRIDE
+    assert car_vis_lod3 > 0u64 && car_vis_lod3 < DEFAULT_CARS.to_u64()
+    for i in 0..(planes.flyers.len() / FLYER_STRIDE) {
+        let lvl = planes.flyers[i * FLYER_STRIDE + 7u64]
+        assert lvl >= 1.0 && lvl < 3.0
+    }
+}
+
+test "neoncity signal toggle, surge blackout audio cue, and seed determinism" {
+    let sim = NeonCitySim.new(0xC177_0003u64)?
+    let l = sim.layout()
+    assert !sim.toggle_signal(850.0, 850.0)
+    assert !sim.toggle_signal(l.bay_x, l.bay_z)
+    assert sim.toggle_signal(0.0, 0.0)
+
+    sim.trigger_surge()
+    let planes = NeonCityPlanes.new()
+    sim.pack_planes(mut planes)
+    assert planes.telemetry[20] == 1.0
+    let cues = sim.drain_audio_cues()
+    assert cues.len() >= AUDIO_CUE_STRIDE
+    assert (cues.len() % AUDIO_CUE_STRIDE) == 0u64
+    assert cues[0] == AUDIO_CUE_SURGE
+
+    // Determinism across identical seeds
+    let a = NeonCitySim.new(0xC177_7777u64)?
+    let b = NeonCitySim.new(0xC177_7777u64)?
+    for _ in 0..35 {
+        a.step()?
+        b.step()?
+    }
+    let pa = NeonCityPlanes.new()
+    let pb = NeonCityPlanes.new()
+    a.set_viewport(0.0, 0.0, 320.0, 0u32)
+    b.set_viewport(0.0, 0.0, 320.0, 0u32)
+    a.pack_planes(mut pa)
+    b.pack_planes(mut pb)
+    assert pa.cars.len() == pb.cars.len()
+    for k in 0..pa.cars.len() {
+        assert pa.cars[k] == pb.cars[k]
+    }
+    assert pa.flyers.len() == pb.flyers.len()
+    for k in 0..pa.flyers.len() {
+        assert pa.flyers[k] == pb.flyers[k]
+    }
+}
+
+test "neoncity plasmascript slots, status json, upsert, reset persistence, and WASM 9-count FFI" {
+    let sim = NeonCitySim.new(0xC177_0004u64)?
+    assert sim.script_count() == 4u32
+    let st = sim.script_status_json()
+    assert st.contains("\"id\":0,\"name\":\"Smart Signals\",\"enabled\":true")
+    assert st.contains("\"id\":1,\"name\":\"Neon Pulse\",\"enabled\":true")
+    assert st.contains("\"totalChunks\":64")
+    assert st.contains("\"lodTier\":")
+    assert st.contains("\"activeChunks\":")
+    assert st.contains("\"queuedCars\":")
+    assert st.contains("\"vtolTransitions\":")
+    assert sim.script_read_source(0u32).contains("city.queued")
+
+    // Invalid script preserves prior source; valid custom script persists across reset
+    let orig = sim.script_read_source(0u32)
+    assert !sim.script_upsert(0u32, true, "export function onEvent(ctx) { if ( }")
+    assert sim.script_read_source(0u32) == orig
+    let custom_src = """
+export function onEvent(ctx, topic, val) {
+  if (topic == "surge") {
+    ctx.call("chime", ctx.self, 1.0, 1.42)
+  }
+}
+"""
+    assert sim.script_upsert(0u32, true, custom_src)
+    sim.trigger_surge()
+    sim.step()?
+    let cues = sim.drain_audio_cues()
+    assert cues.len() >= AUDIO_CUE_STRIDE * 2u64
+    let seen_chime = false
+    let ci: u64 = 0u64
+    while (ci + AUDIO_CUE_STRIDE <= cues.len()) {
+        if (cues[ci] == AUDIO_CUE_CHIME) {
+            seen_chime = true
+        }
+        ci += AUDIO_CUE_STRIDE
+    }
+    assert seen_chime
+
+    sim.reset(0xC177_0099u64)?
+    assert sim.script_read_source(0u32).contains("1.42")
+
+    // Full neon_* WASM FFI 9-count round-trip
+    let h = neon_open(0xC177_0005u64)
+    assert h != 0u64
+    let counts9: [u32; 9] = [0u32; 9]
+    assert neon_frame_counts(h, mut counts9) == 9u32
+    assert counts9[0] > 0u32
+    assert counts9[1] > 0u32
+    assert counts9[2] > 0u32
+    assert counts9[3] > 0u32
+    assert counts9[4] > 0u32
+    assert counts9[5] == TELEMETRY_LEN.to_u32()
+    let rev_init = counts9[6]
+    assert rev_init >= 1u32
+    assert (counts9[7] | counts9[8]) != 0u32
+
+    assert neon_set_viewport(h, 0.0, 0.0, 760.0, 3u32) == 1u32
+    assert neon_set_params(h, 0u32, 1u32, 1.35, 1.2) == 1u32
+    assert neon_set_listener(h, 12.0, 24.0, 48.0) == 1u32
+    assert neon_toggle_signal(h, 0.0, 0.0) == 1u32
+    assert neon_trigger_surge(h) == 1u32
+    assert neon_step(h, 6u32) == 1u32
+    assert neon_frame_counts(h, mut counts9) == 9u32
+    assert counts9[1] == 0u32
+    assert counts9[4] == 0u32
+    assert counts9[6] > rev_init
+    assert counts9[7] == 0xFFFF_FFFFu32
+    assert counts9[8] == 0xFFFF_FFFFu32
+
+    let tel: [f32; 24] = [0.0; 24]
+    assert neon_read_telemetry(h, mut tel) == 24u32
+    assert tel[0] == 7.0
+    assert tel[1] == 3.0
+    assert tel[2] == 64.0
+    assert tel[12] == 0.0
+    assert tel[19] == 1.0
+    assert tel[20] == 1.0
+
+    let lay_out: [f32; 20] = [0.0; 20]
+    assert neon_read_layout(h, mut lay_out) == 20u32
+    assert lay_out[0] >= 640.0 && lay_out[0] <= 725.0
+    assert lay_out[1] >= 590.0 && lay_out[1] <= 695.0
+
+    let counts6: [u32; 6] = [0u32; 6]
+    assert neon_frame_counts(h, mut counts6) == 6u32
+    assert neon_script_count(h) == 4u32
+    let empty_u8: [u8; 0] = []
+    assert neon_script_read_source(h, 0u32, mut empty_u8) > 0u32
+    assert neon_script_read_status(h, mut empty_u8) > 0u32
+    assert neon_script_set_enabled(h, 1u32, 0u32) == 1u32
+
+    let empty_f32: [f32; 0] = []
+    let need_cues = neon_drain_audio_cues(h, mut empty_f32)
+    assert need_cues >= AUDIO_CUE_STRIDE.to_u32()
+    let cue_buf: Vec<f32> = Vec.with_capacity(need_cues.to_u64())
+    for _ in 0..need_cues.to_u64() {
+        cue_buf.push(0.0)
+    }
+    assert neon_drain_audio_cues(h, mut cue_buf.items.slice_mut(0u64, need_cues.to_u64())) == need_cues
+    assert neon_drain_audio_cues(h, mut empty_f32) == 0u32
+    assert neon_reset(h, 0xC177_0006u64) == 1u32
+    assert neon_close(h) == 1u32
+}
+
+test "neoncity procedural city generation produces distinct coastlines and districts per seed" {
+    let a = NeonCitySim.new(0x1111_2222u64)?
+    let b = NeonCitySim.new(0x9999_8888u64)?
+    let la = a.layout()
+    let lb = b.layout()
+
+    assert a.contains_point(0.0, 0.0)
+    assert b.contains_point(0.0, 0.0)
+    assert !a.contains_point(la.bay_x, la.bay_z)
+    assert !b.contains_point(lb.bay_x, lb.bay_z)
+    assert a.building_count() >= 500u32
+    assert b.building_count() >= 500u32
+    assert a.signal_count() >= 250u32
+    assert b.signal_count() >= 250u32
+    assert a.car_count() == DEFAULT_CARS
+    assert b.car_count() == DEFAULT_CARS
+
+    // Distinct coastline parameters and district centers
+    assert la.phase2 != lb.phase2
+    assert la.bay_x != lb.bay_x || la.bay_z != lb.bay_z
+    assert la.corpo_x != lb.corpo_x || la.corpo_z != lb.corpo_z
+    assert la.downtown_x != lb.downtown_x || la.downtown_z != lb.downtown_z
+
+    a.set_viewport(0.0, 0.0, 1180.0, 3u32)
+    b.set_viewport(0.0, 0.0, 1180.0, 3u32)
+    let pa = NeonCityPlanes.new()
+    let pb = NeonCityPlanes.new()
+    a.pack_planes(mut pa)
+    b.pack_planes(mut pb)
+    assert pa.layout.len() == LAYOUT_LEN
+    assert pb.layout.len() == LAYOUT_LEN
+
+    let any_bld_diff = pa.buildings.len() != pb.buildings.len()
+    if (!any_bld_diff) {
+        let k: u64 = 0u64
+        while (k < pa.buildings.len() && !any_bld_diff) {
+            if (pa.buildings[k] != pb.buildings[k]) {
+                any_bld_diff = true
+            }
+            k += 1u64
+        }
+    }
+    assert any_bld_diff
+}

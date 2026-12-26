@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Neon City — Cells ECS Isometric Diorama</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <style>
+    :root {
+      --bg: #03040a;
+      --glass: rgba(5, 7, 14, 0.66);
+      --glass-hi: rgba(12, 16, 30, 0.80);
+      --border: rgba(77, 240, 255, 0.22);
+      --border-hi: rgba(77, 240, 255, 0.56);
+      --ink: #eef8ff;
+      --ink-dim: rgba(238, 248, 255, 0.68);
+      --cyan: #4df0ff;
+      --magenta: #ff4dc4;
+      --amber: #ffb84d;
+      --debug-h: 268px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    #neon-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: grab;
+      touch-action: none;
+    }
+    #neon-canvas:active { cursor: grabbing; }
+    body.debug-open #neon-canvas { cursor: crosshair; }
+    body.debug-open #neon-canvas:active { cursor: grabbing; }
+
+    #inspect-reticle {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: 0;
+      height: 0;
+      pointer-events: none;
+      z-index: 9;
+      transform: translate3d(0, 0, 0);
+    }
+    #inspect-reticle.hidden { display: none; }
+    #inspect-reticle .ret-box {
+      position: absolute;
+      left: -14px;
+      top: -14px;
+      width: 28px;
+      height: 28px;
+      border: 1.5px solid rgba(77, 240, 255, 0.9);
+      box-shadow: 0 0 0 1px rgba(7, 4, 14, 0.6), 0 0 10px rgba(77, 240, 255, 0.35), inset 0 0 6px rgba(77, 240, 255, 0.16);
+      border-radius: 3px;
+    }
+    #inspect-reticle .ret-lbl {
+      position: absolute;
+      left: 18px;
+      top: -10px;
+      padding: 2px 6px;
+      background: rgba(5, 7, 14, 0.88);
+      border: 1px solid rgba(77, 240, 255, 0.58);
+      color: #b8fbff;
+      font-family: var(--mono);
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      white-space: nowrap;
+      text-transform: uppercase;
+    }
+
+    #top-bar {
+      position: fixed;
+      top: 14px;
+      left: 16px;
+      right: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    .top-pill {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 7px 13px;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-radius: 999px;
+      font-size: 12px;
+    }
+
+    .brand-block {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      line-height: 1;
+      text-shadow: 0 1px 10px rgba(7, 4, 14, 0.72);
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 700;
+      font-size: 16px;
+      line-height: 1;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .brand:hover { color: #ffffff; }
+
+    .brand-logo {
+      width: 22px;
+      height: 22px;
+      display: block;
+      flex: 0 0 auto;
+      filter: drop-shadow(0 0 6px rgba(77, 240, 255, 0.35));
+    }
+
+    .brand-sub {
+      display: inline-flex;
+      align-items: center;
+      padding-left: 10px;
+      border-left: 1px solid rgba(77, 240, 255, 0.34);
+      font-size: 12px;
+      font-weight: 400;
+      line-height: 1;
+      letter-spacing: 0.01em;
+      color: rgba(238, 248, 255, 0.82);
+    }
+
+    .stats {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-dim);
+      display: flex;
+      gap: 12px;
+    }
+    .stats strong { color: var(--ink); font-weight: 600; }
+    .stats #stat-lod { color: var(--cyan); }
+    .stats #stat-chunks { color: var(--magenta); }
+
+    #top-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    #btn-audio {
+      pointer-events: auto;
+      appearance: none;
+      width: 32px;
+      height: 32px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--glass);
+      color: var(--ink);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+    }
+    #btn-audio:hover { border-color: var(--border-hi); background: var(--glass-hi); }
+    #btn-audio .ico-off { display: none; }
+    #btn-audio.muted { color: var(--ink-dim); }
+    #btn-audio.muted .ico-on { display: none; }
+    #btn-audio.muted .ico-off { display: block; }
+
+    #hint-pill {
+      position: fixed;
+      top: 56px;
+      left: 16px;
+      padding: 5px 11px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-dim);
+      background: rgba(5, 7, 14, 0.52);
+      border: 1px solid rgba(77, 240, 255, 0.14);
+      border-radius: 999px;
+      pointer-events: none;
+      z-index: 8;
+    }
+
+    #follow-badge {
+      position: fixed;
+      top: 84px;
+      left: 16px;
+      padding: 5px 11px;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: #c8fbff;
+      background: rgba(5, 7, 14, 0.80);
+      border: 1px solid rgba(77, 240, 255, 0.46);
+      border-radius: 999px;
+      pointer-events: none;
+      z-index: 9;
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+    }
+    #follow-badge.hidden { display: none; }
+
+    #status-banner {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      padding: 14px 22px;
+      background: rgba(5, 7, 14, 0.92);
+      border: 1px solid var(--border-hi);
+      border-radius: 12px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--ink);
+      text-align: center;
+      max-width: 90vw;
+      z-index: 30;
+    }
+    #status-banner.error { border-color: #ff5d73; color: #ffd4dc; }
+    #status-banner.hidden { display: none; }
+
+    #hud-bar {
+      position: fixed;
+      left: 50%;
+      bottom: max(14px, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 11px;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-radius: 14px;
+      z-index: 12;
+      max-width: calc(100vw - 24px);
+      transition: bottom 0.16s ease;
+    }
+    body.debug-open #hud-bar {
+      bottom: calc(var(--debug-h, 268px) + 10px);
+    }
+    #hud-bar.collapsed .hud-item { display: none; }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: rgba(77, 240, 255, 0.05);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 6px 9.5px;
+      border-radius: 8px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.14s, border-color 0.14s, color 0.14s;
+    }
+    .btn:hover { background: rgba(77, 240, 255, 0.14); border-color: var(--border-hi); }
+    .btn.active {
+      background: rgba(77, 240, 255, 0.2);
+      border-color: var(--cyan);
+      color: #e9fdff;
+      box-shadow: 0 0 10px rgba(77, 240, 255, 0.2);
+    }
+    .btn.chip {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      padding: 5px 7px;
+      border-radius: 7px;
+    }
+    .btn.surge {
+      border-color: rgba(255, 184, 77, 0.52);
+      color: #ffe2b3;
+    }
+    .btn.surge:hover {
+      background: rgba(255, 184, 77, 0.16);
+      border-color: var(--amber);
+    }
+    .btn.new-city {
+      border-color: rgba(77, 240, 255, 0.56);
+      background: rgba(77, 240, 255, 0.12);
+      color: #c8fbff;
+    }
+    .btn.new-city:hover {
+      background: rgba(77, 240, 255, 0.24);
+      border-color: var(--cyan);
+      color: #ffffff;
+    }
+    #btn-seed {
+      color: var(--cyan);
+      min-width: 54px;
+      text-align: center;
+    }
+    #btn-rush.active {
+      background: rgba(255, 77, 196, 0.22);
+      border-color: var(--magenta);
+      color: #ffe0f5;
+      box-shadow: 0 0 10px rgba(255, 77, 196, 0.22);
+    }
+
+    .lod-grp {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+    .lod-lbl {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      letter-spacing: 0.06em;
+      color: var(--ink-dim);
+      padding: 0 3px;
+    }
+
+    .sep {
+      width: 1px;
+      height: 22px;
+      background: var(--border);
+    }
+
+    #debug-shell {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: var(--debug-h, 268px);
+      min-height: 150px;
+      max-height: 76vh;
+      display: none;
+      flex-direction: column;
+      z-index: 20;
+      background: rgba(5, 7, 14, 0.96);
+      border-top: 1px solid rgba(77, 240, 255, 0.28);
+      font-family: var(--mono);
+    }
+    body.debug-open #debug-shell {
+      display: flex;
+    }
+    #debug-resizer {
+      height: 5px;
+      cursor: ns-resize;
+      background: transparent;
+      flex: 0 0 5px;
+    }
+    #debug-resizer:hover {
+      background: rgba(77, 240, 255, 0.36);
+    }
+    #debug-panel {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    @media (max-width: 760px) {
+      #hint-pill { display: none; }
+      .stats { display: none; }
+      .brand-sub { display: none; }
+      #hud-bar { padding: 6px 8px; gap: 4px; }
+      .btn { padding: 5px 8px; font-size: 11px; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="neon-canvas"></canvas>
+
+  <header id="top-bar">
+    <div class="brand-block">
+      <a class="brand" href="/">
+        <img class="brand-logo" src="/logo.svg" alt="" width="22" height="22">
+        <span>cells</span>
+      </a>
+      <span class="brand-sub">Neon City simulation</span>
+    </div>
+    <div id="top-right">
+      <div class="top-pill stats" aria-live="off">
+        <span>LOD <strong id="stat-lod">—</strong></span>
+        <span>CHUNKS <strong id="stat-chunks">—</strong></span>
+        <span>VIS <strong id="stat-vis">—</strong></span>
+        <span>FPS <strong id="stat-fps">—</strong></span>
+        <span>ECS <strong id="stat-ecs">—</strong></span>
+      </div>
+      <button id="btn-audio" type="button" aria-pressed="true" title="Mute city audio (M)">
+        <svg class="ico-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+        <svg class="ico-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="hint-pill">Drag orbit · Right-drag / WASD pan · Q/E rotate · Scroll zoom · Click intersection toggle signal · N new city · Space surge · P pause · M audio · G debug</div>
+  <div id="follow-badge" class="hidden"></div>
+  <div id="inspect-reticle" class="hidden"><span class="ret-box"></span><span class="ret-lbl"></span></div>
+  <div id="status-banner" class="hidden"></div>
+
+  <div id="hud-bar">
+    <button class="btn hud-item" type="button" data-preset="street" title="Street hero avenue (1)">Street</button>
+    <button class="btn hud-item active" type="button" data-preset="downtown" title="Downtown isometric view (2)">Downtown</button>
+    <button class="btn hud-item" type="button" data-preset="skyline" title="Skyline vista (3)">Skyline</button>
+    <button class="btn hud-item" type="button" data-preset="metropolis" title="Whole 8×8 city (4)">Metropolis</button>
+    <span class="sep hud-item"></span>
+    <div class="lod-grp hud-item" role="group" aria-label="LOD offload override">
+      <span class="lod-lbl">LOD</span>
+      <button class="btn chip active" type="button" data-lod="-1" title="Auto LOD from camera distance (L)">Auto</button>
+      <button class="btn chip" type="button" data-lod="0" title="Force LOD 0 (Street)">L0</button>
+      <button class="btn chip" type="button" data-lod="1" title="Force LOD 1 (Downtown)">L1</button>
+      <button class="btn chip" type="button" data-lod="2" title="Force LOD 2 (Skyline)">L2</button>
+      <button class="btn chip" type="button" data-lod="3" title="Force LOD 3 (Whole City)">L3</button>
+    </div>
+    <span class="sep hud-item"></span>
+    <button id="btn-rain" class="btn hud-item active" type="button" title="Toggle rain & wet neon reflections">Rain</button>
+    <button id="btn-rush" class="btn hud-item" type="button" title="Toggle rush hour traffic">Rush</button>
+    <button id="btn-surge" class="btn hud-item surge" type="button" title="Trigger power surge / blackout (Space)">Surge</button>
+    <button id="btn-follow" class="btn hud-item" type="button" title="Follow selected car/flyer/ped (F)">Follow</button>
+    <button id="btn-pause" class="btn hud-item" type="button" title="Pause simulation (P)">Pause</button>
+    <span class="sep hud-item"></span>
+    <button id="btn-new-city" class="btn hud-item new-city" type="button" title="Generate new procedural city (N)">New City</button>
+    <button id="btn-seed" class="btn chip hud-item" type="button" title="Click to enter a custom city seed">#0001</button>
+    <span class="sep hud-item"></span>
+    <button id="btn-debug" class="btn" type="button" title="Toggle ECS & PlasmaScript Debug Panel (G)">Debug</button>
+    <button id="btn-toggle-bar" class="btn" type="button" title="Toggle HUD">HUD</button>
+  </div>
+
+  <div id="debug-shell">
+    <div id="debug-resizer" title="Drag to resize"></div>
+    <div id="debug-panel"></div>
+  </div>
+
+  <script type="module" src="/neoncity_app.js"></script>
+</body>
+</html>
