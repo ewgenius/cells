@@ -1,6 +1,6 @@
 Package {
     name: "cells.sched"
-    version: "0.0.2"
+    version: "0.0.3"
     caps: [.Scheduler]
     deps: [
         Dep { name: "cells" }

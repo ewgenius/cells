@@ -49,11 +49,13 @@ pub enum Error {
 /// Transactional mutation operations executed atomically against a `cells.World`.
 pub enum Op {
     Spawn,
+    SpawnWith { components: Vec<cells.SnapshotComponent> },
     Despawn { entity: cells.EntityId },
     AddTag { entity: cells.EntityId, comp: cells.ComponentId },
     SetWord { entity: cells.EntityId, comp: cells.ComponentId, value: u64 },
     SetBytes { entity: cells.EntityId, comp: cells.ComponentId, data: Vec<u8> },
     SetBlob { entity: cells.EntityId, comp: cells.ComponentId, data: Vec<u8> },
+    SetFloats { entity: cells.EntityId, comp: cells.ComponentId, data: Vec<f32> },
     RemoveComponent { entity: cells.EntityId, comp: cells.ComponentId },
     SetEnabled { entity: cells.EntityId, comp: cells.ComponentId, enabled: bool },
     Link { src: cells.EntityId, rel: cells.RelationId, dst: cells.EntityId },
@@ -93,6 +95,49 @@ pub struct Request {
 pub struct Result {
     pub applied: bool
     pub spawned: Vec<cells.EntityId>
+}
+
+/// Entity + component pair touched during an undo or redo transfer.
+@derive(Copy, Eq, Hash)
+pub struct ComponentChange {
+    pub entity: cells.EntityId
+    pub comp: cells.ComponentId
+}
+
+/// Deduplicated summary of world mutations performed by `Journal.undo` / `Journal.redo`.
+pub struct TxDiff {
+    pub spawned: Vec<cells.EntityId>
+    pub removed: Vec<cells.EntityId>
+    pub restored: Vec<cells.EntityId>
+    pub modified_components: Vec<ComponentChange>
+}
+
+pub fn TxDiff.empty() -> TxDiff {
+    TxDiff {
+        spawned: [],
+        removed: [],
+        restored: [],
+        modified_components: [],
+    }
+}
+
+priv fn push_unique_entity(mut list: Vec<cells.EntityId>, eid: cells.EntityId) {
+    for cur in list {
+        if (cur == eid) {
+            return
+        }
+    }
+    list.push(eid)
+}
+
+priv fn push_unique_comp_change(mut list: Vec<ComponentChange>, entity: cells.EntityId, comp: cells.ComponentId) {
+    let ch = ComponentChange { entity, comp }
+    for cur in list {
+        if (cur == ch) {
+            return
+        }
+    }
+    list.push(ch)
 }
 
 /// Default permissive transaction guard.
@@ -200,6 +245,7 @@ priv fn apply_inverse_step(
     mut w: cells.World,
     step: InverseOp,
     mut counter: Vec<InverseOp>,
+    mut diff: TxDiff,
 ) fails { cells.Error } {
     match step {
         InverseOp.Despawn { entity } => {
@@ -208,6 +254,7 @@ priv fn apply_inverse_step(
                 let edges_to_restore: Vec<cells.SnapshotEdge> = []
                 let seen_edges: Set<cells.SnapshotEdge> = Set.new()
                 for ce in closure {
+                    push_unique_entity(mut diff.removed, ce)
                     let ces = w.entity_edges(ce)?
                     for ed in ces {
                         if (seen_edges.insert(ed)) {
@@ -234,20 +281,25 @@ priv fn apply_inverse_step(
                     apply_snapshot_payload(mut w, entity, sc.id, sc.payload, sc.enabled)?
                 }
                 counter.push(InverseOp.Despawn { entity })
+                push_unique_entity(mut diff.restored, entity)
             }
         },
         InverseOp.RestoreComponent { entity, comp, payload, enabled } => {
             counter.push(capture_component_inverse(w, entity, comp)?)
             apply_snapshot_payload(mut w, entity, comp, payload, enabled)?
+            push_unique_comp_change(mut diff.modified_components, entity, comp)
         },
         InverseOp.RemoveComponent { entity, comp } => {
             counter.push(capture_component_inverse(w, entity, comp)?)
-            let _ = w.remove_component(entity, comp)?
+            if (w.remove_component(entity, comp)?) {
+                push_unique_comp_change(mut diff.modified_components, entity, comp)
+            }
         },
         InverseOp.SetEnabled { entity, comp, enabled } => {
             let prev = w.is_enabled(entity, comp)?
             counter.push(InverseOp.SetEnabled { entity, comp, enabled: prev })
             w.set_enabled(entity, comp, enabled)?
+            push_unique_comp_change(mut diff.modified_components, entity, comp)
         },
         InverseOp.Link { src, rel, dst } => {
             if (w.link(src, rel, dst)?) {
@@ -272,11 +324,12 @@ priv fn apply_inverse_step(
 
 priv fn rollback_steps(mut w: cells.World, steps: Vec<InverseOp>) {
     let dummy: Vec<InverseOp> = []
+    let dummy_diff = TxDiff.empty()
     let i = steps.len()
     while (i > 0u64) {
         i -= 1u64
         let _ = try {
-            apply_inverse_step(mut w, steps[i].clone(), mut dummy)?
+            apply_inverse_step(mut w, steps[i].clone(), mut dummy, mut dummy_diff)?
             true
         } catch {
             err => {
@@ -366,6 +419,16 @@ priv fn apply_forward_op(
             rollback.push(InverseOp.Despawn { entity: eid })
             undo.push(InverseOp.Despawn { entity: eid })
         },
+        Op.SpawnWith { components } => {
+            let eid = w.spawn()
+            // Push Despawn before applying payloads so any failure rolls back cleanly.
+            rollback.push(InverseOp.Despawn { entity: eid })
+            for sc in components {
+                apply_snapshot_payload(mut w, eid, sc.id, sc.payload, sc.enabled)?
+            }
+            spawned.push(eid)
+            undo.push(InverseOp.Despawn { entity: eid })
+        },
         Op.Despawn { entity } => {
             let closure = w.despawn_closure(entity)?
             let edges_to_restore: Vec<cells.SnapshotEdge> = []
@@ -426,6 +489,15 @@ priv fn apply_forward_op(
             let inv = capture_component_inverse(w, entity, comp)?
             let is_undo = comp_scope(w, comp).is_undoable()
             w.set_blob(entity, comp, data.view_of())?
+            rollback.push(inv.clone())
+            if (is_undo) {
+                undo.push(inv)
+            }
+        },
+        Op.SetFloats { entity, comp, data } => {
+            let inv = capture_component_inverse(w, entity, comp)?
+            let is_undo = comp_scope(w, comp).is_undoable()
+            w.set_floats(entity, comp, data.view_of())?
             rollback.push(inv.clone())
             if (is_undo) {
                 undo.push(inv)
@@ -558,7 +630,7 @@ priv fn execute_stack_transfer(
     actor: ActorId,
     guard: fn(cells.World, ActorId) -> Option<str>,
     is_undo: bool,
-) fails { Error } {
+) -> TxDiff fails { Error } {
     if (guard(w, actor) is .Some(reason)) {
         fail Error.GuardRejected { reason }
     }
@@ -573,9 +645,10 @@ priv fn execute_stack_transfer(
     let old_tick = w.tick
     w.tick += 1u64
     let counter_steps: Vec<InverseOp> = []
+    let diff = TxDiff.empty()
     let err_opt: Option<cells.Error> = try {
         for s in entry.steps {
-            apply_inverse_step(mut w, s, mut counter_steps)?
+            apply_inverse_step(mut w, s, mut counter_steps, mut diff)?
         }
         .None
     } catch {
@@ -590,6 +663,7 @@ priv fn execute_stack_transfer(
     counter_steps.reverse()
     pop_actor_stack(mut src_map, actor)
     push_raw_entry(mut dst_map, actor, UndoEntry { turn: entry.turn, steps: counter_steps })
+    diff
 }
 
 pub fn Journal.undo_guarded(
@@ -597,11 +671,11 @@ pub fn Journal.undo_guarded(
     mut w: cells.World,
     actor: ActorId,
     guard: fn(cells.World, ActorId) -> Option<str>,
-) fails { Error } {
+) -> TxDiff fails { Error } {
     execute_stack_transfer(mut w, mut j.undo_stacks, mut j.redo_stacks, actor, guard, true)?
 }
 
-pub fn Journal.undo(mut j: Journal, mut w: cells.World, actor: ActorId) fails { Error } {
+pub fn Journal.undo(mut j: Journal, mut w: cells.World, actor: ActorId) -> TxDiff fails { Error } {
     j.undo_guarded(mut w, actor, noop_tx_guard)?
 }
 
@@ -610,10 +684,10 @@ pub fn Journal.redo_guarded(
     mut w: cells.World,
     actor: ActorId,
     guard: fn(cells.World, ActorId) -> Option<str>,
-) fails { Error } {
+) -> TxDiff fails { Error } {
     execute_stack_transfer(mut w, mut j.redo_stacks, mut j.undo_stacks, actor, guard, false)?
 }
 
-pub fn Journal.redo(mut j: Journal, mut w: cells.World, actor: ActorId) fails { Error } {
+pub fn Journal.redo(mut j: Journal, mut w: cells.World, actor: ActorId) -> TxDiff fails { Error } {
     j.redo_guarded(mut w, actor, noop_tx_guard)?
 }

@@ -58,19 +58,19 @@ priv fn run_tx_trial(mut tape: std.Tape) -> bool fails { Error } {
                 redo_b.clear()
             }
         } else if (op == 2u64 && hist_a.len() > 1u64) {
-            j.undo(mut w, a)?
+            let _ = j.undo(mut w, a)?
             let cur = hist_a.pop() catch { std.NotFound => 0u64 }
             redo_a.push(cur)
         } else if (op == 3u64 && !redo_a.is_empty()) {
-            j.redo(mut w, a)?
+            let _ = j.redo(mut w, a)?
             let cur = redo_a.pop() catch { std.NotFound => 0u64 }
             hist_a.push(cur)
         } else if (op == 4u64 && hist_b.len() > 1u64) {
-            j.undo(mut w, b)?
+            let _ = j.undo(mut w, b)?
             let cur = hist_b.pop() catch { std.NotFound => 0u64 }
             redo_b.push(cur)
         } else if (op == 5u64 && !redo_b.is_empty()) {
-            j.redo(mut w, b)?
+            let _ = j.redo(mut w, b)?
             let cur = redo_b.pop() catch { std.NotFound => 0u64 }
             hist_b.push(cur)
         }

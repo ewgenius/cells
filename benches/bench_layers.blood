@@ -104,8 +104,8 @@ pub fn bench_tx_turn_undo_redo(mut b: std.perf.Bencher) -> u64 {
                 ],
             })?
             next_op += 1u64
-            j.undo(mut w, actor)?
-            j.redo(mut w, actor)?
+            let _ = j.undo(mut w, actor)?
+            let _ = j.redo(mut w, actor)?
             w.live_count()
         } catch {
             err => {

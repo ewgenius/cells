@@ -1362,6 +1362,45 @@ pub fn World.get_float_lane(w: World, id: EntityId, comp: ComponentId, lane: u64
     }
 }
 
+/// Returns the planar `f32` lane if `id` is alive and has `comp` with matching layout and in-bounds `lane`.
+pub fn World.try_get_float_lane(w: World, id: EntityId, comp: ComponentId, lane: u64) -> Option<f32> {
+    if (!w.is_alive(id)) {
+        return .None
+    }
+    let desc = match w.registry.component(comp) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    match desc.layout {
+        ColumnKind.Floats { lanes } => {
+            if (lane >= lanes.to_u64()) {
+                return .None
+            }
+        },
+        _ => return .None,
+    }
+    if (!w.has_component(id, comp)) {
+        return .None
+    }
+    try {
+        .Some(w.get_float_lane(id, comp, lane)?)
+    } catch {
+        Error.EntityNotFound { .. } => .None,
+        Error.ComponentNotFound { .. } => .None,
+        Error.RelationNotFound { .. } => .None,
+        Error.DuplicateComponentKey { .. } => .None,
+        Error.ComponentNotPresent { .. } => .None,
+        Error.InvalidLayout { .. } => .None,
+        Error.InvalidPayloadSize { .. } => .None,
+        Error.NotEnableable { .. } => .None,
+        Error.CycleDetected { .. } => .None,
+        Error.DeleteBlocked { .. } => .None,
+        Error.ValidationRejected { .. } => .None,
+        Error.InvalidCommand { .. } => .None,
+        Error.OutOfBounds { .. } => .None,
+    }
+}
+
 pub fn World.get_floats(w: World, id: EntityId, comp: ComponentId) -> Vec<f32> fails { Error } {
     let meta = require_alive(w, id)?
     let (storage, _, _, _) = require_component_meta(w, comp)?
@@ -1380,6 +1419,41 @@ pub fn World.get_floats(w: World, id: EntityId, comp: ComponentId) -> Vec<f32> f
             .None => fail Error.ComponentNotPresent { entity: id, component: comp },
         }
         w.archetypes[a_idx].columns[ci].get_floats(meta.row.to_u64())?
+    }
+}
+
+/// Returns a copy of all float lanes if `id` is alive and has `comp` with `ColumnKind.Floats`.
+pub fn World.try_get_floats(w: World, id: EntityId, comp: ComponentId) -> Option<Vec<f32>> {
+    if (!w.is_alive(id)) {
+        return .None
+    }
+    let desc = match w.registry.component(comp) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    match desc.layout {
+        ColumnKind.Floats { .. } => {},
+        _ => return .None,
+    }
+    if (!w.has_component(id, comp)) {
+        return .None
+    }
+    try {
+        .Some(w.get_floats(id, comp)?)
+    } catch {
+        Error.EntityNotFound { .. } => .None,
+        Error.ComponentNotFound { .. } => .None,
+        Error.RelationNotFound { .. } => .None,
+        Error.DuplicateComponentKey { .. } => .None,
+        Error.ComponentNotPresent { .. } => .None,
+        Error.InvalidLayout { .. } => .None,
+        Error.InvalidPayloadSize { .. } => .None,
+        Error.NotEnableable { .. } => .None,
+        Error.CycleDetected { .. } => .None,
+        Error.DeleteBlocked { .. } => .None,
+        Error.ValidationRejected { .. } => .None,
+        Error.InvalidCommand { .. } => .None,
+        Error.OutOfBounds { .. } => .None,
     }
 }
 
@@ -1456,6 +1530,41 @@ pub fn World.get_word(w: World, id: EntityId, comp: ComponentId) -> u64 fails { 
     }
 }
 
+/// Returns the `u64` word if `id` is alive and has `comp` with `ColumnKind.Words`.
+pub fn World.try_get_word(w: World, id: EntityId, comp: ComponentId) -> Option<u64> {
+    if (!w.is_alive(id)) {
+        return .None
+    }
+    let desc = match w.registry.component(comp) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    match desc.layout {
+        ColumnKind.Words => {},
+        _ => return .None,
+    }
+    if (!w.has_component(id, comp)) {
+        return .None
+    }
+    try {
+        .Some(w.get_word(id, comp)?)
+    } catch {
+        Error.EntityNotFound { .. } => .None,
+        Error.ComponentNotFound { .. } => .None,
+        Error.RelationNotFound { .. } => .None,
+        Error.DuplicateComponentKey { .. } => .None,
+        Error.ComponentNotPresent { .. } => .None,
+        Error.InvalidLayout { .. } => .None,
+        Error.InvalidPayloadSize { .. } => .None,
+        Error.NotEnableable { .. } => .None,
+        Error.CycleDetected { .. } => .None,
+        Error.DeleteBlocked { .. } => .None,
+        Error.ValidationRejected { .. } => .None,
+        Error.InvalidCommand { .. } => .None,
+        Error.OutOfBounds { .. } => .None,
+    }
+}
+
 pub fn World.get_bytes(w: World, id: EntityId, comp: ComponentId) -> [u8] from { w } fails { Error } {
     let meta = require_alive(w, id)?
     let (storage, _, _, _) = require_component_meta(w, comp)?
@@ -1477,6 +1586,41 @@ pub fn World.get_bytes(w: World, id: EntityId, comp: ComponentId) -> [u8] from {
     }
 }
 
+/// Returns a byte slice view if `id` is alive and has `comp` with `ColumnKind.Bytes`.
+pub fn World.try_get_bytes(w: World, id: EntityId, comp: ComponentId) -> Option<[u8]> from { w } {
+    if (!w.is_alive(id)) {
+        return .None
+    }
+    let desc = match w.registry.component(comp) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    match desc.layout {
+        ColumnKind.Bytes { .. } => {},
+        _ => return .None,
+    }
+    if (!w.has_component(id, comp)) {
+        return .None
+    }
+    try {
+        .Some(w.get_bytes(id, comp)?)
+    } catch {
+        Error.EntityNotFound { .. } => .None,
+        Error.ComponentNotFound { .. } => .None,
+        Error.RelationNotFound { .. } => .None,
+        Error.DuplicateComponentKey { .. } => .None,
+        Error.ComponentNotPresent { .. } => .None,
+        Error.InvalidLayout { .. } => .None,
+        Error.InvalidPayloadSize { .. } => .None,
+        Error.NotEnableable { .. } => .None,
+        Error.CycleDetected { .. } => .None,
+        Error.DeleteBlocked { .. } => .None,
+        Error.ValidationRejected { .. } => .None,
+        Error.InvalidCommand { .. } => .None,
+        Error.OutOfBounds { .. } => .None,
+    }
+}
+
 pub fn World.get_blob(w: World, id: EntityId, comp: ComponentId) -> [u8] from { w } fails { Error } {
     let meta = require_alive(w, id)?
     let (storage, _, _, _) = require_component_meta(w, comp)?
@@ -1495,6 +1639,41 @@ pub fn World.get_blob(w: World, id: EntityId, comp: ComponentId) -> [u8] from { 
             .None => fail Error.ComponentNotPresent { entity: id, component: comp },
         }
         w.archetypes[a_idx].columns[ci].get_blob(meta.row.to_u64())?
+    }
+}
+
+/// Returns a blob slice view if `id` is alive and has `comp` with `ColumnKind.Blobs`.
+pub fn World.try_get_blob(w: World, id: EntityId, comp: ComponentId) -> Option<[u8]> from { w } {
+    if (!w.is_alive(id)) {
+        return .None
+    }
+    let desc = match w.registry.component(comp) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    match desc.layout {
+        ColumnKind.Blobs => {},
+        _ => return .None,
+    }
+    if (!w.has_component(id, comp)) {
+        return .None
+    }
+    try {
+        .Some(w.get_blob(id, comp)?)
+    } catch {
+        Error.EntityNotFound { .. } => .None,
+        Error.ComponentNotFound { .. } => .None,
+        Error.RelationNotFound { .. } => .None,
+        Error.DuplicateComponentKey { .. } => .None,
+        Error.ComponentNotPresent { .. } => .None,
+        Error.InvalidLayout { .. } => .None,
+        Error.InvalidPayloadSize { .. } => .None,
+        Error.NotEnableable { .. } => .None,
+        Error.CycleDetected { .. } => .None,
+        Error.DeleteBlocked { .. } => .None,
+        Error.ValidationRejected { .. } => .None,
+        Error.InvalidCommand { .. } => .None,
+        Error.OutOfBounds { .. } => .None,
     }
 }
 
@@ -3229,6 +3408,30 @@ pub fn World.entity_components(w: World, id: EntityId) -> Vec<SnapshotComponent>
         }
     }
     out
+}
+
+/// Captures all table and sparse components on `id`, returning `.None` if `id` is not alive.
+pub fn World.try_entity_components(w: World, id: EntityId) -> Option<Vec<SnapshotComponent>> {
+    if (!w.is_alive(id)) {
+        return .None
+    }
+    try {
+        .Some(w.entity_components(id)?)
+    } catch {
+        Error.EntityNotFound { .. } => .None,
+        Error.ComponentNotFound { .. } => .None,
+        Error.RelationNotFound { .. } => .None,
+        Error.DuplicateComponentKey { .. } => .None,
+        Error.ComponentNotPresent { .. } => .None,
+        Error.InvalidLayout { .. } => .None,
+        Error.InvalidPayloadSize { .. } => .None,
+        Error.NotEnableable { .. } => .None,
+        Error.CycleDetected { .. } => .None,
+        Error.DeleteBlocked { .. } => .None,
+        Error.ValidationRejected { .. } => .None,
+        Error.InvalidCommand { .. } => .None,
+        Error.OutOfBounds { .. } => .None,
+    }
 }
 
 pub fn World.archetype_components(w: World, arch: ArchetypeId) -> [ComponentId] from { w } fails { Error } {

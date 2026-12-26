@@ -649,3 +649,49 @@ pub fn World.query_adhoc_entities(w: World, filter: QueryFilter) -> Vec<EntityId
     ) { eid => out.push(eid) }
     out
 }
+
+/// Runs an ad-hoc entity query, returning `.None` if any referenced component or relation is unregistered.
+pub fn World.try_query_adhoc_entities(w: World, filter: QueryFilter) -> Option<Vec<EntityId>> {
+    for cid in filter.with_comps {
+        if (w.registry.component(cid) is .None) {
+            return .None
+        }
+    }
+    for cid in filter.without_comps {
+        if (w.registry.component(cid) is .None) {
+            return .None
+        }
+    }
+    for cid in filter.any_of {
+        if (w.registry.component(cid) is .None) {
+            return .None
+        }
+    }
+    for rf in filter.with_relations {
+        if (w.registry.relation(rf.rel) is .None) {
+            return .None
+        }
+    }
+    for rf in filter.without_relations {
+        if (w.registry.relation(rf.rel) is .None) {
+            return .None
+        }
+    }
+    try {
+        .Some(w.query_adhoc_entities(filter)?)
+    } catch {
+        Error.EntityNotFound { .. } => .None,
+        Error.ComponentNotFound { .. } => .None,
+        Error.RelationNotFound { .. } => .None,
+        Error.DuplicateComponentKey { .. } => .None,
+        Error.ComponentNotPresent { .. } => .None,
+        Error.InvalidLayout { .. } => .None,
+        Error.InvalidPayloadSize { .. } => .None,
+        Error.NotEnableable { .. } => .None,
+        Error.CycleDetected { .. } => .None,
+        Error.DeleteBlocked { .. } => .None,
+        Error.ValidationRejected { .. } => .None,
+        Error.InvalidCommand { .. } => .None,
+        Error.OutOfBounds { .. } => .None,
+    }
+}

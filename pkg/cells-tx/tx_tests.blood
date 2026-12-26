@@ -87,15 +87,17 @@ test "tx: multi-op turn undo/redo, redo-step reversal, and changed_tick" {
     assert j.undo_depth(actor) == 1u64
 
     // Undo whole turn.
-    j.undo(mut w, actor)?
+    let ud = j.undo(mut w, actor)?
     assert !w.is_alive(e)
+    assert ud.removed.len() == 1u64 && ud.removed[0] == e
     assert !w.has_relation(e, child_of, root)
     assert j.undo_depth(actor) == 0u64
     assert j.redo_depth(actor) == 1u64
 
     // Redo whole turn — verifies redo steps were reversed (Spawn runs before SetWord/Link!).
-    j.redo(mut w, actor)?
+    let rd = j.redo(mut w, actor)?
     assert w.is_alive(e)
+    assert rd.restored.len() == 1u64 && rd.restored[0] == e
     assert w.get_word(e, c_val)? == 42u64
     assert w.get_bytes(e, c_bytes)?[3] == 4u8
     assert w.has_relation(e, child_of, root)
@@ -110,14 +112,16 @@ test "tx: multi-op turn undo/redo, redo-step reversal, and changed_tick" {
     })?
     assert !w.is_alive(root)
     assert !w.is_alive(e)
-    j.undo(mut w, actor)?
+    let ud2 = j.undo(mut w, actor)?
+    assert ud2.restored.len() == 2u64
     assert w.is_alive(root)
     assert w.is_alive(e)
     assert w.has_relation(e, child_of, root)
     assert w.get_word(e, c_val)? == 42u64
     assert w.component_changed_tick(e, c_val)? > t_before
 
-    j.redo(mut w, actor)?
+    let rd2 = j.redo(mut w, actor)?
+    assert rd2.removed.len() == 2u64
     assert !w.is_alive(root)
     assert !w.is_alive(e)
 }
@@ -197,7 +201,7 @@ test "tx: multi-actor isolation, 3-scope atomicity, and symmetric guard" {
         ops: [Op.SetWord { entity: e, comp: c_rep, value: 200u64 }],
     })?
     let g_undo = try {
-        j.undo_guarded(mut w, a2, block_actor_2)?
+        let _ = j.undo_guarded(mut w, a2, block_actor_2)?
         false
     } catch {
         Error.GuardRejected { .. } => true,
@@ -207,7 +211,7 @@ test "tx: multi-actor isolation, 3-scope atomicity, and symmetric guard" {
     assert j.undo_depth(a2) == 1u64
 
     // Actor 1 undo does not touch actor 2's undo stack.
-    j.undo(mut w, a1)?
+    let _ = j.undo(mut w, a1)?
     assert j.undo_depth(a1) == 0u64
     assert j.undo_depth(a2) == 1u64
 }
@@ -251,6 +255,91 @@ test "tx: overlay fallback and deterministic journal codec" {
     assert enc1 == enc2
     assert dec.has_seen_op(OpId.new(42u64))
     assert dec.undo_depth(ActorId.new(7u64)) == 1u64
-    dec.undo(mut active, ActorId.new(7u64))?
+    let _ = dec.undo(mut active, ActorId.new(7u64))?
     assert active.get_word(e1, c_w2)? == 99u64
+}
+
+test "tx: Op.SpawnWith, Op.SetFloats, atomic rollback, and TxDiff modified_components" {
+    let w = cells.World.new()
+    let c_tag = w.register_component(cells.ComponentSpec {
+        key: "tag", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag,
+    })?
+    let c_word = w.register_component(cells.ComponentSpec {
+        key: "word", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Words,
+    })?
+    let c_flt = w.register_component(cells.ComponentSpec {
+        key: "pos", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 2u32 },
+    })?
+    let j = Journal.new()
+    let actor = ActorId.new(9u64)
+
+    // Atomic SpawnWith creates entity + all components in one Op.
+    let res = j.apply(mut w, Request {
+        op_id: OpId.new(100u64),
+        actor,
+        turn: .None,
+        ops: [Op.SpawnWith {
+            components: [
+                cells.SnapshotComponent { id: c_tag, payload: cells.SnapshotPayload.Tag, enabled: true },
+                cells.SnapshotComponent { id: c_word, payload: cells.SnapshotPayload.Word { value: 55u64 }, enabled: true },
+                cells.SnapshotComponent { id: c_flt, payload: cells.SnapshotPayload.Floats { data: [1.5f32, -2.5f32] }, enabled: true },
+            ],
+        }],
+    })?
+    assert res.applied && res.spawned.len() == 1u64
+    let e = res.spawned[0]
+    assert w.has_component(e, c_tag)
+    assert w.get_word(e, c_word)? == 55u64
+    assert w.get_float_lane(e, c_flt, 1u64)? == -2.5f32
+
+    // Failed SpawnWith rolls back the spawned entity with zero leak.
+    let live_before = w.live_count()
+    let failed = try {
+        let _ = j.apply(mut w, Request {
+            op_id: OpId.new(101u64),
+            actor,
+            turn: .None,
+            ops: [Op.SpawnWith {
+                components: [
+                    cells.SnapshotComponent { id: c_word, payload: cells.SnapshotPayload.Word { value: 1u64 }, enabled: true },
+                    cells.SnapshotComponent { id: c_flt, payload: cells.SnapshotPayload.Floats { data: [9.0f32] }, enabled: true },
+                ],
+            }],
+        })?
+        false
+    } catch {
+        Error.Core { .. } => true,
+        other => fail other,
+    }
+    assert failed
+    assert w.live_count() == live_before
+    assert !j.has_seen_op(OpId.new(101u64))
+
+    // SetFloats records modified_components in TxDiff on undo/redo.
+    let _ = j.apply(mut w, Request {
+        op_id: OpId.new(102u64),
+        actor,
+        turn: .None,
+        ops: [Op.SetFloats { entity: e, comp: c_flt, data: [10.0f32, 20.0f32] }],
+    })?
+    assert w.get_float_lane(e, c_flt, 0u64)? == 10.0f32
+    let u_flt = j.undo(mut w, actor)?
+    assert u_flt.removed.is_empty() && u_flt.restored.is_empty()
+    assert u_flt.modified_components.len() == 1u64
+    assert u_flt.modified_components[0] == ComponentChange { entity: e, comp: c_flt }
+    assert w.get_float_lane(e, c_flt, 0u64)? == 1.5f32
+
+    let r_flt = j.redo(mut w, actor)?
+    assert r_flt.modified_components.len() == 1u64
+    assert r_flt.modified_components[0] == ComponentChange { entity: e, comp: c_flt }
+    assert w.get_float_lane(e, c_flt, 0u64)? == 10.0f32
+
+    // Undo SetFloats then undo SpawnWith reports removed entity.
+    let _ = j.undo(mut w, actor)?
+    let u_spawn = j.undo(mut w, actor)?
+    assert u_spawn.removed.len() == 1u64 && u_spawn.removed[0] == e
+    assert !w.is_alive(e)
+    let r_spawn = j.redo(mut w, actor)?
+    assert r_spawn.restored.len() == 1u64 && r_spawn.restored[0] == e
+    assert w.has_component(e, c_tag) && w.get_word(e, c_word)? == 55u64
 }

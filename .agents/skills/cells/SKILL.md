@@ -12,7 +12,7 @@ Pure-Blood, zero-`unsafe`, `caps: []` Entity Component System. Keep `pkg/cells` 
 Add packages with:
 
 ```sh
-blood pkg add github:ewgenius/cells@v0.0.2 --path=pkg/cells
+blood pkg add github:ewgenius/cells@v0.0.3 --path=pkg/cells
 blood pkg lock
 ```
 
@@ -91,6 +91,8 @@ w.despawn(e0)?
   - Built-in `RelationId.new(cells.REL_IS_A)`: instantiate via `w.instantiate_prefab(prefab)` and read inherited data via `has_component_resolved`, `get_word_resolved`, `get_bytes_resolved`, and `get_blob_resolved`.
   - Custom relations: `w.register_relation(cells.RelationSpec { key, exclusive, symmetric, acyclic, fragmenting, on_delete, on_delete_target })`.
 - **Hooks & events:** Attach lifecycle observers via `w.observe(spec)` and drain them with `w.flush_observers(handler)`. Pass frame-scoped events through double-buffered `EventQueue.new<E>()` (`push`, `swap`, `read`).
+- **Infallible lookups:** Use `try_get_word`, `try_get_bytes`, `try_get_blob`, `try_get_floats`, `try_get_float_lane`, `try_entity_components`, and `try_query_adhoc_entities` when missing entities/components are expected (avoids matching all `cells.Error` variants under `silent_catch`).
+- **Transactions & spatial value semantics:** `cells.tx` supports atomic `Op.SpawnWith { components }` and `Op.SetFloats`, and `Journal.undo` / `redo` return `TxDiff` (`spawned`, `removed`, `restored`, `modified_components`). Mutate `cells.spatial.Grid2D` in place inside containers (e.g. `idx.grid[0].upsert(...)`) rather than copying it to a local.
 - **Inspection:** Serialize debug state with `w.inspect_summary_json()`, `w.inspect_entity_json(raw)`, and `w.inspect_archetype_entities_json(arch_id, offset, limit)`.
 
 ## Exact Signatures, Examples & Verification

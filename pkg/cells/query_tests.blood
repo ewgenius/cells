@@ -458,3 +458,16 @@ test "query: multi-column disjoint RW2, RWW, and optional read iterators" {
     }
     assert alias_rww
 }
+
+test "query: try_query_adhoc_entities returns Option cleanly" {
+    let w = World.new()
+    let c_a = w.register_component(ComponentSpec {
+        key: "qa", storage: StorageMode.Tag, layout: ColumnKind.Tag,
+    })?
+    let e = w.spawn_with([c_a])?
+    assert w.try_query_adhoc_entities(QueryFilter { with_comps: [c_a] }) is .Some(es) && es.len() == 1u64 && es[0] == e
+    let bogus = ComponentId.new(9999u32)
+    assert w.try_query_adhoc_entities(QueryFilter { with_comps: [bogus] }) is .None
+    let bogus_rel = RelationId.new(9999u32)
+    assert w.try_query_adhoc_entities(QueryFilter { with_relations: [RelationFilter { rel: bogus_rel, target: .None }] }) is .None
+}

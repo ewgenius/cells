@@ -42,11 +42,11 @@ priv fn run_example() -> str fails { cells.Error, cells.tx.Error } {
     })?
     assert !dup.applied
 
-    journal.undo(mut active_w, actor)?
+    let _ = journal.undo(mut active_w, actor)?
     let after_undo = active_w.is_alive(e)
     let encoded = cells.tx.encode_journal(journal)
     let decoded = cells.tx.decode_journal(encoded.view_of())?
-    decoded.redo(mut active_w, actor)?
+    let _ = decoded.redo(mut active_w, actor)?
     let after_redo = active_w.get_word(e, c_val_a)?
     "transactions-overlay: fallback=$fallback_read after_undo=$after_undo after_redo=$after_redo encoded_bytes=${encoded.len()}"
 }
