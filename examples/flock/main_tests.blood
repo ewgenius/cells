@@ -1,0 +1,326 @@
+namespace examples.flock
+
+test "flock spawns 4 bare trees, twig roosts, and finite above-water 3D birds" {
+    let sim = FlockSim.new(0xF10C_0001u64, 600u32)?
+    assert sim.bird_count() == 600u32
+    assert sim.tree_seg_count() >= 500u32
+    assert sim.roost_point_count() >= 100u32
+
+    for _ in 0..60 {
+        sim.step()?
+    }
+    let planes = FlockPlanes.new()
+    sim.pack_planes(mut planes)
+    assert planes.birds.len() == 600u64 * BIRD_STRIDE
+    assert planes.trees.len() == sim.tree_seg_count().to_u64() * TREE_SEG_STRIDE
+    assert planes.telemetry.len() == TELEMETRY_LEN
+
+    for i in 0..600u64 {
+        let b = i * BIRD_STRIDE
+        let x = planes.birds[b]
+        let y = planes.birds[b + 1u64]
+        let z = planes.birds[b + 2u64]
+        assert x == x && y == y && z == z
+        assert y >= 0.4
+        assert x > -75.0 && x < 75.0
+        assert z > -55.0 && z < 55.0
+    }
+    // Irregular non-oval multi-lobed terrain check
+    assert island_height(0.0, 0.0) > 2.2
+    let h_west = island_height(-32.0, 0.0)
+    let h_east = island_height(32.0, 0.0)
+    assert h_west != h_east
+}
+
+test "flock burst scatters birds and roost mode settles birds onto twigs" {
+    let sim = FlockSim.new(0xF10C_0002u64, 300u32)?
+    sim.trigger_burst()?
+    let planes = FlockPlanes.new()
+    sim.pack_planes(mut planes)
+    assert planes.telemetry[4] == 300.0
+    assert planes.telemetry[3] == 0.0
+
+    sim.set_params(MODE_ROOST, 2.0, 1.2, 1.0, 1.2, false)
+    for _ in 0..220 {
+        sim.step()?
+    }
+    sim.pack_planes(mut planes)
+    assert planes.telemetry[3] > 20.0
+}
+
+test "flock hawk predator evasion and determinism across identical seeds" {
+    let a = FlockSim.new(0xF10C_0003u64, 250u32)?
+    let b = FlockSim.new(0xF10C_0003u64, 250u32)?
+    a.set_params(MODE_MURMURATION, 2.35, 1.45, 1.05, 1.0, true)
+    b.set_params(MODE_MURMURATION, 2.35, 1.45, 1.05, 1.0, true)
+    for _ in 0..45 {
+        a.step()?
+        b.step()?
+    }
+    let pa = FlockPlanes.new()
+    let pb = FlockPlanes.new()
+    a.pack_planes(mut pa)
+    b.pack_planes(mut pb)
+    assert pa.telemetry[6] == 1.0
+    for k in 0..pa.birds.len() {
+        assert pa.birds[k] == pb.birds[k]
+    }
+}
+
+test "flock WASM FFI round-trip" {
+    let h = flock_open(0xF10C_0004u64, 240u32)
+    assert h != 0u64
+    let counts: [u32; 3] = [0u32, 0u32, 0u32]
+    assert flock_frame_counts(h, mut counts) == 3u32
+    assert counts[0] == 240u32 * BIRD_STRIDE.to_u32()
+    assert counts[1] >= 500u32 * TREE_SEG_STRIDE.to_u32()
+    assert counts[2] == TELEMETRY_LEN.to_u32()
+
+    assert flock_set_params(h, MODE_MURMURATION, 2.2, 1.4, 1.0, 1.0, 1u32) == 1u32
+    assert flock_step(h, 10u32) == 1u32
+    assert flock_trigger_burst(h) == 1u32
+    assert flock_step(h, 5u32) == 1u32
+    assert flock_frame_counts(h, mut counts) == 3u32
+
+    let tel: [f32; 16] = [0.0; 16]
+    assert flock_read_telemetry(h, mut tel) == 16u32
+    assert tel[0] == 16.0
+    assert tel[1] == 240.0
+    assert tel[6] == 1.0
+    assert flock_close(h) == 1u32
+}
+
+test "flock maintains realistic starling scale and anti-clumping spread" {
+    let sim = FlockSim.new(0xF10C_0005u64, 500u32)?
+    for _ in 0..120 {
+        sim.step()?
+    }
+    let planes = FlockPlanes.new()
+    sim.pack_planes(mut planes)
+
+    let min_x: f32 = 1.0e9
+    let max_x: f32 = -1.0e9
+    let min_y: f32 = 1.0e9
+    let max_y: f32 = -1.0e9
+
+    for i in 0..500u64 {
+        let b = i * BIRD_STRIDE
+        let x = planes.birds[b]
+        let y = planes.birds[b + 1u64]
+        let pscale = planes.birds[b + 3u64]
+        assert pscale >= 0.40 && pscale <= 0.70
+        if (x < min_x) { min_x = x }
+        if (x > max_x) { max_x = x }
+        if (y < min_y) { min_y = y }
+        if (y > max_y) { max_y = y }
+    }
+
+    assert (max_x - min_x) > 12.0
+    assert (max_y - min_y) > 4.0
+}
+
+test "flock plasmascript Avian Chorus emits ECS audio cues and persists across reset and WASM FFI" {
+    let sim = FlockSim.new(0xA71A_0001u64, 240u32)?
+    assert sim.script_count() == 4u32
+    let st0 = sim.script_status_json()
+    assert st0.contains("\"id\":0,\"name\":\"Avian Chorus\",\"enabled\":true")
+    assert st0.contains("\"activeBuckets\":")
+    assert st0.contains("\"chirpPitch\":")
+    assert sim.script_read_source(0u32).contains("wing_whoosh")
+
+    // Burst triggers 3 staggered squawk emitters + wing_whoosh from slot 0
+    sim.trigger_burst()?
+    sim.step()?
+    let cues = sim.drain_audio_cues()
+    assert AUDIO_CUE_STRIDE == 12u64
+    assert cues.len() >= AUDIO_CUE_STRIDE * 4u64
+    assert (cues.len() % AUDIO_CUE_STRIDE) == 0u64
+    assert cues[0] == AUDIO_CUE_SQUAWK
+    assert cues[10] >= 0.0 && cues[10] < 240.0
+    assert cues[11] >= 0.0 && cues[11] <= 1.0
+    assert cues[1] == cues[1] && cues[4] == cues[4]
+    assert sim.peek_audio_cue_len() == 0u32
+
+    // Disabling slot 0 silences cues
+    assert sim.script_set_enabled(0u32, false)
+    sim.trigger_burst()?
+    sim.step()?
+    assert sim.peek_audio_cue_len() == 0u32
+
+    // Invalid script preserves prior source; valid custom script overrides chirp_pitch
+    let orig = sim.script_read_source(0u32)
+    assert !sim.script_upsert(0u32, true, "export function onEvent(ctx) { if ( }")
+    assert sim.script_read_source(0u32) == orig
+    let hi_src = """
+export function onEvent(ctx, topic, val) {
+  if (topic == "burst") {
+    ctx.set("flock.chirp_pitch", 1.65)
+    ctx.call("chirp", ctx.self, 1.1, 1.2)
+  }
+}
+"""
+    assert sim.script_upsert(0u32, true, hi_src)
+    sim.trigger_burst()?
+    sim.step()?
+    let hi_cues = sim.drain_audio_cues()
+    assert hi_cues.len() >= AUDIO_CUE_STRIDE
+    assert hi_cues[0] == AUDIO_CUE_CHIRP
+    assert hi_cues[8] > 1.4
+    assert hi_cues[10] >= 0.0 && hi_cues[10] < 240.0
+
+    // Reset preserves edited script source and enabled flag
+    sim.reset(180u32)?
+    assert sim.bird_count() == 180u32
+    assert sim.script_read_source(0u32).contains("1.65")
+
+    // WASM FFI round-trip for scripts, listener, and audio cue drain
+    let h = flock_open(0xA71A_0002u64, 200u32)
+    assert h != 0u64
+    assert flock_script_count(h) == 4u32
+    assert flock_set_listener(h, 2.0, 9.0, 14.0) == 1u32
+    let empty_u8: [u8; 0] = []
+    let need_src = flock_script_read_source(h, 0u32, mut empty_u8)
+    assert need_src > 0u32
+    let need_st = flock_script_read_status(h, mut empty_u8)
+    assert need_st > 0u32
+    assert flock_trigger_burst(h) == 1u32
+    assert flock_step(h, 1u32) == 1u32
+    let empty_f32: [f32; 0] = []
+    let need_cues = flock_drain_audio_cues(h, mut empty_f32)
+    assert need_cues >= AUDIO_CUE_STRIDE.to_u32()
+    assert (need_cues.to_u64() % AUDIO_CUE_STRIDE) == 0u64
+    let cue_buf: Vec<f32> = Vec.with_capacity(need_cues.to_u64())
+    for _ in 0..need_cues.to_u64() {
+        cue_buf.push(0.0)
+    }
+    let copied = flock_drain_audio_cues(h, mut cue_buf.items.slice_mut(0u64, need_cues.to_u64()))
+    assert copied == need_cues
+    assert flock_drain_audio_cues(h, mut empty_f32) == 0u32
+    assert flock_close(h) == 1u32
+}
+
+test "flock manual hawk pose overrides AI steering and resumes when released" {
+    let sim = FlockSim.new(0x4A3C_0001u64, 180u32)?
+    sim.set_hawk_pose(true, 4.0, 12.0, 5.0, 0.0, 0.0, -14.0)
+    for _ in 0..10 {
+        sim.step()?
+    }
+    let planes = FlockPlanes.new()
+    sim.pack_planes(mut planes)
+    assert planes.telemetry[6] == 1.0
+    assert planes.telemetry[7] == 4.0
+    assert planes.telemetry[8] == 12.0
+    assert planes.telemetry[9] == 5.0
+
+    // Releasing manual mode allows AI steering to move the hawk again.
+    sim.set_hawk_pose(false, 4.0, 12.0, 5.0, 0.0, 0.0, -14.0)
+    for _ in 0..12 {
+        sim.step()?
+    }
+    sim.pack_planes(mut planes)
+    let moved_dx = planes.telemetry[7] - 4.0
+    let moved_dz = planes.telemetry[9] - 5.0
+    assert (moved_dx * moved_dx + moved_dz * moved_dz) > 0.25
+
+    // WASM export check.
+    let h = flock_open(0x4A3C_0002u64, 120u32)
+    assert h != 0u64
+    assert flock_set_hawk_pose(h, 1u32, -8.0, 14.0, 6.0, 10.0, 0.0, -4.0) == 1u32
+    assert flock_step(h, 4u32) == 1u32
+    let counts: [u32; 3] = [0u32, 0u32, 0u32]
+    assert flock_frame_counts(h, mut counts) == 3u32
+    let tel: [f32; 16] = [0.0; 16]
+    assert flock_read_telemetry(h, mut tel) == 16u32
+    assert tel[6] == 1.0
+    assert tel[7] == -8.0
+    assert tel[8] == 14.0
+    assert tel[9] == 6.0
+    assert flock_close(h) == 1u32
+}
+
+test "flock supports 10000 birds with finite above-water positions" {
+    let sim = FlockSim.new(0x1000_0001u64, 10000u32)?
+    assert sim.bird_count() == 10000u32
+    for _ in 0..5 {
+        sim.step()?
+    }
+    let planes = FlockPlanes.new()
+    sim.pack_planes(mut planes)
+    assert planes.birds.len() == 10000u64 * BIRD_STRIDE
+    for i in 0..10000u64 {
+        let b = i * BIRD_STRIDE
+        let x = planes.birds[b]
+        let y = planes.birds[b + 1u64]
+        let z = planes.birds[b + 2u64]
+        assert x == x && y == y && z == z
+        assert y >= 0.4
+    }
+}
+
+test "flock fishing loop tosses bread, emits water cues, catches fish into boat, and exports via WASM" {
+    let sim = FlockSim.new(0xF154_0001u64, 120u32)?
+    let seen_bread = false
+    let seen_water_cue = false
+    let seen_bite_or_reel = false
+    let caught: u32 = 0u32
+    let planes = FlockPlanes.new()
+
+    for _ in 0..1500 {
+        sim.step()?
+        let cues = sim.drain_audio_cues()
+        let ci: u64 = 0u64
+        while (ci + AUDIO_CUE_STRIDE <= cues.len()) {
+            let kind = cues[ci]
+            if (kind == AUDIO_CUE_PLOP || kind == AUDIO_CUE_SPLASH) {
+                seen_water_cue = true
+            }
+            ci += AUDIO_CUE_STRIDE
+        }
+        sim.pack_planes(mut planes)
+        if (planes.fish.len() > 36u64 * FISH_STRIDE) {
+            seen_bread = true
+        }
+        if (planes.fisher[0] == FISHER_BITE || planes.fisher[0] == FISHER_REEL) {
+            seen_bite_or_reel = true
+        }
+        let c = planes.fisher[6].to_u32()
+        if (c > caught) {
+            caught = c
+        }
+    }
+
+    assert planes.fisher.len() == FISHER_LEN
+    assert planes.fish.len() >= 36u64 * FISH_STRIDE
+    assert (planes.fish.len() % FISH_STRIDE) == 0u64
+    for i in 0..36u64 {
+        let f = i * FISH_STRIDE
+        assert planes.fish[f] == planes.fish[f]
+        assert planes.fish[f + 1u64] == planes.fish[f + 1u64]
+        assert planes.fish[f + 2u64] == planes.fish[f + 2u64]
+    }
+    assert seen_bread
+    assert seen_water_cue
+    assert seen_bite_or_reel
+    assert caught >= 1u32
+    let st = sim.script_status_json()
+    assert st.contains("\"fishCaught\":")
+    assert st.contains("\"fisherState\":")
+    assert st.contains("\"fishCount\":36")
+    assert st.contains("\"breadCount\":")
+
+    // WASM 5-count export round-trip
+    let h = flock_open(0xF154_0002u64, 120u32)
+    assert h != 0u64
+    let counts: [u32; 5] = [0u32, 0u32, 0u32, 0u32, 0u32]
+    assert flock_frame_counts(h, mut counts) == 5u32
+    assert counts[3] >= 36u32 * FISH_STRIDE.to_u32()
+    assert counts[4] == FISHER_LEN.to_u32()
+    let fisher: [f32; 12] = [0.0; 12]
+    assert flock_read_fisher(h, mut fisher) == 12u32
+    let fish_buf: Vec<f32> = Vec.with_capacity(counts[3].to_u64())
+    for _ in 0..counts[3].to_u64() {
+        fish_buf.push(0.0)
+    }
+    assert flock_read_fish(h, mut fish_buf.items.slice_mut(0u64, counts[3].to_u64())) == counts[3]
+    assert flock_close(h) == 1u32
+}

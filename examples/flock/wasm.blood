@@ -1,0 +1,338 @@
+namespace examples.flock
+
+const MAX_STEP_BATCH: u32 = 128u32
+
+struct WasmFlockApp {
+    sim: FlockSim
+    planes: FlockPlanes
+}
+
+priv fn copy_f32_slice(src: [f32], mut dst: [f32]) -> u32 {
+    let n = if (src.len() < dst.len()) { src.len() } else { dst.len() }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    n.to_u32()
+}
+
+@export("flock_open")
+pub fn flock_open(seed: u64, bird_count: u32) -> u64 {
+    let sim = FlockSim.new(seed, bird_count) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let planes = FlockPlanes.new()
+    sim.pack_planes(mut planes)
+    let app = WasmFlockApp { sim: move sim, planes: move planes }
+    std.hot.box_new<WasmFlockApp>(move app)
+}
+
+@export("flock_close")
+pub fn flock_close(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    if (std.hot.try_box_drop<WasmFlockApp>(handle)) { 1u32 } else { 0u32 }
+}
+
+@export("flock_reset")
+pub fn flock_reset(handle: u64, bird_count: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    app.sim.reset(bird_count) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}
+
+@export("flock_step")
+pub fn flock_step(handle: u64, steps: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    let count = if (steps > MAX_STEP_BATCH) { MAX_STEP_BATCH } else { steps }
+    for _ in 0..count.to_u64() {
+        app.sim.step() catch {
+            err => {
+                let _ = err
+                return 0u32
+            },
+        }
+    }
+    1u32
+}
+
+@export("flock_set_params")
+pub fn flock_set_params(
+    handle: u64,
+    mode: u32,
+    sep: f32,
+    align: f32,
+    coh: f32,
+    speed_mul: f32,
+    hawk_on: u32,
+) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    app.sim.set_params(mode, sep, align, coh, speed_mul, hawk_on != 0u32)
+    1u32
+}
+
+@export("flock_trigger_burst")
+pub fn flock_trigger_burst(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    app.sim.trigger_burst() catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("flock_set_attractor")
+pub fn flock_set_attractor(handle: u64, active: u32, x: f32, y: f32, z: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    app.sim.set_attractor(active != 0u32, x, y, z)
+    1u32
+}
+
+@export("flock_set_listener")
+pub fn flock_set_listener(handle: u64, x: f32, y: f32, z: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    app.sim.set_listener(x, y, z)
+    1u32
+}
+
+@export("flock_set_hawk_pose")
+pub fn flock_set_hawk_pose(
+    handle: u64,
+    manual: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    app.sim.set_hawk_pose(manual != 0u32, x, y, z, vx, vy, vz)
+    1u32
+}
+
+@export("flock_frame_counts")
+pub fn flock_frame_counts(handle: u64, mut out_counts: [u32]) -> u32 {
+    if (handle == 0u64 || out_counts.len() < 3u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    app.sim.pack_planes(mut app.planes)
+    out_counts[0] = app.planes.birds.len().to_u32()
+    out_counts[1] = app.planes.trees.len().to_u32()
+    out_counts[2] = app.planes.telemetry.len().to_u32()
+    if (out_counts.len() >= 5u64) {
+        out_counts[3] = app.planes.fish.len().to_u32()
+        out_counts[4] = app.planes.fisher.len().to_u32()
+        return 5u32
+    }
+    3u32
+}
+
+@export("flock_read_birds")
+pub fn flock_read_birds(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    copy_f32_slice(app.planes.birds.view_of(), mut out)
+}
+
+@export("flock_read_trees")
+pub fn flock_read_trees(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    copy_f32_slice(app.planes.trees.view_of(), mut out)
+}
+
+@export("flock_read_telemetry")
+pub fn flock_read_telemetry(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    copy_f32_slice(app.planes.telemetry.view_of(), mut out)
+}
+
+@export("flock_read_fish")
+pub fn flock_read_fish(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    copy_f32_slice(app.planes.fish.view_of(), mut out)
+}
+
+@export("flock_read_fisher")
+pub fn flock_read_fisher(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    copy_f32_slice(app.planes.fisher.view_of(), mut out)
+}
+
+priv fn copy_str_to_slice(src: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(src)
+    let total = bytes.len()
+    if (out.len() == 0u64) {
+        return total.to_u32()
+    }
+    let n = if (total < out.len()) { total } else { out.len() }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_u32()
+}
+
+@export("flock_script_count")
+pub fn flock_script_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    app.sim.script_count()
+}
+
+@export("flock_script_set_enabled")
+pub fn flock_script_set_enabled(handle: u64, slot_id: u32, enabled: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    if (app.sim.script_set_enabled(slot_id, enabled != 0u32)) { 1u32 } else { 0u32 }
+}
+
+@export("flock_script_upsert")
+pub fn flock_script_upsert(handle: u64, slot_id: u32, enabled: u32, src: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let text = std.text.from_utf8_slice(src) catch {
+        std.Malformed { .. } => return 0u32,
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    if (app.sim.script_upsert(slot_id, enabled != 0u32, text)) { 1u32 } else { 0u32 }
+}
+
+@export("flock_script_read_source")
+pub fn flock_script_read_source(handle: u64, slot_id: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_read_source(slot_id), mut out)
+}
+
+@export("flock_script_read_status")
+pub fn flock_script_read_status(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_status_json(), mut out)
+}
+
+@export("flock_drain_audio_cues")
+pub fn flock_drain_audio_cues(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmFlockApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmFlockApp>(handle, move app) }
+    if (out.len() == 0u64) {
+        return app.sim.peek_audio_cue_len()
+    }
+    let cues = app.sim.drain_audio_cues()
+    copy_f32_slice(cues.view_of(), mut out)
+}

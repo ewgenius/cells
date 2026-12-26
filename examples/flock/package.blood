@@ -1,0 +1,11 @@
+Package {
+    name: "example-flock"
+    entry: "examples.flock.main"
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+        Dep { name: "plasmascript", source: .Path { path: "../../pkg/plasmascript" } }
+    ]
+    ffi: Ffi {
+        symbols: ["flock_*"]
+    }
+}

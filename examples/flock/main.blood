@@ -1,0 +1,40 @@
+namespace examples.flock
+
+const DEFAULT_SEED: u64 = 0xF10C_B12D_2026_0001u64
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$msg\n") catch {
+        err => {
+            std.sys.Stdio.eprintln("write_out failed: ${std.text.show(err)}")
+        },
+    }
+}
+
+priv fn run_headless() -> u8 needs { std.sys.Stdio } fails { cells.Error } {
+    let sim = FlockSim.new(DEFAULT_SEED, DEFAULT_BIRDS)?
+    write_line("cells 3D flock murmuration (abi=$ABI_VERSION, birds=${sim.bird_count()}, tree_segs=${sim.tree_seg_count()}, roost_tips=${sim.roost_point_count()})")
+    for _ in 0..60 {
+        sim.step()?
+    }
+    let planes = FlockPlanes.new()
+    sim.pack_planes(mut planes)
+    write_line("[+60] tick=${planes.telemetry[0].to_i64()} flying=${planes.telemetry[2].to_i64()} perched=${planes.telemetry[3].to_i64()} burst=${planes.telemetry[4].to_i64()}")
+    sim.trigger_burst()?
+    for _ in 0..30 {
+        sim.step()?
+    }
+    sim.pack_planes(mut planes)
+    write_line("[burst+30] tick=${planes.telemetry[0].to_i64()} flying=${planes.telemetry[2].to_i64()} perched=${planes.telemetry[3].to_i64()} burst=${planes.telemetry[4].to_i64()}")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_headless() catch {
+            err => {
+                std.sys.Stdio.eprintln("flock error: ${std.text.show(err)}")
+                1u8
+            },
+        }
+    }
+}

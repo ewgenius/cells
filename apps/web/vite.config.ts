@@ -14,6 +14,7 @@ export default defineConfig({
 					input: {
 						main: resolve(rootDir, "index.html"),
 						game: resolve(rootDir, "game/index.html"),
+						flock: resolve(rootDir, "flock/index.html"),
 					},
 				},
 			},
