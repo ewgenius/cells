@@ -205,17 +205,21 @@ fn fs_bg(frag: BgVert) -> @location(0) vec4<f32> {
 
   // Undulating endothelial lateral walls aligned to rotated flow direction
   let vScale = max(domHalfY / 0.78, 1.0);
+  let uNorm = flowU / vScale;
+  let vNorm = flowV / vScale;
+  let detailFade = 1.0 - smoothstep(0.85, 2.8, halfY);
   let invWaveSpread = 1.0 / (vScale * vScale);
   let pulseExpand = 1.0 + 0.032 * sysWave * clamp(pulseStr * 0.65, 0.3, 1.35);
-  let wallRippleA = sin(flowU * 3.1 - flowShift * 2.2) * 0.024;
-  let wallRippleB = cos(flowU * 7.4 - flowShift * 3.9 + 1.3) * 0.010;
+  let wallRippleA = sin(uNorm * 3.1 - flowShift * 2.2 / vScale) * 0.024 * vScale * (0.25 + 0.75 * detailFade);
+  let wallRippleB = cos(uNorm * 7.4 - flowShift * 3.9 / vScale + 1.3) * 0.010 * vScale * detailFade;
   let spanRef = mix(domHalfY, 1.06 * vScale, abs(angSin) * 0.55);
-  let topWall = spanRef * pulseExpand + wallRippleA + wallRippleB - 0.055;
-  let botWall = -spanRef * pulseExpand + wallRippleA * 0.85 - wallRippleB + 0.055;
+  let topWall = spanRef * pulseExpand + wallRippleA + wallRippleB - 0.055 * vScale;
+  let botWall = -spanRef * pulseExpand + wallRippleA * 0.85 - wallRippleB + 0.055 * vScale;
 
   let topDist = topWall - flowV;
   let botDist = flowV - botWall;
   let wallDist = min(topDist, botDist);
+  let wallDistNorm = wallDist / vScale;
 
   // Deep moody arterial void palette: #030001 -> #0b0103 -> #1a0205 -> #2a0308
   let absNormV = clamp(abs(flowV) / max(spanRef, 0.1), 0.0, 1.5);
@@ -236,7 +240,8 @@ fn fs_bg(frag: BgVert) -> @location(0) vec4<f32> {
   let waveHalo = exp(-(waveDx * waveDx) * 0.92 * invWaveSpread);
   let waveDrive = (0.34 + 0.66 * clamp(sysWave, 0.0, 1.35)) * clamp(pulseStr * 0.75, 0.35, 1.45);
   let centerWeight = 0.24 + 0.76 * axisGlow;
-  let waveBand = (waveTight * 0.85 + waveHalo * 0.30) * waveDrive * centerWeight;
+  let waveCrestW = mix(0.28, 0.85, detailFade);
+  let waveBand = (waveTight * waveCrestW + waveHalo * 0.34) * waveDrive * centerWeight;
   baseBg = baseBg + vec3<f32>(0.21, 0.011, 0.024) * waveBand;
 
   // Faint secondary diastolic echo trailing the main crest
@@ -246,31 +251,32 @@ fn fs_bg(frag: BgVert) -> @location(0) vec4<f32> {
   baseBg = baseBg + vec3<f32>(0.11, 0.006, 0.014) * echoBand;
 
   // Layered plasma streamline ribbons rotated with flowU / flowV
-  let svA = flowV * 11.5 + sin(flowU * 2.5 - flowShift * 1.7) * 0.68;
-  let streamA = pow(max(0.5 + 0.5 * sin(svA + flowU * 0.85 - flowShift * 1.25), 0.0), 5.0);
-  let svB = flowV * 23.0 - cos(flowU * 3.9 - flowShift * 2.5) * 0.52;
-  let streamB = pow(max(0.5 + 0.5 * sin(svB + flowShift * 0.65), 0.0), 7.0);
-  let svC = flowV * 5.4 + sin(flowU * 1.45 - flowShift * 0.95) * 0.88;
-  let streamC = pow(max(0.5 + 0.5 * cos(svC - flowU * 0.32), 0.0), 4.0);
+  let shiftNorm = flowShift / vScale;
+  let svA = vNorm * 11.5 + sin(uNorm * 2.5 - shiftNorm * 1.7) * 0.68;
+  let streamA = pow(max(0.5 + 0.5 * sin(svA + uNorm * 0.85 - shiftNorm * 1.25), 0.0), 5.0);
+  let svB = vNorm * 23.0 - cos(uNorm * 3.9 - shiftNorm * 2.5) * 0.52;
+  let streamB = pow(max(0.5 + 0.5 * sin(svB + shiftNorm * 0.65), 0.0), 7.0);
+  let svC = vNorm * 5.4 + sin(uNorm * 1.45 - shiftNorm * 0.95) * 0.88;
+  let streamC = pow(max(0.5 + 0.5 * cos(svC - uNorm * 0.32), 0.0), 4.0);
 
   let streakMix = (streamA * 0.48 + streamB * 0.24 + streamC * 0.30) * (0.30 + 0.70 * axisGlow);
   let streakCol = vec3<f32>(0.26, 0.014, 0.032) * (0.42 + 0.62 * sysWave + 0.68 * waveBand);
-  baseBg = baseBg + streakCol * streakMix * 0.42;
+  baseBg = baseBg + streakCol * streakMix * 0.42 * detailFade;
 
   // Subtle deep-plasma drifting micro bokeh
-  let cellGrid = vec2<f32>(flowU, flowV) * 14.0 - vec2<f32>(flowShift * 3.1, 0.0);
+  let cellGrid = vec2<f32>(uNorm, vNorm) * 14.0 - vec2<f32>(shiftNorm * 3.1, 0.0);
   let gCell = floor(cellGrid);
   let gLoc = fract(cellGrid) - 0.5;
   let gRnd = bgHash21(gCell);
   let bokeh = smoothstep(0.28, 0.04, length(gLoc)) * step(0.84, gRnd);
-  baseBg = baseBg + vec3<f32>(0.18, 0.010, 0.022) * bokeh * axisGlow * 0.16;
+  baseBg = baseBg + vec3<f32>(0.18, 0.010, 0.022) * bokeh * axisGlow * 0.16 * detailFade;
 
   // Endothelial vessel walls (darker & slower edges)
-  let lumenMask = smoothstep(-0.048, 0.095, wallDist);
-  let wallDepth = clamp(-wallDist / 0.24, 0.0, 1.0);
-  let fiberA = 0.5 + 0.5 * sin(flowU * 14.0 - flowShift * 0.75 + wallDist * 46.0);
-  let fiberB = 0.5 + 0.5 * cos(flowU * 29.0 + wallDist * 72.0);
-  let ridgeVal = fiberA * 0.65 + fiberB * 0.35;
+  let lumenMask = smoothstep(-0.048 - 0.08 * (1.0 - detailFade), 0.095 + 0.14 * (1.0 - detailFade), wallDistNorm);
+  let wallDepth = clamp(-wallDistNorm / 0.24, 0.0, 1.0);
+  let fiberA = 0.5 + 0.5 * sin(uNorm * 14.0 - shiftNorm * 0.75 + wallDistNorm * 46.0);
+  let fiberB = 0.5 + 0.5 * cos(uNorm * 29.0 + wallDistNorm * 72.0);
+  let ridgeVal = mix(0.5, fiberA * 0.65 + fiberB * 0.35, detailFade);
 
   let wallDark = vec3<f32>(0.016, 0.001, 0.004);
   let wallMid = vec3<f32>(0.088, 0.005, 0.014);
@@ -278,11 +284,11 @@ fn fs_bg(frag: BgVert) -> @location(0) vec4<f32> {
   var wallCol = mix(wallMid, wallDark, smoothstep(0.0, 0.85, wallDepth));
   wallCol = wallCol * (0.70 + 0.46 * ridgeVal);
 
-  let rimDelta = (wallDist - 0.012) / 0.052;
+  let rimDelta = (wallDistNorm - 0.012) / mix(0.11, 0.052, detailFade);
   let rimBand = exp(-(rimDelta * rimDelta));
   let wetSheen = rimBand * (0.30 + 0.38 * ridgeVal + 0.58 * waveBand + 0.22 * sysWave);
   var finalBg = mix(wallCol, baseBg, lumenMask);
-  finalBg = finalBg + wallRim * wetSheen * 0.40;
+  finalBg = finalBg + wallRim * wetSheen * mix(0.14, 0.40, detailFade);
 
   return vec4<f32>(clamp(finalBg, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
@@ -432,7 +438,8 @@ fn fs_cell(frag: CellVert) -> @location(0) vec4<f32> {
   if (pxRad < 4.5 && hoverHit < 0.5 && pinHit < 0.5 && cellRole < 1.5) {
     let rFast = length(frag.localUv);
     if (rFast > 1.08) { discard; }
-    let mFast = 1.0 - smoothstep(0.68, 1.06, rFast);
+    let softInner = mix(0.32, 0.68, smoothstep(1.2, 3.4, pxRad));
+    let mFast = 1.0 - smoothstep(softInner, 1.06, rFast);
     let dimple = mix(0.65, 1.0, smoothstep(0.08, 0.58, rFast));
     let rimHi = vec3<f32>(0.24, 0.025, 0.04) * smoothstep(0.45, 0.88, rFast) * dofShade;
     let baseC = mix(vec3<f32>(0.24, 0.012, 0.024), vec3<f32>(0.54, 0.034, 0.058), cellOxy) * dimple * dofShade + rimHi;
@@ -1637,23 +1644,22 @@ fn cs_step_sph(@builtin(global_invocation_id) gid: vec3<u32>) {
   let lat = x * perpX + y * perpY;
 
   let invHalfLat = 1.0 / max(veinHalfY, 0.2);
-  let waveW = 0.48 * domScale;
-  let waveAlong = -(veinHalfX + 0.10) + (2.0 * veinHalfX + 0.20) * fract(heartPhase);
-  let dWave = along - waveAlong;
-  let waveBand = exp(-(dWave * dWave) / max(waveW * waveW, 0.02)) * sysWave;
+  let wavePhase = along * (3.14159265 / max(veinHalfX, 0.5)) - heartPhase * TWO_PI_C;
+  let waveRipple = (0.5 + 0.5 * cos(wavePhase)) * sysWave * (0.18 / domScale);
 
   let latNorm = clamp(abs(lat) * invHalfLat, 0.0, 1.0);
   let tLat = max(0.0, 1.0 - 0.86 * latNorm * latNorm);
   let profile = max(0.14, tLat * sqrt(tLat));
   let layerSpeed = select(select(0.68, 1.00, zDepth >= 0.33), 1.18, zDepth >= 0.67);
 
-  let localFlux = flowFlux * (0.48 + 1.35 * waveBand) + waveBand * 0.85;
+  let localFlux = flowFlux * (0.86 + 0.28 * sysWave + waveRipple) + sysWave * 0.22 + waveRipple * 0.45;
   let targetSpd = localFlux * flowSpeed * profile * layerSpeed;
   let targetVx = angCos * targetSpd;
   let targetVy = angSin * targetSpd;
 
-  let turbX = sin(y * 5.2 + simTime * 2.1 + zDepth * 4.0) * turbulence * 0.45;
-  let turbY = cos(x * 3.8 - simTime * 1.9 + zDepth * 5.3) * turbulence * 0.45;
+  let turbScale = 1.0 / sqrt(domScale);
+  let turbX = sin(y * 5.2 * turbScale + simTime * 2.1 + zDepth * 4.0) * turbulence * 0.45;
+  let turbY = cos(x * 3.8 * turbScale - simTime * 1.9 + zDepth * 5.3) * turbulence * 0.45;
 
   let signLat = select(-1.0, 1.0, lat >= 0.0);
   var marginLat = 0.0;
@@ -1732,19 +1738,21 @@ fn cs_step_sph(@builtin(global_invocation_id) gid: vec3<u32>) {
   oxy = clamp(oxy - dt * 0.008, 0.68, 0.995);
   let boundX = veinHalfX + rad + 0.05;
   let boundY = veinHalfY + rad + 0.05;
+  let spanX = 2.0 * boundX;
+  let spanY = 2.0 * boundY;
   var wrapped = false;
   if (nx > boundX) {
-    nx = -boundX + compRand(idx * 13u + u32(simTime * 120.0)) * 0.04;
+    nx = clamp(nx - spanX, -boundX, boundX);
     wrapped = true;
   } else if (nx < -boundX) {
-    nx = boundX - compRand(idx * 13u + u32(simTime * 120.0)) * 0.04;
+    nx = clamp(nx + spanX, -boundX, boundX);
     wrapped = true;
   }
   if (ny > boundY) {
-    ny = -boundY + compRand(idx * 17u + u32(simTime * 120.0)) * 0.04;
+    ny = clamp(ny - spanY, -boundY, boundY);
     wrapped = true;
   } else if (ny < -boundY) {
-    ny = boundY - compRand(idx * 17u + u32(simTime * 120.0)) * 0.04;
+    ny = clamp(ny + spanY, -boundY, boundY);
     wrapped = true;
   }
   if (wrapped) {
