@@ -49,7 +49,7 @@ function getSkyLevels() {
 }
 
 const SPARKLINE_SAMPLES = 96;
-const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+const MONO_FONT = '"OpenMono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
 
 const CUE_COLORS = Object.freeze({
   SIREN: '#ff4dc4',

@@ -14,7 +14,7 @@ import {
 import { EcsWorldExplorer } from './ecs_explorer.js';
 
 const STYLE_ID = 'matrix-dp-styles';
-const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+const MONO_FONT = '"OpenMono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
 const SPARKLINE_SAMPLES = 96;
 
 function fmt(v, d = 2) {

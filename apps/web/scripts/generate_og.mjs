@@ -12,6 +12,7 @@ const WEB_DIR = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(WEB_DIR, 'public');
 const WASM_PATH = path.join(PUBLIC_DIR, 'artery.wasm');
 const LOGO_PATH = path.join(PUBLIC_DIR, 'logo.svg');
+const FONTS_DIR = path.join(PUBLIC_DIR, 'fonts');
 const OUT_PATH = path.join(PUBLIC_DIR, 'og.png');
 
 const WIDTH = 1200;
@@ -215,19 +216,46 @@ function buildHtml(data, logoSvg) {
     /<svg\b/,
     '<svg class="logo" width="84" height="84" aria-hidden="true"',
   );
+  const fontRegular = pathToFileURL(path.join(FONTS_DIR, 'OpenMonoKinky-Regular.woff2')).href;
+  const fontMedium = pathToFileURL(path.join(FONTS_DIR, 'OpenMonoKinky-Medium.woff2')).href;
+  const fontBold = pathToFileURL(path.join(FONTS_DIR, 'OpenMonoKinky-Bold.woff2')).href;
 
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <style>
+  @font-face {
+    font-family: "OpenMono";
+    src: url("${fontRegular}") format("woff2");
+    font-weight: 400;
+    font-stretch: 100%;
+    font-style: normal;
+    font-display: block;
+  }
+  @font-face {
+    font-family: "OpenMono";
+    src: url("${fontMedium}") format("woff2");
+    font-weight: 500;
+    font-stretch: 100%;
+    font-style: normal;
+    font-display: block;
+  }
+  @font-face {
+    font-family: "OpenMono";
+    src: url("${fontBold}") format("woff2");
+    font-weight: 700;
+    font-stretch: 100%;
+    font-style: normal;
+    font-display: block;
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     width: ${WIDTH}px;
     height: ${HEIGHT}px;
     overflow: hidden;
     background: #030001;
-    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: "OpenMono", ui-monospace, monospace;
     color: #fff3f4;
     -webkit-font-smoothing: antialiased;
   }
@@ -277,14 +305,14 @@ function buildHtml(data, logoSvg) {
   }
   h1 {
     font-size: 96px;
-    font-weight: 720;
+    font-weight: 700;
     letter-spacing: -0.045em;
     line-height: 0.92;
     color: #fff4f5;
     text-shadow: 0 8px 34px rgba(0, 0, 0, 0.72);
   }
   .version {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-family: "OpenMono", ui-monospace, monospace;
     font-size: 18px;
     font-weight: 500;
     letter-spacing: 0.04em;
@@ -296,10 +324,10 @@ function buildHtml(data, logoSvg) {
     transform: translateY(-6px);
   }
   .subtitle {
-    font-size: 29px;
-    font-weight: 450;
-    line-height: 1.28;
-    letter-spacing: -0.015em;
+    font-size: 25px;
+    font-weight: 400;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
     color: rgba(255, 224, 227, 0.92);
     white-space: nowrap;
     text-shadow: 0 4px 22px rgba(0, 0, 0, 0.68);

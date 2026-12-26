@@ -81,7 +81,7 @@ const SYSTEM_META = [
   { key: 'ring', name: 'RollbackRing', color: '#38f29c' },
 ];
 
-const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+const MONO_FONT = '"OpenMono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
 const TWO_PI = Math.PI * 2;
 
 // Reusable scratch buffer for 64x64 occupancy counting (zero steady-state alloc)

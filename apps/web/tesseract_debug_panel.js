@@ -12,7 +12,7 @@ import {
 import { EcsWorldExplorer } from './ecs_explorer.js';
 
 const STYLE_ID = 'tess-dp-styles';
-const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+const MONO_FONT = '"OpenMono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
 const SPARKLINE_SAMPLES = 96;
 
 const DEFAULT_SCRIPT_SLOTS = [

@@ -4,7 +4,7 @@
 import { createWasmEcsBridge, EcsWorldExplorer } from './ecs_explorer.js';
 
 const STYLE_ID = 'artery-dp-styles';
-const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+const MONO_FONT = '"OpenMono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
 const DEFAULT_HEIGHT = 280;
 const MIN_HEIGHT = 180;
 const MAX_HEIGHT_RATIO = 0.76;

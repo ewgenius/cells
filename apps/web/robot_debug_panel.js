@@ -16,7 +16,7 @@ import {
 import { EcsWorldExplorer } from './ecs_explorer.js';
 
 const STYLE_ID = 'robot-dp-styles';
-const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+const MONO_FONT = '"OpenMono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
 const RAD2DEG = 180 / Math.PI;
 const SPARKLINE_SAMPLES = 96;
 

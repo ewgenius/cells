@@ -25,7 +25,7 @@ const CSS = /* css */ `
   overflow: hidden;
   background: var(--ee-bg);
   color: var(--ee-ink);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: "OpenMono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 10px;
   line-height: 1.35;
   box-sizing: border-box;

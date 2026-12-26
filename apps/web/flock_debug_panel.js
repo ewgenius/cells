@@ -8,7 +8,7 @@ import { EcsWorldExplorer } from './ecs_explorer.js';
 const BIRD_STRIDE = 12;
 const FISH_STRIDE = 8;
 const SPARKLINE_SAMPLES = 96;
-const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+const MONO_FONT = '"OpenMono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
 
 const STATE_NAMES = ['FLYING', 'PERCHED', 'BURST'];
 
