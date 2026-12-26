@@ -1,0 +1,246 @@
+namespace plasmascript
+
+priv fn has_inst(code: Vec<Inst>, op: Op, a: i32, b: i32) -> bool {
+    for i in 0u64..code.len() {
+        let inst = code[i]
+        if (inst.op == op && inst.a == a && inst.b == b) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_op(code: Vec<Inst>, op: Op) -> bool {
+    for i in 0u64..code.len() {
+        if (code[i].op == op) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn assert_all_jumps_patched(code: Vec<Inst>) {
+    for i in 0u64..code.len() {
+        let inst = code[i]
+        if (inst.op == Op.Jump || inst.op == Op.JumpIfFalse || inst.op == Op.JumpIfTrue) {
+            assert inst.a >= 0
+            assert inst.a.to_u64() <= code.len()
+        }
+    }
+}
+
+priv fn expect_compile_err(src: str) -> ScriptError {
+    let res = try {
+        let s = compile_source(1u32, "err_test", src)?
+        return ScriptError.Ecs { msg: "expected error, compiled ${s.funcs.len()} funcs" }
+    } catch {
+        e => e,
+    }
+    res
+}
+
+test "lexer: comments, strings, escapes, numbers, and operators" {
+    let src = "// line comment\n"
+    let s2 = "let x = 1.5e2 /* block\ncomment */ + 'hi\\n' === \"a\\\"b\" && x++ || y-- !== 0"
+    let full = "$src$s2"
+    let toks = lex_source(full) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert toks[0].kind == TokenKind.KwLet
+    assert toks[0].line == 2u32
+    assert toks[0].has_newline_before
+    assert toks[1].kind == TokenKind.Ident
+    assert toks[1].lexeme == "x"
+    assert toks[2].kind == TokenKind.Eq
+    assert toks[3].kind == TokenKind.Num
+    assert toks[3].num_val == 150.0
+    assert toks[4].kind == TokenKind.Plus
+    assert toks[5].kind == TokenKind.Str
+    assert toks[5].lexeme == "hi\n"
+    assert toks[6].kind == TokenKind.EqEqEq
+    assert toks[7].kind == TokenKind.Str
+    assert toks[7].lexeme == "a\"b"
+    assert toks[8].kind == TokenKind.AmpAmp
+    assert toks[9].kind == TokenKind.Ident
+    assert toks[10].kind == TokenKind.PlusPlus
+    assert toks[11].kind == TokenKind.PipePipe
+    assert toks[12].kind == TokenKind.Ident
+    assert toks[13].kind == TokenKind.MinusMinus
+    assert toks[14].kind == TokenKind.BangEqEq
+    assert toks[15].kind == TokenKind.Num
+    assert toks[16].kind == TokenKind.Eof
+}
+
+test "lexer: rejects unterminated string and block comment" {
+    let bad_str = try {
+        let _ = lex_source("\"unterminated")?
+        false
+    } catch {
+        ScriptError.Lex { .. } => true,
+        err => {
+            let _ = err
+            false
+        },
+    }
+    assert bad_str
+
+    let bad_comment = try {
+        let _ = lex_source("/* oops")?
+        false
+    } catch {
+        ScriptError.Lex { .. } => true,
+        err => {
+            let _ = err
+            false
+        },
+    }
+    assert bad_comment
+}
+
+test "compiler: hooks, aliases, interval config, and implicit onTick" {
+    let src = "export const interval = 12\nexport function onSpawn(ctx) {}\nexport async function onTick(ctx) { await ctx.waitTicks(3) }\nfunction every(ctx) {}\nfunction onDespawn(ctx) {}\nfunction onAdd(ctx) {}\nfunction onChange(ctx) {}\nfunction onRemove(ctx) {}\nfunction onEnable(ctx) {}\nfunction onDisable(ctx) {}\nfunction onEvent(ctx) {}\n"
+    let sc = compile_source(7u32, "hooks.js", src) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert sc.id == 7u32
+    assert sc.interval_ticks == 12u32
+    assert sc.funcs.len() == 10u64
+    assert sc.has_hook(HOOK_SPAWN)
+    assert sc.has_hook(HOOK_TICK)
+    assert sc.has_hook(HOOK_EVERY)
+    assert sc.has_hook(HOOK_DESPAWN)
+    assert sc.has_hook(HOOK_ADD)
+    assert sc.has_hook(HOOK_CHANGE)
+    assert sc.has_hook(HOOK_REMOVE)
+    assert sc.has_hook(HOOK_ENABLE)
+    assert sc.has_hook(HOOK_DISABLE)
+    assert sc.has_hook(HOOK_EVENT)
+    assert sc.hook_func(HOOK_SLOT_SPAWN) == 0
+    assert sc.hook_func(HOOK_SLOT_TICK) == 1
+    assert sc.hook_func(HOOK_SLOT_EVERY) == 2
+    assert sc.funcs[1].is_async
+    assert has_inst(sc.funcs[1].code, Op.AwaitHost, HOST_WAIT_TICKS, 1)
+
+    let implicit = compile_source(8u32, "implicit.js", "ctx.set(\"hp\", 42)") catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert implicit.interval_ticks == 30u32
+    assert implicit.funcs.len() == 1u64
+    assert implicit.has_hook(HOOK_TICK)
+    assert implicit.hook_func(HOOK_SLOT_TICK) == 0
+    assert has_inst(implicit.funcs[0].code, Op.CallHost, HOST_SET, 2)
+    let n = implicit.funcs[0].code.len()
+    assert implicit.funcs[0].code[n - 2u64].op == Op.PushUndef
+    assert implicit.funcs[0].code[n - 1u64].op == Op.Return
+
+    let every_cfg = compile_source(9u32, "every.js", "const EVERY = 5\nexport function onEvery(ctx) {}") catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert every_cfg.interval_ticks == 5u32
+    assert every_cfg.has_hook(HOOK_EVERY)
+}
+
+test "compiler: precedence, short-circuit, ternary, loops, and jump patching" {
+    let src = "export function onTick(ctx) {\n  let a = 1 + 2 * 3\n  let b = a > 5 && ctx.has(\"x\") || false\n  let c = b ? 10 : 20\n  for (let i = 0; i < c; i++) {\n    if (i == 2) continue\n    if (i == 5) break\n    ctx.log(i)\n  }\n}\n"
+    let sc = compile_source(1u32, "ctrl.js", src) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let code = sc.funcs[0].code
+    assert_all_jumps_patched(code)
+    assert has_op(code, Op.Mul)
+    assert has_op(code, Op.Add)
+    assert has_op(code, Op.Gt)
+    assert has_op(code, Op.Dup)
+    assert has_op(code, Op.JumpIfFalse)
+    assert has_op(code, Op.JumpIfTrue)
+    assert has_op(code, Op.Eq)
+    assert has_inst(code, Op.CallHost, HOST_HAS, 1)
+    assert has_inst(code, Op.CallHost, HOST_LOG, 1)
+    assert has_op(code, Op.Pop)
+}
+
+test "compiler: host API, Math intrinsics, helper CallFunc, arrays, and objects" {
+    let src = "const BONUS = 4\nfunction addBonus(x) { return x + BONUS }\nexport async function onTick(ctx) {\n  let me = ctx.self\n  let t = ctx.tick\n  let d = ctx.dt\n  let hp = addBonus(ctx.get(\"hp\"))\n  let other = ctx.getOf(me, \"hp\")\n  let h1 = ctx.has(\"alive\")\n  let h2 = ctx.hasOf(me, \"alive\")\n  ctx.set(\"hp\", Math.clamp(hp, 0, 100))\n  ctx.setOf(me, \"hp\", Math.abs(other - d))\n  ctx.addTag(\"hot\")\n  ctx.remove(\"cold\")\n  let v1 = ctx.varGet(\"k\")\n  let v2 = ctx.varGet(\"k\", 9)\n  ctx.varSet(\"k\", Math.max(v1, v2))\n  ctx.emit(\"hit\")\n  ctx.emit(\"hit\", me, t)\n  ctx.call(\"ping\", me, h1, h2)\n  let arr = [1, 2, 3]\n  arr[0] += 5\n  let obj = { a: arr[0], \"b\": Math.floor(Math.sqrt(16)) }\n  obj.a = obj.a + 1\n  await ctx.waitEvent(\"go\")\n  ctx.despawnOf(me)\n  ctx.despawn()\n}\n"
+    let sc = compile_source(2u32, "api.js", src) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert sc.funcs.len() == 2u64
+    let code = sc.funcs[1].code
+    assert_all_jumps_patched(code)
+    assert has_inst(code, Op.CallFunc, 0, 1)
+    assert has_inst(code, Op.CallHost, HOST_SELF, 0)
+    assert has_inst(code, Op.CallHost, HOST_TICK, 0)
+    assert has_inst(code, Op.CallHost, HOST_DT, 0)
+    assert has_inst(code, Op.CallHost, HOST_GET, 1)
+    assert has_inst(code, Op.CallHost, HOST_GET_OF, 2)
+    assert has_inst(code, Op.CallHost, HOST_HAS, 1)
+    assert has_inst(code, Op.CallHost, HOST_HAS_OF, 2)
+    assert has_inst(code, Op.CallHost, HOST_SET, 2)
+    assert has_inst(code, Op.CallHost, HOST_SET_OF, 3)
+    assert has_inst(code, Op.CallHost, HOST_ADD_TAG, 1)
+    assert has_inst(code, Op.CallHost, HOST_REMOVE, 1)
+    assert has_inst(code, Op.CallHost, HOST_VAR_GET, 1)
+    assert has_inst(code, Op.CallHost, HOST_VAR_GET, 2)
+    assert has_inst(code, Op.CallHost, HOST_VAR_SET, 2)
+    assert has_inst(code, Op.CallHost, HOST_EMIT, 1)
+    assert has_inst(code, Op.CallHost, HOST_EMIT, 3)
+    assert has_inst(code, Op.CallHost, HOST_CALL, 4)
+    assert has_inst(code, Op.CallHost, HOST_DESPAWN_OF, 1)
+    assert has_inst(code, Op.CallHost, HOST_DESPAWN, 0)
+    assert has_inst(code, Op.AwaitHost, HOST_WAIT_EVENT, 1)
+    assert has_inst(code, Op.CallMath, MATH_CLAMP, 3)
+    assert has_inst(code, Op.CallMath, MATH_ABS, 1)
+    assert has_inst(code, Op.CallMath, MATH_MAX, 2)
+    assert has_inst(code, Op.CallMath, MATH_FLOOR, 1)
+    assert has_inst(code, Op.CallMath, MATH_SQRT, 1)
+    assert has_inst(code, Op.NewArr, 3, 0)
+    assert has_inst(code, Op.NewObj, 2, 0)
+    assert has_op(code, Op.GetIndex)
+    assert has_op(code, Op.SetIndex)
+    assert has_op(code, Op.GetProp)
+    assert has_op(code, Op.SetProp)
+}
+
+test "compiler: rejects invalid await, undefined vars, bad targets, and bad arity" {
+    let e1 = expect_compile_err("export function onTick(ctx) { await ctx.waitTicks(2) }")
+    assert e1 is ScriptError.Compile { .. }
+
+    let e2 = expect_compile_err("export async function onTick(ctx) { await ctx.get(\"hp\") }")
+    assert e2 is ScriptError.Compile { .. }
+
+    let e3 = expect_compile_err("export function onTick(ctx) { return missingVar }")
+    assert e3 is ScriptError.Compile { .. }
+
+    let e4 = expect_compile_err("export function onTick(ctx) { 1 = 2 }")
+    assert e4 is ScriptError.Parse { .. }
+
+    let e5 = expect_compile_err("export function onTick(ctx) { ctx.set(\"hp\") }")
+    assert e5 is ScriptError.Compile { .. }
+
+    let e6 = expect_compile_err("export function onTick(ctx) { break }")
+    assert e6 is ScriptError.Compile { .. }
+
+    let e7 = expect_compile_err("function h(a) { return a }\nexport function onTick(ctx) { h(1, 2) }")
+    assert e7 is ScriptError.Compile { .. }
+
+    let e8 = expect_compile_err("export function onTick(ctx) { Math.abs(1, 2) }")
+    assert e8 is ScriptError.Compile { .. }
+}

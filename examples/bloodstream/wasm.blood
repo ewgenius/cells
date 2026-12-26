@@ -308,3 +308,100 @@ pub fn bloodstream_read_telemetry(handle: u64, mut out: [f32]) -> u32 {
     let n = copy_f32_slice(app.planes.telemetry.view_of(), mut out[0u64..cap])
     n
 }
+
+priv fn copy_str_to_slice(src: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(src)
+    let total = bytes.len()
+    if (out.len() == 0u64) {
+        return total.to_u32()
+    }
+    let n = if (total < out.len()) { total } else { out.len() }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_u32()
+}
+
+@export("bloodstream_script_count")
+pub fn bloodstream_script_count(handle: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    app.sim.script_count()
+}
+
+@export("bloodstream_script_set_enabled")
+pub fn bloodstream_script_set_enabled(handle: u64, slot_id: u32, enabled: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    if (app.sim.script_set_enabled(slot_id, enabled != 0u32)) { 1u32 } else { 0u32 }
+}
+
+@export("bloodstream_script_upsert")
+pub fn bloodstream_script_upsert(handle: u64, slot_id: u32, enabled: u32, src: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let text = std.text.from_utf8_slice(src) catch {
+        std.Malformed { .. } => return 0u32,
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    if (app.sim.script_upsert(slot_id, enabled != 0u32, text)) { 1u32 } else { 0u32 }
+}
+
+@export("bloodstream_script_read_source")
+pub fn bloodstream_script_read_source(handle: u64, slot_id: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_read_source(slot_id), mut out)
+}
+
+@export("bloodstream_script_read_status")
+pub fn bloodstream_script_read_status(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    copy_str_to_slice(app.sim.script_status_json(), mut out)
+}
+
+@export("bloodstream_drain_audio_cues")
+pub fn bloodstream_drain_audio_cues(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmApp>(handle, move app) }
+    if (out.len() == 0u64) {
+        return app.sim.peek_audio_cue_len()
+    }
+    let cues = app.sim.drain_audio_cues()
+    let cap = out.len()
+    let n = if (cues.len() < cap) { cues.len() } else { cap }
+    for i in 0..n {
+        out[i] = cues[i]
+    }
+    n.to_u32()
+}

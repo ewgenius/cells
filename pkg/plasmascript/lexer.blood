@@ -1,0 +1,498 @@
+namespace plasmascript
+
+// =============================================================================
+// Token Definitions
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    // Keywords
+    KwExport,
+    KwAsync,
+    KwAwait,
+    KwFunction,
+    KwLet,
+    KwConst,
+    KwVar,
+    KwIf,
+    KwElse,
+    KwWhile,
+    KwFor,
+    KwBreak,
+    KwContinue,
+    KwReturn,
+    KwTrue,
+    KwFalse,
+    KwNull,
+    KwUndefined,
+
+    // Identifiers & Literals
+    Ident,
+    Num,
+    Str,
+
+    // Delimiters
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Dot,
+    Colon,
+    Semicolon,
+    Question,
+
+    // Operators
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    PlusPlus,
+    MinusMinus,
+    Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    EqEq,
+    EqEqEq,
+    BangEq,
+    BangEqEq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    Bang,
+    AmpAmp,
+    PipePipe,
+
+    // End of input
+    Eof,
+}
+
+@derive(Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub lexeme: str
+    pub num_val: f64
+    pub line: u32
+    pub has_newline_before: bool
+}
+
+// =============================================================================
+// Character Classification & Slicing Helpers
+// =============================================================================
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) ||
+    (b >= 65u8 && b <= 90u8) ||
+    b == 95u8 ||
+    b == 36u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+priv fn slice_ascii(src: str, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while (i < end) {
+        b.push_byte(src.byte(i))
+        i += 1u64
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => {
+            // ASCII byte slice from validated lexer bounds; fallback empty preserves non-panicking contract
+            return ""
+        },
+    }
+}
+
+priv fn keyword_kind(word: str) -> TokenKind {
+    match word {
+        "export" => TokenKind.KwExport,
+        "async" => TokenKind.KwAsync,
+        "await" => TokenKind.KwAwait,
+        "function" => TokenKind.KwFunction,
+        "let" => TokenKind.KwLet,
+        "const" => TokenKind.KwConst,
+        "var" => TokenKind.KwVar,
+        "if" => TokenKind.KwIf,
+        "else" => TokenKind.KwElse,
+        "while" => TokenKind.KwWhile,
+        "for" => TokenKind.KwFor,
+        "break" => TokenKind.KwBreak,
+        "continue" => TokenKind.KwContinue,
+        "return" => TokenKind.KwReturn,
+        "true" => TokenKind.KwTrue,
+        "false" => TokenKind.KwFalse,
+        "null" => TokenKind.KwNull,
+        "undefined" => TokenKind.KwUndefined,
+        _ => TokenKind.Ident,
+    }
+}
+
+priv fn push_tok(
+    mut out: Vec<Token>,
+    kind: TokenKind,
+    lexeme: str,
+    num_val: f64,
+    line: u32,
+    nl_before: bool,
+) {
+    out.push(Token {
+        kind,
+        lexeme: lexeme.clone(),
+        num_val,
+        line,
+        has_newline_before: nl_before,
+    })
+}
+
+priv fn lex_string(src: str, start: u64, quote: u8, start_line: u32) -> (str, u64) fails { ScriptError } {
+    let n = src.len()
+    let i: u64 = start + 1u64
+    let buf = std.bytes.Bytes.new()
+    while (i < n) {
+        let ch = src.byte(i)
+        if (ch == quote) {
+            let text = buf.to_str() catch {
+                std.Malformed { .. } => fail ScriptError.Lex {
+                    line: start_line,
+                    msg: "invalid utf-8 in string literal",
+                },
+            }
+            return (text, i + 1u64)
+        }
+        if (ch == 10u8 || ch == 13u8) {
+            fail ScriptError.Lex {
+                line: start_line,
+                msg: "unterminated string literal",
+            }
+        }
+        if (ch == 92u8) {
+            if (i + 1u64 >= n) {
+                fail ScriptError.Lex {
+                    line: start_line,
+                    msg: "unterminated string escape",
+                }
+            }
+            let esc = src.byte(i + 1u64)
+            let decoded = match esc {
+                110u8 => 10u8,
+                116u8 => 9u8,
+                114u8 => 13u8,
+                92u8 => 92u8,
+                34u8 => 34u8,
+                39u8 => 39u8,
+                48u8 => 0u8,
+                _ => esc,
+            }
+            buf.push_byte(decoded)
+            i += 2u64
+        } else {
+            buf.push_byte(ch)
+            i += 1u64
+        }
+    }
+    fail ScriptError.Lex {
+        line: start_line,
+        msg: "unterminated string literal",
+    }
+}
+
+priv fn lex_number(src: str, start: u64, line: u32) -> (str, f64, u64) fails { ScriptError } {
+    let n = src.len()
+    let i: u64 = start
+    while (i < n && is_digit(src.byte(i))) {
+        i += 1u64
+    }
+    if (i < n && src.byte(i) == 46u8) {
+        if (i + 1u64 < n && is_digit(src.byte(i + 1u64))) {
+            i += 1u64
+            while (i < n && is_digit(src.byte(i))) {
+                i += 1u64
+            }
+        }
+    }
+    if (i < n && (src.byte(i) == 101u8 || src.byte(i) == 69u8)) {
+        let exp_pos = i + 1u64
+        let j: u64 = exp_pos
+        if (j < n && (src.byte(j) == 43u8 || src.byte(j) == 45u8)) {
+            j += 1u64
+        }
+        if (j < n && is_digit(src.byte(j))) {
+            i = j
+            while (i < n && is_digit(src.byte(i))) {
+                i += 1u64
+            }
+        }
+    }
+    let raw = slice_ascii(src, start, i)
+    let text = if (src.byte(start) == 46u8) { "0$raw" } else { raw }
+    let val = std.num.parse_f64(text) catch {
+        std.Malformed { .. } => fail ScriptError.Lex {
+            line,
+            msg: "invalid number literal '$text'",
+        },
+    }
+    (text, val, i)
+}
+
+// =============================================================================
+// Public Lexer Entry Point
+// =============================================================================
+
+/// Tokenizes PlasmaScript source text into a flat token stream with line numbers
+/// and newline-boundary flags for optional semicolon handling.
+pub fn lex_source(src: str) -> Vec<Token> fails { ScriptError } {
+    let out: Vec<Token> = Vec.new()
+    let n = src.len()
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    let nl_before: bool = false
+
+    while (i < n) {
+        let ch = src.byte(i)
+
+        // Spaces & tabs
+        if (ch == 32u8 || ch == 9u8) {
+            i += 1u64
+            continue
+        }
+
+        // Line endings (\n, \r, \r\n)
+        if (ch == 10u8) {
+            line += 1u32
+            nl_before = true
+            i += 1u64
+            continue
+        }
+        if (ch == 13u8) {
+            line += 1u32
+            nl_before = true
+            if (i + 1u64 < n && src.byte(i + 1u64) == 10u8) {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+
+        // Comments: line (//) and block (/* ... */)
+        if (ch == 47u8 && i + 1u64 < n) {
+            let next = src.byte(i + 1u64)
+            if (next == 47u8) {
+                i += 2u64
+                while (i < n && src.byte(i) != 10u8 && src.byte(i) != 13u8) {
+                    i += 1u64
+                }
+                continue
+            }
+            if (next == 42u8) {
+                let start_line = line
+                i += 2u64
+                let closed: bool = false
+                while (i + 1u64 < n) {
+                    let c0 = src.byte(i)
+                    let c1 = src.byte(i + 1u64)
+                    if (c0 == 42u8 && c1 == 47u8) {
+                        i += 2u64
+                        closed = true
+                        break
+                    }
+                    if (c0 == 10u8) {
+                        line += 1u32
+                        nl_before = true
+                        i += 1u64
+                    } else if (c0 == 13u8) {
+                        line += 1u32
+                        nl_before = true
+                        if (c1 == 10u8) {
+                            i += 2u64
+                        } else {
+                            i += 1u64
+                        }
+                    } else {
+                        i += 1u64
+                    }
+                }
+                if (!closed) {
+                    fail ScriptError.Lex {
+                        line: start_line,
+                        msg: "unterminated block comment",
+                    }
+                }
+                continue
+            }
+        }
+
+        // String literals ('...' or "...")
+        if (ch == 34u8 || ch == 39u8) {
+            let (text, next_i) = lex_string(src, i, ch, line)?
+            push_tok(mut out, TokenKind.Str, text, 0.0, line, nl_before)
+            nl_before = false
+            i = next_i
+            continue
+        }
+
+        // Numeric literals (including leading .5)
+        if (is_digit(ch) || (ch == 46u8 && i + 1u64 < n && is_digit(src.byte(i + 1u64)))) {
+            let (text, val, next_i) = lex_number(src, i, line)?
+            push_tok(mut out, TokenKind.Num, text, val, line, nl_before)
+            nl_before = false
+            i = next_i
+            continue
+        }
+
+        // Identifiers & keywords
+        if (is_ident_start(ch)) {
+            let start = i
+            i += 1u64
+            while (i < n && is_ident_cont(src.byte(i))) {
+                i += 1u64
+            }
+            let word = slice_ascii(src, start, i)
+            let kind = keyword_kind(word)
+            push_tok(mut out, kind, word, 0.0, line, nl_before)
+            nl_before = false
+            continue
+        }
+
+        // 3-character operators: ===, !==
+        if (i + 2u64 < n) {
+            let b1 = src.byte(i + 1u64)
+            let b2 = src.byte(i + 2u64)
+            if (ch == 61u8 && b1 == 61u8 && b2 == 61u8) {
+                push_tok(mut out, TokenKind.EqEqEq, "===", 0.0, line, nl_before)
+                nl_before = false
+                i += 3u64
+                continue
+            }
+            if (ch == 33u8 && b1 == 61u8 && b2 == 61u8) {
+                push_tok(mut out, TokenKind.BangEqEq, "!==", 0.0, line, nl_before)
+                nl_before = false
+                i += 3u64
+                continue
+            }
+        }
+
+        // 2-character operators
+        if (i + 1u64 < n) {
+            let b1 = src.byte(i + 1u64)
+            if (ch == 61u8 && b1 == 61u8) {
+                push_tok(mut out, TokenKind.EqEq, "==", 0.0, line, nl_before)
+                nl_before = false
+                i += 2u64
+                continue
+            }
+            if (ch == 33u8 && b1 == 61u8) {
+                push_tok(mut out, TokenKind.BangEq, "!=", 0.0, line, nl_before)
+                nl_before = false
+                i += 2u64
+                continue
+            }
+            if (ch == 60u8 && b1 == 61u8) {
+                push_tok(mut out, TokenKind.Lte, "<=", 0.0, line, nl_before)
+                nl_before = false
+                i += 2u64
+                continue
+            }
+            if (ch == 62u8 && b1 == 61u8) {
+                push_tok(mut out, TokenKind.Gte, ">=", 0.0, line, nl_before)
+                nl_before = false
+                i += 2u64
+                continue
+            }
+            if (ch == 38u8 && b1 == 38u8) {
+                push_tok(mut out, TokenKind.AmpAmp, "&&", 0.0, line, nl_before)
+                nl_before = false
+                i += 2u64
+                continue
+            }
+            if (ch == 124u8 && b1 == 124u8) {
+                push_tok(mut out, TokenKind.PipePipe, "||", 0.0, line, nl_before)
+                nl_before = false
+                i += 2u64
+                continue
+            }
+            if (ch == 43u8 && b1 == 61u8) {
+                push_tok(mut out, TokenKind.PlusEq, "+=", 0.0, line, nl_before)
+                nl_before = false
+                i += 2u64
+                continue
+            }
+            if (ch == 45u8 && b1 == 61u8) {
+                push_tok(mut out, TokenKind.MinusEq, "-=", 0.0, line, nl_before)
+                nl_before = false
+                i += 2u64
+                continue
+            }
+            if (ch == 42u8 && b1 == 61u8) {
+                push_tok(mut out, TokenKind.StarEq, "*=", 0.0, line, nl_before)
+                nl_before = false
+                i += 2u64
+                continue
+            }
+            if (ch == 47u8 && b1 == 61u8) {
+                push_tok(mut out, TokenKind.SlashEq, "/=", 0.0, line, nl_before)
+                nl_before = false
+                i += 2u64
+                continue
+            }
+            if (ch == 43u8 && b1 == 43u8) {
+                push_tok(mut out, TokenKind.PlusPlus, "++", 0.0, line, nl_before)
+                nl_before = false
+                i += 2u64
+                continue
+            }
+            if (ch == 45u8 && b1 == 45u8) {
+                push_tok(mut out, TokenKind.MinusMinus, "--", 0.0, line, nl_before)
+                nl_before = false
+                i += 2u64
+                continue
+            }
+        }
+
+        // 1-character punctuation & operators
+        match ch {
+            40u8 => push_tok(mut out, TokenKind.LParen, "(", 0.0, line, nl_before),
+            41u8 => push_tok(mut out, TokenKind.RParen, ")", 0.0, line, nl_before),
+            123u8 => push_tok(mut out, TokenKind.LBrace, "{", 0.0, line, nl_before),
+            125u8 => push_tok(mut out, TokenKind.RBrace, "}", 0.0, line, nl_before),
+            91u8 => push_tok(mut out, TokenKind.LBracket, "[", 0.0, line, nl_before),
+            93u8 => push_tok(mut out, TokenKind.RBracket, "]", 0.0, line, nl_before),
+            44u8 => push_tok(mut out, TokenKind.Comma, ",", 0.0, line, nl_before),
+            46u8 => push_tok(mut out, TokenKind.Dot, ".", 0.0, line, nl_before),
+            58u8 => push_tok(mut out, TokenKind.Colon, ":", 0.0, line, nl_before),
+            59u8 => push_tok(mut out, TokenKind.Semicolon, ";", 0.0, line, nl_before),
+            63u8 => push_tok(mut out, TokenKind.Question, "?", 0.0, line, nl_before),
+            43u8 => push_tok(mut out, TokenKind.Plus, "+", 0.0, line, nl_before),
+            45u8 => push_tok(mut out, TokenKind.Minus, "-", 0.0, line, nl_before),
+            42u8 => push_tok(mut out, TokenKind.Star, "*", 0.0, line, nl_before),
+            47u8 => push_tok(mut out, TokenKind.Slash, "/", 0.0, line, nl_before),
+            37u8 => push_tok(mut out, TokenKind.Percent, "%", 0.0, line, nl_before),
+            61u8 => push_tok(mut out, TokenKind.Eq, "=", 0.0, line, nl_before),
+            60u8 => push_tok(mut out, TokenKind.Lt, "<", 0.0, line, nl_before),
+            62u8 => push_tok(mut out, TokenKind.Gt, ">", 0.0, line, nl_before),
+            33u8 => push_tok(mut out, TokenKind.Bang, "!", 0.0, line, nl_before),
+            _ => fail ScriptError.Lex {
+                line,
+                msg: "unexpected character (byte $ch)",
+            },
+        }
+        nl_before = false
+        i += 1u64
+    }
+
+    push_tok(mut out, TokenKind.Eof, "", 0.0, line, nl_before)
+    out
+}

@@ -1,0 +1,757 @@
+namespace plasmascript
+
+/// Result of executing or resuming a PlasmaScript bytecode function.
+pub enum VmOutcome {
+    Done { value: Val, steps: u32 },
+    Suspended { fiber: FiberSnapshot, steps: u32 },
+}
+
+/// Per-invocation execution context, persistent vars, entity lookup table, and deferred effects.
+pub struct VmExecCtx {
+    pub self_entity: cells.EntityId
+    pub tick: u64
+    pub dt: f64
+    pub limits: Limits
+    pub vars: Map<str, Val>
+    pub vars_dirty: bool
+    pub effects: Vec<ScriptEffect>
+    pub entity_by_idx: Map<u32, cells.EntityId>
+}
+
+pub fn VmExecCtx.new(
+    self_entity: cells.EntityId,
+    tick: u64,
+    dt: f64,
+    limits: Limits,
+    move vars: Map<str, Val>,
+    move entity_by_idx: Map<u32, cells.EntityId>,
+) -> VmExecCtx {
+    VmExecCtx {
+        self_entity,
+        tick,
+        dt,
+        limits,
+        vars,
+        vars_dirty: false,
+        effects: [],
+        entity_by_idx,
+    }
+}
+
+priv struct Frame {
+    func_idx: u32
+    pc: u32
+    locals: Vec<Val>
+    stack_base: u64
+}
+
+priv struct VmHeap {
+    arrays: Vec<Vec<Val>>
+    objects: Vec<Map<str, Val>>
+    items: u32
+}
+
+priv fn VmHeap.new() -> VmHeap {
+    VmHeap {
+        arrays: [],
+        objects: [],
+        items: 0u32,
+    }
+}
+
+priv fn heap_charge(mut heap: VmHeap, count: u32, limit: u32) fails { ScriptError } {
+    if (heap.items > limit || count > limit - heap.items) {
+        fail ScriptError.HeapLimit { limit }
+    }
+    heap.items += count
+}
+
+priv fn pop_val(mut stack: Vec<Val>, line: u32) -> Val fails { ScriptError } {
+    if (stack.is_empty()) {
+        fail ScriptError.Runtime { line, msg: "stack underflow" }
+    }
+    stack.pop() catch {
+        std.NotFound { .. } => fail ScriptError.Runtime { line, msg: "stack underflow" },
+    }
+}
+
+priv fn pop_args(mut stack: Vec<Val>, count: i32, line: u32) -> Vec<Val> fails { ScriptError } {
+    if (count < 0) {
+        fail ScriptError.Runtime { line, msg: "negative argument count" }
+    }
+    let n = count.to_u64()
+    if (n > stack.len()) {
+        fail ScriptError.Runtime { line, msg: "stack underflow popping args" }
+    }
+    let start = stack.len() - n
+    let out: Vec<Val> = Vec.with_capacity(n)
+    for i in start..stack.len() {
+        out.push(Val.clone_val(stack[i]))
+    }
+    stack.truncate(start)
+    out
+}
+
+priv fn arg_num(args: Vec<Val>, idx: u64) -> f64 {
+    if (idx < args.len()) { args[idx].to_num() } else { 0.0 }
+}
+
+priv fn arg_str(args: Vec<Val>, idx: u64) -> str {
+    if (idx < args.len()) { args[idx].to_str() } else { "" }
+}
+
+priv fn resolve_entity(ctx: VmExecCtx, v: Val) -> cells.EntityId {
+    let n = v.to_num()
+    if (n < 0.0 || n != n) {
+        return cells.EntityId.null()
+    }
+    ctx.entity_by_idx.lookup(n.to_u32()) ?? cells.EntityId.null()
+}
+
+priv fn const_num(script: CompiledScript, idx: i32, line: u32) -> f64 fails { ScriptError } {
+    if (idx < 0 || idx.to_u64() >= script.const_nums.len()) {
+        fail ScriptError.Runtime { line, msg: "invalid num constant index $idx" }
+    }
+    script.const_nums[idx.to_u64()]
+}
+
+priv fn const_str(script: CompiledScript, idx: i32, line: u32) -> str fails { ScriptError } {
+    if (idx < 0 || idx.to_u64() >= script.const_strs.len()) {
+        fail ScriptError.Runtime { line, msg: "invalid str constant index $idx" }
+    }
+    script.const_strs[idx.to_u64()].clone()
+}
+
+priv fn call_math(op: i32, args: Vec<Val>, line: u32) -> Val fails { ScriptError } {
+    let result = match op {
+        MATH_ABS => std.f64.abs(arg_num(args, 0u64)),
+        MATH_MIN => std.f64.min(arg_num(args, 0u64), arg_num(args, 1u64)),
+        MATH_MAX => std.f64.max(arg_num(args, 0u64), arg_num(args, 1u64)),
+        MATH_FLOOR => std.f64.floor(arg_num(args, 0u64)),
+        MATH_CEIL => std.f64.ceil(arg_num(args, 0u64)),
+        MATH_ROUND => std.f64.round(arg_num(args, 0u64)),
+        MATH_SQRT => {
+            let x = arg_num(args, 0u64)
+            if (x < 0.0) { 0.0 } else { std.f64.sqrt(x) }
+        },
+        MATH_SIN => std.f64.sin(arg_num(args, 0u64)),
+        MATH_COS => std.f64.cos(arg_num(args, 0u64)),
+        MATH_CLAMP => {
+            let x = arg_num(args, 0u64)
+            let lo = arg_num(args, 1u64)
+            let hi = arg_num(args, 2u64)
+            let lo_n = std.f64.min(lo, hi)
+            let hi_n = std.f64.max(lo, hi)
+            if (x < lo_n) {
+                lo_n
+            } else if (x > hi_n) {
+                hi_n
+            } else {
+                x
+            }
+        },
+        _ => fail ScriptError.Runtime { line, msg: "unknown math intrinsic $op" },
+    }
+    Val.Num { value: result }
+}
+
+priv fn call_host(
+    op: i32,
+    args: Vec<Val>,
+    w: cells.World,
+    fields: FieldRegistry,
+    mut ctx: VmExecCtx,
+    mut log_count: u32,
+    line: u32,
+) -> Val fails { ScriptError } {
+    match op {
+        HOST_SELF => Val.Num { value: ctx.self_entity.index().to_f64() },
+        HOST_TICK => Val.Num { value: ctx.tick.to_f64() },
+        HOST_DT => Val.Num { value: ctx.dt },
+        HOST_GET => {
+            let field = arg_str(args, 0u64)
+            Val.Num { value: fields.read_field(w, ctx.self_entity, field)? }
+        },
+        HOST_GET_OF => {
+            let e = if (args.len() >= 1u64) { resolve_entity(ctx, args[0]) } else { cells.EntityId.null() }
+            let field = arg_str(args, 1u64)
+            Val.Num { value: fields.read_field(w, e, field)? }
+        },
+        HOST_HAS => {
+            let comp = arg_str(args, 0u64)
+            Val.Bool { value: fields.has_comp(w, ctx.self_entity, comp) }
+        },
+        HOST_HAS_OF => {
+            let e = if (args.len() >= 1u64) { resolve_entity(ctx, args[0]) } else { cells.EntityId.null() }
+            let comp = arg_str(args, 1u64)
+            Val.Bool { value: fields.has_comp(w, e, comp) }
+        },
+        HOST_SET => {
+            let field = arg_str(args, 0u64)
+            let value = arg_num(args, 1u64)
+            ctx.effects.push(ScriptEffect.SetField { entity: ctx.self_entity, field, value })
+            Val.Undefined
+        },
+        HOST_SET_OF => {
+            let e = if (args.len() >= 1u64) { resolve_entity(ctx, args[0]) } else { cells.EntityId.null() }
+            let field = arg_str(args, 1u64)
+            let value = arg_num(args, 2u64)
+            ctx.effects.push(ScriptEffect.SetField { entity: e, field, value })
+            Val.Undefined
+        },
+        HOST_ADD_TAG => {
+            let comp = arg_str(args, 0u64)
+            ctx.effects.push(ScriptEffect.AddTag { entity: ctx.self_entity, comp })
+            Val.Undefined
+        },
+        HOST_REMOVE => {
+            let comp = arg_str(args, 0u64)
+            ctx.effects.push(ScriptEffect.RemoveComp { entity: ctx.self_entity, comp })
+            Val.Undefined
+        },
+        HOST_DESPAWN => {
+            ctx.effects.push(ScriptEffect.Despawn { entity: ctx.self_entity })
+            Val.Undefined
+        },
+        HOST_DESPAWN_OF => {
+            let e = if (args.len() >= 1u64) { resolve_entity(ctx, args[0]) } else { cells.EntityId.null() }
+            ctx.effects.push(ScriptEffect.Despawn { entity: e })
+            Val.Undefined
+        },
+        HOST_VAR_GET => {
+            let key = arg_str(args, 0u64)
+            match ctx.vars.get_view(key) {
+                .Some(v) => Val.clone_val(v),
+                .None => if (args.len() >= 2u64) { Val.clone_val(args[1]) } else { Val.Undefined },
+            }
+        },
+        HOST_VAR_SET => {
+            let key = arg_str(args, 0u64)
+            let raw = if (args.len() >= 2u64) { Val.clone_val(args[1]) } else { Val.Undefined }
+            let stored = match raw {
+                Val.Arr { .. } => Val.Str { value: raw.to_str() },
+                Val.Obj { .. } => Val.Str { value: raw.to_str() },
+                _ => Val.clone_val(raw),
+            }
+            ctx.vars.insert(key, stored)
+            ctx.vars_dirty = true
+            raw
+        },
+        HOST_EMIT => {
+            let topic = arg_str(args, 0u64)
+            if (args.len() <= 1u64) {
+                ctx.effects.push(ScriptEffect.EmitEvent { topic, entity: ctx.self_entity, value: 0.0 })
+            } else if (args.len() == 2u64) {
+                ctx.effects.push(ScriptEffect.EmitEvent { topic, entity: ctx.self_entity, value: arg_num(args, 1u64) })
+            } else {
+                let e = resolve_entity(ctx, args[1])
+                ctx.effects.push(ScriptEffect.EmitEvent { topic, entity: e, value: arg_num(args, 2u64) })
+            }
+            Val.Undefined
+        },
+        HOST_CALL => {
+            let action = arg_str(args, 0u64)
+            let e = if (args.len() >= 2u64) { resolve_entity(ctx, args[1]) } else { ctx.self_entity }
+            let a0 = arg_num(args, 2u64)
+            let a1 = arg_num(args, 3u64)
+            ctx.effects.push(ScriptEffect.CallAction { action, entity: e, arg0: a0, arg1: a1 })
+            Val.Undefined
+        },
+        HOST_LOG => {
+            if (log_count < ctx.limits.max_log_entries) {
+                ctx.effects.push(ScriptEffect.Log { entity: ctx.self_entity, msg: arg_str(args, 0u64) })
+                log_count += 1u32
+            }
+            Val.Undefined
+        },
+        _ => fail ScriptError.Runtime { line, msg: "unknown host op $op" },
+    }
+}
+
+priv fn make_locals(func: FuncProto, args: Vec<Val>) -> Vec<Val> {
+    let need_p = func.param_count.to_u64()
+    let need_l = func.local_count.to_u64()
+    let cap = if (need_l > need_p) { need_l } else { need_p }
+    let locals: Vec<Val> = Vec.with_capacity(cap)
+    for i in 0..cap {
+        if (i < args.len()) {
+            locals.push(Val.clone_val(args[i]))
+        } else {
+            locals.push(Val.Undefined)
+        }
+    }
+    locals
+}
+
+priv fn vm_run_loop(
+    script: CompiledScript,
+    mut frames: Vec<Frame>,
+    mut stack: Vec<Val>,
+    w: cells.World,
+    fields: FieldRegistry,
+    mut ctx: VmExecCtx,
+) -> VmOutcome fails { ScriptError } {
+    let heap = VmHeap.new()
+    let steps: u32 = 0u32
+    let log_count: u32 = 0u32
+    let max_steps = ctx.limits.max_steps
+    let max_heap = ctx.limits.max_heap_items
+    let max_depth = ctx.limits.max_call_depth
+
+    loop {
+        if (frames.is_empty()) {
+            let final_val = if (stack.is_empty()) {
+                Val.Undefined
+            } else {
+                pop_val(mut stack, 0u32)?
+            }
+            return VmOutcome.Done { value: final_val, steps }
+        }
+
+        let top_idx = frames.len() - 1u64
+        let cur_fidx = frames[top_idx].func_idx.to_u64()
+        let cur_pc = frames[top_idx].pc.to_u64()
+        let cur_base = frames[top_idx].stack_base
+        let code_len = script.funcs[cur_fidx].code.len()
+
+        // Implicit return when control falls off the end of a function body.
+        if (cur_pc >= code_len) {
+            let _ = frames.pop() catch {
+                std.NotFound { .. } => fail ScriptError.Runtime { line: 0u32, msg: "missing frame" },
+            }
+            if (frames.is_empty()) {
+                return VmOutcome.Done { value: Val.Undefined, steps }
+            }
+            stack.truncate(cur_base)
+            stack.push(Val.Undefined)
+            continue
+        }
+
+        if (steps >= max_steps) {
+            fail ScriptError.StepLimit { limit: max_steps }
+        }
+        steps += 1u32
+
+        let inst = script.funcs[cur_fidx].code[cur_pc]
+        frames[top_idx].pc = (cur_pc + 1u64).to_u32()
+
+        match inst.op {
+            Op.PushNull => stack.push(Val.Null),
+            Op.PushUndef => stack.push(Val.Undefined),
+            Op.PushBool => stack.push(Val.Bool { value: inst.a != 0 }),
+            Op.PushNum => stack.push(Val.Num { value: const_num(script, inst.a, inst.line)? }),
+            Op.PushStr => stack.push(Val.Str { value: const_str(script, inst.a, inst.line)? }),
+            Op.Pop => {
+                let _ = pop_val(mut stack, inst.line)?
+            },
+            Op.Dup => {
+                if (stack.is_empty()) {
+                    fail ScriptError.Runtime { line: inst.line, msg: "stack underflow on dup" }
+                }
+                let v = Val.clone_val(stack[stack.len() - 1u64])
+                stack.push(v)
+            },
+            Op.LoadLocal => {
+                if (inst.a < 0 || inst.a.to_u64() >= frames[top_idx].locals.len()) {
+                    fail ScriptError.Runtime { line: inst.line, msg: "invalid local slot ${inst.a}" }
+                }
+                let v = Val.clone_val(frames[top_idx].locals[inst.a.to_u64()])
+                stack.push(v)
+            },
+            Op.StoreLocal => {
+                if (inst.a < 0 || inst.a.to_u64() >= frames[top_idx].locals.len()) {
+                    fail ScriptError.Runtime { line: inst.line, msg: "invalid local slot ${inst.a}" }
+                }
+                let v = pop_val(mut stack, inst.line)?
+                frames[top_idx].locals[inst.a.to_u64()] = v
+            },
+            Op.Add => {
+                let rhs = pop_val(mut stack, inst.line)?
+                let lhs = pop_val(mut stack, inst.line)?
+                let is_str = (lhs is Val.Str { .. }) || (rhs is Val.Str { .. })
+                if (is_str) {
+                    let s = lhs.to_str()
+                    s.push(rhs.to_str())
+                    stack.push(Val.Str { value: s })
+                } else {
+                    stack.push(Val.Num { value: lhs.to_num() + rhs.to_num() })
+                }
+            },
+            Op.Sub => {
+                let rhs = pop_val(mut stack, inst.line)?
+                let lhs = pop_val(mut stack, inst.line)?
+                stack.push(Val.Num { value: lhs.to_num() - rhs.to_num() })
+            },
+            Op.Mul => {
+                let rhs = pop_val(mut stack, inst.line)?
+                let lhs = pop_val(mut stack, inst.line)?
+                stack.push(Val.Num { value: lhs.to_num() * rhs.to_num() })
+            },
+            Op.Div => {
+                let rhs = pop_val(mut stack, inst.line)?
+                let lhs = pop_val(mut stack, inst.line)?
+                let rv = rhs.to_num()
+                stack.push(Val.Num { value: if (rv == 0.0) { 0.0 } else { lhs.to_num() / rv } })
+            },
+            Op.Mod => {
+                let rhs = pop_val(mut stack, inst.line)?
+                let lhs = pop_val(mut stack, inst.line)?
+                let rv = rhs.to_num()
+                stack.push(Val.Num { value: if (rv == 0.0) { 0.0 } else { lhs.to_num() % rv } })
+            },
+            Op.Neg => {
+                let v = pop_val(mut stack, inst.line)?
+                stack.push(Val.Num { value: -v.to_num() })
+            },
+            Op.Not => {
+                let v = pop_val(mut stack, inst.line)?
+                stack.push(Val.Bool { value: !v.is_truthy() })
+            },
+            Op.Eq => {
+                let rhs = pop_val(mut stack, inst.line)?
+                let lhs = pop_val(mut stack, inst.line)?
+                stack.push(Val.Bool { value: Val.equals(lhs, rhs) })
+            },
+            Op.Neq => {
+                let rhs = pop_val(mut stack, inst.line)?
+                let lhs = pop_val(mut stack, inst.line)?
+                stack.push(Val.Bool { value: !Val.equals(lhs, rhs) })
+            },
+            Op.Lt => {
+                let rhs = pop_val(mut stack, inst.line)?
+                let lhs = pop_val(mut stack, inst.line)?
+                stack.push(Val.Bool { value: lhs.to_num() < rhs.to_num() })
+            },
+            Op.Lte => {
+                let rhs = pop_val(mut stack, inst.line)?
+                let lhs = pop_val(mut stack, inst.line)?
+                stack.push(Val.Bool { value: lhs.to_num() <= rhs.to_num() })
+            },
+            Op.Gt => {
+                let rhs = pop_val(mut stack, inst.line)?
+                let lhs = pop_val(mut stack, inst.line)?
+                stack.push(Val.Bool { value: lhs.to_num() > rhs.to_num() })
+            },
+            Op.Gte => {
+                let rhs = pop_val(mut stack, inst.line)?
+                let lhs = pop_val(mut stack, inst.line)?
+                stack.push(Val.Bool { value: lhs.to_num() >= rhs.to_num() })
+            },
+            Op.Jump => {
+                if (inst.a < 0 || inst.a.to_u64() > code_len) {
+                    fail ScriptError.Runtime { line: inst.line, msg: "jump out of range (${inst.a})" }
+                }
+                frames[top_idx].pc = inst.a.to_u32()
+            },
+            Op.JumpIfFalse => {
+                let cond = pop_val(mut stack, inst.line)?
+                if (!cond.is_truthy()) {
+                    if (inst.a < 0 || inst.a.to_u64() > code_len) {
+                        fail ScriptError.Runtime { line: inst.line, msg: "jump out of range (${inst.a})" }
+                    }
+                    frames[top_idx].pc = inst.a.to_u32()
+                }
+            },
+            Op.JumpIfTrue => {
+                let cond = pop_val(mut stack, inst.line)?
+                if (cond.is_truthy()) {
+                    if (inst.a < 0 || inst.a.to_u64() > code_len) {
+                        fail ScriptError.Runtime { line: inst.line, msg: "jump out of range (${inst.a})" }
+                    }
+                    frames[top_idx].pc = inst.a.to_u32()
+                }
+            },
+            Op.NewArr => {
+                if (inst.a < 0) {
+                    fail ScriptError.Runtime { line: inst.line, msg: "negative array length" }
+                }
+                let count = inst.a.to_u32()
+                heap_charge(mut heap, 1u32, max_heap)?
+                heap_charge(mut heap, count, max_heap)?
+                let items = pop_args(mut stack, inst.a, inst.line)?
+                let id = heap.arrays.len().to_u32()
+                heap.arrays.push(items)
+                stack.push(Val.Arr { id })
+            },
+            Op.NewObj => {
+                if (inst.a < 0) {
+                    fail ScriptError.Runtime { line: inst.line, msg: "negative object field count" }
+                }
+                let count = inst.a.to_u32()
+                heap_charge(mut heap, 1u32, max_heap)?
+                heap_charge(mut heap, count, max_heap)?
+                if (count.to_u64() * 2u64 > stack.len()) {
+                    fail ScriptError.Runtime { line: inst.line, msg: "stack underflow creating object" }
+                }
+                let pairs = pop_args(mut stack, inst.a * 2, inst.line)?
+                let map: Map<str, Val> = Map.new()
+                for i in 0..count.to_u64() {
+                    let k = pairs[i * 2u64].to_str()
+                    let v = Val.clone_val(pairs[i * 2u64 + 1u64])
+                    map.insert(k, v)
+                }
+                let id = heap.objects.len().to_u32()
+                heap.objects.push(map)
+                stack.push(Val.Obj { id })
+            },
+            Op.GetProp => {
+                let key = const_str(script, inst.a, inst.line)?
+                let target = pop_val(mut stack, inst.line)?
+                let out = match target {
+                    Val.Obj { id } => {
+                        let oid = id.to_u64()
+                        if (oid >= heap.objects.len()) {
+                            Val.Undefined
+                        } else {
+                            match heap.objects[oid].get_view(key) {
+                                .Some(v) => Val.clone_val(v),
+                                .None => Val.Undefined,
+                            }
+                        }
+                    },
+                    Val.Arr { id } => {
+                        let aid = id.to_u64()
+                        if (key == "length" && aid < heap.arrays.len()) {
+                            Val.Num { value: heap.arrays[aid].len().to_f64() }
+                        } else {
+                            Val.Undefined
+                        }
+                    },
+                    Val.Str { value } => {
+                        if (key == "length") {
+                            Val.Num { value: value.len().to_f64() }
+                        } else {
+                            Val.Undefined
+                        }
+                    },
+                    _ => Val.Undefined,
+                }
+                stack.push(out)
+            },
+            Op.SetProp => {
+                let key = const_str(script, inst.a, inst.line)?
+                let val = pop_val(mut stack, inst.line)?
+                let target = pop_val(mut stack, inst.line)?
+                match target {
+                    Val.Obj { id } => {
+                        let oid = id.to_u64()
+                        if (oid >= heap.objects.len()) {
+                            fail ScriptError.Runtime { line: inst.line, msg: "invalid object id $id" }
+                        }
+                        if (!heap.objects[oid].contains(key)) {
+                            heap_charge(mut heap, 1u32, max_heap)?
+                        }
+                        heap.objects[oid].insert(key, val)
+                    },
+                    _ => fail ScriptError.Runtime { line: inst.line, msg: "cannot set property on non-object" },
+                }
+            },
+            Op.GetIndex => {
+                let idx_val = pop_val(mut stack, inst.line)?
+                let target = pop_val(mut stack, inst.line)?
+                let out = match target {
+                    Val.Arr { id } => {
+                        let aid = id.to_u64()
+                        let n = idx_val.to_num()
+                        if (aid >= heap.arrays.len() || n < 0.0 || n != n) {
+                            Val.Undefined
+                        } else {
+                            let i = n.to_u64()
+                            if (i < heap.arrays[aid].len()) {
+                                Val.clone_val(heap.arrays[aid][i])
+                            } else {
+                                Val.Undefined
+                            }
+                        }
+                    },
+                    Val.Obj { id } => {
+                        let oid = id.to_u64()
+                        if (oid >= heap.objects.len()) {
+                            Val.Undefined
+                        } else {
+                            let key = idx_val.to_str()
+                            match heap.objects[oid].get_view(key) {
+                                .Some(v) => Val.clone_val(v),
+                                .None => Val.Undefined,
+                            }
+                        }
+                    },
+                    _ => Val.Undefined,
+                }
+                stack.push(out)
+            },
+            Op.SetIndex => {
+                let val = pop_val(mut stack, inst.line)?
+                let idx_val = pop_val(mut stack, inst.line)?
+                let target = pop_val(mut stack, inst.line)?
+                match target {
+                    Val.Arr { id } => {
+                        let aid = id.to_u64()
+                        if (aid >= heap.arrays.len()) {
+                            fail ScriptError.Runtime { line: inst.line, msg: "invalid array id $id" }
+                        }
+                        let n = idx_val.to_num()
+                        if (n < 0.0 || n != n) {
+                            fail ScriptError.Runtime { line: inst.line, msg: "invalid array index" }
+                        }
+                        let i = n.to_u64()
+                        let cur_len = heap.arrays[aid].len()
+                        if (i < cur_len) {
+                            heap.arrays[aid][i] = val
+                        } else {
+                            if (i - cur_len >= max_heap.to_u64()) {
+                                fail ScriptError.HeapLimit { limit: max_heap }
+                            }
+                            let grow = i - cur_len + 1u64
+                            heap_charge(mut heap, grow.to_u32(), max_heap)?
+                            for _ in cur_len..i {
+                                heap.arrays[aid].push(Val.Undefined)
+                            }
+                            heap.arrays[aid].push(val)
+                        }
+                    },
+                    Val.Obj { id } => {
+                        let oid = id.to_u64()
+                        if (oid >= heap.objects.len()) {
+                            fail ScriptError.Runtime { line: inst.line, msg: "invalid object id $id" }
+                        }
+                        let key = idx_val.to_str()
+                        if (!heap.objects[oid].contains(key)) {
+                            heap_charge(mut heap, 1u32, max_heap)?
+                        }
+                        heap.objects[oid].insert(key, val)
+                    },
+                    _ => fail ScriptError.Runtime { line: inst.line, msg: "cannot set index on target" },
+                }
+            },
+            Op.CallFunc => {
+                if (inst.a < 0 || inst.a.to_u64() >= script.funcs.len()) {
+                    fail ScriptError.Runtime { line: inst.line, msg: "invalid function index ${inst.a}" }
+                }
+                if (frames.len() >= max_depth.to_u64()) {
+                    fail ScriptError.CallDepthLimit { limit: max_depth }
+                }
+                let args = pop_args(mut stack, inst.b, inst.line)?
+                let callee_idx = inst.a.to_u64()
+                let locals = make_locals(script.funcs[callee_idx], args)
+                let stack_base = stack.len()
+                frames.push(Frame {
+                    func_idx: inst.a.to_u32(),
+                    pc: 0u32,
+                    locals,
+                    stack_base,
+                })
+            },
+            Op.CallMath => {
+                let args = pop_args(mut stack, inst.b, inst.line)?
+                stack.push(call_math(inst.a, args, inst.line)?)
+            },
+            Op.CallHost => {
+                let args = pop_args(mut stack, inst.b, inst.line)?
+                stack.push(call_host(inst.a, args, w, fields, mut ctx, mut log_count, inst.line)?)
+            },
+            Op.AwaitHost => {
+                if (frames.len() != 1u64) {
+                    fail ScriptError.Runtime { line: inst.line, msg: "await is only allowed at top-level frame" }
+                }
+                let args = pop_args(mut stack, inst.b, inst.line)?
+                let wait = match inst.a {
+                    HOST_WAIT_TICKS => {
+                        let n = arg_num(args, 0u64)
+                        let raw_t = if (n > 0.0 && n == n) { n.to_u64() } else { 1u64 }
+                        let ticks = if (raw_t > 0u64) { raw_t } else { 1u64 }
+                        WaitKind.Ticks { resume_tick: ctx.tick + ticks }
+                    },
+                    HOST_WAIT_EVENT => WaitKind.Event { topic: arg_str(args, 0u64) },
+                    _ => fail ScriptError.Runtime { line: inst.line, msg: "unknown await op ${inst.a}" },
+                }
+                let top = frames.pop() catch {
+                    std.NotFound { .. } => fail ScriptError.Runtime { line: inst.line, msg: "missing frame" },
+                }
+                let saved_stack = std.mem.replace(mut stack, [])
+                let fiber = FiberSnapshot {
+                    script_id: script.id,
+                    func_idx: top.func_idx,
+                    pc: top.pc,
+                    locals: top.locals,
+                    stack: saved_stack,
+                    wait,
+                }
+                return VmOutcome.Suspended { fiber, steps }
+            },
+            Op.Return => {
+                let ret = if (stack.len() > cur_base) {
+                    pop_val(mut stack, inst.line)?
+                } else {
+                    Val.Undefined
+                }
+                let _ = frames.pop() catch {
+                    std.NotFound { .. } => fail ScriptError.Runtime { line: inst.line, msg: "missing frame" },
+                }
+                if (frames.is_empty()) {
+                    return VmOutcome.Done { value: ret, steps }
+                }
+                stack.truncate(cur_base)
+                stack.push(ret)
+            },
+        }
+    }
+}
+
+/// Executes `script.funcs[func_idx]` from pc 0 with `args`, returning either a final value or a suspended fiber.
+pub fn vm_exec_func(
+    script: CompiledScript,
+    func_idx: u32,
+    args: Vec<Val>,
+    w: cells.World,
+    fields: FieldRegistry,
+    mut ctx: VmExecCtx,
+) -> VmOutcome fails { ScriptError } {
+    let fidx = func_idx.to_u64()
+    if (fidx >= script.funcs.len()) {
+        fail ScriptError.Runtime { line: 0u32, msg: "invalid entry function index $func_idx" }
+    }
+    if (ctx.limits.max_call_depth == 0u32) {
+        fail ScriptError.CallDepthLimit { limit: 0u32 }
+    }
+    let locals = make_locals(script.funcs[fidx], args)
+    let frames: Vec<Frame> = [Frame { func_idx, pc: 0u32, locals, stack_base: 0u64 }]
+    let stack: Vec<Val> = []
+    vm_run_loop(script, mut frames, mut stack, w, fields, mut ctx)?
+}
+
+/// Resumes a previously suspended `FiberSnapshot` by pushing `resume_val` onto its operand stack.
+pub fn vm_resume_fiber(
+    script: CompiledScript,
+    fiber: FiberSnapshot,
+    resume_val: Val,
+    w: cells.World,
+    fields: FieldRegistry,
+    mut ctx: VmExecCtx,
+) -> VmOutcome fails { ScriptError } {
+    if (fiber.script_id != script.id) {
+        fail ScriptError.UnknownScript { id: fiber.script_id }
+    }
+    let fidx = fiber.func_idx.to_u64()
+    if (fidx >= script.funcs.len()) {
+        fail ScriptError.Runtime { line: 0u32, msg: "invalid fiber function index ${fiber.func_idx}" }
+    }
+    if (ctx.limits.max_call_depth == 0u32) {
+        fail ScriptError.CallDepthLimit { limit: 0u32 }
+    }
+    let need = script.funcs[fidx].local_count.to_u64()
+    let locals: Vec<Val> = Vec.with_capacity(if (fiber.locals.len() > need) { fiber.locals.len() } else { need })
+    for i in 0..fiber.locals.len() {
+        locals.push(Val.clone_val(fiber.locals[i]))
+    }
+    for _ in fiber.locals.len()..need {
+        locals.push(Val.Undefined)
+    }
+    let stack: Vec<Val> = Vec.with_capacity(fiber.stack.len() + 1u64)
+    for i in 0..fiber.stack.len() {
+        stack.push(Val.clone_val(fiber.stack[i]))
+    }
+    stack.push(Val.clone_val(resume_val))
+    let frames: Vec<Frame> = [Frame { func_idx: fiber.func_idx, pc: fiber.pc, locals, stack_base: 0u64 }]
+    vm_run_loop(script, mut frames, mut stack, w, fields, mut ctx)?
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "plasmascript"
+    caps: []
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../cells" } }
+    ]
+    test_deps: [
+        Dep { name: "cells.net", source: .Path { path: "../cells-net" } }
+    ]
+}

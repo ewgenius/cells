@@ -52,6 +52,14 @@ pub const CELL_STRIDE: u64 = 8u64
 pub const LINK_STRIDE: u64 = 6u64
 pub const TELEMETRY_LEN: u64 = 30u64
 
+pub const AUDIO_CUE_STRIDE: u64 = 10u64
+pub const AUDIO_CUE_CRY: f32 = 1.0
+pub const AUDIO_CUE_SCREAM: f32 = 2.0
+pub const AUDIO_CUE_WHIMPER: f32 = 3.0
+pub const AUDIO_CUE_GASP: f32 = 4.0
+pub const AUDIO_CUE_GROAN: f32 = 5.0
+const MAX_AUDIO_CUES: u64 = 24u64
+
 const GRID_MIN_X: i8 = -1
 const GRID_MAX_X: i8 = 2
 const GRID_MIN_Y: i8 = -1
@@ -247,6 +255,8 @@ pub struct BloodSim {
     pub c_pinched: cells.ComponentId
     pub c_severed: cells.ComponentId
     pub c_quarantine: cells.ComponentId
+    pub c_lobe_fx: cells.ComponentId
+    pub c_vocal: cells.ComponentId
     pub c_lobe: cells.ComponentId
     pub c_cell: cells.ComponentId
     pub c_erythrocyte: cells.ComponentId
@@ -276,6 +286,9 @@ pub struct BloodSim {
     pub grid: cells.spatial.Grid2D
     pub aoi: cells.spatial.AoiTracker
     pub rollback: cells.net.RollbackRing
+    priv scripts: plasmascript.ScriptEngine
+    priv script_actions: Vec<plasmascript.PendingHostCall>
+    priv audio_cues: Vec<f32>
     priv saved_meta: Vec<SnapMeta>
     priv lobe_ids: Vec<cells.EntityId>
     priv vessel_ids: Vec<cells.EntityId>
@@ -1666,6 +1679,8 @@ priv fn spawn_lobe(
     s.w.set_floats(e, s.c_flow, [b_phase, 0.0, 0.0, packed_flags])?
     s.w.set_floats(e, s.c_vitals, [120.0, 37.0, 1.0, 0.0])?
     s.w.set_floats(e, s.c_anim, [spawn_anim, 0.0])?
+    s.w.set_floats(e, s.c_lobe_fx, [0.0, 0.0, 1.0, 0.0])?
+    s.w.set_floats(e, s.c_vocal, [lobe_default_pitch(idx), 0.32, 0.0, 1.0])?
     write_meta(mut s.w, e, s.c_meta, Meta {
         kind: KIND_LOBE,
         lobe_idx: idx.to_u8(),
@@ -2051,6 +2066,7 @@ priv fn spawn_single_lobe(
     let (cx, cy) = grid_to_world(s.origin_x, s.origin_y, gx, gy)
     let lobe = spawn_lobe(mut s, lobe_idx, gx, gy, cx, cy, hw, hh, accessory_id, packed_flags, is_grafted)?
     s.lobe_ids.push(lobe)
+    attach_all_scripts_to_lobe(mut s, lobe)?
 
     // 2. Pick eye archetype (0..5), reserving archetype 1 for glasses/specs lobes
     let wears_specs = accessory_id == 1u32 || accessory_id == 8u32
@@ -2446,6 +2462,515 @@ priv fn populate_world(mut s: BloodSim, requested_count: u32) fails { cells.Erro
     push_snapshot(mut s)?
 }
 
+priv fn lobe_default_pitch(idx: u32) -> f32 {
+    let m = idx % 12u32
+    if (m == 0u32) { 1.00 }
+    else if (m == 1u32) { 1.18 }
+    else if (m == 2u32) { 0.84 }
+    else if (m == 3u32) { 1.08 }
+    else if (m == 4u32) { 0.92 }
+    else if (m == 5u32) { 1.26 }
+    else if (m == 6u32) { 0.78 }
+    else if (m == 7u32) { 1.12 }
+    else if (m == 8u32) { 1.04 }
+    else if (m == 9u32) { 0.88 }
+    else if (m == 10u32) { 1.15 }
+    else { 0.95 }
+}
+
+priv fn push_vocal_cue(
+    mut s: BloodSim,
+    entity: cells.EntityId,
+    kind: f32,
+    raw_intensity: f32,
+    raw_pitch_mul: f32,
+    base_dur: f32,
+    base_vib: f32,
+    base_trem: f32,
+) fails { cells.Error } {
+    if (s.audio_cues.len() >= MAX_AUDIO_CUES * AUDIO_CUE_STRIDE) {
+        return
+    }
+    if (!s.w.is_alive(entity) || !s.w.has_component(entity, s.c_meta)) {
+        return
+    }
+    let lm = read_meta(s.w, entity, s.c_meta)?
+    if (unpack_lobe_death(lm.aux_u32) != DEATH_NONE) {
+        return
+    }
+    let v_pitch: f32 = if (s.w.has_component(entity, s.c_vocal)) {
+        s.w.get_float_lane(entity, s.c_vocal, 0u64)?
+    } else {
+        1.0
+    }
+    let v_rasp: f32 = if (s.w.has_component(entity, s.c_vocal)) {
+        s.w.get_float_lane(entity, s.c_vocal, 1u64)?
+    } else {
+        0.32
+    }
+    let v_muffle: f32 = if (s.w.has_component(entity, s.c_vocal)) {
+        s.w.get_float_lane(entity, s.c_vocal, 2u64)?
+    } else {
+        0.0
+    }
+    let v_gain: f32 = if (s.w.has_component(entity, s.c_vocal)) {
+        s.w.get_float_lane(entity, s.c_vocal, 3u64)?
+    } else {
+        1.0
+    }
+    if (v_gain <= 0.01) {
+        return
+    }
+    let wx = s.w.get_float_lane(entity, s.c_pos, 0u64)?
+    let intensity = clamp_f32(if (raw_intensity > 0.0) { raw_intensity } else { 0.7 }, 0.1, 1.5)
+    let pmul = clamp_f32(if (raw_pitch_mul > 0.0) { raw_pitch_mul } else { 1.0 }, 0.4, 2.2)
+    let pitch = clamp_f32(v_pitch * pmul, 0.35, 2.6)
+    let rasp = clamp_f32(v_rasp, 0.0, 1.0)
+    let muffle = clamp_f32(v_muffle, 0.0, 1.0)
+    let gain = clamp_f32(v_gain, 0.0, 2.0)
+    let dur = clamp_f32(base_dur, 0.08, 1.8)
+    let vib = clamp_f32(base_vib, 0.0, 48.0)
+    let trem = clamp_f32(base_trem, 0.0, 20.0)
+    s.audio_cues.push(kind)
+    s.audio_cues.push(wx)
+    s.audio_cues.push(intensity)
+    s.audio_cues.push(pitch)
+    s.audio_cues.push(rasp)
+    s.audio_cues.push(muffle)
+    s.audio_cues.push(gain)
+    s.audio_cues.push(dur)
+    s.audio_cues.push(vib)
+    s.audio_cues.push(trem)
+}
+
+priv const SCRIPT_VOCAL_CRIES_SRC: str = """
+export const interval = 24
+
+export function onEvent(ctx, topic, val) {
+  if (ctx.get("lobe.dead") > 0) {
+    return
+  }
+  let o2 = ctx.get("lobe.o2")
+  ctx.set("lobe.voice_muffle", Math.clamp((0.58 - o2) / 0.45, 0.0, 1.0))
+
+  if (topic == "cut" || topic == "cauterize" || topic == "defib") {
+    let cd = ctx.varGet("scream_cd", 0)
+    if (ctx.tick < cd) {
+      return
+    }
+    ctx.varSet("scream_cd", ctx.tick + 12)
+    let cuts = ctx.get("lobe.cuts")
+    let intensity = 0.85
+    let pitch = 1.0 + Math.min(0.28, cuts * 0.05)
+    if (topic == "cauterize") {
+      intensity = 1.12
+      pitch = 1.14
+    }
+    if (topic == "defib") {
+      intensity = 1.02
+      pitch = 1.22
+    }
+    ctx.call("scream", ctx.self, intensity, pitch)
+    ctx.log("Vocal " + topic + " scream x" + Math.round(pitch * 100) / 100)
+  }
+}
+
+export function onEvery(ctx) {
+  if (ctx.get("lobe.dead") > 0) {
+    return
+  }
+  let cuts = ctx.get("lobe.cuts")
+  let panic = ctx.get("lobe.panic")
+  let o2 = ctx.get("lobe.o2")
+  let temp = ctx.get("lobe.temp")
+  ctx.set("lobe.voice_muffle", Math.clamp((0.58 - o2) / 0.45, 0.0, 1.0))
+  ctx.set("lobe.voice_rasp", Math.clamp(0.24 + cuts * 0.14 + panic * 0.28, 0.15, 0.95))
+
+  let cd = ctx.varGet("cry_cd", 0)
+  if (ctx.tick < cd) {
+    return
+  }
+  if (cuts >= 2 || panic > 0.52) {
+    let inten = Math.clamp(0.55 + cuts * 0.12 + panic * 0.25, 0.45, 1.15)
+    let pitch = 1.0 + Math.min(0.22, panic * 0.18)
+    ctx.varSet("cry_cd", ctx.tick + Math.max(48, 120 - cuts * 16))
+    ctx.call("cry", ctx.self, inten, pitch)
+    ctx.log("Sobbing (" + cuts + " cuts)")
+    return
+  }
+  if (o2 < 0.55) {
+    let inten = Math.clamp(0.42 + (0.55 - o2) * 0.9, 0.35, 0.95)
+    ctx.varSet("cry_cd", ctx.tick + 96)
+    ctx.call("whimper", ctx.self, inten, 0.92)
+    ctx.log("Hypoxic whimper (O2 " + Math.round(o2 * 100) + "%)")
+    return
+  }
+  if (temp > 38.6) {
+    let inten = Math.clamp(0.48 + (temp - 38.6) * 0.18, 0.4, 1.0)
+    ctx.varSet("cry_cd", ctx.tick + 110)
+    ctx.call("groan", ctx.self, inten, 0.80)
+    ctx.log("Fever groan (" + Math.round(temp * 10) / 10 + "C)")
+  }
+}
+"""
+
+priv const SCRIPT_PAIN_HYPERVENT_SRC: str = """
+export async function onTick(ctx) {
+  let cuts = ctx.get("lobe.cuts")
+  if (ctx.get("lobe.dead") > 0 || cuts < 2) {
+    return
+  }
+  let rate = Math.clamp(1.8 + cuts * 0.55, 2.0, 4.2)
+  ctx.set("lobe.breath_rate", rate)
+  ctx.set("lobe.panic", Math.min(1.0, 0.45 + cuts * 0.16))
+
+  let next_gasp = ctx.varGet("gasp_cd", 0)
+  if (ctx.tick >= next_gasp) {
+    ctx.varSet("gasp_cd", ctx.tick + 28)
+    ctx.call("spasm", ctx.self, 0.8)
+    ctx.log("Pain shock (" + cuts + " cuts): panting " + Math.round(rate * 100) + "%")
+    await ctx.waitTicks(14)
+    if (ctx.get("lobe.dead") == 0 && ctx.get("lobe.cuts") >= 2) {
+      ctx.call("gasp", ctx.self, 1.0)
+    }
+  }
+}
+"""
+
+priv const SCRIPT_PANIC_ADRENALINE_SRC: str = """
+export async function onEvent(ctx, topic, val) {
+  if (ctx.get("lobe.dead") > 0) {
+    return
+  }
+  if (topic == "cut" || topic == "infect") {
+    let cd = ctx.varGet("adr_cd", 0)
+    if (ctx.tick < cd) {
+      return
+    }
+    ctx.varSet("adr_cd", ctx.tick + 45)
+    ctx.call("adrenaline", ctx.self, 28)
+    ctx.call("spasm", ctx.self, 0.9)
+    ctx.log("Fight-or-flight on " + topic + ": +28 BPM")
+    await ctx.waitTicks(35)
+    if (ctx.get("lobe.dead") == 0) {
+      ctx.call("clot_rush", ctx.self, 1)
+    }
+  }
+}
+"""
+
+priv const SCRIPT_FEVER_DELIRIUM_SRC: str = """
+export const interval = 18
+export function onEvery(ctx) {
+  let temp = ctx.get("lobe.temp")
+  if (ctx.get("lobe.dead") == 0 && temp > 38.4) {
+    let rate = Math.clamp(1.5 + (temp - 38.0) * 0.7, 1.6, 3.6)
+    ctx.set("lobe.breath_rate", rate)
+    ctx.call("spasm", ctx.self, 0.65)
+    ctx.call("fever_sweat", ctx.self, 0.22)
+    ctx.log("Fever delirium (" + Math.round(temp * 10) / 10 + "C): venting steam")
+  }
+}
+"""
+
+priv fn any_script_enabled(s: BloodSim) -> bool {
+    let sc = s.scripts.script_count()
+    for i in 0..sc {
+        if (s.scripts.is_script_enabled(i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn attach_all_scripts_to_lobe(mut s: BloodSim, lobe: cells.EntityId) fails { cells.Error } {
+    let sc = s.scripts.script_count()
+    for sid in 0..sc {
+        let _ = s.scripts.attach(mut s.w, lobe, sid) catch {
+            err => fail cells.Error.InvalidCommand { reason: err.describe() },
+        }
+    }
+}
+
+priv fn emit_script_event(mut s: BloodSim, topic: str, entity: cells.EntityId, value: f64) {
+    if (any_script_enabled(s)) {
+        s.scripts.emit_event(topic, entity, value)
+    }
+}
+
+priv fn spike_lobe_pain(mut s: BloodSim, lobe_idx: u8, amount: f32) fails { cells.Error } {
+    let li = lobe_idx.to_u64()
+    if (li >= s.lobe_ids.len()) { return }
+    let le = s.lobe_ids[li]
+    if (!s.w.is_alive(le) || !s.w.has_component(le, s.c_lobe_fx)) { return }
+    let dc = unpack_lobe_death(read_meta(s.w, le, s.c_meta)?.aux_u32)
+    if (dc != DEATH_NONE) { return }
+    let c0 = s.w.get_float_lane(le, s.c_lobe_fx, 0u64)?
+    let c1 = s.w.get_float_lane(le, s.c_lobe_fx, 1u64)?
+    let c2 = s.w.get_float_lane(le, s.c_lobe_fx, 2u64)?
+    let prev = s.w.get_float_lane(le, s.c_lobe_fx, 3u64)?
+    let clamped = clamp_f32(amount, 0.0, 1.0)
+    let next_pain = if (clamped > prev) { clamped } else { prev }
+    s.w.set_floats(le, s.c_lobe_fx, [c0, c1, c2, next_pain])?
+}
+
+priv fn compute_lobe_distress(
+    wounds: u32,
+    bleed: f32,
+    panic: f32,
+    infl: f32,
+    pain_spike: f32,
+    is_dead: bool,
+) -> f32 {
+    if (is_dead) { return 0.0 }
+    let w_term: f32 = if (wounds == 0u32) {
+        0.0
+    } else if (wounds == 1u32) {
+        0.30
+    } else if (wounds == 2u32) {
+        0.62
+    } else {
+        clamp_f32(0.80 + (wounds - 3u32).to_f32() * 0.07, 0.80, 0.96)
+    }
+    let b_term = clamp_f32(bleed * 0.14, 0.0, 0.24)
+    let base = clamp_f32(w_term + b_term + panic * 0.24 + infl * 0.16, 0.0, 0.90)
+    let spike = clamp_f32(pain_spike * 0.98, 0.0, 1.0)
+    clamp_f32(if (spike > base) { spike } else { base }, 0.0, 1.0)
+}
+
+priv fn run_scripts_step(mut s: BloodSim) fails { cells.Error } {
+    if (!any_script_enabled(s) && s.scripts.stats().active_fibers == 0u64) {
+        return
+    }
+    s.script_actions.clear()
+    let _ = s.scripts.step(mut s.w, DT.to_f64(), mut s.script_actions)
+    if (s.script_actions.is_empty()) {
+        return
+    }
+    let actions = std.mem.replace(mut s.script_actions, [])
+    for action in actions {
+        if (!s.w.is_alive(action.entity)) {
+            continue
+        }
+        let cx = s.w.get_float_lane(action.entity, s.c_pos, 0u64)?
+        let cy = s.w.get_float_lane(action.entity, s.c_pos, 1u64)?
+        match action.action {
+            "defib" => {
+                let _ = s.apply_tool(TOOL_DEFIB, cx, cy)?
+            },
+            "surge" => {
+                let _ = s.apply_tool(TOOL_SURGE, cx, cy)?
+            },
+            "breath" => {
+                let _ = s.apply_tool(TOOL_BREATH, cx, cy)?
+            },
+            "cauterize" => {
+                let tx = cx
+                let ty = cy
+                if (s.w.has_component(action.entity, s.c_meta)) {
+                    let target_li = read_meta(s.w, action.entity, s.c_meta)?.lobe_idx
+                    let wounds: Vec<cells.EntityId> = []
+                    s.w.query_for_each_entity(s.q_wounds) { eid => wounds.push(eid) }?
+                    for we in wounds {
+                        if (!s.w.is_alive(we)) {
+                            continue
+                        }
+                        let clot = s.w.get_float_lane(we, s.c_phys, 0u64)?
+                        if (clot >= SEVER_CLOT_THRESH) {
+                            continue
+                        }
+                        let wm = read_meta(s.w, we, s.c_meta)?
+                        if (wm.lobe_idx == target_li) {
+                            tx = s.w.get_float_lane(we, s.c_pos, 0u64)?
+                            ty = s.w.get_float_lane(we, s.c_pos, 1u64)?
+                            break
+                        }
+                    }
+                }
+                let _ = s.apply_tool(TOOL_CAUTERIZE, tx, ty)?
+            },
+            "gasp" => {
+                if (s.w.has_component(action.entity, s.c_meta)) {
+                    let lm = read_meta(s.w, action.entity, s.c_meta)?
+                    if (unpack_lobe_death(lm.aux_u32) == DEATH_NONE) {
+                        let open_lungs: Vec<cells.EntityId> = []
+                        for oe in s.organ_ids {
+                            if (!s.w.is_alive(oe)) { continue }
+                            let om = read_meta(s.w, oe, s.c_meta)?
+                            if (om.kind != KIND_LUNG || om.lobe_idx != lm.lobe_idx) { continue }
+                            if (!is_lung_pinched(s.w, oe, s.c_pinched)?) {
+                                open_lungs.push(oe)
+                            }
+                        }
+                        if (!open_lungs.is_empty()) {
+                            let blink = s.w.get_float_lane(action.entity, s.c_flow, 1u64)?
+                            let panic = s.w.get_float_lane(action.entity, s.c_flow, 2u64)?
+                            let flags_f = s.w.get_float_lane(action.entity, s.c_flow, 3u64)?
+                            let next_panic = if (panic > 0.78) { panic } else { 0.78 }
+                            s.w.set_floats(action.entity, s.c_flow, [0.06, blink, next_panic, flags_f])?
+                            for oe in open_lungs {
+                                let lx = s.w.get_float_lane(oe, s.c_pos, 0u64)?
+                                let ly = s.w.get_float_lane(oe, s.c_pos, 1u64)?
+                                for _ in 0..4 {
+                                    let ang = rng_range(mut s, 0.0, TWO_PI)
+                                    let spd = rng_range(mut s, 28.0, 68.0)
+                                    let _ = spawn_particle(
+                                        mut s, KIND_GAS_PUFF, lx, ly,
+                                        std.f32.cos(ang) * spd, std.f32.sin(ang) * spd - 16.0,
+                                        0.95, rng_range(mut s, 0.65, 1.1), rng_range(mut s, 4.2, 8.0),
+                                    )?
+                                }
+                            }
+                            push_vocal_cue(mut s, action.entity, AUDIO_CUE_GASP, action.arg0.to_f32(), action.arg1.to_f32(), 0.24, 5.0, 0.0)?
+                        }
+                    }
+                }
+            },
+            "cry" => {
+                push_vocal_cue(mut s, action.entity, AUDIO_CUE_CRY, action.arg0.to_f32(), action.arg1.to_f32(), 0.56, 6.8, 10.2)?
+            },
+            "scream" => {
+                push_vocal_cue(mut s, action.entity, AUDIO_CUE_SCREAM, action.arg0.to_f32(), action.arg1.to_f32(), 0.48, 18.0, 0.0)?
+            },
+            "whimper" => {
+                push_vocal_cue(mut s, action.entity, AUDIO_CUE_WHIMPER, action.arg0.to_f32(), action.arg1.to_f32(), 0.38, 7.5, 8.2)?
+            },
+            "groan" => {
+                push_vocal_cue(mut s, action.entity, AUDIO_CUE_GROAN, action.arg0.to_f32(), action.arg1.to_f32(), 0.64, 4.5, 5.5)?
+            },
+            "spasm" => {
+                if (s.w.has_component(action.entity, s.c_meta)) {
+                    let lm = read_meta(s.w, action.entity, s.c_meta)?
+                    if (unpack_lobe_death(lm.aux_u32) == DEATH_NONE) {
+                        let scale = clamp_f32(action.arg0.to_f32(), 0.2, 1.5)
+                        let bp = s.w.get_float_lane(action.entity, s.c_flow, 0u64)?
+                        let panic = s.w.get_float_lane(action.entity, s.c_flow, 2u64)?
+                        let flags_f = s.w.get_float_lane(action.entity, s.c_flow, 3u64)?
+                        let next_panic = clamp_f32(panic + 0.35 * scale, 0.0, 1.0)
+                        s.w.set_floats(action.entity, s.c_flow, [bp, 1.0, next_panic, flags_f])?
+                        let vp = s.w.get_float_lane(action.entity, s.c_vitals, 0u64)?
+                        let vt = s.w.get_float_lane(action.entity, s.c_vitals, 1u64)?
+                        let vh = s.w.get_float_lane(action.entity, s.c_vitals, 2u64)?
+                        let vs = s.w.get_float_lane(action.entity, s.c_vitals, 3u64)?
+                        let next_stress = clamp_f32(vs + 0.25, 0.0, 1.0)
+                        s.w.set_floats(action.entity, s.c_vitals, [vp, vt, vh, next_stress])?
+                    }
+                }
+            },
+            "adrenaline" => {
+                if (s.w.has_component(action.entity, s.c_meta)) {
+                    let lm = read_meta(s.w, action.entity, s.c_meta)?
+                    if (unpack_lobe_death(lm.aux_u32) == DEATH_NONE) {
+                        let boost = clamp_f32(action.arg0.to_f32(), 8.0, 50.0)
+                        let vp = s.w.get_float_lane(action.entity, s.c_vitals, 0u64)?
+                        let vt = s.w.get_float_lane(action.entity, s.c_vitals, 1u64)?
+                        let vh = s.w.get_float_lane(action.entity, s.c_vitals, 2u64)?
+                        let vs = s.w.get_float_lane(action.entity, s.c_vitals, 3u64)?
+                        s.w.set_floats(action.entity, s.c_vitals, [clamp_f32(vp + 10.0, 0.0, 180.0), vt, vh, vs])?
+                        let hearts = s.w.relation_sources(s.r_pumps_for, action.entity)
+                        for he in hearts {
+                            if (!s.w.is_alive(he)) { continue }
+                            let h_bpm = s.w.get_float_lane(he, s.c_flow, 0u64)?
+                            let tilt_h = s.w.get_float_lane(he, s.c_flow, 1u64)?
+                            let shared_h = s.w.get_float_lane(he, s.c_flow, 2u64)?
+                            let hub_h = s.w.get_float_lane(he, s.c_flow, 3u64)?
+                            let ph_h = s.w.get_float_lane(he, s.c_phys, 2u64)?
+                            let rad_h = s.w.get_float_lane(he, s.c_phys, 3u64)?
+                            let next_bpm = clamp_f32(h_bpm + boost, 60.0, 195.0)
+                            let bpm_norm = clamp_f32((next_bpm - 60.0) / 100.0, 0.0, 1.0)
+                            s.w.set_floats(he, s.c_phys, [bpm_norm, systole_curve(ph_h), ph_h, rad_h])?
+                            s.w.set_floats(he, s.c_flow, [next_bpm, tilt_h, shared_h, hub_h])?
+                        }
+                    }
+                }
+            },
+            "clot_rush" => {
+                if (s.w.has_component(action.entity, s.c_meta)) {
+                    let target_li = read_meta(s.w, action.entity, s.c_meta)?.lobe_idx
+                    let wounds: Vec<cells.EntityId> = []
+                    s.w.query_for_each_entity(s.q_wounds) { eid => wounds.push(eid) }?
+                    for we in wounds {
+                        if (!s.w.is_alive(we)) { continue }
+                        let wm = read_meta(s.w, we, s.c_meta)?
+                        if (wm.lobe_idx != target_li) { continue }
+                        let clot = s.w.get_float_lane(we, s.c_phys, 0u64)?
+                        if (clot >= 0.95) { continue }
+                        let sev = s.w.get_float_lane(we, s.c_phys, 1u64)?
+                        let p2 = s.w.get_float_lane(we, s.c_phys, 2u64)?
+                        let p3 = s.w.get_float_lane(we, s.c_phys, 3u64)?
+                        s.w.set_floats(we, s.c_phys, [clamp_f32(clot + 0.18, 0.0, 0.95), sev, p2, p3])?
+                    }
+                }
+            },
+            "fever_sweat" => {
+                if (s.w.has_component(action.entity, s.c_meta)) {
+                    let lm = read_meta(s.w, action.entity, s.c_meta)?
+                    if (unpack_lobe_death(lm.aux_u32) == DEATH_NONE) {
+                        let cool = clamp_f32(action.arg0.to_f32(), 0.05, 0.6)
+                        let vp = s.w.get_float_lane(action.entity, s.c_vitals, 0u64)?
+                        let vt = s.w.get_float_lane(action.entity, s.c_vitals, 1u64)?
+                        let vh = s.w.get_float_lane(action.entity, s.c_vitals, 2u64)?
+                        let vs = s.w.get_float_lane(action.entity, s.c_vitals, 3u64)?
+                        let next_t = if (vt - cool > 37.0) { vt - cool } else if (vt > 37.0) { 37.0 } else { vt }
+                        s.w.set_floats(action.entity, s.c_vitals, [vp, next_t, vh, vs])?
+                        let vx = cx
+                        let vy = cy
+                        for oe in s.organ_ids {
+                            if (!s.w.is_alive(oe)) { continue }
+                            let om = read_meta(s.w, oe, s.c_meta)?
+                            if (om.kind == KIND_LUNG && om.lobe_idx == lm.lobe_idx && !is_lung_pinched(s.w, oe, s.c_pinched)?) {
+                                vx = s.w.get_float_lane(oe, s.c_pos, 0u64)?
+                                vy = s.w.get_float_lane(oe, s.c_pos, 1u64)?
+                                break
+                            }
+                        }
+                        for _ in 0..3 {
+                            let ang = rng_range(mut s, 0.0, TWO_PI)
+                            let spd = rng_range(mut s, 18.0, 44.0)
+                            let _ = spawn_particle(
+                                mut s, KIND_GAS_PUFF, vx, vy,
+                                std.f32.cos(ang) * spd, std.f32.sin(ang) * spd - 24.0,
+                                0.35, rng_range(mut s, 0.7, 1.2), rng_range(mut s, 4.0, 7.5),
+                            )?
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    let v = n & 0xFu8
+    if (v < 10u8) { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34u8)
+    let bytes = std.bytes.of_str(s)
+    for ch in bytes {
+        if (ch == 34u8) {
+            b.push_str("\\\"")
+        } else if (ch == 92u8) {
+            b.push_str("\\\\")
+        } else if (ch == 10u8) {
+            b.push_str("\\n")
+        } else if (ch == 13u8) {
+            b.push_str("\\r")
+        } else if (ch == 9u8) {
+            b.push_str("\\t")
+        } else if (ch < 32u8) {
+            b.push_str("\\u00")
+            b.push_byte(hex_digit(ch >> 4u8))
+            b.push_byte(hex_digit(ch & 0xFu8))
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(34u8)
+}
+
 /// Creates a freshly seeded bloodstream simulation with the mapped fused creature count.
 pub fn BloodSim.new(seed: u64, creature_count: u32) -> BloodSim fails { cells.Error } {
     let w = cells.World.new()
@@ -2483,6 +3008,12 @@ pub fn BloodSim.new(seed: u64, creature_count: u32) -> BloodSim fails { cells.Er
     })?
     let c_quarantine = w.register_component(cells.ComponentSpec {
         key: "quarantine", storage: cells.StorageMode.Sparse, layout: cells.ColumnKind.Words, flags: rb,
+    })?
+    let c_lobe_fx = w.register_component(cells.ComponentSpec {
+        key: "lobe_fx", storage: cells.StorageMode.Sparse, layout: cells.ColumnKind.Floats { lanes: 4u32 }, flags: rb,
+    })?
+    let c_vocal = w.register_component(cells.ComponentSpec {
+        key: "vocal", storage: cells.StorageMode.Sparse, layout: cells.ColumnKind.Floats { lanes: 4u32 }, flags: rb,
     })?
 
     let c_lobe = w.register_component(cells.ComponentSpec {
@@ -2544,9 +3075,48 @@ pub fn BloodSim.new(seed: u64, creature_count: u32) -> BloodSim fails { cells.Er
     let init_seed = if (seed == 0u64) { 0xB100_D572_EA30_2026u64 } else { seed }
     let rollback = cells.net.RollbackRing.new(MAX_SNAPSHOTS * SNAPSHOT_STRIDE)?
 
+    let scripts = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
+    scripts.register_comp_name("lobe", c_lobe)
+    scripts.register_comp_name("wound", c_wound)
+    scripts.register_comp_name("meta", c_meta)
+    scripts.bind_float_lane("lobe.o2", c_phys, 0u64)
+    scripts.bind_float_lane("lobe.vol", c_phys, 1u64)
+    scripts.bind_float_lane("lobe.infl", c_phys, 2u64)
+    scripts.bind_float_lane("lobe.bp", c_vitals, 0u64)
+    scripts.bind_float_lane("lobe.temp", c_vitals, 1u64)
+    scripts.bind_float_lane("lobe.hp", c_vitals, 2u64)
+    scripts.bind_float_lane("lobe.stress", c_vitals, 3u64)
+    scripts.bind_u32_bits("lobe.dead", c_meta, 4u64, 16u32, 0xFFu32)
+    scripts.bind_float_lane("lobe.cuts", c_lobe_fx, 0u64)
+    scripts.bind_float_lane("lobe.bac", c_lobe_fx, 1u64)
+    scripts.bind_float_lane("lobe.breath_rate", c_lobe_fx, 2u64)
+    scripts.bind_float_lane("lobe.voice_pitch", c_vocal, 0u64)
+    scripts.bind_float_lane("lobe.voice_rasp", c_vocal, 1u64)
+    scripts.bind_float_lane("lobe.voice_muffle", c_vocal, 2u64)
+    scripts.bind_float_lane("lobe.voice_gain", c_vocal, 3u64)
+    scripts.bind_float_lane("lobe.blink", c_flow, 1u64)
+    scripts.bind_float_lane("lobe.panic", c_flow, 2u64)
+
+    let sid_vocal = scripts.register_script("Vocal Cries", SCRIPT_VOCAL_CRIES_SRC) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+    let _ = scripts.set_script_enabled(sid_vocal, true)
+    let sid_pain = scripts.register_script("Pain Hyperventilation", SCRIPT_PAIN_HYPERVENT_SRC) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+    let _ = scripts.set_script_enabled(sid_pain, true)
+    let sid_panic = scripts.register_script("Panic Adrenaline", SCRIPT_PANIC_ADRENALINE_SRC) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+    let _ = scripts.set_script_enabled(sid_panic, false)
+    let sid_fever = scripts.register_script("Fever Delirium", SCRIPT_FEVER_DELIRIUM_SRC) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+    let _ = scripts.set_script_enabled(sid_fever, false)
+
     let sim = BloodSim {
         w,
-        c_pos, c_vel, c_phys, c_flow, c_vitals, c_anim, c_meta, c_inflamed, c_pinched, c_severed, c_quarantine,
+        c_pos, c_vel, c_phys, c_flow, c_vitals, c_anim, c_meta, c_inflamed, c_pinched, c_severed, c_quarantine, c_lobe_fx, c_vocal,
         c_lobe, c_cell, c_erythrocyte, c_thrombocyte, c_leukocyte,
         c_bacteria, c_organ, c_vessel, c_wound, c_particle,
         r_child_of, r_flows_into, r_clotting, r_phagocytosing, r_pumps_for,
@@ -2555,6 +3125,9 @@ pub fn BloodSim.new(seed: u64, creature_count: u32) -> BloodSim fails { cells.Er
         grid: cells.spatial.Grid2D.new(CELL_SIZE)?,
         aoi: cells.spatial.AoiTracker.new(),
         rollback,
+        scripts,
+        script_actions: [],
+        audio_cues: [],
         saved_meta: [],
         lobe_ids: [],
         vessel_ids: [],
@@ -2579,8 +3152,97 @@ pub fn BloodSim.new(seed: u64, creature_count: u32) -> BloodSim fails { cells.Er
 }
 
 /// Resets the simulation to a fresh fused creature cluster with the original seed.
+/// Preserves current PlasmaScript sources and enabled flags, re-attaching all slots to freshly spawned lobes.
 pub fn BloodSim.reset(mut s: BloodSim, creature_count: u32) fails { cells.Error } {
-    s = BloodSim.new(s.seed, creature_count)?
+    let saved_sources: Vec<str> = []
+    let saved_enabled: Vec<bool> = []
+    let sc = s.scripts.script_count()
+    for i in 0..sc {
+        saved_sources.push(s.scripts.script_source(i))
+        saved_enabled.push(s.scripts.is_script_enabled(i))
+    }
+    let next = BloodSim.new(s.seed, creature_count)?
+    for i in 0..sc {
+        let name = next.scripts.script_name(i)
+        let _ = next.scripts.upsert_script(i, name, saved_sources[i.to_u64()])
+        let _ = next.scripts.set_script_enabled(i, saved_enabled[i.to_u64()])
+    }
+    s = move next
+}
+
+pub fn BloodSim.script_count(s: BloodSim) -> u32 {
+    s.scripts.script_count()
+}
+
+pub fn BloodSim.peek_audio_cue_len(s: BloodSim) -> u32 {
+    s.audio_cues.len().to_u32()
+}
+
+pub fn BloodSim.drain_audio_cues(mut s: BloodSim) -> Vec<f32> {
+    std.mem.replace(mut s.audio_cues, [])
+}
+
+pub fn BloodSim.script_set_enabled(mut s: BloodSim, slot_id: u32, enabled: bool) -> bool {
+    s.scripts.set_script_enabled(slot_id, enabled)
+}
+
+pub fn BloodSim.script_upsert(mut s: BloodSim, slot_id: u32, enabled: bool, src: str) -> bool {
+    if (slot_id >= s.scripts.script_count()) {
+        return false
+    }
+    let name = s.scripts.script_name(slot_id)
+    let ok = s.scripts.upsert_script(slot_id, name, src)
+    if (ok) {
+        let _ = s.scripts.set_script_enabled(slot_id, enabled)
+    }
+    ok
+}
+
+pub fn BloodSim.script_read_source(s: BloodSim, slot_id: u32) -> str {
+    s.scripts.script_source(slot_id)
+}
+
+pub fn BloodSim.script_status_json(s: BloodSim) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"slots\":[")
+    let sc = s.scripts.script_count()
+    for i in 0..sc {
+        if (i > 0u32) {
+            b.push_byte(44u8)
+        }
+        if (s.scripts.script_info(i) is .Some(info)) {
+            b.push_str("{\"id\":")
+            b.push_u64(info.id.to_u64())
+            b.push_str(",\"name\":")
+            push_json_str(mut b, info.name)
+            b.push_str(",\"enabled\":")
+            b.push_str(if (info.enabled) { "true" } else { "false" })
+            b.push_str(",\"error\":")
+            push_json_str(mut b, info.last_error)
+            b.push_str(",\"invocations\":")
+            b.push_u64(info.invocations)
+            b.push_str(",\"activeFibers\":")
+            b.push_u64(info.active_fibers)
+            b.push_byte(125u8)
+        }
+    }
+    let stats = s.scripts.stats()
+    b.push_str("],\"steps\":")
+    b.push_u64(stats.steps_total)
+    b.push_str(",\"activeFibers\":")
+    b.push_u64(stats.active_fibers)
+    b.push_str(",\"logs\":[")
+    let logs = s.scripts.recent_logs()
+    for li in 0..logs.len() {
+        if (li > 0u64) {
+            b.push_byte(44u8)
+        }
+        push_json_str(mut b, logs[li])
+    }
+    b.push_str("]}")
+    b.to_str() catch {
+        std.Malformed { .. } => "{}",
+    }
 }
 
 pub fn BloodSim.creature_count(s: BloodSim) -> u32 {
@@ -2652,6 +3314,7 @@ pub fn BloodSim.rewind_to_index(mut s: BloodSim, idx: u64) -> bool fails { cells
     s.bacteria_killed = target_killed
     s.hooks_fired = target_hooks
     s.rng = target_rng
+    s.audio_cues.clear()
 
     let drop_n = s.saved_meta.len() - (idx + 1u64)
     for _ in 0..drop_n {
@@ -3170,6 +3833,10 @@ pub fn BloodSim.apply_cut_segment(
         wounds.push(we)
         wound_count += 1u64
         placed = true
+        if (lobe_idx.to_u64() < s.lobe_ids.len()) {
+            emit_script_event(mut s, "cut", s.lobe_ids[lobe_idx.to_u64()], 1.0)
+            spike_lobe_pain(mut s, lobe_idx, 0.94)?
+        }
 
         for _ in 0..4 {
             let ang = rng_range(mut s, 0.0, TWO_PI)
@@ -3243,6 +3910,9 @@ pub fn BloodSim.apply_tool(mut s: BloodSim, tool: u32, wx: f32, wy: f32) -> u32 
             if (s.w.is_alive(le)) {
                 let l_inf = get_sparse_inflamed(s.w, le, s.c_inflamed)?
                 set_sparse_inflamed(mut s.w, le, s.c_inflamed, l_inf + 160u64)?
+                if (spawn_n > 0u64) {
+                    emit_script_event(mut s, "infect", le, spawn_n.to_f64())
+                }
             }
         }
         let triggers = s.w.drain_observer_triggers()
@@ -3328,9 +3998,10 @@ pub fn BloodSim.apply_tool(mut s: BloodSim, tool: u32, wx: f32, wy: f32) -> u32 
             }
             recompute_living_quarantine_mirrors(mut s, lobe_death.view_of())?
         } else {
-            // Living lobe: cardiac jolt (+25 BPM burst + small pressure boost)
+            // Living lobe: cardiac jolt (+25 BPM burst + small pressure boost + pain shock)
             let next_p = clamp_f32(pressure + 16.0, 0.0, 180.0)
             s.w.set_floats(le, s.c_vitals, [next_p, temp_c, health, stress])?
+            spike_lobe_pain(mut s, lm.lobe_idx, 1.0)?
             let hearts = s.w.relation_sources(s.r_pumps_for, le)
             for he in hearts {
                 if (!s.w.is_alive(he)) { continue }
@@ -3384,6 +4055,7 @@ pub fn BloodSim.apply_tool(mut s: BloodSim, tool: u32, wx: f32, wy: f32) -> u32 
         }
         let triggers = s.w.drain_observer_triggers()
         s.hooks_fired += triggers.len()
+        emit_script_event(mut s, "defib", le, 1.0)
         rebuild_grid_and_aoi(mut s)?
         return TOOL_RES_OK
     } else if (tool == TOOL_CAUTERIZE) {
@@ -3442,8 +4114,8 @@ pub fn BloodSim.apply_tool(mut s: BloodSim, tool: u32, wx: f32, wy: f32) -> u32 
             let _ = s.w.despawn_batch(kill_list.view_of())?
         }
 
-        // Thermal spike +1.8 °C on the lobe (clamped <= 42.5 °C)
-        let (_, le) = nearest_lobe_entity(s, x, y)?
+        // Thermal spike +1.8 °C on the lobe (clamped <= 42.5 °C) + cautery pain spike
+        let (li_c, le) = nearest_lobe_entity(s, x, y)?
         if (!le.is_null() && s.w.is_alive(le)) {
             let pressure = s.w.get_float_lane(le, s.c_vitals, 0u64)?
             let temp_c = s.w.get_float_lane(le, s.c_vitals, 1u64)?
@@ -3451,6 +4123,8 @@ pub fn BloodSim.apply_tool(mut s: BloodSim, tool: u32, wx: f32, wy: f32) -> u32 
             let stress = s.w.get_float_lane(le, s.c_vitals, 3u64)?
             let next_t = clamp_f32(temp_c + 1.8, 30.0, 42.5)
             s.w.set_floats(le, s.c_vitals, [pressure, next_t, health, stress])?
+            spike_lobe_pain(mut s, li_c.to_u8(), 0.96)?
+            emit_script_event(mut s, "cauterize", le, 1.0)
         }
 
         // Re-sync sparse severed flags immediately after sealing wounds
@@ -3744,6 +4418,9 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
     let lobe_hp: Vec<f32> = []
     let lobe_bp: Vec<f32> = []
     let lobe_breath_open: Vec<f32> = []
+    let lobe_breath_mult: Vec<f32> = []
+    let lobe_pain_spike: Vec<f32> = []
+    let lobe_distress: Vec<f32> = []
     let lobe_pressure: Vec<f32> = []
     let lobe_temp: Vec<f32> = []
     let lobe_health: Vec<f32> = []
@@ -3769,6 +4446,9 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
             lobe_hp.push(0.0)
             lobe_bp.push(0.75)
             lobe_breath_open.push(0.0)
+            lobe_breath_mult.push(1.0)
+            lobe_pain_spike.push(0.0)
+            lobe_distress.push(0.0)
             lobe_pressure.push(0.0)
             lobe_temp.push(31.0)
             lobe_health.push(0.0)
@@ -3839,8 +4519,21 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
         lobe_bv.push(bv)
         lobe_inf.push(inf_f)
         lobe_hp.push(hp)
+        let bm = if (s.w.has_component(le, s.c_lobe_fx)) {
+            clamp_f32(s.w.get_float_lane(le, s.c_lobe_fx, 2u64)?, 0.25, 4.5)
+        } else {
+            1.0
+        }
+        let ps = if (s.w.has_component(le, s.c_lobe_fx)) {
+            clamp_f32(s.w.get_float_lane(le, s.c_lobe_fx, 3u64)?, 0.0, 1.0)
+        } else {
+            0.0
+        }
         lobe_bp.push(bp)
         lobe_breath_open.push(0.0)
+        lobe_breath_mult.push(bm)
+        lobe_pain_spike.push(ps)
+        lobe_distress.push(0.0)
         lobe_pressure.push(pressure)
         lobe_temp.push(temp_c)
         lobe_health.push(health)
@@ -4145,6 +4838,9 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
             let w_exh = if (d_exh > 0.5) { d_exh - 1.0 } else if (d_exh < -0.5) { d_exh + 1.0 } else { d_exh }
             lobe_bp[li] = wrap_unit(cur_bp + w_exh * clamp_f32(DT * 3.0, 0.0, 1.0))
             lobe_breath_open[li] = 0.0
+            lobe_breath_mult[li] = 1.0
+            lobe_pain_spike[li] = 0.0
+            lobe_distress[li] = 0.0
             lobe_pressure[li] = clamp_f32(pressure + (0.0 - pressure) * 0.04, 0.0, 180.0)
             lobe_o2[li] = clamp_f32(o2 + (0.0 - o2) * 0.025, 0.0, 1.0)
             lobe_temp[li] = clamp_f32(temp_c + (31.0 - temp_c) * 0.02, 30.0, 43.0)
@@ -4185,10 +4881,13 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
         let next_p = clamp_f32(pressure + (target_p - pressure) * p_alpha, 0.0, 180.0)
 
         // Independent per-lobe breath phase & inhale-driven oxygenation
+        let cur_bm = lobe_breath_mult[li]
+        let relaxed_bm = clamp_f32(cur_bm + (1.0 - cur_bm) * 0.025, 0.25, 4.5)
+        lobe_breath_mult[li] = relaxed_bm
         let inhale_flux: f32 = 0.0
         if (open_lungs_per[li] > 0u32) {
             let rate_var = ((li * 37u64 + 13u64) % 7u64).to_f32() / 6.0
-            let local_breath_rate = 0.175 + rate_var * 0.085 + (if (local_wounds > 0u32 || local_bac > 0u32) { 0.08 } else { 0.0 }) + clamp_f32((0.88 - o2) * 0.35, 0.0, 0.16)
+            let local_breath_rate = (0.175 + rate_var * 0.085 + (if (local_wounds > 0u32 || local_bac > 0u32) { 0.08 } else { 0.0 }) + clamp_f32((0.88 - o2) * 0.35, 0.0, 0.16)) * cur_bm
             let next_bp = wrap_unit(lobe_bp[li] + DT * local_breath_rate)
             let next_open = clamp_f32(0.5 + 0.5 * std.f32.sin(next_bp * TWO_PI), 0.0, 1.0)
             let c_in = std.f32.cos(next_bp * TWO_PI)
@@ -4201,6 +4900,7 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
             let w_exh = if (d_exh > 0.5) { d_exh - 1.0 } else if (d_exh < -0.5) { d_exh + 1.0 } else { d_exh }
             lobe_bp[li] = wrap_unit(cur_bp + w_exh * clamp_f32(DT * 3.0, 0.0, 1.0))
             lobe_breath_open[li] = 0.0
+            lobe_breath_mult[li] = 1.0
         }
 
         // Local oxygenation requires unpinched lung, active inhale phase, AND perfusion (pressure > 18)
@@ -4239,11 +4939,14 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
         }
         let lobe_vol_loss = 1.0 - next_bv
         let target_panic = clamp_f32(
-            local_wounds.to_f32() * 0.16 + lobe_vol_loss * 1.1 + local_bac.to_f32() * 0.05 + (1.0 - next_o2) * 0.65 + inf_f * 0.35,
+            local_wounds.to_f32() * 0.22 + lobe_vol_loss * 1.1 + local_bac.to_f32() * 0.05 + (1.0 - next_o2) * 0.65 + inf_f * 0.35,
             0.0,
             1.0,
         )
         let new_panic = lobe_panic[li] + (target_panic - lobe_panic[li]) * 0.08
+        let next_pain = clamp_f32(lobe_pain_spike[li] - DT * 0.85, 0.0, 1.0)
+        lobe_pain_spike[li] = next_pain
+        lobe_distress[li] = compute_lobe_distress(local_wounds, local_bleed, new_panic, inf_f, next_pain, false)
 
         lobe_o2[li] = next_o2
         lobe_bv[li] = next_bv
@@ -4375,6 +5078,7 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
                         flags: m.flags,
                         aux_u32: set_lobe_death_aux(m.aux_u32, dom),
                     })?
+                    emit_script_event(mut s, "death", le, dom.to_f64())
                 }
             } else if (bv > 0.35 && p > 55.0 && o2 > 0.35 && t >= 34.5 && t <= 39.8) {
                 health = clamp_f32(health + 0.055 * DT, 0.0, 1.0)
@@ -4387,6 +5091,7 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
         s.w.set_floats(le, s.c_flow, [new_bp, lobe_blink[li], lobe_panic[li], lobe_flags[li]])?
         s.w.set_floats(le, s.c_vitals, [p, t, lobe_health[li], lobe_stress[li]])?
         s.w.set_floats(le, s.c_anim, [lobe_spawn_anim[li], lobe_death_anim[li]])?
+        s.w.set_floats(le, s.c_lobe_fx, [lobe_wound_cnt[li].to_f32(), lobe_bac_cnt[li].to_f32(), lobe_breath_mult[li], lobe_pain_spike[li]])?
     }
 
     // 6. Update Vessel nodes (flow pulse, sparse inflammation decay, O2 tint)
@@ -4642,9 +5347,33 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
             let dilation = clamp_f32(0.32 + panic * 0.44 + lobe_vl * 0.16 + s.breath_boost * 0.12, 0.22, 0.88)
             s.w.set_floats(oe, s.c_phys, [dilation, eff_blink, look, rad])?
         } else if (om.kind == KIND_MOUTH) {
-            let mood = if (l_dead) { -1.0 } else { clamp_f32(0.82 - panic * 1.72, -1.0, 1.0) }
-            let open_amt = if (l_dead) { 0.12 } else { clamp_f32(0.14 + panic * 0.72 + (if (s.breath_boost > 0.2) { 0.35 } else { 0.0 }), 0.0, 1.0) }
-            let ph = wrap_unit(s.w.get_float_lane(oe, s.c_phys, 2u64)? + DT * (if (l_dead) { 0.0 } else { 1.2 + panic * 1.8 }))
+            let distress = if (li < ln) { lobe_distress[li] } else { 0.0 }
+            let lo2 = if (li < ln) { lobe_o2[li] } else { 0.9 }
+            let lb_open = if (li < ln) { lobe_breath_open[li] } else { 0.5 }
+            let ph = wrap_unit(s.w.get_float_lane(oe, s.c_phys, 2u64)? + DT * (if (l_dead) { 0.0 } else { 1.2 + panic * 1.6 + distress * 4.2 }))
+            let sob_wave = 0.5 + 0.5 * std.f32.sin(ph * TWO_PI)
+            let mood: f32 = if (l_dead) {
+                -1.0
+            } else if (distress >= 0.72) {
+                -1.0
+            } else if (distress >= 0.42) {
+                clamp_f32(-0.62 - distress * 0.38, -1.0, 1.0)
+            } else if (lo2 < 0.52) {
+                clamp_f32(-0.35 - (0.52 - lo2) * 1.1, -1.0, 1.0)
+            } else {
+                clamp_f32(0.82 - panic * 1.55 - distress * 0.95, -1.0, 1.0)
+            }
+            let open_amt: f32 = if (l_dead) {
+                0.12
+            } else if (distress >= 0.72) {
+                clamp_f32(0.76 + sob_wave * 0.24, 0.0, 1.0)
+            } else if (distress >= 0.42) {
+                clamp_f32(0.42 + sob_wave * 0.44, 0.0, 1.0)
+            } else if (lo2 < 0.52) {
+                clamp_f32(0.45 + lb_open * 0.45, 0.0, 1.0)
+            } else {
+                clamp_f32(0.14 + panic * 0.55 + distress * 0.45, 0.0, 1.0)
+            }
             s.w.set_floats(oe, s.c_phys, [mood, open_amt, ph, rad])?
         }
     }
@@ -5521,9 +6250,11 @@ pub fn BloodSim.step(mut s: BloodSim) fails { cells.Error } {
         let _ = s.w.despawn_batch(despawn_list.view_of())?
     }
 
-    // 13. Drain lifecycle observers, refresh Grid2D + Roaring AOI, and capture periodic rollback snapshot
+    // 13. Drain lifecycle observers, step PlasmaScript engine, refresh Grid2D + Roaring AOI, and capture periodic rollback snapshot
     let triggers = s.w.drain_observer_triggers()
     s.hooks_fired += triggers.len()
+
+    run_scripts_step(mut s)?
 
     if (s.w.tick % 4u64 == 0u64) {
         rebuild_grid_and_aoi(mut s)?
@@ -5817,6 +6548,22 @@ pub fn BloodSim.pack_planes(s: BloodSim, mut p: RenderPlanes) fails { cells.Erro
             ph_or_look
         } else if (om.kind == KIND_HEART) {
             s.w.get_float_lane(oe, s.c_flow, 1u64)?
+        } else if (om.kind == KIND_MOUTH && li < ln && s.w.is_alive(s.lobe_ids[li])) {
+            let le_m = s.lobe_ids[li]
+            let is_dead_m = lobe_death[li] != DEATH_NONE
+            let w_cnt_m = if (s.w.has_component(le_m, s.c_lobe_fx)) {
+                s.w.get_float_lane(le_m, s.c_lobe_fx, 0u64)?.to_u32()
+            } else {
+                0u32
+            }
+            let ps_m = if (s.w.has_component(le_m, s.c_lobe_fx)) {
+                s.w.get_float_lane(le_m, s.c_lobe_fx, 3u64)?
+            } else {
+                0.0
+            }
+            let panic_m = s.w.get_float_lane(le_m, s.c_flow, 2u64)?
+            let inf_m = s.w.get_float_lane(le_m, s.c_phys, 2u64)?
+            compute_lobe_distress(w_cnt_m, 0.0, panic_m, inf_m, ps_m, is_dead_m)
         } else {
             0.0
         }

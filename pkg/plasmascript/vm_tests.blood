@@ -1,0 +1,530 @@
+namespace plasmascript
+
+priv fn mk_inst(op: Op, a: i32, b: i32) -> Inst {
+    Inst { op, a, b, line: 1u32 }
+}
+
+priv fn mk_script(
+    id: u32,
+    move nums: Vec<f64>,
+    move strs: Vec<str>,
+    move funcs: Vec<FuncProto>,
+) -> CompiledScript {
+    CompiledScript {
+        id,
+        name: "test",
+        source: "",
+        const_nums: nums,
+        const_strs: strs,
+        funcs,
+        hook_mask: 0u16,
+        interval_ticks: 0u32,
+        hook_funcs: empty_hook_funcs(),
+    }
+}
+
+priv fn mk_ctx(e: cells.EntityId, tick: u64, limits: Limits) -> VmExecCtx {
+    let entity_by_idx: Map<u32, cells.EntityId> = Map.new()
+    entity_by_idx.insert(e.index(), e)
+    VmExecCtx.new(e, tick, 0.05, limits, Map.new(), entity_by_idx)
+}
+
+test "vm: arithmetic, div-by-zero guard, and string concat" {
+    let w = cells.World.new()
+    let e = w.spawn()
+    let fields = FieldRegistry.new()
+
+    // (((10 + 5) * 2) - 4) / 2 % 9 == 4; then 7 / 0 == 0
+    let code: Vec<Inst> = [
+        mk_inst(Op.PushNum, 0, 0), // 10
+        mk_inst(Op.PushNum, 1, 0), // 5
+        mk_inst(Op.Add, 0, 0),     // 15
+        mk_inst(Op.PushNum, 2, 0), // 2
+        mk_inst(Op.Mul, 0, 0),     // 30
+        mk_inst(Op.PushNum, 3, 0), // 4
+        mk_inst(Op.Sub, 0, 0),     // 26
+        mk_inst(Op.PushNum, 2, 0), // 2
+        mk_inst(Op.Div, 0, 0),     // 13
+        mk_inst(Op.PushNum, 4, 0), // 9
+        mk_inst(Op.Mod, 0, 0),     // 4
+        mk_inst(Op.Return, 0, 0),
+    ]
+    let script = mk_script(
+        1u32,
+        [10.0, 5.0, 2.0, 4.0, 9.0, 0.0],
+        ["hp=", ""],
+        [FuncProto { name: "arith", param_count: 0u32, local_count: 0u32, is_async: false, code }],
+    )
+    let ctx = mk_ctx(e, 1u64, Limits.default())
+    let out = vm_exec_func(script, 0u32, [], w, fields, mut ctx)?
+    match out {
+        VmOutcome.Done { value, steps } => {
+            assert steps == 12u32
+            assert value.to_num() == 4.0
+        },
+        VmOutcome.Suspended { .. } => fail ScriptError.Runtime { line: 0u32, msg: "unexpected suspend" },
+    }
+
+    // String concat + div-by-zero
+    let code2: Vec<Inst> = [
+        mk_inst(Op.PushStr, 0, 0), // "hp="
+        mk_inst(Op.PushNum, 0, 0), // 10
+        mk_inst(Op.PushNum, 5, 0), // 0
+        mk_inst(Op.Div, 0, 0),     // 0
+        mk_inst(Op.Add, 0, 0),     // "hp=0"
+        mk_inst(Op.Return, 0, 0),
+    ]
+    let script2 = mk_script(
+        2u32,
+        [10.0, 5.0, 2.0, 4.0, 9.0, 0.0],
+        ["hp="],
+        [FuncProto { name: "concat", param_count: 0u32, local_count: 0u32, is_async: false, code: code2 }],
+    )
+    let ctx2 = mk_ctx(e, 1u64, Limits.default())
+    let out2 = vm_exec_func(script2, 0u32, [], w, fields, mut ctx2)?
+    match out2 {
+        VmOutcome.Done { value, .. } => assert value.to_str() == "hp=0",
+        VmOutcome.Suspended { .. } => fail ScriptError.Runtime { line: 0u32, msg: "unexpected suspend" },
+    }
+}
+
+test "vm: conditional jump and counting loop" {
+    let w = cells.World.new()
+    let e = w.spawn()
+    let fields = FieldRegistry.new()
+
+    // local 0: i = 0, local 1: sum = 0
+    // while i < 5 { sum = sum + i; i = i + 1 } return sum (10)
+    let code: Vec<Inst> = [
+        mk_inst(Op.PushNum, 0, 0),      // 0: 0
+        mk_inst(Op.StoreLocal, 0, 0),   // 1: i = 0
+        mk_inst(Op.PushNum, 0, 0),      // 2: 0
+        mk_inst(Op.StoreLocal, 1, 0),   // 3: sum = 0
+        mk_inst(Op.LoadLocal, 0, 0),    // 4: loop head
+        mk_inst(Op.PushNum, 2, 0),      // 5: 5
+        mk_inst(Op.Lt, 0, 0),           // 6: i < 5
+        mk_inst(Op.JumpIfFalse, 17, 0), // 7: exit
+        mk_inst(Op.LoadLocal, 1, 0),    // 8: sum
+        mk_inst(Op.LoadLocal, 0, 0),    // 9: i
+        mk_inst(Op.Add, 0, 0),          // 10: sum + i
+        mk_inst(Op.StoreLocal, 1, 0),   // 11: sum = ...
+        mk_inst(Op.LoadLocal, 0, 0),    // 12: i
+        mk_inst(Op.PushNum, 1, 0),      // 13: 1
+        mk_inst(Op.Add, 0, 0),          // 14: i + 1
+        mk_inst(Op.StoreLocal, 0, 0),   // 15: i = ...
+        mk_inst(Op.Jump, 4, 0),         // 16: back to loop head
+        mk_inst(Op.LoadLocal, 1, 0),    // 17: return sum
+        mk_inst(Op.Return, 0, 0),       // 18
+    ]
+
+    let script = mk_script(
+        3u32,
+        [0.0, 1.0, 5.0],
+        [],
+        [FuncProto { name: "loop", param_count: 0u32, local_count: 2u32, is_async: false, code }],
+    )
+    let ctx = mk_ctx(e, 1u64, Limits.default())
+    let out = vm_exec_func(script, 0u32, [], w, fields, mut ctx)?
+    match out {
+        VmOutcome.Done { value, .. } => assert value.to_num() == 10.0,
+        VmOutcome.Suspended { .. } => fail ScriptError.Runtime { line: 0u32, msg: "unexpected suspend" },
+    }
+}
+
+test "vm: arrays, objects, properties, and index access" {
+    let w = cells.World.new()
+    let e = w.spawn()
+    let fields = FieldRegistry.new()
+
+    // arr = [10, 20]; arr[1] = 30; obj = { x: arr[1], y: arr.length }; obj.z = 5; return obj.x + obj.y + obj.z (37)
+    let code: Vec<Inst> = [
+        mk_inst(Op.PushNum, 0, 0),    // 10
+        mk_inst(Op.PushNum, 1, 0),    // 20
+        mk_inst(Op.NewArr, 2, 0),     // arr
+        mk_inst(Op.StoreLocal, 0, 0), // local 0 = arr
+        mk_inst(Op.LoadLocal, 0, 0),  // arr
+        mk_inst(Op.PushNum, 4, 0),    // 1
+        mk_inst(Op.PushNum, 2, 0),    // 30
+        mk_inst(Op.SetIndex, 0, 0),   // arr[1] = 30
+        mk_inst(Op.PushStr, 0, 0),    // "x"
+        mk_inst(Op.LoadLocal, 0, 0),
+        mk_inst(Op.PushNum, 4, 0),    // 1
+        mk_inst(Op.GetIndex, 0, 0),   // 30
+        mk_inst(Op.PushStr, 1, 0),    // "y"
+        mk_inst(Op.LoadLocal, 0, 0),
+        mk_inst(Op.GetProp, 3, 0),    // arr.length -> 2
+        mk_inst(Op.NewObj, 2, 0),     // obj
+        mk_inst(Op.StoreLocal, 1, 0), // local 1 = obj
+        mk_inst(Op.LoadLocal, 1, 0),
+        mk_inst(Op.PushNum, 3, 0),    // 5
+        mk_inst(Op.SetProp, 2, 0),    // obj.z = 5
+        mk_inst(Op.LoadLocal, 1, 0),
+        mk_inst(Op.GetProp, 0, 0),    // obj.x (30)
+        mk_inst(Op.LoadLocal, 1, 0),
+        mk_inst(Op.GetProp, 1, 0),    // obj.y (2)
+        mk_inst(Op.Add, 0, 0),
+        mk_inst(Op.LoadLocal, 1, 0),
+        mk_inst(Op.GetProp, 2, 0),    // obj.z (5)
+        mk_inst(Op.Add, 0, 0),
+        mk_inst(Op.Return, 0, 0),
+    ]
+    let script = mk_script(
+        4u32,
+        [10.0, 20.0, 30.0, 5.0, 1.0],
+        ["x", "y", "z", "length"],
+        [FuncProto { name: "heap", param_count: 0u32, local_count: 2u32, is_async: false, code }],
+    )
+    let ctx = mk_ctx(e, 1u64, Limits.default())
+    let out = vm_exec_func(script, 0u32, [], w, fields, mut ctx)?
+    match out {
+        VmOutcome.Done { value, .. } => assert value.to_num() == 37.0,
+        VmOutcome.Suspended { .. } => fail ScriptError.Runtime { line: 0u32, msg: "unexpected suspend" },
+    }
+}
+
+test "vm: CallFunc and CallMath intrinsics" {
+    let w = cells.World.new()
+    let e = w.spawn()
+    let fields = FieldRegistry.new()
+
+    // fn helper(a, b) { return clamp(abs(a) + sqrt(b), 0, 20) }
+    let helper_code: Vec<Inst> = [
+        mk_inst(Op.LoadLocal, 0, 0),
+        mk_inst(Op.CallMath, MATH_ABS, 1),
+        mk_inst(Op.LoadLocal, 1, 0),
+        mk_inst(Op.CallMath, MATH_SQRT, 1),
+        mk_inst(Op.Add, 0, 0),
+        mk_inst(Op.PushNum, 2, 0), // 0
+        mk_inst(Op.PushNum, 3, 0), // 20
+        mk_inst(Op.CallMath, MATH_CLAMP, 3),
+        mk_inst(Op.Return, 0, 0),
+    ]
+    // fn main() { return helper(-6, 25) + max(floor(2.9), ceil(1.1)) } -> 11 + 2 = 13
+    let main_code: Vec<Inst> = [
+        mk_inst(Op.PushNum, 0, 0), // -6
+        mk_inst(Op.PushNum, 1, 0), // 25
+        mk_inst(Op.CallFunc, 1, 2),
+        mk_inst(Op.PushNum, 4, 0), // 2.9
+        mk_inst(Op.CallMath, MATH_FLOOR, 1),
+        mk_inst(Op.PushNum, 5, 0), // 1.1
+        mk_inst(Op.CallMath, MATH_CEIL, 1),
+        mk_inst(Op.CallMath, MATH_MAX, 2),
+        mk_inst(Op.Add, 0, 0),
+        mk_inst(Op.Return, 0, 0),
+    ]
+    let script = mk_script(
+        5u32,
+        [-6.0, 25.0, 0.0, 20.0, 2.9, 1.1],
+        [],
+        [
+            FuncProto { name: "main", param_count: 0u32, local_count: 0u32, is_async: false, code: main_code },
+            FuncProto { name: "helper", param_count: 2u32, local_count: 2u32, is_async: false, code: helper_code },
+        ],
+    )
+    let ctx = mk_ctx(e, 1u64, Limits.default())
+    let out = vm_exec_func(script, 0u32, [], w, fields, mut ctx)?
+    match out {
+        VmOutcome.Done { value, .. } => assert value.to_num() == 13.0,
+        VmOutcome.Suspended { .. } => fail ScriptError.Runtime { line: 0u32, msg: "unexpected suspend" },
+    }
+}
+
+test "vm: HOST_VAR_GET/SET, HOST_GET, HOST_SET, HOST_CALL, and HOST_LOG" {
+    let w = cells.World.new()
+    let c_hp = w.register_component(cells.ComponentSpec {
+        key: "hp",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: cells.ComponentFlags.none(),
+    })?
+    let e = w.spawn()
+    w.set_word(e, c_hp, 42u64)?
+    let fields = FieldRegistry.new()
+    fields.register_comp_name("hp", c_hp)
+    fields.bind_field("hp", c_hp, FieldKind.Word)
+
+    let code: Vec<Inst> = [
+        // cur = var_get("count", 1) + get("hp") -> 43
+        mk_inst(Op.PushStr, 0, 0),         // "count"
+        mk_inst(Op.PushNum, 0, 0),         // 1
+        mk_inst(Op.CallHost, HOST_VAR_GET, 2),
+        mk_inst(Op.PushStr, 1, 0),         // "hp"
+        mk_inst(Op.CallHost, HOST_GET, 1),
+        mk_inst(Op.Add, 0, 0),
+        mk_inst(Op.StoreLocal, 0, 0),
+        // var_set("count", cur)
+        mk_inst(Op.PushStr, 0, 0),
+        mk_inst(Op.LoadLocal, 0, 0),
+        mk_inst(Op.CallHost, HOST_VAR_SET, 2),
+        mk_inst(Op.Pop, 0, 0),
+        // set("hp", cur)
+        mk_inst(Op.PushStr, 1, 0),
+        mk_inst(Op.LoadLocal, 0, 0),
+        mk_inst(Op.CallHost, HOST_SET, 2),
+        mk_inst(Op.Pop, 0, 0),
+        // call("fx", self, 7, 9)
+        mk_inst(Op.PushStr, 2, 0),
+        mk_inst(Op.CallHost, HOST_SELF, 0),
+        mk_inst(Op.PushNum, 1, 0),         // 7
+        mk_inst(Op.PushNum, 2, 0),         // 9
+        mk_inst(Op.CallHost, HOST_CALL, 4),
+        mk_inst(Op.Pop, 0, 0),
+        // log("done")
+        mk_inst(Op.PushStr, 3, 0),
+        mk_inst(Op.CallHost, HOST_LOG, 1),
+        mk_inst(Op.Pop, 0, 0),
+        mk_inst(Op.LoadLocal, 0, 0),
+        mk_inst(Op.Return, 0, 0),
+    ]
+    let script = mk_script(
+        6u32,
+        [1.0, 7.0, 9.0],
+        ["count", "hp", "fx", "done"],
+        [FuncProto { name: "host", param_count: 0u32, local_count: 1u32, is_async: false, code }],
+    )
+    let ctx = mk_ctx(e, 10u64, Limits.default())
+    let out = vm_exec_func(script, 0u32, [], w, fields, mut ctx)?
+    match out {
+        VmOutcome.Done { value, .. } => assert value.to_num() == 43.0,
+        VmOutcome.Suspended { .. } => fail ScriptError.Runtime { line: 0u32, msg: "unexpected suspend" },
+    }
+    assert ctx.vars_dirty
+    assert ctx.effects.len() == 3u64
+    match ctx.effects[0] {
+        ScriptEffect.SetField { entity, field, value } => {
+            assert entity == e
+            assert field == "hp"
+            assert value == 43.0
+        },
+        _ => fail ScriptError.Runtime { line: 0u32, msg: "expected SetField effect" },
+    }
+    match ctx.effects[1] {
+        ScriptEffect.CallAction { action, entity, arg0, arg1 } => {
+            assert action == "fx"
+            assert entity == e
+            assert arg0 == 7.0
+            assert arg1 == 9.0
+        },
+        _ => fail ScriptError.Runtime { line: 0u32, msg: "expected CallAction effect" },
+    }
+    match ctx.effects[2] {
+        ScriptEffect.Log { entity, msg } => {
+            assert entity == e
+            assert msg == "done"
+        },
+        _ => fail ScriptError.Runtime { line: 0u32, msg: "expected Log effect" },
+    }
+}
+
+test "vm: step limit stops infinite loop" {
+    let w = cells.World.new()
+    let e = w.spawn()
+    let fields = FieldRegistry.new()
+    let script = mk_script(
+        7u32,
+        [],
+        [],
+        [FuncProto { name: "spin", param_count: 0u32, local_count: 0u32, is_async: false, code: [mk_inst(Op.Jump, 0, 0)] }],
+    )
+    let lim = Limits { max_steps: 25u32, max_heap_items: 16u32, max_call_depth: 4u32, max_log_entries: 4u32 }
+    let ctx = mk_ctx(e, 0u64, lim)
+    let hit = try {
+        let _ = vm_exec_func(script, 0u32, [], w, fields, mut ctx)?
+        false
+    } catch {
+        ScriptError.StepLimit { limit } => limit == 25u32,
+        err => {
+            let _ = err
+            false
+        },
+    }
+    assert hit
+}
+
+test "vm: await suspend, PSF1 snapshot round-trip, and resume" {
+    let w = cells.World.new()
+    let e = w.spawn()
+    let fields = FieldRegistry.new()
+
+    // local 0 = 10; ev = await wait_ticks(5); return local 0 + ev
+    let code: Vec<Inst> = [
+        mk_inst(Op.PushNum, 0, 0),            // 10
+        mk_inst(Op.StoreLocal, 0, 0),         // local 0 = 10
+        mk_inst(Op.LoadLocal, 0, 0),          // leave 10 on operand stack across suspend too
+        mk_inst(Op.PushNum, 1, 0),            // 5
+        mk_inst(Op.AwaitHost, HOST_WAIT_TICKS, 1),
+        mk_inst(Op.Add, 0, 0),                // 10 + resume_val
+        mk_inst(Op.LoadLocal, 0, 0),          // 10
+        mk_inst(Op.Add, 0, 0),                // 20 + resume_val
+        mk_inst(Op.Return, 0, 0),
+    ]
+    let script = mk_script(
+        42u32,
+        [10.0, 5.0],
+        [],
+        [FuncProto { name: "coro", param_count: 0u32, local_count: 1u32, is_async: true, code }],
+    )
+    let ctx = mk_ctx(e, 100u64, Limits.default())
+    let out1 = vm_exec_func(script, 0u32, [], w, fields, mut ctx)?
+    let fiber = match out1 {
+        VmOutcome.Suspended { fiber, .. } => fiber,
+        VmOutcome.Done { .. } => fail ScriptError.Runtime { line: 0u32, msg: "expected Suspended" },
+    }
+    assert fiber.script_id == 42u32
+    assert fiber.wait == WaitKind.Ticks { resume_tick: 105u64 }
+
+    let encoded = encode_fiber(fiber)
+    let decoded = decode_fiber(encoded.view_of())?
+    assert decoded.script_id == 42u32
+    assert decoded.pc == fiber.pc
+    assert decoded.wait == WaitKind.Ticks { resume_tick: 105u64 }
+
+    let out2 = vm_resume_fiber(script, decoded, Val.Num { value: 7.0 }, w, fields, mut ctx)?
+    match out2 {
+        VmOutcome.Done { value, .. } => assert value.to_num() == 27.0,
+        VmOutcome.Suspended { .. } => fail ScriptError.Runtime { line: 0u32, msg: "expected Done" },
+    }
+}
+
+test "snapshot: vars round-trip and checksum corruption rejection" {
+    let vars: Map<str, Val> = Map.new()
+    vars.insert("z_flag", Val.Bool { value: true })
+    vars.insert("a_num", Val.Num { value: 3.5 })
+    vars.insert("m_str", Val.Str { value: "plasma" })
+    vars.insert("n_null", Val.Null)
+
+    let encoded = encode_vars(vars)
+    // Encoding is deterministic regardless of insertion order.
+    let vars2: Map<str, Val> = Map.new()
+    vars2.insert("n_null", Val.Null)
+    vars2.insert("m_str", Val.Str { value: "plasma" })
+    vars2.insert("a_num", Val.Num { value: 3.5 })
+    vars2.insert("z_flag", Val.Bool { value: true })
+    let encoded2 = encode_vars(vars2)
+    assert encoded.len() == encoded2.len()
+    for i in 0..encoded.len() {
+        assert encoded[i] == encoded2[i]
+    }
+
+    let decoded = decode_vars(encoded.view_of())?
+    assert decoded.len() == 4u64
+    assert (decoded.get_view("a_num") is .Some(v)) && v.to_num() == 3.5
+    assert (decoded.get_view("m_str") is .Some(v)) && v.to_str() == "plasma"
+    assert (decoded.get_view("z_flag") is .Some(v)) && v.is_truthy()
+
+    // Corrupt a payload byte -> must fail SnapshotCorrupt.
+    let bad = encoded.clone()
+    let last = bad.len() - 1u64
+    bad[last] = bad[last] ^ 0xFFu8
+    let rejected = try {
+        let _ = decode_vars(bad.view_of())?
+        false
+    } catch {
+        ScriptError.SnapshotCorrupt { .. } => true,
+        err => {
+            let _ = err
+            false
+        },
+    }
+    assert rejected
+
+    // Corrupt header magic -> must fail SnapshotCorrupt.
+    let bad_magic = encoded.clone()
+    bad_magic[0] = 'X'
+    let magic_rejected = try {
+        let _ = decode_vars(bad_magic.view_of())?
+        false
+    } catch {
+        ScriptError.SnapshotCorrupt { .. } => true,
+        err => {
+            let _ = err
+            false
+        },
+    }
+    assert magic_rejected
+
+    // Truncated header -> must fail SnapshotCorrupt.
+    let short: [u8; 4] = b"PSV1"
+    let short_rejected = try {
+        let _ = decode_vars(short)?
+        false
+    } catch {
+        ScriptError.SnapshotCorrupt { .. } => true,
+        err => {
+            let _ = err
+            false
+        },
+    }
+    assert short_rejected
+}
+
+test "vm: await rejected inside nested frame and heap limit enforced" {
+    let w = cells.World.new()
+    let e = w.spawn()
+    let fields = FieldRegistry.new()
+
+    // Nested await rejection
+    let inner_code: Vec<Inst> = [
+        mk_inst(Op.PushStr, 0, 0),
+        mk_inst(Op.AwaitHost, HOST_WAIT_EVENT, 1),
+        mk_inst(Op.Return, 0, 0),
+    ]
+    let outer_code: Vec<Inst> = [
+        mk_inst(Op.CallFunc, 1, 0),
+        mk_inst(Op.Return, 0, 0),
+    ]
+    let script = mk_script(
+        99u32,
+        [],
+        ["hit"],
+        [
+            FuncProto { name: "outer", param_count: 0u32, local_count: 0u32, is_async: true, code: outer_code },
+            FuncProto { name: "inner", param_count: 0u32, local_count: 0u32, is_async: true, code: inner_code },
+        ],
+    )
+    let ctx = mk_ctx(e, 0u64, Limits.default())
+    let nested_rejected = try {
+        let _ = vm_exec_func(script, 0u32, [], w, fields, mut ctx)?
+        false
+    } catch {
+        ScriptError.Runtime { .. } => true,
+        err => {
+            let _ = err
+            false
+        },
+    }
+    assert nested_rejected
+
+    // Heap limit enforcement
+    let heap_script = mk_script(
+        100u32,
+        [1.0, 2.0, 3.0],
+        [],
+        [FuncProto {
+            name: "alloc",
+            param_count: 0u32,
+            local_count: 0u32,
+            is_async: false,
+            code: [
+                mk_inst(Op.PushNum, 0, 0),
+                mk_inst(Op.PushNum, 1, 0),
+                mk_inst(Op.PushNum, 2, 0),
+                mk_inst(Op.NewArr, 3, 0),
+                mk_inst(Op.Return, 0, 0),
+            ],
+        }],
+    )
+    let tight = Limits { max_steps: 64u32, max_heap_items: 2u32, max_call_depth: 4u32, max_log_entries: 4u32 }
+    let ctx2 = mk_ctx(e, 0u64, tight)
+    let heap_rejected = try {
+        let _ = vm_exec_func(heap_script, 0u32, [], w, fields, mut ctx2)?
+        false
+    } catch {
+        ScriptError.HeapLimit { limit } => limit == 2u32,
+        err => {
+            let _ = err
+            false
+        },
+    }
+    assert heap_rejected
+}

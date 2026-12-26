@@ -1,0 +1,492 @@
+namespace plasmascript
+
+// =============================================================================
+// Errors & Execution Limits
+// =============================================================================
+
+/// Typed error variants emitted by PlasmaScript lexing, parsing, compilation, VM, snapshot, and ECS layers.
+@derive(Eq, Show)
+pub enum ScriptError {
+    Lex { line: u32, msg: str },
+    Parse { line: u32, msg: str },
+    Compile { line: u32, msg: str },
+    Runtime { line: u32, msg: str },
+    StepLimit { limit: u32 },
+    HeapLimit { limit: u32 },
+    CallDepthLimit { limit: u32 },
+    UnknownScript { id: u32 },
+    UnknownField { name: str },
+    SnapshotCorrupt { msg: str },
+    Ecs { msg: str },
+}
+
+pub fn ScriptError.describe(e: ScriptError) -> str {
+    match e {
+        ScriptError.Lex { line, msg } => "lex error (line $line): $msg",
+        ScriptError.Parse { line, msg } => "parse error (line $line): $msg",
+        ScriptError.Compile { line, msg } => "compile error (line $line): $msg",
+        ScriptError.Runtime { line, msg } => "runtime error (line $line): $msg",
+        ScriptError.StepLimit { limit } => "step limit exceeded ($limit)",
+        ScriptError.HeapLimit { limit } => "heap item limit exceeded ($limit)",
+        ScriptError.CallDepthLimit { limit } => "call depth limit exceeded ($limit)",
+        ScriptError.UnknownScript { id } => "unknown script id $id",
+        ScriptError.UnknownField { name } => "unknown field '$name'",
+        ScriptError.SnapshotCorrupt { msg } => "snapshot corrupt: $msg",
+        ScriptError.Ecs { msg } => "ecs error: $msg",
+    }
+}
+
+/// Deterministic fuel and resource caps enforced per script invocation.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_steps: u32 = 8192u32
+    pub max_heap_items: u32 = 1024u32
+    pub max_call_depth: u32 = 16u32
+    pub max_log_entries: u32 = 64u32
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_steps: 8192u32,
+        max_heap_items: 1024u32,
+        max_call_depth: 16u32,
+        max_log_entries: 64u32,
+    }
+}
+
+// =============================================================================
+// Hook Bitmask & Slot Indices
+// =============================================================================
+
+pub const HOOK_SPAWN: u16 = 1u16
+pub const HOOK_DESPAWN: u16 = 2u16
+pub const HOOK_TICK: u16 = 4u16
+pub const HOOK_EVERY: u16 = 8u16
+pub const HOOK_ADD: u16 = 16u16
+pub const HOOK_CHANGE: u16 = 32u16
+pub const HOOK_REMOVE: u16 = 64u16
+pub const HOOK_ENABLE: u16 = 128u16
+pub const HOOK_DISABLE: u16 = 256u16
+pub const HOOK_EVENT: u16 = 512u16
+
+pub const HOOK_SLOT_SPAWN: u64 = 0u64
+pub const HOOK_SLOT_DESPAWN: u64 = 1u64
+pub const HOOK_SLOT_TICK: u64 = 2u64
+pub const HOOK_SLOT_EVERY: u64 = 3u64
+pub const HOOK_SLOT_ADD: u64 = 4u64
+pub const HOOK_SLOT_CHANGE: u64 = 5u64
+pub const HOOK_SLOT_REMOVE: u64 = 6u64
+pub const HOOK_SLOT_ENABLE: u64 = 7u64
+pub const HOOK_SLOT_DISABLE: u64 = 8u64
+pub const HOOK_SLOT_EVENT: u64 = 9u64
+pub const HOOK_SLOT_COUNT: u64 = 10u64
+
+/// Maximum number of PlasmaScripts attached concurrently to one entity via `plasmascript.ref`.
+pub const MAX_ENTITY_SCRIPTS: u64 = 4u64
+
+// =============================================================================
+// Host Call & Math Intrinsic Opcodes
+// =============================================================================
+
+pub const HOST_GET: i32 = 1
+pub const HOST_GET_OF: i32 = 2
+pub const HOST_HAS: i32 = 3
+pub const HOST_HAS_OF: i32 = 4
+pub const HOST_SET: i32 = 5
+pub const HOST_SET_OF: i32 = 6
+pub const HOST_ADD_TAG: i32 = 7
+pub const HOST_REMOVE: i32 = 8
+pub const HOST_DESPAWN: i32 = 9
+pub const HOST_DESPAWN_OF: i32 = 10
+pub const HOST_VAR_GET: i32 = 11
+pub const HOST_VAR_SET: i32 = 12
+pub const HOST_EMIT: i32 = 13
+pub const HOST_CALL: i32 = 14
+pub const HOST_LOG: i32 = 15
+pub const HOST_SELF: i32 = 16
+pub const HOST_TICK: i32 = 17
+pub const HOST_DT: i32 = 18
+pub const HOST_WAIT_TICKS: i32 = 19
+pub const HOST_WAIT_EVENT: i32 = 20
+
+pub const MATH_ABS: i32 = 1
+pub const MATH_MIN: i32 = 2
+pub const MATH_MAX: i32 = 3
+pub const MATH_FLOOR: i32 = 4
+pub const MATH_CEIL: i32 = 5
+pub const MATH_ROUND: i32 = 6
+pub const MATH_SQRT: i32 = 7
+pub const MATH_SIN: i32 = 8
+pub const MATH_COS: i32 = 9
+pub const MATH_CLAMP: i32 = 10
+
+// =============================================================================
+// Dynamic Runtime Values (Flat — Zero Recursive Ownership)
+// =============================================================================
+
+@derive(Show)
+pub enum Val {
+    Null,
+    Undefined,
+    Bool { value: bool },
+    Num { value: f64 },
+    Str { value: str },
+    Arr { id: u32 },
+    Obj { id: u32 },
+}
+
+pub fn Val.clone_val(v: Val) -> Val {
+    match v {
+        Val.Null => Val.Null,
+        Val.Undefined => Val.Undefined,
+        Val.Bool { value } => Val.Bool { value },
+        Val.Num { value } => Val.Num { value },
+        Val.Str { value } => Val.Str { value: value.clone() },
+        Val.Arr { id } => Val.Arr { id },
+        Val.Obj { id } => Val.Obj { id },
+    }
+}
+
+pub fn Val.is_truthy(v: Val) -> bool {
+    match v {
+        Val.Null => false,
+        Val.Undefined => false,
+        Val.Bool { value } => value,
+        Val.Num { value } => value != 0.0 && value == value,
+        Val.Str { value } => !value.is_empty(),
+        Val.Arr { .. } => true,
+        Val.Obj { .. } => true,
+    }
+}
+
+pub fn Val.to_num(v: Val) -> f64 {
+    match v {
+        Val.Null => 0.0,
+        Val.Undefined => 0.0,
+        Val.Bool { value } => if (value) { 1.0 } else { 0.0 },
+        Val.Num { value } => value,
+        Val.Str { value } => std.num.parse_f64(value) catch {
+            std.Malformed { .. } => 0.0,
+        },
+        Val.Arr { .. } => 0.0,
+        Val.Obj { .. } => 0.0,
+    }
+}
+
+pub fn Val.to_str(v: Val) -> str {
+    match v {
+        Val.Null => "null",
+        Val.Undefined => "undefined",
+        Val.Bool { value } => if (value) { "true" } else { "false" },
+        Val.Num { value } => {
+            let iv = value.to_i64()
+            if (iv.to_f64() == value && value > -1_000_000_000_000.0 && value < 1_000_000_000_000.0) {
+                "$iv"
+            } else {
+                "$value"
+            }
+        },
+        Val.Str { value } => value.clone(),
+        Val.Arr { id } => "[Array#$id]",
+        Val.Obj { id } => "[Object#$id]",
+    }
+}
+
+pub fn Val.equals(a: Val, b: Val) -> bool {
+    match a {
+        Val.Null => match b {
+            Val.Null => true,
+            Val.Undefined => true,
+            _ => false,
+        },
+        Val.Undefined => match b {
+            Val.Undefined => true,
+            Val.Null => true,
+            _ => false,
+        },
+        Val.Bool { value: av } => match b {
+            Val.Bool { value: bv } => av == bv,
+            _ => false,
+        },
+        Val.Num { value: av } => match b {
+            Val.Num { value: bv } => av == bv,
+            _ => false,
+        },
+        Val.Str { value: av } => match b {
+            Val.Str { value: bv } => av == bv,
+            _ => false,
+        },
+        Val.Arr { id: av } => match b {
+            Val.Arr { id: bv } => av == bv,
+            _ => false,
+        },
+        Val.Obj { id: av } => match b {
+            Val.Obj { id: bv } => av == bv,
+            _ => false,
+        },
+    }
+}
+
+// =============================================================================
+// Bytecode Representation
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    PushNull,
+    PushUndef,
+    PushBool,
+    PushNum,
+    PushStr,
+    Pop,
+    Dup,
+    LoadLocal,
+    StoreLocal,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Neg,
+    Not,
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    Jump,
+    JumpIfFalse,
+    JumpIfTrue,
+    NewArr,
+    NewObj,
+    GetProp,
+    SetProp,
+    GetIndex,
+    SetIndex,
+    CallFunc,
+    CallMath,
+    CallHost,
+    AwaitHost,
+    Return,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Inst {
+    pub op: Op
+    pub a: i32
+    pub b: i32
+    pub line: u32
+}
+
+pub struct FuncProto {
+    pub name: str
+    pub param_count: u32
+    pub local_count: u32
+    pub is_async: bool
+    pub code: Vec<Inst>
+}
+
+pub struct CompiledScript {
+    pub id: u32
+    pub name: str
+    pub source: str
+    pub const_nums: Vec<f64>
+    pub const_strs: Vec<str>
+    pub funcs: Vec<FuncProto>
+    pub hook_mask: u16
+    pub interval_ticks: u32
+    pub hook_funcs: Vec<i32>
+}
+
+pub fn empty_hook_funcs() -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(HOOK_SLOT_COUNT)
+    for _ in 0..HOOK_SLOT_COUNT {
+        out.push(-1)
+    }
+    out
+}
+
+pub fn CompiledScript.has_hook(s: CompiledScript, hook_bit: u16) -> bool {
+    (s.hook_mask & hook_bit) != 0u16
+}
+
+pub fn CompiledScript.hook_func(s: CompiledScript, slot: u64) -> i32 {
+    if (slot >= s.hook_funcs.len()) {
+        return -1
+    }
+    s.hook_funcs[slot]
+}
+
+// =============================================================================
+// World Field Reflection Registry
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum FieldKind {
+    FloatLane { lane: u64 },
+    Word,
+    ByteU8 { offset: u64 },
+    ByteU32 { offset: u64 },
+    ByteU32Bits { offset: u64, shift: u32, mask: u32 },
+    Tag,
+}
+
+@derive(Copy, Eq, Show)
+pub struct FieldBinding {
+    pub component: cells.ComponentId
+    pub kind: FieldKind
+}
+
+pub struct FieldRegistry {
+    priv fields: Map<str, FieldBinding>
+    priv comps: Map<str, cells.ComponentId>
+    priv comp_names: Map<u32, str>
+}
+
+pub fn FieldRegistry.new() -> FieldRegistry {
+    FieldRegistry {
+        fields: Map.new(),
+        comps: Map.new(),
+        comp_names: Map.new(),
+    }
+}
+
+pub fn FieldRegistry.register_comp_name(mut reg: FieldRegistry, name: str, comp: cells.ComponentId) {
+    reg.comps.insert(name.clone(), comp)
+    reg.comp_names.insert(comp.raw, name.clone())
+}
+
+pub fn FieldRegistry.bind_field(mut reg: FieldRegistry, name: str, comp: cells.ComponentId, kind: FieldKind) {
+    reg.fields.insert(name.clone(), FieldBinding { component: comp, kind })
+}
+
+pub fn FieldRegistry.lookup_field(reg: FieldRegistry, name: str) -> Option<FieldBinding> {
+    reg.fields.lookup(name)
+}
+
+pub fn FieldRegistry.lookup_comp(reg: FieldRegistry, name: str) -> Option<cells.ComponentId> {
+    reg.comps.lookup(name)
+}
+
+pub fn FieldRegistry.comp_name_of(reg: FieldRegistry, comp: cells.ComponentId) -> str {
+    reg.comp_names.lookup(comp.raw) ?? ""
+}
+
+pub fn FieldRegistry.has_comp(reg: FieldRegistry, w: cells.World, entity: cells.EntityId, comp_name: str) -> bool {
+    if (!w.is_alive(entity)) {
+        return false
+    }
+    let .Some(cid) = reg.lookup_comp(comp_name) else {
+        return false
+    }
+    w.has_component(entity, cid)
+}
+
+pub fn FieldRegistry.read_field(reg: FieldRegistry, w: cells.World, entity: cells.EntityId, field_name: str) -> f64 fails { ScriptError } {
+    let .Some(binding) = reg.lookup_field(field_name) else {
+        fail ScriptError.UnknownField { name: field_name.clone() }
+    }
+    if (!w.is_alive(entity) || !w.has_component(entity, binding.component)) {
+        return 0.0
+    }
+    match binding.kind {
+        FieldKind.FloatLane { lane } => {
+            let v = w.get_float_lane(entity, binding.component, lane) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+            v.to_f64()
+        },
+        FieldKind.Word => {
+            let v = w.get_word(entity, binding.component) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+            v.to_f64()
+        },
+        FieldKind.ByteU8 { offset } => {
+            let bs = w.get_bytes(entity, binding.component) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+            if (offset >= bs.len()) { return 0.0 }
+            bs[offset].to_f64()
+        },
+        FieldKind.ByteU32 { offset } => {
+            let bs = w.get_bytes(entity, binding.component) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+            if (offset + 4u64 > bs.len()) { return 0.0 }
+            std.bytes.load_u32_le(bs, offset).to_f64()
+        },
+        FieldKind.ByteU32Bits { offset, shift, mask } => {
+            let bs = w.get_bytes(entity, binding.component) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+            if (offset + 4u64 > bs.len()) { return 0.0 }
+            let raw = std.bytes.load_u32_le(bs, offset)
+            let shifted = (raw >> (shift & 31u32)) & mask
+            shifted.to_f64()
+        },
+        FieldKind.Tag => 1.0,
+    }
+}
+
+// =============================================================================
+// Resumable Coroutines, Deferred Effects, Events & Telemetry
+// =============================================================================
+
+@derive(Eq, Show)
+pub enum WaitKind {
+    Ticks { resume_tick: u64 },
+    Event { topic: str },
+}
+
+pub struct FiberSnapshot {
+    pub script_id: u32
+    pub func_idx: u32
+    pub pc: u32
+    pub locals: Vec<Val>
+    pub stack: Vec<Val>
+    pub wait: WaitKind
+}
+
+pub enum ScriptEffect {
+    SetField { entity: cells.EntityId, field: str, value: f64 },
+    AddTag { entity: cells.EntityId, comp: str },
+    RemoveComp { entity: cells.EntityId, comp: str },
+    Despawn { entity: cells.EntityId },
+    EmitEvent { topic: str, entity: cells.EntityId, value: f64 },
+    CallAction { action: str, entity: cells.EntityId, arg0: f64, arg1: f64 },
+    Log { entity: cells.EntityId, msg: str },
+}
+
+pub struct ScriptEvent {
+    pub topic: str
+    pub entity: cells.EntityId
+    pub value: f64
+}
+
+pub struct PendingHostCall {
+    pub action: str
+    pub entity: cells.EntityId
+    pub arg0: f64
+    pub arg1: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScriptStats {
+    pub invocations: u64
+    pub steps_total: u64
+    pub active_fibers: u64
+    pub effects_applied: u64
+    pub errors: u64
+}
+
+pub fn ScriptStats.zero() -> ScriptStats {
+    ScriptStats {
+        invocations: 0u64,
+        steps_total: 0u64,
+        active_fibers: 0u64,
+        effects_applied: 0u64,
+        errors: 0u64,
+    }
+}

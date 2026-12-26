@@ -243,14 +243,14 @@ export async function createWebGpuRenderer(canvas, options = {}) {
       backdrop: makePipeline('backdrop-back', 'vs_quad', 'fs_backdrop_back', null),
       vesselWall: makePipeline('vessel-wall', 'vs_vessel', 'fs_vessel_wall', ALPHA_BLEND),
       vesselLumen: makePipeline('vessel-lumen', 'vs_vessel', 'fs_vessel_lumen', ALPHA_BLEND),
-      organInternal: makePipeline('organ-internal', 'vs_organ', 'fs_organ_internal', ALPHA_BLEND),
+      organInternal: makePipeline('organ-internal', 'vs_organ_internal', 'fs_organ_internal', ALPHA_BLEND),
       links: makePipeline('links', 'vs_link', 'fs_link', ALPHA_BLEND),
       cells: makePipeline('cells', 'vs_cell', 'fs_cell', ALPHA_BLEND),
-      skinOverlay: makePipeline('skin-overlay', 'vs_quad', 'fs_skin_overlay', ALPHA_BLEND),
-      organLung: makePipeline('organ-lung', 'vs_organ', 'fs_organ_lung', ALPHA_BLEND),
-      organWound: makePipeline('organ-wound', 'vs_organ', 'fs_organ_wound', ALPHA_BLEND),
-      organMouth: makePipeline('organ-mouth', 'vs_organ', 'fs_organ_mouth', ALPHA_BLEND),
-      organEye: makePipeline('organ-eye', 'vs_organ', 'fs_organ_eye', ALPHA_BLEND),
+      skinOverlay: makePipeline('skin-overlay', 'vs_body_bounds', 'fs_skin_overlay', ALPHA_BLEND),
+      organLung: makePipeline('organ-lung', 'vs_organ_lung', 'fs_organ_lung', ALPHA_BLEND),
+      organWound: makePipeline('organ-wound', 'vs_organ_wound', 'fs_organ_wound', ALPHA_BLEND),
+      organMouth: makePipeline('organ-mouth', 'vs_organ_mouth', 'fs_organ_mouth', ALPHA_BLEND),
+      organEye: makePipeline('organ-eye', 'vs_organ_eye', 'fs_organ_eye', ALPHA_BLEND),
       glasses: makePipeline('glasses', 'vs_glasses', 'fs_glasses', ALPHA_BLEND),
     };
 
@@ -325,6 +325,8 @@ export async function createWebGpuRenderer(canvas, options = {}) {
     canvasH = ph;
   }
 
+  let lastUploadedRev = -1;
+
   function render(frame) {
     if (destroyed || !frame) return false;
 
@@ -354,11 +356,15 @@ export async function createWebGpuRenderer(canvas, options = {}) {
     if (ensureStorageSlot(device, slots.links, fLinks)) grew = true;
     if (grew) rebuildBindGroup();
 
-    writeFloatSlice(device, slots.lobes, lobesArr, fLobes);
-    writeFloatSlice(device, slots.vessels, vesselsArr, fVessels);
-    writeFloatSlice(device, slots.organs, organsArr, fOrgans);
-    writeFloatSlice(device, slots.cells, cellsArr, fCells);
-    writeFloatSlice(device, slots.links, linksArr, fLinks);
+    const rev = Number.isFinite(frame.simRev) ? frame.simRev : -1;
+    if (rev < 0 || rev !== lastUploadedRev || grew) {
+      writeFloatSlice(device, slots.lobes, lobesArr, fLobes);
+      writeFloatSlice(device, slots.vessels, vesselsArr, fVessels);
+      writeFloatSlice(device, slots.organs, organsArr, fOrgans);
+      writeFloatSlice(device, slots.cells, cellsArr, fCells);
+      writeFloatSlice(device, slots.links, linksArr, fLinks);
+      lastUploadedRev = rev;
+    }
 
     const tel = frame.telemetry;
     uniformData[0] = finiteOr(frame.worldW, WORLD_W);

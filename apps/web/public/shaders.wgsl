@@ -179,7 +179,7 @@ fn split_quad_cp(p0: vec2f, cp: vec2f, p1: vec2f, t0: f32, t1: f32) -> vec2f {
 fn sd_quad_bezier_t(p: vec2f, p0: vec2f, cp: vec2f, p2: vec2f) -> vec2f {
     var best_d = 1e9;
     var best_t = 0.0;
-    let steps = 10;
+    let steps = 5;
     var prev = p0;
     for (var i = 1; i <= steps; i = i + 1) {
         let t1 = f32(i) / f32(steps);
@@ -336,6 +336,11 @@ fn eval_lobe_sdf(p: vec2f, idx: u32) -> f32 {
     let cy = lobes[o + 1u];
     let hw = max(lobes[o + 2u], 8.0);
     let hh = max(lobes[o + 3u], 8.0);
+    // Cheap box early-out skips atan2 & 6 trig calls for distant lobes
+    let rough_d = sd_rounded_box(p, vec2f(cx, cy), hw * 1.12, hh * 1.12, min(hw, hh) * 0.34);
+    if (rough_d > 105.0) {
+        return rough_d;
+    }
     let breath = lobes[o + 8u];
     let flags = u32(max(lobes[o + 11u], 0.0));
     let seed = f32((flags >> 7u) & 63u);
@@ -768,6 +773,43 @@ fn eval_bokeh_spores(p: vec2f, time: f32) -> vec3f {
 fn fs_backdrop_back(in: QuadOut) -> @location(0) vec4f {
     let p = in.world_pos;
     let time = u.time_sec;
+    let aa = world_pixel_size() * 1.1;
+
+    // Organism AABB + SDF check FIRST so hidden backdrop work behind opaque flesh is skipped
+    let n_lobes = u32(max(u.lobe_count, 0.0));
+    var bmin = vec2f(1e9);
+    var bmax = vec2f(-1e9);
+    var bc = vec2f(0.0);
+    var d_body = 1e5;
+    if (n_lobes > 0u) {
+        for (var i = 0u; i < n_lobes; i = i + 1u) {
+            let o = i * STRIDE_LOBE;
+            let c = vec2f(lobes[o], lobes[o + 1u]);
+            let h = vec2f(lobes[o + 2u], lobes[o + 3u]);
+            bmin = min(bmin, c - h);
+            bmax = max(bmax, c + h);
+        }
+        bc = (bmin + bmax) * 0.5;
+        if (p.x >= bmin.x - 95.0 && p.x <= bmax.x + 95.0 && p.y >= bmin.y - 95.0 && p.y <= bmax.y + 115.0) {
+            d_body = eval_body_sdf(p);
+        }
+    }
+
+    // Fast path: strictly inside opaque flesh cavity — skip void, capillaries, spores & halo
+    if (n_lobes > 0u && d_body <= -aa) {
+        let max_dim = max(bmax.x - bmin.x, bmax.y - bmin.y) * 0.72;
+        let light_c = bc - vec2f(max_dim * 0.16, max_dim * 0.2);
+        let bd = clamp(length(p - light_c) / max(max_dim * 1.18, 1.0), 0.0, 1.0);
+        var flesh = mix(vec3f(0.357, 0.059, 0.059), vec3f(0.196, 0.027, 0.035), smoothstep(0.08, 0.55, bd));
+        flesh = mix(flesh, vec3f(0.102, 0.012, 0.020), smoothstep(0.55, 1.0, bd));
+
+        let wall = smoothstep(-18.0, 0.0, d_body);
+        flesh = mix(flesh, vec3f(0.176, 0.024, 0.027), wall * 0.78);
+        let edge = smoothstep(-3.0, 0.5, d_body);
+        flesh = mix(flesh, vec3f(0.118, 0.012, 0.016), edge * 0.85);
+        return vec4f(flesh, 1.0);
+    }
+
     let center = vec2f(u.world_w * 0.5, u.world_h * 0.48);
     let max_r = length(vec2f(u.world_w, u.world_h)) * 0.64;
     let pulse = sin(time * 1.15) * 0.035;
@@ -788,19 +830,8 @@ fn fs_backdrop_back(in: QuadOut) -> @location(0) vec4f {
     // Drifting golden bokeh dust motes
     col = col + eval_bokeh_spores(p, time);
 
-    // Soft ambient radial halo behind the creature
-    let n_lobes = u32(max(u.lobe_count, 0.0));
     if (n_lobes > 0u) {
-        var bmin = vec2f(1e9);
-        var bmax = vec2f(-1e9);
-        for (var i = 0u; i < n_lobes; i = i + 1u) {
-            let o = i * STRIDE_LOBE;
-            let c = vec2f(lobes[o], lobes[o + 1u]);
-            let h = vec2f(lobes[o + 2u], lobes[o + 3u]);
-            bmin = min(bmin, c - h);
-            bmax = max(bmax, c + h);
-        }
-        let bc = (bmin + bmax) * 0.5;
+        // Soft ambient radial halo behind the creature
         let br = max(max((bmax.x - bmin.x) * 0.85, (bmax.y - bmin.y) * 0.85), 200.0) * (1.0 + sin(time * 2.1) * 0.025);
         let hd = clamp(length(p - bc) / br, 0.0, 1.0);
         let halo_col = select(
@@ -811,15 +842,13 @@ fn fs_backdrop_back(in: QuadOut) -> @location(0) vec4f {
         let halo_a = mix(0.24, 0.0, smoothstep(0.14, 1.0, hd));
         col = mix(col, halo_col, halo_a);
 
-        let d_body = eval_body_sdf(p);
-
         // Soft ambient contact darkening around body + fused drips (no harsh shifted cutout)
         if (d_body > 0.0 && d_body < 44.0) {
             let ao = 1.0 - smoothstep(0.0, 44.0, d_body);
             col = col * (1.0 - ao * ao * 0.42);
         }
 
-        // Deep oxblood-to-crimson fleshy interior cavity base fill
+        // Anti-aliased outer body rim transition (-aa < d_body < 3.0)
         if (d_body < 3.0) {
             let max_dim = max(bmax.x - bmin.x, bmax.y - bmin.y) * 0.72;
             let light_c = bc - vec2f(max_dim * 0.16, max_dim * 0.2);
@@ -827,13 +856,11 @@ fn fs_backdrop_back(in: QuadOut) -> @location(0) vec4f {
             var flesh = mix(vec3f(0.357, 0.059, 0.059), vec3f(0.196, 0.027, 0.035), smoothstep(0.08, 0.55, bd));
             flesh = mix(flesh, vec3f(0.102, 0.012, 0.020), smoothstep(0.55, 1.0, bd));
 
-            // Dark inner wall rim shading so internal vessels & organs pop
             let wall = smoothstep(-18.0, 0.0, d_body);
             flesh = mix(flesh, vec3f(0.176, 0.024, 0.027), wall * 0.78);
             let edge = smoothstep(-3.0, 0.5, d_body);
             flesh = mix(flesh, vec3f(0.118, 0.012, 0.016), edge * 0.85);
 
-            let aa = world_pixel_size() * 1.1;
             let body_a = smoothstep(aa, -aa, d_body);
             col = mix(col, flesh, body_a);
         }
@@ -850,6 +877,8 @@ struct VesselOut {
     @builtin(position) pos: vec4f,
     @location(0) world_pos: vec2f,
     @location(1) @interpolate(flat) v_idx: u32,
+    @location(2) @interpolate(flat) cp_r: vec4f,    // (cp.x, cp.y, r, h)
+    @location(3) @interpolate(flat) nrm_len: vec4f, // (nrm.x, nrm.y, len, 0.0)
 }
 
 fn vessel_cp(p0: vec2f, p1: vec2f, h: f32) -> vec2f {
@@ -867,6 +896,8 @@ fn vs_vessel(
 ) -> VesselOut {
     var out: VesselOut;
     out.v_idx = iid;
+    out.cp_r = vec4f(0.0);
+    out.nrm_len = vec4f(0.0);
     let o = iid * STRIDE_VESSEL;
     let p0 = vec2f(vessels[o], vessels[o + 1u]);
     let p1 = vec2f(vessels[o + 2u], vessels[o + 3u]);
@@ -878,21 +909,34 @@ fn vs_vessel(
         return out;
     }
 
+    let tdir = diff / len;
+    let ndir = vec2f(-tdir.y, tdir.x);
     let base_r = max(vessels[o + 4u], 1.4);
     let flow_pulse = vessels[o + 6u];
     let infl = vessels[o + 7u];
+    let wound_sev = vessels[o + 9u];
     let flow_rate = clamp(vessels[o + 10u], 0.0, 2.0);
+    let sev_code = vessels[o + 11u];
+    let is_quarantine = sev_code >= 1.5;
     let swell = 1.0 + select(0.0, min(infl, 1.35) * 0.42, infl > 0.05)
-        + select(0.0, flow_pulse * 0.07, flow_rate > 0.15);
+        + select(0.0, flow_pulse * 0.07, flow_rate > 0.15 && !is_quarantine);
     let r = max(1.2, base_r * 0.78 * swell);
     let h = hash_pair(p0.x, p0.y, p1.x, p1.y);
     let cp = vessel_cp(p0, p1, h);
 
-    let pad = max(r * 2.6, 16.0);
-    let bmin = min(min(p0, p1), cp) - vec2f(pad);
-    let bmax = max(max(p0, p1), cp) + vec2f(pad);
+    out.cp_r = vec4f(cp.x, cp.y, r, h);
+    out.nrm_len = vec4f(ndir.x, ndir.y, len, 0.0);
+
+    // Tight oriented bounding quad aligned to vessel axis (slashes diagonal overdraw 3-4x)
+    let bend = dot(cp - (p0 + p1) * 0.5, ndir);
+    let needs_wide = infl > 0.05 || sev_code >= 0.5 || wound_sev > 0.08;
+    let pad = select(max(r * 1.75, 10.0), max(r * 2.45, 16.0), needs_wide);
     let c = quad_corner(vid);
-    let wp = mix(bmin, bmax, c * 0.5 + 0.5);
+    let u_coord = mix(-pad, len + pad, c.x * 0.5 + 0.5);
+    let v_lo = min(0.0, bend * 0.5) - pad;
+    let v_hi = max(0.0, bend * 0.5) + pad;
+    let v_coord = mix(v_lo, v_hi, c.y * 0.5 + 0.5);
+    let wp = p0 + tdir * u_coord + ndir * v_coord;
     out.world_pos = wp;
     out.pos = world_to_ndc(wp);
     return out;
@@ -924,8 +968,6 @@ fn fs_vessel_wall(in: VesselOut) -> @location(0) vec4f {
     let o = in.v_idx * STRIDE_VESSEL;
     let p0 = vec2f(vessels[o], vessels[o + 1u]);
     let p1 = vec2f(vessels[o + 2u], vessels[o + 3u]);
-    let base_r = max(vessels[o + 4u], 1.4);
-    let flow_pulse = vessels[o + 6u];
     let infl = vessels[o + 7u];
     let is_bridge = vessels[o + 8u] > 0.5;
     let flow_rate = clamp(vessels[o + 10u], 0.0, 2.0);
@@ -933,22 +975,20 @@ fn fs_vessel_wall(in: VesselOut) -> @location(0) vec4f {
     let is_severed = (sev_code > 0.5) && (sev_code < 1.5);
     let is_quarantine = sev_code >= 1.5;
 
-    let h = hash_pair(p0.x, p0.y, p1.x, p1.y);
-    let cp = vessel_cp(p0, p1, h);
-    let swell = 1.0 + select(0.0, min(infl, 1.35) * 0.42, infl > 0.05)
-        + select(0.0, flow_pulse * 0.07, flow_rate > 0.15 && !is_quarantine);
-    let r = max(1.2, base_r * 0.78 * swell);
+    let cp = in.cp_r.xy;
+    let r = in.cp_r.z;
     let aa = world_pixel_size() * 1.0;
 
     var accum = vec4f(0.0);
 
-    // 1. Soft dark tissue-recess shadow (+1.8px Y)
-    let ds = eval_vessel_dt(in.world_pos - vec2f(0.0, 1.8), p0, cp, p1, is_severed).x;
-    let sh_a = smoothstep(r * 1.55 + aa * 2.0, r * 0.75, ds) * 0.42;
-    accum = blend_over(accum, vec4f(0.07, 0.008, 0.016, sh_a));
-
     let dt = eval_vessel_dt(in.world_pos, p0, cp, p1, is_severed);
     let d = dt.x;
+    let q_pt = eval_quad(p0, cp, p1, dt.y);
+
+    // 1. Soft dark tissue-recess shadow (+1.8px Y) reusing single closest-point sample
+    let ds = length((in.world_pos - vec2f(0.0, 1.8)) - q_pt);
+    let sh_a = smoothstep(r * 1.55 + aa * 2.0, r * 0.75, ds) * 0.42;
+    accum = blend_over(accum, vec4f(0.07, 0.008, 0.016, sh_a));
 
     // 2. Fiery orange inflammation glow
     if (infl > 0.05) {
@@ -996,7 +1036,6 @@ fn fs_vessel_lumen(in: VesselOut) -> @location(0) vec4f {
     let o = in.v_idx * STRIDE_VESSEL;
     let p0 = vec2f(vessels[o], vessels[o + 1u]);
     let p1 = vec2f(vessels[o + 2u], vessels[o + 3u]);
-    let base_r = max(vessels[o + 4u], 1.4);
     let o2 = vessels[o + 5u];
     let flow_pulse = vessels[o + 6u];
     let infl = vessels[o + 7u];
@@ -1006,14 +1045,11 @@ fn fs_vessel_lumen(in: VesselOut) -> @location(0) vec4f {
     let is_severed = (sev_code > 0.5) && (sev_code < 1.5);
     let is_quarantine = sev_code >= 1.5;
 
-    let diff = p1 - p0;
-    let len = max(length(diff), 1e-4);
-    let nrm = vec2f(-diff.y / len, diff.x / len);
-    let h = hash_pair(p0.x, p0.y, p1.x, p1.y);
-    let cp = vessel_cp(p0, p1, h);
-    let swell = 1.0 + select(0.0, min(infl, 1.35) * 0.42, infl > 0.05)
-        + select(0.0, flow_pulse * 0.07, flow_rate > 0.15 && !is_quarantine);
-    let r = max(1.2, base_r * 0.78 * swell);
+    let cp = in.cp_r.xy;
+    let r = in.cp_r.z;
+    let h = in.cp_r.w;
+    let nrm = in.nrm_len.xy;
+    let len = in.nrm_len.z;
     let aa = world_pixel_size() * 1.0;
 
     let dt = eval_vessel_dt(in.world_pos, p0, cp, p1, is_severed);
@@ -1037,10 +1073,13 @@ fn fs_vessel_lumen(in: VesselOut) -> @location(0) vec4f {
         accum = blend_over(accum, vec4f(hi_col, hi_a));
     }
 
-    // 3. Wet sheen ridge offset along segment normal
-    let d_sheen = eval_vessel_dt(in.world_pos - nrm * (r * 0.28), p0, cp, p1, is_severed).x;
-    let sheen_a = smoothstep(max(0.45, r * 0.13) + aa, 0.0, d_sheen) * select(0.24, 0.11, is_quarantine) * step(d, lum_r + 1.0);
-    accum = blend_over(accum, vec4f(1.0, 0.88, 0.85, sheen_a));
+    // 3. Wet sheen ridge reusing single closest-point sample (skip outside lumen)
+    if (d <= lum_r + 1.0) {
+        let q_pt = eval_quad(p0, cp, p1, dt.y);
+        let d_sheen = length((in.world_pos - nrm * (r * 0.28)) - q_pt);
+        let sheen_a = smoothstep(max(0.45, r * 0.13) + aa, 0.0, d_sheen) * select(0.24, 0.11, is_quarantine);
+        accum = blend_over(accum, vec4f(1.0, 0.88, 0.85, sheen_a));
+    }
 
     // 4. Traveling systolic pulse wave (stopped when stalled, severed, or quarantined)
     if (!is_severed && !is_quarantine && flow_rate >= 0.15) {
@@ -1152,18 +1191,19 @@ struct OrganOut {
     @location(1) @interpolate(flat) o_idx: u32,
 }
 
-@vertex
-fn vs_organ(
-    @builtin(vertex_index) vid: u32,
-    @builtin(instance_index) iid: u32,
-) -> OrganOut {
+fn vs_organ_kind(vid: u32, iid: u32, target_kind: i32) -> OrganOut {
     var out: OrganOut;
     out.o_idx = iid;
     let o = iid * STRIDE_ORGAN;
+    let kind = i32(round(organs[o + 3u]));
+    if (kind != target_kind) {
+        out.world_pos = vec2f(0.0);
+        out.pos = vec4f(2.0, 2.0, 0.0, 1.0);
+        return out;
+    }
     let ox = organs[o];
     let oy = organs[o + 1u];
     let r = max(organs[o + 2u], 6.0);
-    let kind = i32(round(organs[o + 3u]));
     let lobe_idx = i32(round(organs[o + 4u]));
     let extra0 = organs[o + 10u];
     let extra1 = organs[o + 11u];
@@ -1175,9 +1215,9 @@ fn vs_organ(
     } else if (kind == ORG_LUNG) {
         pad = r * 1.95;
     } else if (kind == ORG_EYE) {
-        pad = r * 2.05;
+        pad = r * 2.45;
     } else if (kind == ORG_MOUTH) {
-        pad = r * 2.25;
+        pad = r * 2.75;
     } else if (kind == ORG_WOUND) {
         let hl = select(r * 1.25, clamp(extra1, 10.0, 34.0), extra1 > 0.1);
         pad = hl * 1.85;
@@ -1188,6 +1228,31 @@ fn vs_organ(
     out.world_pos = wp;
     out.pos = world_to_ndc(wp);
     return out;
+}
+
+@vertex
+fn vs_organ_internal(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> OrganOut {
+    return vs_organ_kind(vid, iid, ORG_HEART);
+}
+
+@vertex
+fn vs_organ_lung(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> OrganOut {
+    return vs_organ_kind(vid, iid, ORG_LUNG);
+}
+
+@vertex
+fn vs_organ_wound(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> OrganOut {
+    return vs_organ_kind(vid, iid, ORG_WOUND);
+}
+
+@vertex
+fn vs_organ_mouth(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> OrganOut {
+    return vs_organ_kind(vid, iid, ORG_MOUTH);
+}
+
+@vertex
+fn vs_organ_eye(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> OrganOut {
+    return vs_organ_kind(vid, iid, ORG_EYE);
 }
 
 // Returns vec2f(signed_distance, septum_groove [0..1])
@@ -1645,21 +1710,57 @@ fn fs_organ_mouth(in: OrganOut) -> @location(0) vec4f {
     let center = vec2f(organs[o], organs[o + 1u]) + sh;
     let r = max(organs[o + 2u], 8.0);
     let mood = select(clamp(organs[o + 6u], -1.0, 1.0), -0.95, is_dead);
+    let distress = select(clamp(organs[o + 7u], 0.0, 1.0), 0.0, is_dead);
     let open_in = clamp(organs[o + 8u], 0.0, 1.0);
     let style = i32(round(clamp(organs[o + 10u], 0.0, 5.0)));
     let tilt = clamp(organs[o + 11u], -0.45, 0.45);
+    let n_lobes = u32(max(u.lobe_count, 0.0));
+    let lo2 = select(0.9, lobes[u32(max(lobe_idx, 0)) * STRIDE_LOBE + 4u], lobe_idx >= 0 && u32(lobe_idx) < n_lobes);
     let aa = world_pixel_size() * 1.0;
 
-    let lp = rot2(in.world_pos - center, -tilt);
+    // Expression blend weights (alive only)
+    let wince = select(smoothstep(0.14, 0.34, distress) * (1.0 - smoothstep(0.42, 0.62, distress)), 0.0, is_dead);
+    let cry = select(smoothstep(0.40, 0.64, distress), 0.0, is_dead);
+    let scream = select(smoothstep(0.72, 0.92, distress), 0.0, is_dead);
+    let gasp = select(smoothstep(0.50, 0.25, lo2) * (1.0 - cry), 0.0, is_dead);
+
+    // High-frequency jaw/lip quiver when crying or screaming
+    let quiver_amp = r * (0.04 * cry + 0.06 * scream);
+    let quiver = vec2f(
+        sin(u.time_sec * 36.0 + f32(lobe_idx) * 2.7),
+        cos(u.time_sec * 41.0 + f32(lobe_idx) * 1.9),
+    ) * quiver_amp;
+
+    let lp = rot2(in.world_pos - center - quiver, -tilt);
     let up_col = select(vec3f(0.424, 0.051, 0.106), vec3f(0.282, 0.208, 0.247), is_dead);
-    let low_col = select(vec3f(1.0, 0.596, 0.588), vec3f(0.58, 0.502, 0.549), is_dead);
-    let low_op = select(0.48, 0.28, is_dead);
-    let cavity_col = vec3f(0.078, 0.008, 0.031);
-    let tongue_col = vec3f(0.51, 0.094, 0.157);
+    let low_col = select(mix(vec3f(1.0, 0.596, 0.588), vec3f(0.96, 0.88, 0.92), cry * 0.45), vec3f(0.58, 0.502, 0.549), is_dead);
+    let low_op = select(0.48 + cry * 0.32, 0.28, is_dead);
+    let cavity_col = select(mix(vec3f(0.078, 0.008, 0.031), vec3f(0.042, 0.002, 0.015), scream), vec3f(0.078, 0.008, 0.031), is_dead);
+    let tongue_col = vec3f(0.54, 0.098, 0.165);
     var accum = vec4f(0.0);
 
-    // Style 3: small round "o" pout (alive only; dead keeps somber frown below)
-    if (!is_dead && style == 3) {
+    // Hypoxic gasp O-shape
+    if (!is_dead && gasp > 0.22) {
+        let g_pulse = 0.72 + open_in * 0.48;
+        let rx = r * (0.44 + gasp * 0.18) * g_pulse;
+        let ry = r * (0.58 + gasp * 0.36) * g_pulse;
+        let d_g = sd_ellipse_approx(lp, vec2f(rx, ry));
+        if (d_g > r * 1.35) { discard; }
+        let cav_a = smoothstep(aa, -aa, d_g);
+        if (cav_a > 0.005) {
+            var ccol = cavity_col;
+            let td = length((lp - vec2f(0.0, ry * 0.42)) / vec2f(max(rx * 0.72, 1.0), max(ry * 0.42, 1.0)));
+            ccol = mix(ccol, tongue_col, smoothstep(1.0, 0.35, td) * 0.78);
+            accum = blend_over(accum, vec4f(ccol, cav_a));
+        }
+        let rim_hw = max(1.3, r * 0.09);
+        accum = blend_over(accum, vec4f(up_col, smoothstep(rim_hw + aa, rim_hw * 0.25, abs(d_g))));
+        if (accum.a < 0.005) { discard; }
+        return vec4f(accum.rgb, accum.a * face_alpha);
+    }
+
+    // Style 3: small round "o" pout (calm only; crying/screaming fall through so every lobe expresses distress)
+    if (!is_dead && style == 3 && distress < 0.35 && gasp < 0.35) {
         let rx = r * (0.34 + open_in * 0.14);
         let ry = r * (0.30 + open_in * 0.24 + (1.0 - mood) * 0.05);
         let d_o = sd_ellipse_approx(lp, vec2f(rx, ry));
@@ -1681,8 +1782,8 @@ fn fs_organ_mouth(in: OrganOut) -> @location(0) vec4f {
         return vec4f(accum.rgb, accum.a * face_alpha);
     }
 
-    // Style 5: shy off-center smirk
-    let mp = select(lp, lp - vec2f(r * 0.22, r * 0.04), !is_dead && style == 5);
+    // Style 5: shy off-center smirk (re-centers when crying/screaming)
+    let mp = select(lp, lp - vec2f(r * 0.22 * (1.0 - cry), r * 0.04 * (1.0 - cry)), !is_dead && style == 5);
     var w = r * mix(0.95, 1.42, (mood + 1.0) * 0.5);
     if (!is_dead) {
         if (style == 1) {
@@ -1692,8 +1793,9 @@ fn fs_organ_mouth(in: OrganOut) -> @location(0) vec4f {
         } else if (style == 4) {
             w = w * 1.14;
         } else if (style == 5) {
-            w = w * 0.70;
+            w = w * mix(0.70, 1.05, cry);
         }
+        w = w * (1.0 + wince * 0.18 + cry * 0.10 + scream * 0.06);
     }
 
     let curve = select(mood * r * 0.52, -r * 0.46, is_dead);
@@ -1712,10 +1814,15 @@ fn fs_organ_mouth(in: OrganOut) -> @location(0) vec4f {
         } else if (style == 4) {
             open_base = max(open_base, r * 0.42);
         }
+        open_base = mix(open_base, r * 0.28, wince);
     }
-    let open_h = max(open_base, open_in * r * 0.55);
+    var open_h = max(open_base, open_in * r * 0.55);
+    if (!is_dead) {
+        open_h = mix(open_h, max(open_h, r * (0.64 + open_in * 0.36)), cry);
+        open_h = mix(open_h, r * (1.12 + open_in * 0.34), scream);
+    }
 
-    if (abs(mp.x) > w + 7.0 || abs(mp.y) > r * 1.85) {
+    if (abs(mp.x) > w + 10.0 || abs(mp.y) > r * 2.45) {
         discard;
     }
 
@@ -1725,31 +1832,57 @@ fn fs_organ_mouth(in: OrganOut) -> @location(0) vec4f {
     var y_bot = mix(-curve * 0.25, curve * 0.5 + open_h * 0.575, arch);
 
     if (!is_dead) {
+        let calm_w = 1.0 - cry;
         if (style == 0) {
             // Asymmetric smirk: lifted right corner
-            let lift = -nx * r * 0.16 - max(nx, 0.0) * r * 0.10;
+            let lift = (-nx * r * 0.16 - max(nx, 0.0) * r * 0.10) * calm_w;
             y_top = y_top + lift;
             y_bot = y_bot + lift;
         } else if (style == 1) {
             // Crooked grin: pronounced diagonal slant
-            let slant = -nx * r * 0.22;
+            let slant = -nx * r * 0.22 * calm_w;
             y_top = y_top + slant;
             y_bot = y_bot + slant;
         } else if (style == 2) {
             // Wavy squiggle line
             let wave = sin(nx * PI * 2.5 + u.time_sec * 1.1) * r * 0.16 * (1.0 - nx * nx * 0.3);
             let center_y = curve * 0.22 * arch + wave;
-            y_top = center_y - open_h * 0.35;
-            y_bot = center_y + open_h * 0.35;
+            y_top = mix(y_top, center_y - open_h * 0.35, calm_w);
+            y_bot = mix(y_bot, center_y + open_h * 0.35, calm_w);
         } else if (style == 4) {
             // Wide toothy grin: flatter top edge for tooth row
-            y_top = mix(-curve * 0.12, curve * 0.18 - open_h * 0.36, arch);
-            y_bot = mix(-curve * 0.12, curve * 0.36 + open_h * 0.62, arch);
+            y_top = mix(y_top, mix(-curve * 0.12, curve * 0.18 - open_h * 0.36, arch), calm_w);
+            y_bot = mix(y_bot, mix(-curve * 0.12, curve * 0.36 + open_h * 0.62, arch), calm_w);
         } else if (style == 5) {
             // Shy smirk: delicate curved-up outer tip
-            let coy = -max(nx, 0.0) * max(nx, 0.0) * r * 0.22;
+            let coy = -max(nx, 0.0) * max(nx, 0.0) * r * 0.22 * calm_w;
             y_top = y_top + coy;
             y_bot = y_bot + coy;
+        }
+
+        // Wince / clenched grimace tension
+        if (wince > 0.01) {
+            let tension = sin(nx * PI * 3.0) * r * 0.08 * wince;
+            y_top = y_top + tension;
+            y_bot = y_bot + tension * 0.7;
+        }
+
+        // Crying / sobbing: deep drooping corners + trembling lower lip
+        if (cry > 0.01) {
+            let cry_top = mix(r * 0.36, -r * 0.32 - open_h * 0.18, arch);
+            let lip_tremble = sin(u.time_sec * 22.0 + nx * 6.0 + f32(lobe_idx)) * r * 0.07 * cry;
+            let cry_bot = mix(r * 0.44, -r * 0.12 + open_h * 0.72, arch) + lip_tremble;
+            y_top = mix(y_top, cry_top, cry);
+            y_bot = mix(y_bot, cry_bot, cry);
+        }
+
+        // Full agony scream: tall gaping oval jaw cavern
+        if (scream > 0.01) {
+            let ov = sqrt(max(1.0 - nx * nx * 0.92, 0.0));
+            let sc_top = -open_h * 0.46 * ov + r * 0.06;
+            let sc_bot = open_h * 0.54 * ov + r * 0.06;
+            y_top = mix(y_top, sc_top, scream);
+            y_bot = mix(y_bot, sc_bot, scream);
         }
     }
 
@@ -1761,12 +1894,26 @@ fn fs_organ_mouth(in: OrganOut) -> @location(0) vec4f {
     let cav_a = smoothstep(aa, -aa, d_cav);
     if (cav_a > 0.005) {
         var ccol = cavity_col;
-        if (!is_dead && open_h > r * 0.2) {
-            let td = length((mp - vec2f(0.0, curve * 0.5 + open_h * 0.22)) / vec2f(w * 0.48, max(open_h * 0.28, 1.5)));
-            ccol = mix(ccol, tongue_col, smoothstep(1.0, 0.55, td) * 0.78);
+        // Deep throat darkening on full scream
+        if (!is_dead && scream > 0.05) {
+            let throat = length(mp / vec2f(max(w * 0.52, 1.0), max(open_h * 0.42, 1.0)));
+            ccol = mix(vec3f(0.024, 0.0, 0.008), ccol, smoothstep(0.15, 0.95, throat));
         }
-        // Style 1: tiny ivory fang peeking down from lifted corner
-        if (!is_dead && style == 1) {
+        if (!is_dead && open_h > r * 0.2) {
+            let t_cy = mix(curve * 0.5 + open_h * 0.22, y_hi - open_h * 0.22, max(cry, scream));
+            let t_w = w * mix(0.48, 0.58, scream);
+            let td = length((mp - vec2f(0.0, t_cy)) / vec2f(max(t_w, 1.0), max(open_h * 0.28, 1.5)));
+            ccol = mix(ccol, tongue_col, smoothstep(1.0, 0.52, td) * 0.80);
+        }
+        // Dangling uvula at top-center during scream
+        if (!is_dead && scream > 0.25) {
+            let uv_y = y_lo + r * 0.22 + sin(u.time_sec * 24.0 + f32(lobe_idx)) * r * 0.03;
+            let d_uv = sd_ellipse_approx(mp - vec2f(0.0, uv_y), vec2f(r * 0.14, r * 0.22));
+            let uv_a = smoothstep(aa, -aa, d_uv) * smoothstep(0.25, 0.65, scream);
+            ccol = mix(ccol, vec3f(0.68, 0.14, 0.22), uv_a);
+        }
+        // Style 1: tiny ivory fang peeking down from lifted corner (calm only)
+        if (!is_dead && style == 1 && cry < 0.2) {
             let fang_h = max(r * 0.26, open_h * 0.52);
             let fx = (mp.x - w * 0.36) / max(r * 0.15, 1.0);
             let fy = (mp.y - y_top) / max(fang_h, 1.0);
@@ -1777,35 +1924,56 @@ fn fs_organ_mouth(in: OrganOut) -> @location(0) vec4f {
                 ccol = mix(ccol, fang_col, fang_a);
             }
         }
-        // Style 4: upper row of rounded ivory teeth
-        if (!is_dead && style == 4 && abs(mp.x) < w * 0.88) {
-            let tooth_h = max(r * 0.18, (y_hi - y_lo) * 0.46);
+        // Upper teeth row: style 4, wince clenched grimace, crying, or screaming
+        let show_upper = select(0.0, max(select(0.0, 1.0, style == 4), max(wince, max(cry * 0.92, scream))), !is_dead);
+        if (show_upper > 0.05 && abs(mp.x) < w * 0.88) {
+            let tooth_h = max(r * 0.16, (y_hi - y_lo) * mix(0.46, 0.24, scream));
             let ty = (mp.y - y_lo) / max(tooth_h, 1.0);
             if (ty >= 0.0 && ty <= 1.1) {
                 let cell_x = fract((nx + 1.0) * 3.0);
-                let gap = smoothstep(0.08, 0.18, cell_x) * smoothstep(0.92, 0.82, cell_x);
+                let gap = smoothstep(0.06, 0.16, cell_x) * smoothstep(0.94, 0.84, cell_x);
                 let bottom_round = smoothstep(1.05, 0.72, ty + pow(abs(cell_x - 0.5) * 2.0, 2.2) * 0.25);
-                let tooth_a = gap * bottom_round * smoothstep(0.88, 0.76, abs(nx));
+                let tooth_a = gap * bottom_round * smoothstep(0.88, 0.76, abs(nx)) * show_upper;
                 let tooth_col = mix(vec3f(0.86, 0.80, 0.70), vec3f(0.99, 0.97, 0.90), clamp(1.0 - ty * 0.35, 0.0, 1.0));
+                ccol = mix(ccol, tooth_col, tooth_a);
+            }
+        }
+        // Lower teeth row during wince or screaming
+        let show_lower = select(0.0, max(wince * 0.85, scream), !is_dead);
+        if (show_lower > 0.05 && abs(mp.x) < w * 0.84) {
+            let tooth_h = max(r * 0.14, (y_hi - y_lo) * mix(0.40, 0.20, scream));
+            let ty = (y_hi - mp.y) / max(tooth_h, 1.0);
+            if (ty >= 0.0 && ty <= 1.1) {
+                let cell_x = fract((nx + 1.0) * 3.0 + 0.15);
+                let gap = smoothstep(0.07, 0.17, cell_x) * smoothstep(0.93, 0.83, cell_x);
+                let top_round = smoothstep(1.05, 0.72, ty + pow(abs(cell_x - 0.5) * 2.0, 2.2) * 0.25);
+                let tooth_a = gap * top_round * smoothstep(0.84, 0.72, abs(nx)) * show_lower;
+                let tooth_col = mix(vec3f(0.84, 0.78, 0.68), vec3f(0.98, 0.95, 0.88), clamp(1.0 - ty * 0.35, 0.0, 1.0));
                 ccol = mix(ccol, tooth_col, tooth_a);
             }
         }
         accum = blend_over(accum, vec4f(ccol, cav_a));
     }
 
-    // Upper lip line
+    // Upper & strained scream lip lines
     let d_up = abs(mp.y - y_top);
-    let up_hw = max(select(1.3, 1.45, !is_dead && style == 2), r * 0.08);
+    let up_hw = max(select(1.3, 1.45, !is_dead && (style == 2 || scream > 0.2)), r * (0.08 + scream * 0.03));
     let up_a = smoothstep(up_hw + aa, 0.3, d_up) * inside_x;
     accum = blend_over(accum, vec4f(up_col, up_a));
 
-    // Tiny coy corner dimple for style 5
-    if (!is_dead && style == 5) {
+    if (!is_dead && scream > 0.15) {
+        let d_bot_lip = abs(mp.y - y_bot);
+        let bot_a = smoothstep(up_hw + aa, 0.3, d_bot_lip) * inside_x * scream * 0.82;
+        accum = blend_over(accum, vec4f(up_col, bot_a));
+    }
+
+    // Tiny coy corner dimple for style 5 (calm only)
+    if (!is_dead && style == 5 && cry < 0.2) {
         let d_dim = length(mp - vec2f(w + r * 0.10, y_top - r * 0.04));
         accum = blend_over(accum, vec4f(up_col, smoothstep(r * 0.10 + aa, r * 0.02, d_dim) * 0.72));
     }
 
-    // Lower lip sheen
+    // Lower lip sheen (brighter wet glossy tear/saliva highlight when crying)
     let low_mask = smoothstep(w * 0.72, w * 0.52, abs(mp.x));
     let d_low = abs(mp.y - (y_bot + 1.0));
     let low_a = smoothstep(max(0.85, r * 0.05) + aa, 0.2, d_low) * low_mask * low_op;
@@ -1951,11 +2119,16 @@ fn fs_organ_eye(in: OrganOut) -> @location(0) vec4f {
             }
         }
 
-        // Heavy upper & lower eyelids
-        let lid_base = -r + r * (0.14 + eyelid * 1.12);
+        // Heavy upper & lower eyelids (with subtle trembling pain squint when crying)
+        let n_lobes_e = u32(max(u.lobe_count, 0.0));
+        let lobe_panic_e = select(0.0, lobes[u32(max(lobe_idx, 0)) * STRIDE_LOBE + 10u], lobe_idx >= 0 && u32(lobe_idx) < n_lobes_e);
+        let tear_lvl = select(smoothstep(0.42, 0.72, lobe_panic_e), 0.0, is_dead);
+        let squint = tear_lvl * 0.16 + sin(u.time_sec * 24.0 + f32(lobe_idx)) * tear_lvl * 0.03;
+
+        let lid_base = -r + r * (0.14 + min(eyelid + squint, 0.92) * 1.12);
         let nx = clamp(lp.x / r, -1.0, 1.0);
         let upper_y = lid_base + r * 0.08 * (2.0 * nx * nx - 1.0);
-        let lower_base = r - r * (0.08 + eyelid * 0.58);
+        let lower_base = r - r * (0.08 + min(eyelid + squint * 0.7, 0.92) * 0.58);
         let lower_y = lower_base - r * 0.06 * (2.0 * nx * nx - 1.0);
 
         // Lid cast shadow
@@ -1967,6 +2140,13 @@ fn fs_organ_eye(in: OrganOut) -> @location(0) vec4f {
         let lo_lid_col = select(vec3f(0.443, 0.078, 0.094), vec3f(0.231, 0.188, 0.227), is_dead);
         ecol = mix(ecol, lo_lid_col, smoothstep(lower_y - aa, lower_y + aa, lp.y));
 
+        // Watery tear meniscus along lower eyelid rim
+        if (tear_lvl > 0.02) {
+            let t_rim = smoothstep(r * 0.18, 0.0, abs(lp.y - (lower_y - r * 0.06))) * smoothstep(r * 0.88, r * 0.25, abs(lp.x));
+            let t_glint = 0.72 + 0.28 * sin(u.time_sec * 8.0 + lp.x * 0.35 + f32(lobe_idx));
+            ecol = mix(ecol, vec3f(0.85, 0.95, 1.0), t_rim * tear_lvl * 0.65 * t_glint);
+        }
+
         accum = blend_over(accum, vec4f(ecol, smoothstep(r + aa, r - aa, dist)));
     }
 
@@ -1974,6 +2154,29 @@ fn fs_organ_eye(in: OrganOut) -> @location(0) vec4f {
     let rim_hw = max(0.95, r * 0.055);
     let rim_a = smoothstep(rim_hw + aa, rim_hw * 0.3, abs(dist - r));
     accum = blend_over(accum, vec4f(select(vec3f(0.20, 0.024, 0.035), vec3f(0.133, 0.102, 0.141), is_dead), rim_a));
+
+    // 4. Rolling translucent teardrop beads when crying
+    let n_lobes_t = u32(max(u.lobe_count, 0.0));
+    let lobe_panic_t = select(0.0, lobes[u32(max(lobe_idx, 0)) * STRIDE_LOBE + 10u], lobe_idx >= 0 && u32(lobe_idx) < n_lobes_t);
+    let tear_drop_lvl = select(smoothstep(0.42, 0.72, lobe_panic_t), 0.0, is_dead);
+    if (tear_drop_lvl > 0.02 && lp.y > r * 0.18) {
+        for (var k = 0; k < 2; k = k + 1) {
+            let kf = f32(k);
+            let td = fract(u.time_sec * 0.52 + f32(lobe_idx) * 0.37 + base_r * 0.11 + kf * 0.5);
+            let side = select(-0.34, 0.30, k == 1);
+            let drop_pos = vec2f(r * side + sin(td * PI * 2.0 + kf) * r * 0.05, r * (0.58 + td * 1.48));
+            let drop_r = r * mix(0.13, 0.19, 1.0 - kf * 0.25);
+            let rel_d = vec2f((lp.x - drop_pos.x) * 1.15, (lp.y - drop_pos.y) * 0.78);
+            let d_t = length(rel_d) - drop_r;
+            let fade = smoothstep(0.0, 0.14, td) * smoothstep(1.0, 0.72, td);
+            if (d_t < aa && fade > 0.01) {
+                let da = smoothstep(aa, -aa, d_t) * fade * tear_drop_lvl * 0.85;
+                let sp = length(rel_d - vec2f(-drop_r * 0.28, -drop_r * 0.24));
+                let tc = mix(vec3f(0.74, 0.90, 0.99), vec3f(1.0, 1.0, 1.0), smoothstep(drop_r * 0.52, 0.0, sp) * 0.85);
+                accum = blend_over(accum, vec4f(tc, da));
+            }
+        }
+    }
 
     if (accum.a < 0.005) { discard; }
     return vec4f(accum.rgb, accum.a * face_alpha);
@@ -2436,6 +2639,33 @@ fn fs_link(in: LinkOut) -> @location(0) vec4f {
 // PASS 6: 3D Wet Glossy Skin Overlay & Auras (vs_quad + fs_skin_overlay)
 // =============================================================================
 
+@vertex
+fn vs_body_bounds(@builtin(vertex_index) vid: u32) -> QuadOut {
+    var out: QuadOut;
+    let n_lobes = u32(max(u.lobe_count, 0.0));
+    if (n_lobes == 0u) {
+        out.world_pos = vec2f(0.0);
+        out.pos = vec4f(2.0, 2.0, 0.0, 1.0);
+        return out;
+    }
+    var bmin = vec2f(1e9);
+    var bmax = vec2f(-1e9);
+    for (var i = 0u; i < n_lobes; i = i + 1u) {
+        let o = i * STRIDE_LOBE;
+        let c = vec2f(lobes[o], lobes[o + 1u]);
+        let h = vec2f(lobes[o + 2u], lobes[o + 3u]);
+        bmin = min(bmin, c - h);
+        bmax = max(bmax, c + h);
+    }
+    let pad = 125.0;
+    let bc = (bmin + bmax) * 0.5;
+    let bh = (bmax - bmin) * 0.5 + vec2f(pad, pad);
+    let wp = bc + quad_corner(vid) * bh;
+    out.world_pos = wp;
+    out.pos = world_to_ndc(wp);
+    return out;
+}
+
 @fragment
 fn fs_skin_overlay(in: QuadOut) -> @location(0) vec4f {
     let n_lobes = u32(max(u.lobe_count, 0.0));
@@ -2448,6 +2678,16 @@ fn fs_skin_overlay(in: QuadOut) -> @location(0) vec4f {
     let sample = eval_body_full(p);
     let d = sample.dist;
     let aa = world_pixel_size() * 1.1;
+
+    // 1-sample hardware derivative normals (must stay in uniform control flow before branch/discard)
+    let ddx_d = dpdx(d);
+    let ddy_d = dpdy(d);
+    let ddx_x = dpdx(p.x);
+    let ddy_y = dpdy(p.y);
+    let n2 = safe_normalize(vec2f(
+        select(-ddx_d, ddx_d, ddx_x >= 0.0),
+        select(-ddy_d, ddy_d, ddy_y >= 0.0),
+    ));
 
     var accum = vec4f(0.0);
 
@@ -2496,11 +2736,7 @@ fn fs_skin_overlay(in: QuadOut) -> @location(0) vec4f {
         return accum;
     }
 
-    // 2. Inside body: analytical 3D pillow dome normal from SDF central differences
-    let eps = 2.0;
-    let gx = eval_body_sdf(p + vec2f(eps, 0.0)) - eval_body_sdf(p - vec2f(eps, 0.0));
-    let gy = eval_body_sdf(p + vec2f(0.0, eps)) - eval_body_sdf(p - vec2f(0.0, eps));
-    let n2 = safe_normalize(vec2f(gx, gy));
+    // 2. Inside body: 3D pillow dome normal derived directly from dpdx/dpdy(d)
 
     let depth = max(-d, 0.0);
     let dome_r = 92.0;
@@ -2536,20 +2772,24 @@ fn fs_skin_overlay(in: QuadOut) -> @location(0) vec4f {
     col = mix(col, mid_c, smoothstep(0.24, 0.66, h_raw));
     col = mix(col, hi_c, smoothstep(0.58, 0.98, h_raw) * 0.72);
 
-    // Subsurface crimson & violet hairline capillaries (domain-warped ridged fBM)
-    let w1 = fbm2(p * 0.012 + vec2f(time * 0.02, -time * 0.01));
-    let w2 = fbm2(p * 0.012 + vec2f(4.2, 9.7));
-    let wp_cap = p * 0.024 + vec2f(w1, w2) * 1.4;
-    let r_cap1 = 1.0 - smoothstep(0.0, 0.048, abs(fbm2(wp_cap) - 0.5));
-    let r_cap2 = 1.0 - smoothstep(0.0, 0.042, abs(fbm2(wp_cap * 1.7 + vec2f(17.3, 5.1)) - 0.5));
+    // Subsurface crimson & violet hairline capillaries (skip 4x fbm2 on flat interior dome)
     let rim_bias = smoothstep(0.92, 0.22, h_raw);
-    col = mix(col, vec3f(0.769, 0.141, 0.173), r_cap1 * rim_bias * 0.34);
-    col = mix(col, vec3f(0.455, 0.110, 0.282), r_cap2 * rim_bias * 0.28);
+    if (rim_bias > 0.005 && alpha > 0.01) {
+        let w1 = fbm2(p * 0.012 + vec2f(time * 0.02, -time * 0.01));
+        let w2 = fbm2(p * 0.012 + vec2f(4.2, 9.7));
+        let wp_cap = p * 0.024 + vec2f(w1, w2) * 1.4;
+        let r_cap1 = 1.0 - smoothstep(0.0, 0.048, abs(fbm2(wp_cap) - 0.5));
+        let r_cap2 = 1.0 - smoothstep(0.0, 0.042, abs(fbm2(wp_cap * 1.7 + vec2f(17.3, 5.1)) - 0.5));
+        col = mix(col, vec3f(0.769, 0.141, 0.173), r_cap1 * rim_bias * 0.34);
+        col = mix(col, vec3f(0.455, 0.110, 0.282), r_cap2 * rim_bias * 0.28);
+    }
 
     // Subtle organic skin pores
-    let pore_grid = vnoise(p * 0.13 + vec2f(3.1, 7.4));
-    let pore_m = smoothstep(0.82, 0.96, pore_grid) * smoothstep(0.15, 0.6, h_raw);
-    col = mix(col, vec3f(0.188, 0.016, 0.039), pore_m * 0.16);
+    if (alpha > 0.01 && h_raw > 0.15) {
+        let pore_grid = vnoise(p * 0.13 + vec2f(3.1, 7.4));
+        let pore_m = smoothstep(0.82, 0.96, pore_grid) * smoothstep(0.15, 0.6, h_raw);
+        col = mix(col, vec3f(0.188, 0.016, 0.039), pore_m * 0.16);
+    }
 
     // Recessed inter-lobe crease fold shading + glistening crease edge
     col = mix(col, vec3f(0.098, 0.008, 0.020), sample.crease * (0.34 + alpha * 0.34));

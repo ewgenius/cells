@@ -209,6 +209,11 @@ class WasmBuffer {
     return p;
   }
 
+  u8View(count) {
+    const ptr = this.ensureBytes(count);
+    return new Uint8Array(this.exports.memory.buffer, ptr, count);
+  }
+
   u32View(count) {
     const ptr = this.ensureBytes(count * 4);
     return new Uint32Array(this.exports.memory.buffer, ptr, count);
@@ -239,6 +244,10 @@ class BloodstreamWasm {
     this.cellsBuf = new WasmBuffer(exports);
     this.linksBuf = new WasmBuffer(exports);
     this.telBuf = new WasmBuffer(exports);
+    this.scriptBuf = new WasmBuffer(exports);
+    this.audioCueBuf = new WasmBuffer(exports);
+    this._utf8Encoder = new TextEncoder();
+    this._utf8Decoder = new TextDecoder();
     this.counts = new Uint32Array(6);
 
     // JS-side copied snapshots so view lifetime is trivially safe
@@ -367,7 +376,94 @@ class BloodstreamWasm {
     this.nOrgans = Math.floor(rOrgans / STRIDE_ORGAN);
     this.nCells = Math.floor(rCells / STRIDE_CELL);
     this.nLinks = Math.floor(rLinks / STRIDE_LINK);
+    this.frameRev = (this.frameRev || 0) + 1;
     return rTel;
+  }
+
+  scriptCount() {
+    if (typeof this.e.bloodstream_script_count !== 'function' || this.handle === 0n) {
+      return 0;
+    }
+    return this.e.bloodstream_script_count(this.handle) >>> 0;
+  }
+
+  scriptSetEnabled(slotId, enabled) {
+    if (typeof this.e.bloodstream_script_set_enabled !== 'function' || this.handle === 0n) {
+      return 0;
+    }
+    return this.e.bloodstream_script_set_enabled(this.handle, slotId >>> 0, enabled ? 1 : 0) >>> 0;
+  }
+
+  scriptUpsert(slotId, enabled, sourceStr) {
+    if (typeof this.e.bloodstream_script_upsert !== 'function' || this.handle === 0n) {
+      return 0;
+    }
+    const bytes = this._utf8Encoder.encode(typeof sourceStr === 'string' ? sourceStr : String(sourceStr ?? ''));
+    const view = this.scriptBuf.u8View(bytes.length);
+    if (bytes.length > 0) view.set(bytes);
+    return this.e.bloodstream_script_upsert(
+      this.handle,
+      slotId >>> 0,
+      enabled ? 1 : 0,
+      view.byteOffset,
+      bytes.length >>> 0,
+    ) >>> 0;
+  }
+
+  _readUtf8(fn, extraArgs) {
+    const total = fn.call(this.e, this.handle, ...extraArgs, 0, 0) >>> 0;
+    if (total === 0) return null;
+    let ptr = this.scriptBuf.ensureBytes(total);
+    let read = fn.call(this.e, this.handle, ...extraArgs, ptr, total) >>> 0;
+    if (read > total) {
+      ptr = this.scriptBuf.ensureBytes(read);
+      read = fn.call(this.e, this.handle, ...extraArgs, ptr, read) >>> 0;
+    }
+    if (read === 0) return '';
+    return this._utf8Decoder.decode(new Uint8Array(this.e.memory.buffer, ptr, Math.min(read, this.scriptBuf.bytes)));
+  }
+
+  scriptReadSource(slotId) {
+    if (typeof this.e.bloodstream_script_read_source !== 'function' || this.handle === 0n) {
+      return '';
+    }
+    try {
+      return this._readUtf8(this.e.bloodstream_script_read_source, [slotId >>> 0]) ?? '';
+    } catch {
+      return '';
+    }
+  }
+
+  scriptReadStatus() {
+    if (typeof this.e.bloodstream_script_read_status !== 'function' || this.handle === 0n) {
+      return null;
+    }
+    try {
+      const raw = this._readUtf8(this.e.bloodstream_script_read_status, []);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return null;
+      return {
+        slots: Array.isArray(parsed.slots) ? parsed.slots : [],
+        steps: Number.isFinite(parsed.steps) ? parsed.steps : 0,
+        activeFibers: Number.isFinite(parsed.activeFibers) ? parsed.activeFibers : 0,
+        logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  drainAudioCues() {
+    if (typeof this.e.bloodstream_drain_audio_cues !== 'function' || this.handle === 0n) {
+      return [];
+    }
+    const need = this.e.bloodstream_drain_audio_cues(this.handle, 0, 0) >>> 0;
+    if (need === 0) return [];
+    const view = this.audioCueBuf.f32View(need);
+    const read = this.e.bloodstream_drain_audio_cues(this.handle, this.audioCueBuf.ptr, need) >>> 0;
+    if (read === 0) return [];
+    return Array.from(view.subarray(0, Math.min(read, need)));
   }
 
   close() {
@@ -382,6 +478,8 @@ class BloodstreamWasm {
     this.cellsBuf.free();
     this.linksBuf.free();
     this.telBuf.free();
+    this.scriptBuf.free();
+    this.audioCueBuf.free();
   }
 }
 
@@ -3203,15 +3301,29 @@ class BloodstreamRenderer {
         rows = [`PUPIL ${Math.round(pupil * 100)}%   BLINK ${Math.round(blink * 100)}%`];
       } else if (target.kind === ORG_MOUTH) {
         const mood = clamp(val0, -1, 1);
+        const distress = clamp(organs[o + 7] || 0, 0, 1);
         const openAmt = clamp(val1, 0, 1);
         const styleId = Math.round(organs[o + 10] || 0);
+        const lo2 = lv ? clamp(lv.o2 ?? 0.9, 0, 1) : 0.9;
         title = `MOUTH · LOBE #${lobeIdx}`;
         if (lv.deathCause > 0) {
           badge = 'DEAD';
           badgeBg = 'rgba(255, 53, 71, 0.28)';
           badgeFg = '#ff9ea7';
-        } else if (mood < -0.15) {
-          badge = 'STRESSED';
+        } else if (distress >= 0.72) {
+          badge = 'SCREAMING';
+          badgeBg = 'rgba(255, 42, 66, 0.34)';
+          badgeFg = '#ffc2c8';
+        } else if (distress >= 0.42) {
+          badge = 'CRYING';
+          badgeBg = 'rgba(96, 198, 255, 0.24)';
+          badgeFg = '#bce6ff';
+        } else if (lo2 < 0.50) {
+          badge = 'GASPING';
+          badgeBg = 'rgba(186, 128, 255, 0.24)';
+          badgeFg = '#e2caff';
+        } else if (distress >= 0.18 || mood < -0.15) {
+          badge = 'WINCING';
           badgeBg = 'rgba(255, 134, 42, 0.24)';
           badgeFg = '#ffbe70';
         } else {
@@ -3220,7 +3332,7 @@ class BloodstreamRenderer {
           badgeFg = '#6effba';
         }
         rows = [
-          `MOOD ${mood.toFixed(2)}   OPEN ${Math.round(openAmt * 100)}%   STYLE #${styleId}`,
+          `MOOD ${mood.toFixed(2)}   OPEN ${Math.round(openAmt * 100)}%   PAIN ${Math.round(distress * 100)}%   STYLE #${styleId}`,
         ];
       }
     } else if (target.type === 'cell') {
@@ -3571,10 +3683,13 @@ class BloodstreamRenderer {
 // =============================================================================
 function bootBrowser() {
   const el = (id) => document.getElementById(id);
+  const footerYear = el('footer-year');
+  if (footerYear) footerYear.textContent = String(new Date().getFullYear());
 
   const ui = {
     viewportWrap: el('viewport-wrap'),
     debugPanelEl: el('debug-panel'),
+    debugResizer: el('debug-resizer'),
     debugEcsMount: el('debug-ecs-mount'),
     stageWebgpu: el('stage-webgpu'),
     stage: el('stage'),
@@ -3614,6 +3729,7 @@ function bootBrowser() {
     btnZoomReset: el('btn-zoom-reset'),
     btnZoomIn: el('btn-zoom-in'),
     btnDebug: el('btn-debug'),
+    btnFullscreen: el('btn-fullscreen'),
     bottomDock: el('bottom-dock'),
     btnRew: el('btn-rew'),
     scrubSlider: el('scrub-slider'),
@@ -3770,11 +3886,25 @@ function bootBrowser() {
         syncZoomButton();
       },
       onZoomReset: () => resetCamera(false),
+      onToggleScript: (slotId, enabled) => {
+        if (!sim) return null;
+        sim.scriptSetEnabled(slotId, enabled);
+        return sim.scriptReadStatus();
+      },
+      onApplyScript: (slotId, enabled, source) => {
+        if (!sim) return { ok: false, status: null };
+        const ok = sim.scriptUpsert(slotId, enabled, source) !== 0;
+        const status = sim.scriptReadStatus();
+        return { ok, status };
+      },
+      onReadScriptSource: (slotId) => (sim ? sim.scriptReadSource(slotId) : ''),
+      onReadScriptStatus: () => (sim ? sim.scriptReadStatus() : null),
     })
     : null;
 
   function setDebugOpen(open) {
     state.debugOpen = open;
+    document.body.classList.toggle('debug-open', open);
     if (ui.debugPanelEl) {
       ui.debugPanelEl.classList.toggle('open', open);
     }
@@ -3782,6 +3912,65 @@ function bootBrowser() {
       ui.btnDebug.classList.toggle('debug-on', open);
     }
     syncResize();
+  }
+
+  function setFullscreen(on) {
+    const active = Boolean(on);
+    document.body.classList.toggle('demo-fullscreen', active);
+    if (ui.btnFullscreen) {
+      ui.btnFullscreen.classList.toggle('is-fs', active);
+      ui.btnFullscreen.setAttribute('aria-pressed', active ? 'true' : 'false');
+      ui.btnFullscreen.setAttribute('aria-label', active ? 'Exit fullscreen demo' : 'Enter fullscreen demo');
+      ui.btnFullscreen.title = active ? 'Exit fullscreen demo (F / Esc)' : 'Toggle fullscreen demo (F)';
+    }
+    syncResize();
+    requestAnimationFrame(() => syncResize());
+  }
+
+  if (ui.btnFullscreen) {
+    ui.btnFullscreen.addEventListener('click', () => {
+      setFullscreen(!document.body.classList.contains('demo-fullscreen'));
+    });
+  }
+
+  if (ui.debugResizer && ui.debugPanelEl) {
+    const resizer = ui.debugResizer;
+    let dragActive = false;
+    let dragStartY = 0;
+    let dragStartH = 280;
+
+    const stopResize = (ev) => {
+      if (!dragActive) return;
+      dragActive = false;
+      resizer.classList.remove('dragging');
+      if (ev && typeof resizer.releasePointerCapture === 'function' && resizer.hasPointerCapture(ev.pointerId)) {
+        resizer.releasePointerCapture(ev.pointerId);
+      }
+    };
+
+    resizer.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault();
+      dragActive = true;
+      dragStartY = ev.clientY;
+      dragStartH = ui.debugPanelEl.getBoundingClientRect().height || 280;
+      resizer.classList.add('dragging');
+      if (typeof resizer.setPointerCapture === 'function') {
+        resizer.setPointerCapture(ev.pointerId);
+      }
+    });
+    resizer.addEventListener('pointermove', (ev) => {
+      if (!dragActive) return;
+      const maxH = Math.max(240, window.innerHeight - 150);
+      const nextH = clamp(dragStartH + (dragStartY - ev.clientY), 160, maxH);
+      document.documentElement.style.setProperty('--debug-h', `${Math.round(nextH)}px`);
+      syncResize();
+    });
+    resizer.addEventListener('pointerup', stopResize);
+    resizer.addEventListener('pointercancel', stopResize);
+    resizer.addEventListener('dblclick', () => {
+      document.documentElement.style.setProperty('--debug-h', '280px');
+      syncResize();
+    });
   }
 
   syncResize();
@@ -3876,6 +4065,25 @@ function bootBrowser() {
     return res;
   }
 
+  function nearestLivingLobeIdx(s, wx, wy) {
+    if (!s || !s.lobes) return 0;
+    let bestIdx = 0;
+    let bestD2 = Infinity;
+    const n = s.nLobes || 0;
+    for (let i = 0; i < n; i++) {
+      const lo = i * STRIDE_LOBE;
+      if ((s.lobes[lo + 15] || 0) > 0.5) continue;
+      const dx = s.lobes[lo] - wx;
+      const dy = s.lobes[lo + 1] - wy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
   function triggerTool(wx, wy, isDrag) {
     if (!sim || state.tool === TOOL_INSPECT) return TOOL_RES_NONE;
     const now = performance.now();
@@ -3893,7 +4101,9 @@ function bootBrowser() {
         renderer.fx.addSlash(wx, wy);
         renderer.fx.addRipple(wx, wy, 'rgba(255, 76, 86, 0.7)', 28, 0.28, 1.8);
         res = sim.applyCutSegment(state.prevCutX, state.prevCutY, wx, wy);
-        if (res === TOOL_RES_OK) audio.playCut(0.85, wx);
+        if (res === TOOL_RES_OK) {
+          audio.playCut(0.85, wx);
+        }
         state.prevCutX = wx;
         state.prevCutY = wy;
       } else {
@@ -3903,7 +4113,9 @@ function bootBrowser() {
         renderer.fx.addSlash(wx, wy);
         renderer.fx.addRipple(wx, wy, 'rgba(255, 76, 86, 0.85)', 36, 0.34, 2.2);
         res = sim.applyTool(TOOL_SCALPEL, wx, wy);
-        if (res === TOOL_RES_OK) audio.playCut(1.0, wx);
+        if (res === TOOL_RES_OK) {
+          audio.playCut(1.0, wx);
+        }
       }
     } else if (state.tool === TOOL_BACTERIA) {
       if (isDrag && now - state.lastApplyAt < 90 && Math.hypot(wx - state.lastApplyX, wy - state.lastApplyY) < 18) return;
@@ -4094,6 +4306,9 @@ function bootBrowser() {
 
   ui.stage.addEventListener('contextmenu', (ev) => ev.preventDefault());
   ui.stage.addEventListener('wheel', (ev) => {
+    if (!ev.ctrlKey && !ev.metaKey && !document.body.classList.contains('demo-fullscreen')) {
+      return;
+    }
     ev.preventDefault();
     const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
     zoomByFactor(factor, ev.clientX, ev.clientY);
@@ -4204,7 +4419,12 @@ function bootBrowser() {
   window.addEventListener('keydown', (ev) => {
     if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'TEXTAREA')) return;
     audio.unlock();
-    if (ev.key === 'i' || ev.key === 'I' || ev.key === 'Escape') setActiveTool(TOOL_INSPECT);
+    if (ev.key === 'Escape' && document.body.classList.contains('demo-fullscreen')) {
+      setFullscreen(false);
+    } else if (ev.key === 'i' || ev.key === 'I' || ev.key === 'Escape') setActiveTool(TOOL_INSPECT);
+    else if (ev.key === 'f' || ev.key === 'F') {
+      setFullscreen(!document.body.classList.contains('demo-fullscreen'));
+    }
     else if (ev.key === '1') setActiveTool(TOOL_SCALPEL);
     else if (ev.key === '2') setActiveTool(TOOL_BACTERIA);
     else if (ev.key === '3') setActiveTool(TOOL_BREATH);
@@ -4404,6 +4624,16 @@ function bootBrowser() {
 
       ui.statusOverlay.classList.add('hidden');
 
+      let viewportVisible = true;
+      if (typeof IntersectionObserver === 'function' && ui.viewportWrap) {
+        const io = new IntersectionObserver((entries) => {
+          for (const entry of entries) {
+            viewportVisible = entry.isIntersecting;
+          }
+        }, { threshold: 0 });
+        io.observe(ui.viewportWrap);
+      }
+
       let lastTime = performance.now();
       let accum = 0;
       let fpsFrames = 0;
@@ -4416,6 +4646,11 @@ function bootBrowser() {
       function frame(now) {
         const dt = Math.min((now - lastTime) * 0.001, 0.05);
         lastTime = now;
+
+        if (document.hidden || !viewportVisible) {
+          requestAnimationFrame(frame);
+          return;
+        }
 
         // Smooth camera interpolation
         const camLerp = 1 - Math.exp(-14 * Math.max(dt, 0.001));
@@ -4457,6 +4692,10 @@ function bootBrowser() {
         renderer.updateAmbient(dt, sim, timeS);
         const rewindingNow = state.scrubbing || now < rewindSfxUntil;
         audio.updateFromEcs(sim.lobes, sim.nLobes, sim.organs, sim.nOrgans, sim.telemetry, dt, rewindingNow);
+        const audioCues = sim.drainAudioCues();
+        if (audioCues.length > 0) {
+          audio.playEcsCues(audioCues, rewindingNow);
+        }
 
         const tr0 = performance.now();
         webgpu.render({
@@ -4476,6 +4715,7 @@ function bootBrowser() {
           camX: state.camX,
           camY: state.camY,
           camZoom: state.camZoom,
+          simRev: sim.frameRev,
         });
         renderer.render(sim, state, timeS);
         lastRenderMs = performance.now() - tr0;

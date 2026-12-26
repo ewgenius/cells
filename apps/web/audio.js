@@ -38,6 +38,27 @@ const LOBE_DETUNE_OFFSETS = [
   0.024, -0.015, 0.036, -0.050, 0.050, -0.035,
 ];
 
+const AUDIO_CUE_STRIDE = 10;
+const AUDIO_CUE_CRY = 1;
+const AUDIO_CUE_SCREAM = 2;
+const AUDIO_CUE_WHIMPER = 3;
+const AUDIO_CUE_GASP = 4;
+const AUDIO_CUE_GROAN = 5;
+
+function makeVocalDriveCurve(samples = 256) {
+  const curve = new Float32Array(samples);
+  for (let i = 0; i < samples; i++) {
+    const x = (i / (samples - 1)) * 2 - 1;
+    // Asymmetric soft saturation mimics glottal rasp & harmonic bite
+    curve[i] = Math.tanh(x * 2.8 + x * x * 0.28);
+  }
+  return curve;
+}
+
+const ORG_MOUTH = 5;
+const ORG_LOOK = 7; // packed vocal_distress for ORG_MOUTH
+const LOBE_O2 = 4;
+
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
 }
@@ -115,6 +136,7 @@ export class BioAudioEngine {
     // Drip & LFO accumulators
     this._dripTimer = 0;
     this._nextDripInterval = 0.9;
+    this._vocalDriveCurve = null;
     this._rewindClock = 0;
 
     // Rate limit timestamps (ms)
@@ -761,6 +783,37 @@ export class BioAudioEngine {
       }
     } else {
       this._dripTimer = Math.min(this._dripTimer, 0.2);
+    }
+  }
+
+  playEcsCues(cues, rewinding = false) {
+    if (!cues || !cues.length || rewinding || !this._canPlay()) return;
+    const count = Math.floor(cues.length / AUDIO_CUE_STRIDE);
+    for (let i = 0; i < count; i++) {
+      const b = i * AUDIO_CUE_STRIDE;
+      const kind = Math.round(cues[b]);
+      const worldX = Number.isFinite(cues[b + 1]) ? cues[b + 1] : 640;
+      const intensity = Number.isFinite(cues[b + 2]) ? cues[b + 2] : 0.7;
+      const pitch = Number.isFinite(cues[b + 3]) ? cues[b + 3] : 1.0;
+      const rasp = Number.isFinite(cues[b + 4]) ? cues[b + 4] : 0.35;
+      const muffle = Number.isFinite(cues[b + 5]) ? cues[b + 5] : 0.0;
+      const gainMul = Number.isFinite(cues[b + 6]) ? cues[b + 6] : 1.0;
+      const dur = Number.isFinite(cues[b + 7]) ? cues[b + 7] : 0.45;
+      const vib = Number.isFinite(cues[b + 8]) ? cues[b + 8] : 6.5;
+      const trem = Number.isFinite(cues[b + 9]) ? cues[b + 9] : 0.0;
+      if (gainMul <= 0.01) continue;
+
+      if (kind === AUDIO_CUE_SCREAM) {
+        this._playParamScream({ worldX, intensity, pitch, rasp, muffle, gainMul, dur, vib });
+      } else if (kind === AUDIO_CUE_CRY) {
+        this._playParamCry({ worldX, intensity, pitch, rasp, muffle, gainMul, dur, vib, trem });
+      } else if (kind === AUDIO_CUE_WHIMPER) {
+        this._playParamWhimper({ worldX, intensity, pitch, rasp, muffle, gainMul, dur, vib, trem });
+      } else if (kind === AUDIO_CUE_GASP) {
+        this._playParamGasp({ worldX, intensity, pitch, muffle, gainMul, dur });
+      } else if (kind === AUDIO_CUE_GROAN) {
+        this._playParamGroan({ worldX, intensity, pitch, rasp, muffle, gainMul, dur, vib, trem });
+      }
     }
   }
 
@@ -1512,6 +1565,315 @@ export class BioAudioEngine {
       attack: 0.006,
       dur: 0.16,
       dest,
+    });
+  }
+
+  // ── Procedural Formant Vocal Synthesis (Screams & Crying Sobs) ────────────
+
+  _playFormantVoice({
+    pan = 0,
+    f0Start = 320,
+    f0Mid = 440,
+    f0End = 240,
+    dur = 0.45,
+    formantsStart = [760, 1520, 2750],
+    formantsEnd = [540, 1180, 2400],
+    gain = 0.22,
+    rasp = 0.5,
+    vibratoHz = 6.5,
+    vibratoDepth = 18,
+    breathy = 0.28,
+    tremoloHz = 0,
+    tremoloDepth = 0,
+  }) {
+    const ctx = this._ctx;
+    if (!ctx) return;
+    const now = this._now();
+    const dest = this._makePanDest(pan);
+
+    // Master vocal amplitude envelope (with optional crying hitch tremolo)
+    const env = ctx.createGain();
+    this._setAt(env.gain, 0.0001, now);
+    this._linRamp(env.gain, gain, now + Math.min(0.038, dur * 0.14));
+    this._linRamp(env.gain, gain * 0.72, now + dur * 0.62);
+    this._expRamp(env.gain, 0.0001, now + dur);
+
+    if (tremoloHz > 0.5 && tremoloDepth > 0.01) {
+      const tremGain = ctx.createGain();
+      this._setAt(tremGain.gain, 1.0 - tremoloDepth * 0.45, now);
+      const tremOsc = ctx.createOscillator();
+      tremOsc.type = 'sine';
+      this._setAt(tremOsc.frequency, tremoloHz, now);
+      const tremAmt = ctx.createGain();
+      this._setAt(tremAmt.gain, tremoloDepth * 0.45, now);
+      tremOsc.connect(tremAmt);
+      tremAmt.connect(tremGain.gain);
+      env.connect(tremGain);
+      tremGain.connect(dest);
+      tremOsc.start(now);
+      this._safeStop(tremOsc, now + dur + 0.04);
+    } else {
+      env.connect(dest);
+    }
+
+    // Glottal excitation bus (soft-clipped when WaveShaperNode is available)
+    const glotBus = ctx.createGain();
+    this._setAt(glotBus.gain, 0.85, now);
+    let sourceOut = glotBus;
+    if (typeof ctx.createWaveShaper === 'function') {
+      if (!this._vocalDriveCurve) {
+        this._vocalDriveCurve = makeVocalDriveCurve(256);
+      }
+      const shaper = ctx.createWaveShaper();
+      shaper.curve = this._vocalDriveCurve;
+      shaper.oversample = 'none';
+      glotBus.connect(shaper);
+      sourceOut = shaper;
+    }
+
+    // Three parallel vocal tract formant bandpass resonators (F1, F2, F3)
+    const fGains = [0.68, 0.44, 0.24];
+    const fQs = [5.4, 7.2, 8.8];
+    for (let i = 0; i < 3; i++) {
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      if (bp.Q) bp.Q.value = fQs[i];
+      this._setAt(bp.frequency, formantsStart[i], now);
+      this._expRamp(bp.frequency, Math.max(120, formantsEnd[i]), now + dur);
+
+      const fg = ctx.createGain();
+      this._setAt(fg.gain, fGains[i], now);
+      sourceOut.connect(bp);
+      bp.connect(fg);
+      fg.connect(env);
+    }
+
+    // Vibrato / vocal cord pitch jitter LFO
+    const vibOsc = ctx.createOscillator();
+    vibOsc.type = 'sine';
+    this._setAt(vibOsc.frequency, vibratoHz, now);
+    const vibGain = ctx.createGain();
+    this._setAt(vibGain.gain, vibratoDepth, now);
+    vibOsc.connect(vibGain);
+    vibOsc.start(now);
+    this._safeStop(vibOsc, now + dur + 0.04);
+
+    // Dual detuned sawtooth vocal folds + sub-octave vocal-fry rasp
+    const detunes = [1.0, 1.0085];
+    for (let i = 0; i < detunes.length; i++) {
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      const mul = detunes[i];
+      this._setAt(osc.frequency, Math.max(60, f0Start * mul), now);
+      this._expRamp(osc.frequency, Math.max(60, f0Mid * mul), now + dur * 0.14);
+      this._expRamp(osc.frequency, Math.max(55, f0End * mul), now + dur);
+      vibGain.connect(osc.frequency);
+      const og = ctx.createGain();
+      this._setAt(og.gain, 0.34, now);
+      osc.connect(og);
+      og.connect(glotBus);
+      osc.start(now);
+      this._safeStop(osc, now + dur + 0.04);
+    }
+
+    if (rasp > 0.05) {
+      const sub = ctx.createOscillator();
+      sub.type = 'triangle';
+      this._setAt(sub.frequency, Math.max(40, f0Start * 0.5), now);
+      this._expRamp(sub.frequency, Math.max(40, f0Mid * 0.5), now + dur * 0.16);
+      this._expRamp(sub.frequency, Math.max(36, f0End * 0.5), now + dur);
+      const sg = ctx.createGain();
+      this._setAt(sg.gain, clamp(rasp * 0.28, 0.02, 0.28), now);
+      sub.connect(sg);
+      sg.connect(glotBus);
+      sub.start(now);
+      this._safeStop(sub, now + dur + 0.04);
+    }
+
+    // Aspiration / breathy throat turbulence
+    if (breathy > 0.02 && this._pinkBuf && typeof ctx.createBufferSource === 'function') {
+      const nSrc = ctx.createBufferSource();
+      nSrc.buffer = this._pinkBuf;
+      nSrc.loop = true;
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      this._setAt(hp.frequency, 720, now);
+      const ng = ctx.createGain();
+      this._setAt(ng.gain, clamp(breathy * 0.42, 0.01, 0.32), now);
+      nSrc.connect(hp);
+      hp.connect(ng);
+      ng.connect(glotBus);
+      nSrc.start(now);
+      this._safeStop(nSrc, now + dur + 0.04);
+    }
+  }
+
+  playScream(intensity = 1, worldX = 640, pitch = 1.0) {
+    if (!this._canPlay()) return;
+    this._playParamScream({ worldX, intensity, pitch, rasp: 0.65, muffle: 0, gainMul: 1, dur: 0.48, vib: 18 });
+  }
+
+  _playParamScream({ worldX = 640, intensity = 1, pitch = 1, rasp = 0.6, muffle = 0, gainMul = 1, dur = 0.46, vib = 18 }) {
+    if (!this._rateOk('scream', 220)) return;
+    const k = clamp(Number.isFinite(intensity) ? intensity : 1, 0.25, 1.5);
+    const vp = clamp(Number.isFinite(pitch) ? pitch : 1, 0.4, 2.4);
+    const muf = clamp(Number.isFinite(muffle) ? muffle : 0, 0, 1);
+    const mScale = 1 - muf * 0.36;
+    const jitter = 0.95 + Math.random() * 0.10;
+    const base = (310 + k * 145) * vp * jitter;
+    const effDur = clamp(dur * (0.88 + Math.random() * 0.22), 0.18, 1.2);
+
+    this._playFormantVoice({
+      pan: panFromWorldX(worldX),
+      f0Start: base * 0.88,
+      f0Mid: base * 1.24,
+      f0End: base * 0.66,
+      dur: effDur,
+      formantsStart: [820 * mScale * (0.95 + Math.min(0.25, vp * 0.05)), 1580 * mScale, 2850 * mScale],
+      formantsEnd: [700 * mScale, 1280 * mScale, 2520 * mScale],
+      gain: clamp((0.18 + k * 0.14) * gainMul * (1 - muf * 0.30), 0.05, 0.42),
+      rasp: clamp(rasp * (0.75 + k * 0.25), 0.1, 0.95),
+      vibratoHz: Math.max(4, vib * (0.9 + Math.random() * 0.22)),
+      vibratoDepth: 14 + k * 14,
+      breathy: 0.32 + muf * 0.15,
+    });
+  }
+
+  _playParamCry({ worldX = 640, intensity = 0.6, pitch = 1, rasp = 0.35, muffle = 0, gainMul = 1, dur = 0.54, vib = 6.8, trem = 10.2 }) {
+    const ctx = this._ctx;
+    if (!ctx || !this._rateOk('crySob', 720)) return;
+    const k = clamp(Number.isFinite(intensity) ? intensity : 0.6, 0.2, 1.4);
+    const vp = clamp(Number.isFinite(pitch) ? pitch : 1, 0.4, 2.4);
+    const muf = clamp(Number.isFinite(muffle) ? muffle : 0, 0, 1);
+    const jitter = 0.94 + Math.random() * 0.12;
+    const f0 = (265 + k * 105) * vp * jitter;
+    const effDur = clamp(dur * (0.9 + Math.random() * 0.2), 0.24, 1.3);
+    const mScale = 1 - muf * 0.38;
+    const pan = panFromWorldX(worldX);
+
+    this._playFormantVoice({
+      pan,
+      f0Start: f0 * 0.96,
+      f0Mid: f0 * 1.12,
+      f0End: f0 * 0.58,
+      dur: effDur,
+      formantsStart: [700 * mScale, 1540 * mScale, 2680 * mScale],
+      formantsEnd: [420 * mScale, 920 * mScale, 2240 * mScale],
+      gain: clamp((0.11 + k * 0.12) * gainMul * (1 - muf * 0.35), 0.04, 0.34),
+      rasp: clamp(rasp, 0.08, 0.9),
+      vibratoHz: Math.max(2, vib * (0.9 + Math.random() * 0.2)),
+      vibratoDepth: 11 + k * 8,
+      breathy: 0.42,
+      tremoloHz: Math.max(0, trem * (0.9 + Math.random() * 0.2)),
+      tremoloDepth: trem > 0.5 ? clamp(0.40 + k * 0.25, 0.2, 0.78) : 0,
+    });
+
+    // Soft shaky sniffle / wet inhale right after the sob
+    const sniffDest = this._makePanDest(pan);
+    const sniffDelay = Math.min(effDur * 0.85, 0.52);
+    const sniffNow = this._now() + sniffDelay;
+    if (this._pinkBuf && typeof ctx.createBufferSource === 'function') {
+      const sSrc = ctx.createBufferSource();
+      sSrc.buffer = this._pinkBuf;
+      sSrc.loop = true;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      if (bp.Q) bp.Q.value = 2.6;
+      this._setAt(bp.frequency, 840 * mScale, sniffNow);
+      this._expRamp(bp.frequency, 2250 * mScale, sniffNow + 0.16);
+      const sg = ctx.createGain();
+      this._setAt(sg.gain, 0.0001, sniffNow);
+      this._linRamp(sg.gain, clamp(0.075 * k * gainMul * (1 - muf * 0.35), 0.01, 0.16), sniffNow + 0.045);
+      this._expRamp(sg.gain, 0.0001, sniffNow + 0.18);
+      sSrc.connect(bp);
+      bp.connect(sg);
+      sg.connect(sniffDest);
+      sSrc.start(sniffNow);
+      this._safeStop(sSrc, sniffNow + 0.20);
+    }
+  }
+
+  _playParamWhimper({ worldX = 640, intensity = 0.55, pitch = 0.92, rasp = 0.25, muffle = 0.2, gainMul = 1, dur = 0.38, vib = 7.5, trem = 8.2 }) {
+    if (!this._rateOk('whimper', 680)) return;
+    const k = clamp(Number.isFinite(intensity) ? intensity : 0.55, 0.15, 1.2);
+    const vp = clamp(Number.isFinite(pitch) ? pitch : 0.92, 0.4, 2.2);
+    const muf = clamp(Number.isFinite(muffle) ? muffle : 0.2, 0, 1);
+    const mScale = 1 - muf * 0.42;
+    const f0 = (230 + k * 85) * vp;
+
+    this._playFormantVoice({
+      pan: panFromWorldX(worldX),
+      f0Start: f0 * 1.04,
+      f0Mid: f0 * 0.96,
+      f0End: f0 * 0.72,
+      dur: clamp(dur, 0.2, 0.9),
+      formantsStart: [520 * mScale, 1180 * mScale, 2320 * mScale],
+      formantsEnd: [360 * mScale, 820 * mScale, 1980 * mScale],
+      gain: clamp((0.08 + k * 0.09) * gainMul * (1 - muf * 0.32), 0.03, 0.24),
+      rasp: clamp(rasp * 0.65, 0.05, 0.65),
+      vibratoHz: Math.max(2, vib),
+      vibratoDepth: 8 + k * 7,
+      breathy: 0.52,
+      tremoloHz: Math.max(0, trem),
+      tremoloDepth: trem > 0.5 ? 0.36 : 0,
+    });
+  }
+
+  _playParamGasp({ worldX = 640, intensity = 0.85, pitch = 1.0, muffle = 0.0, gainMul = 1, dur = 0.24 }) {
+    const ctx = this._ctx;
+    if (!ctx || !this._rateOk('gasp', 360)) return;
+    const k = clamp(Number.isFinite(intensity) ? intensity : 0.85, 0.2, 1.4);
+    const vp = clamp(Number.isFinite(pitch) ? pitch : 1.0, 0.5, 2.0);
+    const muf = clamp(Number.isFinite(muffle) ? muffle : 0.0, 0, 1);
+    const mScale = 1 - muf * 0.35;
+    const dest = this._makePanDest(panFromWorldX(worldX));
+    const now = this._now();
+    const effDur = clamp(dur, 0.14, 0.55);
+
+    if (this._pinkBuf && typeof ctx.createBufferSource === 'function') {
+      const src = ctx.createBufferSource();
+      src.buffer = this._pinkBuf;
+      src.loop = true;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      if (bp.Q) bp.Q.value = 1.8;
+      this._setAt(bp.frequency, 720 * vp * mScale, now);
+      this._expRamp(bp.frequency, 2150 * vp * mScale, now + effDur * 0.72);
+      const g = ctx.createGain();
+      this._setAt(g.gain, 0.0001, now);
+      this._linRamp(g.gain, clamp(0.18 * k * gainMul, 0.03, 0.32), now + 0.045);
+      this._expRamp(g.gain, 0.0001, now + effDur);
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(dest);
+      src.start(now);
+      this._safeStop(src, now + effDur + 0.03);
+    }
+  }
+
+  _playParamGroan({ worldX = 640, intensity = 0.65, pitch = 0.8, rasp = 0.5, muffle = 0.1, gainMul = 1, dur = 0.64, vib = 4.5, trem = 5.5 }) {
+    if (!this._rateOk('groan', 900)) return;
+    const k = clamp(Number.isFinite(intensity) ? intensity : 0.65, 0.2, 1.3);
+    const vp = clamp(Number.isFinite(pitch) ? pitch : 0.8, 0.4, 1.8);
+    const muf = clamp(Number.isFinite(muffle) ? muffle : 0.1, 0, 1);
+    const mScale = 1 - muf * 0.34;
+    const f0 = (145 + k * 48) * vp;
+
+    this._playFormantVoice({
+      pan: panFromWorldX(worldX),
+      f0Start: f0 * 1.05,
+      f0Mid: f0 * 0.92,
+      f0End: f0 * 0.68,
+      dur: clamp(dur, 0.32, 1.35),
+      formantsStart: [480 * mScale, 1020 * mScale, 2150 * mScale],
+      formantsEnd: [320 * mScale, 760 * mScale, 1850 * mScale],
+      gain: clamp((0.10 + k * 0.10) * gainMul * (1 - muf * 0.28), 0.04, 0.28),
+      rasp: clamp(Math.max(0.45, rasp), 0.2, 0.95),
+      vibratoHz: Math.max(2, vib),
+      vibratoDepth: 6 + k * 6,
+      breathy: 0.38,
+      tremoloHz: Math.max(0, trem),
+      tremoloDepth: trem > 0.5 ? 0.28 : 0,
     });
   }
 }

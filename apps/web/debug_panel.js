@@ -17,6 +17,7 @@ const GRID_ROWS = Math.ceil(WORLD_H / GRID_CELL); // 13
 const AOI_RADIUS = 120;
 const MAX_VISIBLE_LABELS = 56;
 const UPDATE_INTERVAL_MS = 83; // ~12 Hz panel refresh
+const SCRIPT_POLL_INTERVAL_MS = 250; // ~4 Hz PlasmaScript status poll when open
 const SPARKLINE_SAMPLES = 90;
 
 const ORG_HEART = 1;
@@ -1025,35 +1026,416 @@ function injectStylesOnce() {
   const style = document.createElement('style');
   style.id = 'ecs-debug-panel-styles';
   style.textContent = `
-    .edp-root {
-      display: grid;
-      grid-template-columns: 1.05fr 1.15fr 1.25fr 1.15fr;
-      gap: 8px;
+    .edp-shell {
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
       width: 100%;
-      min-height: 174px;
-      max-height: 210px;
-      padding: 8px 10px;
-      background: linear-gradient(180deg, rgba(19, 5, 9, 0.92), rgba(9, 2, 5, 0.96));
-      border: 1px solid rgba(255, 112, 102, 0.24);
-      border-radius: 10px;
+      height: 100%;
+      min-height: 0;
+      max-height: none;
+      background: transparent;
+      border: none;
+      border-radius: 0;
       color: #f6e7e3;
       font-family: ${MONO_FONT};
       font-size: 10px;
       line-height: 1.3;
       box-sizing: border-box;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 200, 190, 0.06);
+      box-shadow: none;
       overflow: hidden;
+    }
+    .edp-modebar {
+      display: flex;
+      align-items: stretch;
+      gap: 12px;
+      flex: 0 0 26px;
+      height: 26px;
+      padding: 0 10px;
+      background: transparent;
+      border-bottom: 1px solid rgba(255, 112, 102, 0.16);
+      box-sizing: border-box;
+    }
+    .edp-mode-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      appearance: none;
+      height: 100%;
+      padding: 0 2px;
+      border-radius: 0;
+      border: none;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: #9e7e79;
+      font-family: inherit;
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .edp-mode-btn:hover {
+      color: #f6e7e3;
+    }
+    .edp-mode-btn.active {
+      color: #dffbff;
+      border-bottom-color: #59e3f5;
+    }
+    .edp-mode-btn.ps.active {
+      color: #d9ffe9;
+      border-bottom-color: #38f29c;
+    }
+    .edp-mode-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 0 4px;
+      height: 13px;
+      border-radius: 0;
+      font-size: 8px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      background: rgba(255, 255, 255, 0.06);
+      color: #b4928d;
+    }
+    .edp-mode-badge.is-live {
+      background: rgba(56, 242, 156, 0.16);
+      color: #6ef7b5;
+    }
+    .edp-mode-err-dot {
+      display: none;
+      width: 5px;
+      height: 5px;
+      border-radius: 0;
+      background: #ff3547;
+      box-shadow: 0 0 6px rgba(255, 53, 71, 0.8);
+    }
+    .edp-mode-err-dot.show {
+      display: inline-block;
+    }
+    .edp-mode-meta {
+      margin-left: auto;
+      align-self: center;
+      font-size: 8.5px;
+      color: #7d5f5b;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .edp-root {
+      display: grid;
+      grid-template-columns: 1.05fr 1.15fr 1.25fr 1.15fr;
+      gap: 0;
+      flex: 1 1 auto;
+      width: 100%;
+      min-height: 0;
+      padding: 0;
+      box-sizing: border-box;
+      overflow: hidden;
+    }
+    .edp-root.is-hidden,
+    .edp-ps-root.is-hidden {
+      display: none !important;
+    }
+    .edp-ps-root {
+      display: grid;
+      grid-template-columns: minmax(190px, 0.9fr) minmax(0, 1.85fr) minmax(190px, 1fr);
+      gap: 0;
+      flex: 1 1 auto;
+      width: 100%;
+      min-height: 0;
+      padding: 0;
+      box-sizing: border-box;
+      overflow: hidden;
+    }
+    .edp-ps-col {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      padding: 8px 10px;
+      border-right: 1px solid rgba(255, 112, 102, 0.14);
+    }
+    .edp-ps-col:last-child {
+      border-right: none;
+    }
+    .edp-ps-list {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+    }
+    .edp-ps-slot {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 6px 6px 8px;
+      border-radius: 0;
+      border: none;
+      border-left: 2px solid transparent;
+      border-bottom: 1px solid rgba(255, 112, 102, 0.12);
+      background: transparent;
+      cursor: pointer;
+      min-width: 0;
+    }
+    .edp-ps-slot:hover {
+      background: rgba(56, 242, 156, 0.06);
+    }
+    .edp-ps-slot.is-selected {
+      background: rgba(56, 242, 156, 0.09);
+      border-left-color: #38f29c;
+    }
+    .edp-ps-slot.has-error {
+      border-left-color: #ff3547;
+    }
+    .edp-ps-slot-main {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .edp-ps-slot-top {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
+    }
+    .edp-ps-slot-name {
+      color: #f6e7e3;
+      font-weight: 700;
+      font-size: 9.5px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .edp-ps-err-dot {
+      display: none;
+      width: 6px;
+      height: 6px;
+      border-radius: 0;
+      background: #ff3547;
+      flex: 0 0 auto;
+    }
+    .edp-ps-slot.has-error .edp-ps-err-dot {
+      display: inline-block;
+    }
+    .edp-ps-slot-meta {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 8.5px;
+      color: #9e7e79;
+      font-variant-numeric: tabular-nums;
+    }
+    .edp-ps-fiber-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 4px;
+      border-radius: 0;
+      font-size: 8px;
+      font-weight: 700;
+      background: rgba(89, 227, 245, 0.14);
+      border: none;
+      color: #7ef0ff;
+    }
+    .edp-ps-toggle {
+      appearance: none;
+      flex: 0 0 auto;
+      min-width: 32px;
+      padding: 2px 5px;
+      border-radius: 0;
+      border: 1px solid rgba(255, 112, 102, 0.24);
+      background: transparent;
+      color: #9e7e79;
+      font-family: inherit;
+      font-size: 8.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      cursor: pointer;
+    }
+    .edp-ps-toggle.is-on {
+      border-color: rgba(56, 242, 156, 0.55);
+      background: rgba(56, 242, 156, 0.18);
+      color: #6ef7b5;
+    }
+    .edp-ps-empty {
+      color: #7d5f5b;
+      font-style: italic;
+      font-size: 9px;
+      padding: 8px 4px;
+    }
+    .edp-ps-ed-hdr {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 4px;
+      min-width: 0;
+    }
+    .edp-ps-ed-title {
+      font-size: 9.5px;
+      font-weight: 700;
+      color: #f6e7e3;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .edp-ps-dirty {
+      display: none;
+      font-size: 8.5px;
+      font-weight: 700;
+      color: #ffe082;
+      white-space: nowrap;
+    }
+    .edp-ps-dirty.show {
+      display: inline;
+    }
+    .edp-ps-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-left: auto;
+      flex: 0 0 auto;
+    }
+    .edp-ps-btn {
+      appearance: none;
+      padding: 2px 7px;
+      border-radius: 0;
+      border: 1px solid rgba(255, 200, 190, 0.2);
+      background: transparent;
+      color: #d7bdbc;
+      font-family: inherit;
+      font-size: 8.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .edp-ps-btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.08);
+      color: #f6e7e3;
+    }
+    .edp-ps-btn:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    .edp-ps-btn.apply {
+      border-color: rgba(56, 242, 156, 0.58);
+      background: rgba(56, 242, 156, 0.14);
+      color: #7bffbf;
+    }
+    .edp-ps-btn.apply:hover:not(:disabled) {
+      background: rgba(56, 242, 156, 0.26);
+      color: #e9fff4;
+    }
+    .edp-ps-err-banner {
+      display: none;
+      margin-bottom: 4px;
+      padding: 3px 6px;
+      border-radius: 0;
+      border: none;
+      border-left: 2px solid #ff3547;
+      background: rgba(255, 53, 71, 0.12);
+      color: #ff9aa3;
+      font-size: 8.5px;
+      line-height: 1.3;
+      max-height: 44px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .edp-ps-err-banner.show {
+      display: block;
+    }
+    .edp-ps-editor {
+      flex: 1 1 auto;
+      min-height: 68px;
+      width: 100%;
+      resize: none;
+      padding: 6px 8px;
+      border-radius: 0;
+      border: 1px solid rgba(255, 112, 102, 0.16);
+      background: #060103;
+      color: #f6efe9;
+      font-family: ${MONO_FONT};
+      font-size: 10px;
+      line-height: 1.45;
+      tab-size: 2;
+      box-sizing: border-box;
+      outline: none;
+    }
+    .edp-ps-editor:focus {
+      border-color: rgba(56, 242, 156, 0.52);
+      box-shadow: none;
+    }
+    .edp-ps-editor:disabled {
+      opacity: 0.5;
+    }
+    .edp-ps-chips {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0;
+      margin-bottom: 6px;
+      border-bottom: 1px solid rgba(255, 112, 102, 0.14);
+      padding-bottom: 5px;
+      flex: 0 0 auto;
+    }
+    .edp-ps-chip {
+      display: flex;
+      flex-direction: column;
+      padding: 1px 6px 1px 0;
+      border-radius: 0;
+      background: transparent;
+      border: none;
+      font-variant-numeric: tabular-nums;
+      min-width: 0;
+    }
+    .edp-ps-chip-k {
+      font-size: 7.5px;
+      color: #9e7e79;
+      letter-spacing: 0.05em;
+    }
+    .edp-ps-chip-v {
+      font-size: 9.5px;
+      font-weight: 700;
+      color: #f6e7e3;
+    }
+    .edp-ps-logs {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 2px 0;
+      border-radius: 0;
+      border: none;
+      background: transparent;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-size: 8.5px;
+      line-height: 1.35;
+    }
+    .edp-ps-log-line {
+      color: #d7bdbc;
+      white-space: pre-wrap;
+      word-break: break-word;
+      border-bottom: 1px solid rgba(255, 112, 102, 0.06);
+      padding-bottom: 1px;
+    }
+    .edp-ps-log-line:last-child {
+      border-bottom: none;
     }
     .edp-col {
       display: flex;
       flex-direction: column;
       min-width: 0;
       min-height: 0;
-      padding-right: 8px;
+      padding: 8px 10px;
       border-right: 1px solid rgba(255, 112, 102, 0.14);
     }
     .edp-col:last-child {
-      padding-right: 0;
       border-right: none;
     }
     .edp-hdr {
@@ -1071,18 +1453,18 @@ function injectStylesOnce() {
     .edp-pill {
       display: inline-flex;
       align-items: center;
-      padding: 1px 6px;
-      border-radius: 999px;
-      font-size: 9px;
+      padding: 1px 5px;
+      border-radius: 0;
+      font-size: 8.5px;
       font-weight: 700;
       letter-spacing: 0.04em;
-      background: rgba(89, 227, 245, 0.14);
-      border: 1px solid rgba(89, 227, 245, 0.4);
+      background: rgba(89, 227, 245, 0.12);
+      border: none;
       color: #7ef0ff;
     }
     .edp-pill.canvas2d {
       background: rgba(255, 157, 59, 0.14);
-      border-color: rgba(255, 157, 59, 0.42);
+      border: none;
       color: #ffbe78;
     }
     .edp-timing-row {
@@ -1111,18 +1493,19 @@ function injectStylesOnce() {
     .edp-val-fps { color: #f6e7e3; }
     .edp-spark {
       width: 100%;
-      height: 36px;
+      height: 40px;
       display: block;
-      border-radius: 4px;
-      background: rgba(5, 1, 2, 0.65);
-      border: 1px solid rgba(255, 112, 102, 0.14);
-      margin-bottom: 5px;
+      border-radius: 0;
+      background: rgba(255, 112, 102, 0.03);
+      border: none;
+      border-bottom: 1px solid rgba(255, 112, 102, 0.12);
+      margin-bottom: 6px;
     }
     .edp-sys-list {
       display: flex;
       flex-direction: column;
       gap: 2px;
-      overflow: hidden;
+      overflow-y: auto;
     }
     .edp-sys-row {
       display: flex;
@@ -1144,7 +1527,7 @@ function injectStylesOnce() {
     .edp-dot {
       width: 5px;
       height: 5px;
-      border-radius: 999px;
+      border-radius: 0;
       flex: 0 0 auto;
     }
     .edp-sys-val {
@@ -1154,16 +1537,18 @@ function injectStylesOnce() {
     .edp-badges {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 3px;
-      margin-bottom: 6px;
+      gap: 4px 6px;
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid rgba(255, 112, 102, 0.12);
     }
     .edp-badge {
       display: flex;
       flex-direction: column;
-      padding: 2px 4px;
-      border-radius: 4px;
-      background: rgba(255, 112, 102, 0.06);
-      border: 1px solid rgba(255, 112, 102, 0.14);
+      padding: 0;
+      border-radius: 0;
+      background: transparent;
+      border: none;
       font-variant-numeric: tabular-nums;
       min-width: 0;
     }
@@ -1183,8 +1568,9 @@ function injectStylesOnce() {
     .edp-bars {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 3px 8px;
+      gap: 3px 10px;
       align-content: start;
+      overflow-y: auto;
     }
     .edp-bar-row {
       display: grid;
@@ -1201,15 +1587,15 @@ function injectStylesOnce() {
       text-overflow: ellipsis;
     }
     .edp-bar-track {
-      height: 5px;
+      height: 4px;
       background: rgba(255, 255, 255, 0.07);
-      border-radius: 2px;
+      border-radius: 0;
       overflow: hidden;
     }
     .edp-bar-fill {
       height: 100%;
       width: 0%;
-      border-radius: 2px;
+      border-radius: 0;
       transition: width 80ms linear;
     }
     .edp-bar-val {
@@ -1220,9 +1606,9 @@ function injectStylesOnce() {
       flex: 1 1 auto;
       min-height: 0;
       overflow-y: auto;
-      border: 1px solid rgba(255, 112, 102, 0.14);
-      border-radius: 4px;
-      background: rgba(5, 1, 2, 0.45);
+      border: none;
+      border-radius: 0;
+      background: transparent;
     }
     .edp-table {
       width: 100%;
@@ -1233,7 +1619,7 @@ function injectStylesOnce() {
     .edp-table th {
       position: sticky;
       top: 0;
-      background: #1a070c;
+      background: #0a0204;
       color: #9e7e79;
       font-weight: 700;
       text-align: right;
@@ -1257,7 +1643,7 @@ function injectStylesOnce() {
       cursor: pointer;
     }
     .edp-table tbody tr:hover {
-      background: rgba(89, 227, 245, 0.12);
+      background: rgba(89, 227, 245, 0.1);
     }
     .edp-table tbody tr.is-dead {
       opacity: 0.65;
@@ -1269,16 +1655,18 @@ function injectStylesOnce() {
       display: flex;
       flex-wrap: wrap;
       gap: 4px;
-      margin-bottom: 5px;
+      margin-bottom: 6px;
+      padding-bottom: 5px;
+      border-bottom: 1px solid rgba(255, 112, 102, 0.12);
     }
     .edp-tgl {
       display: inline-flex;
       align-items: center;
       gap: 4px;
       padding: 2px 6px;
-      border-radius: 4px;
-      border: 1px solid rgba(255, 112, 102, 0.24);
-      background: rgba(255, 112, 102, 0.06);
+      border-radius: 0;
+      border: 1px solid rgba(255, 112, 102, 0.2);
+      background: transparent;
       color: #b4928d;
       font-family: inherit;
       font-size: 9px;
@@ -1287,14 +1675,14 @@ function injectStylesOnce() {
     }
     .edp-tgl.is-on {
       border-color: rgba(89, 227, 245, 0.55);
-      background: rgba(89, 227, 245, 0.16);
+      background: rgba(89, 227, 245, 0.14);
       color: #a8f4ff;
     }
     .edp-btn-reset {
       padding: 2px 6px;
-      border-radius: 4px;
+      border-radius: 0;
       border: 1px solid rgba(245, 200, 82, 0.42);
-      background: rgba(245, 200, 82, 0.12);
+      background: transparent;
       color: #ffe082;
       font-family: inherit;
       font-size: 9px;
@@ -1303,16 +1691,16 @@ function injectStylesOnce() {
       margin-left: auto;
     }
     .edp-btn-reset:hover {
-      background: rgba(245, 200, 82, 0.22);
+      background: rgba(245, 200, 82, 0.18);
     }
     .edp-insp {
       flex: 1 1 auto;
       min-height: 0;
       overflow-y: auto;
-      padding: 4px 6px;
-      border-radius: 4px;
-      background: rgba(5, 1, 2, 0.55);
-      border: 1px solid rgba(255, 112, 102, 0.14);
+      padding: 2px 0;
+      border-radius: 0;
+      background: transparent;
+      border: none;
     }
     .edp-insp-head {
       display: flex;
@@ -1354,36 +1742,38 @@ function injectStylesOnce() {
     .edp-tabs {
       display: none;
       grid-column: 1 / -1;
-      gap: 4px;
-      padding-bottom: 4px;
+      gap: 8px;
+      padding: 0 10px;
       border-bottom: 1px solid rgba(255, 112, 102, 0.16);
-      flex: 0 0 auto;
+      flex: 0 0 26px;
     }
     .edp-tab-btn {
       flex: 1 1 0;
       appearance: none;
-      border: 1px solid rgba(255, 200, 190, 0.14);
-      background: rgba(255, 255, 255, 0.04);
+      border: none;
+      border-bottom: 2px solid transparent;
+      background: transparent;
       color: #b4928d;
       font-family: inherit;
       font-size: 9.5px;
       font-weight: 700;
       letter-spacing: 0.05em;
       text-transform: uppercase;
-      padding: 5px 6px;
-      border-radius: 6px;
+      padding: 4px 2px;
+      border-radius: 0;
       cursor: pointer;
     }
     .edp-tab-btn.active {
-      background: rgba(89, 227, 245, 0.16);
-      border-color: rgba(89, 227, 245, 0.56);
+      border-bottom-color: #59e3f5;
       color: #dffbff;
     }
     @media (max-width: 1100px) {
-      .edp-root {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
+      .edp-shell {
         height: 100%;
         max-height: 100%;
+      }
+      .edp-root {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         overflow-y: auto;
         -webkit-overflow-scrolling: touch;
       }
@@ -1391,13 +1781,30 @@ function injectStylesOnce() {
         border-right: none;
         padding-right: 0;
       }
+      .edp-ps-root {
+        grid-template-columns: 1fr 1.4fr;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+      .edp-ps-col:nth-child(2) {
+        border-right: none;
+        padding-right: 0;
+      }
+      .edp-ps-col:nth-child(3) {
+        grid-column: 1 / -1;
+        border-top: 1px solid rgba(255, 112, 102, 0.14);
+        padding-top: 6px;
+        min-height: 92px;
+      }
     }
     @media (max-width: 780px) {
+      .edp-shell {
+        height: 100%;
+        max-height: 100%;
+      }
       .edp-root {
         display: flex;
         flex-direction: column;
-        height: 100%;
-        max-height: 100%;
         padding: 6px 8px;
         gap: 6px;
       }
@@ -1415,6 +1822,34 @@ function injectStylesOnce() {
       .edp-col.edp-tab-active {
         display: flex;
       }
+      .edp-ps-root {
+        display: flex;
+        flex-direction: column;
+        padding: 6px 8px;
+        gap: 6px;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+      .edp-ps-col {
+        flex: 0 0 auto;
+        padding-right: 0;
+        border-right: none;
+        border-bottom: 1px solid rgba(255, 112, 102, 0.14);
+        padding-bottom: 6px;
+      }
+      .edp-ps-col:last-child {
+        border-bottom: none;
+        padding-bottom: 0;
+      }
+      .edp-ps-list {
+        max-height: 110px;
+      }
+      .edp-ps-editor {
+        min-height: 120px;
+      }
+      .edp-ps-logs {
+        max-height: 110px;
+      }
     }
   `;
   document.head.appendChild(style);
@@ -1428,13 +1863,29 @@ function el(tag, className, text) {
 }
 
 export class EcsDebugPanel {
-  constructor(containerEl, { onToggleLayer, onFocusLobe, onZoomReset } = {}) {
+  constructor(
+    containerEl,
+    {
+      onToggleLayer,
+      onFocusLobe,
+      onZoomReset,
+      onToggleScript,
+      onApplyScript,
+      onReadScriptSource,
+      onReadScriptStatus,
+    } = {},
+  ) {
     this.containerEl = containerEl;
     this.onToggleLayer = typeof onToggleLayer === 'function' ? onToggleLayer : null;
     this.onFocusLobe = typeof onFocusLobe === 'function' ? onFocusLobe : null;
     this.onZoomReset = typeof onZoomReset === 'function' ? onZoomReset : null;
+    this.onToggleScript = typeof onToggleScript === 'function' ? onToggleScript : null;
+    this.onApplyScript = typeof onApplyScript === 'function' ? onApplyScript : null;
+    this.onReadScriptSource = typeof onReadScriptSource === 'function' ? onReadScriptSource : null;
+    this.onReadScriptStatus = typeof onReadScriptStatus === 'function' ? onReadScriptStatus : null;
 
     this._lastUpdateMs = 0;
+    this._lastScriptPollMs = 0;
     this._stepHist = new Float32Array(SPARKLINE_SAMPLES);
     this._renHist = new Float32Array(SPARKLINE_SAMPLES);
     this._histHead = 0;
@@ -1450,8 +1901,34 @@ export class EcsDebugPanel {
     this._tabBtns = [];
     this._cols = [];
 
+    this._viewMode = 'ecs'; // 'ecs' | 'script'
+    this._scriptStatus = null;
+    this._selectedSlotId = null;
+    this._dirtySlots = new Set();
+    this._draftSources = new Map();
+    this._loadedSlots = new Set();
+    this._psSlotRefs = new Map();
+    this._psLogCount = -1;
+    this._psLastLogText = '';
+
     injectStylesOnce();
     this._mount();
+  }
+
+  setViewMode(mode) {
+    const next = mode === 'script' ? 'script' : 'ecs';
+    this._viewMode = next;
+    const isScript = next === 'script';
+    if (this._modeEcsBtn) this._modeEcsBtn.classList.toggle('active', !isScript);
+    if (this._modePsBtn) this._modePsBtn.classList.toggle('active', isScript);
+    if (this._ecsRoot) this._ecsRoot.classList.toggle('is-hidden', isScript);
+    if (this._psRoot) this._psRoot.classList.toggle('is-hidden', !isScript);
+    if (isScript) {
+      this._lastScriptPollMs = 0;
+      this.pollScripts(true);
+    } else {
+      this._lastUpdateMs = 0;
+    }
   }
 
   setActiveTab(idx) {
@@ -1467,8 +1944,34 @@ export class EcsDebugPanel {
 
   _mount() {
     if (!this.containerEl) return;
+    const shell = el('div', 'edp-shell');
+    this.root = shell;
+
+    // --- Compact top mode bar ---
+    const modebar = el('div', 'edp-modebar');
+    this._modeEcsBtn = el('button', 'edp-mode-btn active', 'ECS Telemetry');
+    this._modeEcsBtn.type = 'button';
+    this._modeEcsBtn.addEventListener('click', () => this.setViewMode('ecs'));
+
+    this._modePsBtn = el('button', 'edp-mode-btn ps');
+    this._modePsBtn.type = 'button';
+    this._modePsBtn.appendChild(el('span', '', 'PlasmaScript'));
+    this._modePsBadge = el('span', 'edp-mode-badge');
+    this._modePsCount = el('span', '', '0');
+    this._modePsErrDot = el('span', 'edp-mode-err-dot');
+    this._modePsBadge.appendChild(this._modePsCount);
+    this._modePsBadge.appendChild(this._modePsErrDot);
+    this._modePsBtn.appendChild(this._modePsBadge);
+    this._modePsBtn.addEventListener('click', () => this.setViewMode('script'));
+
+    this._modeMeta = el('span', 'edp-mode-meta', '');
+    modebar.appendChild(this._modeEcsBtn);
+    modebar.appendChild(this._modePsBtn);
+    modebar.appendChild(this._modeMeta);
+    shell.appendChild(modebar);
+
     const root = el('div', 'edp-root');
-    this.root = root;
+    this._ecsRoot = root;
 
     // --- Column 1: Pipeline & Frame Timing ---
     const c1 = el('div', 'edp-col');
@@ -1638,8 +2141,360 @@ export class EcsDebugPanel {
     root.appendChild(c3);
     root.appendChild(c4);
 
+    // --- PlasmaScript 3-column workspace ---
+    const psRoot = el('div', 'edp-ps-root is-hidden');
+    this._psRoot = psRoot;
+
+    // Left: Scripts list
+    const psColLeft = el('div', 'edp-ps-col');
+    const psLeftHdr = el('div', 'edp-hdr');
+    psLeftHdr.appendChild(el('span', '', 'Scripts'));
+    this._psSlotSummary = el('span', '', '0/0 active');
+    psLeftHdr.appendChild(this._psSlotSummary);
+    psColLeft.appendChild(psLeftHdr);
+
+    this._psList = el('div', 'edp-ps-list');
+    this._psEmpty = el('div', 'edp-ps-empty', 'No PlasmaScript slots available.');
+    this._psList.appendChild(this._psEmpty);
+    psColLeft.appendChild(this._psList);
+
+    // Center: Editor
+    const psColCenter = el('div', 'edp-ps-col');
+    const psEdHdr = el('div', 'edp-ps-ed-hdr');
+    this._psEdTitle = el('span', 'edp-ps-ed-title', 'Select a script');
+    this._psDirtyFlag = el('span', 'edp-ps-dirty', '● edited');
+    const psActions = el('div', 'edp-ps-actions');
+    this._psRevertBtn = el('button', 'edp-ps-btn', 'Revert');
+    this._psRevertBtn.type = 'button';
+    this._psRevertBtn.disabled = true;
+    this._psRevertBtn.addEventListener('click', () => this._revertSelectedScript());
+    this._psApplyBtn = el('button', 'edp-ps-btn apply', 'Apply & Run');
+    this._psApplyBtn.type = 'button';
+    this._psApplyBtn.disabled = true;
+    this._psApplyBtn.title = 'Apply & Run (Ctrl/Cmd+Enter)';
+    this._psApplyBtn.addEventListener('click', () => this._applySelectedScript());
+    psActions.appendChild(this._psRevertBtn);
+    psActions.appendChild(this._psApplyBtn);
+    psEdHdr.appendChild(this._psEdTitle);
+    psEdHdr.appendChild(this._psDirtyFlag);
+    psEdHdr.appendChild(psActions);
+    psColCenter.appendChild(psEdHdr);
+
+    this._psErrBanner = el('div', 'edp-ps-err-banner', '');
+    psColCenter.appendChild(this._psErrBanner);
+
+    this._psEditor = document.createElement('textarea');
+    this._psEditor.className = 'edp-ps-editor';
+    this._psEditor.spellcheck = false;
+    this._psEditor.autocomplete = 'off';
+    this._psEditor.setAttribute('autocorrect', 'off');
+    this._psEditor.setAttribute('autocapitalize', 'off');
+    this._psEditor.placeholder = '// Select a PlasmaScript slot on the left';
+    this._psEditor.disabled = true;
+    this._psEditor.addEventListener('input', () => {
+      if (this._selectedSlotId === null) return;
+      this._dirtySlots.add(this._selectedSlotId);
+      this._draftSources.set(this._selectedSlotId, this._psEditor.value);
+      this._syncEditorHeader();
+    });
+    this._psEditor.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Tab') {
+        ev.preventDefault();
+        const ta = this._psEditor;
+        const start = ta.selectionStart ?? 0;
+        const end = ta.selectionEnd ?? start;
+        if (typeof ta.setRangeText === 'function') {
+          ta.setRangeText('  ', start, end, 'end');
+        } else {
+          ta.value = `${ta.value.slice(0, start)}  ${ta.value.slice(end)}`;
+          ta.selectionStart = ta.selectionEnd = start + 2;
+        }
+        if (this._selectedSlotId !== null) {
+          this._dirtySlots.add(this._selectedSlotId);
+          this._draftSources.set(this._selectedSlotId, ta.value);
+          this._syncEditorHeader();
+        }
+      } else if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+        ev.preventDefault();
+        this._applySelectedScript();
+      }
+    });
+    psColCenter.appendChild(this._psEditor);
+
+    // Right: Console
+    const psColRight = el('div', 'edp-ps-col');
+    const psRightHdr = el('div', 'edp-hdr');
+    psRightHdr.appendChild(el('span', '', 'Console'));
+    psColRight.appendChild(psRightHdr);
+
+    const psChips = el('div', 'edp-ps-chips');
+    const mkChip = (label) => {
+      const c = el('div', 'edp-ps-chip');
+      c.appendChild(el('span', 'edp-ps-chip-k', label));
+      const v = el('span', 'edp-ps-chip-v', '0');
+      c.appendChild(v);
+      psChips.appendChild(c);
+      return v;
+    };
+    this._psStepsVal = mkChip('STEPS');
+    this._psFibersVal = mkChip('FIBERS');
+    this._psLogsVal = mkChip('LOGS');
+    psColRight.appendChild(psChips);
+
+    this._psLogs = el('div', 'edp-ps-logs');
+    this._psLogsEmpty = el('div', 'edp-ps-empty', 'No script logs yet.');
+    this._psLogs.appendChild(this._psLogsEmpty);
+    psColRight.appendChild(this._psLogs);
+
+    psRoot.appendChild(psColLeft);
+    psRoot.appendChild(psColCenter);
+    psRoot.appendChild(psColRight);
+
+    shell.appendChild(root);
+    shell.appendChild(psRoot);
+
     this.containerEl.innerHTML = '';
-    this.containerEl.appendChild(root);
+    this.containerEl.appendChild(shell);
+  }
+
+  _findSlot(slotId) {
+    const slots = this._scriptStatus && Array.isArray(this._scriptStatus.slots)
+      ? this._scriptStatus.slots
+      : [];
+    for (let i = 0; i < slots.length; i++) {
+      if (Number(slots[i].id) === slotId) return slots[i];
+    }
+    return null;
+  }
+
+  _selectScriptSlot(slotId, { forceRead = false } = {}) {
+    this._selectedSlotId = slotId;
+    if (!forceRead && this._dirtySlots.has(slotId) && this._draftSources.has(slotId)) {
+      this._psEditor.value = this._draftSources.get(slotId) || '';
+    } else {
+      const src = this.onReadScriptSource ? this.onReadScriptSource(slotId) : '';
+      this._loadedSlots.add(slotId);
+      this._draftSources.delete(slotId);
+      this._dirtySlots.delete(slotId);
+      this._psEditor.value = typeof src === 'string' ? src : '';
+    }
+    this._psEditor.disabled = false;
+    this._psApplyBtn.disabled = false;
+    this._psRevertBtn.disabled = false;
+    this._syncEditorHeader();
+    this._syncSlotSelectionStyles();
+  }
+
+  _revertSelectedScript() {
+    if (this._selectedSlotId === null) return;
+    this._selectScriptSlot(this._selectedSlotId, { forceRead: true });
+  }
+
+  _applySelectedScript() {
+    if (this._selectedSlotId === null || !this.onApplyScript) return;
+    const slotId = this._selectedSlotId;
+    const slot = this._findSlot(slotId);
+    const enabled = slot ? Boolean(slot.enabled) : true;
+    const source = this._psEditor.value;
+    const result = this.onApplyScript(slotId, enabled, source);
+    const ok = Boolean(result && result.ok);
+    const status = result && result.status ? result.status : null;
+    if (status) {
+      this._applyScriptStatus(status);
+    } else {
+      this.pollScripts(true);
+    }
+    const updatedSlot = this._findSlot(slotId);
+    const hasErr = Boolean(updatedSlot && updatedSlot.error);
+    if (ok && !hasErr) {
+      this._dirtySlots.delete(slotId);
+      this._draftSources.delete(slotId);
+      this._loadedSlots.add(slotId);
+    } else {
+      this._dirtySlots.add(slotId);
+      this._draftSources.set(slotId, source);
+    }
+    this._syncEditorHeader();
+  }
+
+  _syncSlotSelectionStyles() {
+    for (const [id, ref] of this._psSlotRefs.entries()) {
+      ref.row.classList.toggle('is-selected', id === this._selectedSlotId);
+    }
+  }
+
+  _syncEditorHeader() {
+    if (this._selectedSlotId === null) {
+      this._psEdTitle.textContent = 'Select a script';
+      this._psDirtyFlag.classList.remove('show');
+      this._psErrBanner.classList.remove('show');
+      this._psErrBanner.textContent = '';
+      this._psEditor.disabled = true;
+      this._psApplyBtn.disabled = true;
+      this._psRevertBtn.disabled = true;
+      return;
+    }
+    const slot = this._findSlot(this._selectedSlotId);
+    const name = slot && slot.name ? String(slot.name) : `Slot #${this._selectedSlotId}`;
+    this._psEdTitle.textContent = name;
+    this._psDirtyFlag.classList.toggle('show', this._dirtySlots.has(this._selectedSlotId));
+    const errText = slot && slot.error ? String(slot.error).trim() : '';
+    if (errText) {
+      this._psErrBanner.textContent = errText;
+      this._psErrBanner.classList.add('show');
+    } else {
+      this._psErrBanner.textContent = '';
+      this._psErrBanner.classList.remove('show');
+    }
+  }
+
+  _ensurePsSlotRow(slotId) {
+    const existing = this._psSlotRefs.get(slotId);
+    if (existing) return existing;
+
+    const row = el('div', 'edp-ps-slot');
+    const main = el('div', 'edp-ps-slot-main');
+    const top = el('div', 'edp-ps-slot-top');
+    const errDot = el('span', 'edp-ps-err-dot');
+    const nameEl = el('span', 'edp-ps-slot-name', '');
+    top.appendChild(errDot);
+    top.appendChild(nameEl);
+
+    const meta = el('div', 'edp-ps-slot-meta');
+    const invEl = el('span', '', 'inv 0');
+    const fiberEl = el('span', 'edp-ps-fiber-pill', 'F:0');
+    meta.appendChild(invEl);
+    meta.appendChild(fiberEl);
+    main.appendChild(top);
+    main.appendChild(meta);
+
+    const toggleBtn = el('button', 'edp-ps-toggle', 'OFF');
+    toggleBtn.type = 'button';
+    toggleBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const s = this._findSlot(slotId);
+      const nextEnabled = !(s && s.enabled);
+      if (this.onToggleScript) {
+        const nextStatus = this.onToggleScript(slotId, nextEnabled);
+        if (nextStatus) {
+          this._applyScriptStatus(nextStatus);
+        } else {
+          this.pollScripts(true);
+        }
+      }
+    });
+
+    row.addEventListener('click', () => this._selectScriptSlot(slotId));
+    row.appendChild(main);
+    row.appendChild(toggleBtn);
+    this._psList.appendChild(row);
+
+    const ref = { row, nameEl, invEl, fiberEl, toggleBtn };
+    this._psSlotRefs.set(slotId, ref);
+    return ref;
+  }
+
+  _applyScriptStatus(status) {
+    this._scriptStatus = status;
+    const slots = status && Array.isArray(status.slots) ? status.slots : [];
+    const logs = status && Array.isArray(status.logs) ? status.logs : [];
+    const steps = status && Number.isFinite(status.steps) ? Math.round(status.steps) : 0;
+    const activeFibers = status && Number.isFinite(status.activeFibers) ? Math.round(status.activeFibers) : 0;
+
+    let enabledCount = 0;
+    let errorCount = 0;
+    const seenIds = new Set();
+
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      const id = Number(s.id);
+      seenIds.add(id);
+      const enabled = Boolean(s.enabled);
+      const errText = s.error ? String(s.error).trim() : '';
+      const inv = Number.isFinite(s.invocations) ? Math.round(s.invocations) : 0;
+      const fibers = Number.isFinite(s.activeFibers) ? Math.round(s.activeFibers) : 0;
+      if (enabled) enabledCount++;
+      if (errText) errorCount++;
+
+      const ref = this._ensurePsSlotRow(id);
+      ref.row.style.display = '';
+      ref.row.classList.toggle('has-error', Boolean(errText));
+      ref.row.classList.toggle('is-selected', id === this._selectedSlotId);
+      ref.row.title = errText || '';
+      ref.nameEl.textContent = s.name ? String(s.name) : `Slot #${id}`;
+      ref.invEl.textContent = `inv ${inv}`;
+      ref.fiberEl.textContent = `F:${fibers}`;
+      ref.fiberEl.style.display = fibers > 0 ? '' : 'none';
+      ref.toggleBtn.textContent = enabled ? 'ON' : 'OFF';
+      ref.toggleBtn.classList.toggle('is-on', enabled);
+    }
+
+    for (const [id, ref] of this._psSlotRefs.entries()) {
+      if (!seenIds.has(id)) {
+        ref.row.style.display = 'none';
+      }
+    }
+
+    this._psEmpty.style.display = slots.length === 0 ? '' : 'none';
+    this._psSlotSummary.textContent = `${enabledCount}/${slots.length} active`;
+    this._modePsCount.textContent = `${enabledCount}`;
+    this._modePsBadge.classList.toggle('is-live', enabledCount > 0);
+    this._modePsErrDot.classList.toggle('show', errorCount > 0);
+    this._modeMeta.textContent = status
+      ? (errorCount > 0 ? `${errorCount} error${errorCount === 1 ? '' : 's'}` : `${activeFibers} fibers`)
+      : (this._viewMode === 'script' ? 'no WASM script bindings' : '');
+
+    if (slots.length > 0 && (this._selectedSlotId === null || !seenIds.has(this._selectedSlotId))) {
+      this._selectScriptSlot(Number(slots[0].id));
+    } else if (slots.length === 0 && this._selectedSlotId !== null) {
+      this._selectedSlotId = null;
+      this._syncEditorHeader();
+    } else if (this._selectedSlotId !== null) {
+      this._syncEditorHeader();
+      // Keep editor synced only when user is NOT actively editing/dirty
+      if (!this._dirtySlots.has(this._selectedSlotId) && !this._loadedSlots.has(this._selectedSlotId)) {
+        const src = this.onReadScriptSource ? this.onReadScriptSource(this._selectedSlotId) : '';
+        this._loadedSlots.add(this._selectedSlotId);
+        this._psEditor.value = typeof src === 'string' ? src : '';
+      }
+    }
+
+    this._psStepsVal.textContent = `${steps}`;
+    this._psFibersVal.textContent = `${activeFibers}`;
+    this._psLogsVal.textContent = `${logs.length}`;
+
+    const lastLog = logs.length > 0 ? String(logs[logs.length - 1]) : '';
+    if (logs.length !== this._psLogCount || lastLog !== this._psLastLogText) {
+      const container = this._psLogs;
+      const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 24;
+      this._psLogCount = logs.length;
+      this._psLastLogText = lastLog;
+      while (container.firstChild) container.removeChild(container.firstChild);
+      if (logs.length === 0) {
+        container.appendChild(this._psLogsEmpty);
+      } else {
+        for (let i = 0; i < logs.length; i++) {
+          container.appendChild(el('div', 'edp-ps-log-line', String(logs[i])));
+        }
+        if (nearBottom) {
+          container.scrollTop = container.scrollHeight;
+        }
+      }
+    }
+  }
+
+  pollScripts(force = false) {
+    if (!this.onReadScriptStatus) {
+      this._applyScriptStatus(null);
+      return;
+    }
+    const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+    if (!force && now - this._lastScriptPollMs < SCRIPT_POLL_INTERVAL_MS) return;
+    this._lastScriptPollMs = now;
+    const status = this.onReadScriptStatus();
+    this._applyScriptStatus(status);
   }
 
   _drawSparkline() {
@@ -1740,6 +2595,11 @@ export class EcsDebugPanel {
     this._renHist[this._histHead] = renderMs;
     this._histHead = (this._histHead + 1) % SPARKLINE_SAMPLES;
     if (this._histCount < SPARKLINE_SAMPLES) this._histCount++;
+
+    if (this._viewMode === 'script') {
+      this.pollScripts(force);
+      return;
+    }
 
     if (!force && now - this._lastUpdateMs < UPDATE_INTERVAL_MS) return;
     this._lastUpdateMs = now;
@@ -1898,6 +2758,10 @@ export class EcsDebugPanel {
     this.root = null;
     this._lobeRows = [];
     this._inspRows = [];
+    this._psSlotRefs.clear();
+    this._dirtySlots.clear();
+    this._draftSources.clear();
+    this._loadedSlots.clear();
     this._sparkCtx = null;
   }
 }

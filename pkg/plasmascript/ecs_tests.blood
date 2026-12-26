@@ -1,0 +1,335 @@
+namespace plasmascript
+
+priv fn setup_test_world_and_engine() -> (cells.World, ScriptEngine, cells.ComponentId, cells.ComponentId, cells.ComponentId) fails { cells.Error } {
+    let w = cells.World.new()
+    let rb = cells.ComponentFlags.from_bits(cells.COMP_FLAG_ROLLBACK)
+    let c_hp = w.register_component(cells.ComponentSpec {
+        key: "hp",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: rb,
+    })?
+    let c_pos = w.register_component(cells.ComponentSpec {
+        key: "pos",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 2u32 },
+        flags: rb,
+    })?
+    let c_tag = w.register_component(cells.ComponentSpec {
+        key: "marked",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+        flags: rb,
+    })?
+    let engine = ScriptEngine.new(mut w, Limits.default())?
+    engine.bind_word("hp", c_hp)
+    engine.bind_float_lane("x", c_pos, 0u64)
+    engine.bind_float_lane("y", c_pos, 1u64)
+    engine.bind_tag("marked", c_tag)
+    engine.register_comp_name("hp", c_hp)
+    engine.register_comp_name("pos", c_pos)
+    engine.register_comp_name("marked", c_tag)
+    (w, engine, c_hp, c_pos, c_tag)
+}
+
+test "ecs: lifecycle hooks onSpawn, onAdd, onChange, onRemove, onDespawn" {
+    let (w, engine, c_hp, _, c_tag) = setup_test_world_and_engine()?
+    engine.watch_component(mut w, c_hp)?
+    engine.watch_component(mut w, c_tag)?
+    // Watching the same component twice must be a no-op.
+    engine.watch_component(mut w, c_hp)?
+    assert w.observer_count() == 10u64
+
+    let src = """
+function onSpawn(ctx) {
+    ctx.varSet("spawned", 1)
+    ctx.log("spawn")
+}
+function onAdd(ctx, comp) {
+    let n = ctx.varGet("adds", 0)
+    ctx.varSet("adds", n + 1)
+    ctx.log("add:" + comp)
+}
+function onChange(ctx, comp) {
+    let n = ctx.varGet("changes", 0)
+    ctx.varSet("changes", n + 1)
+    ctx.log("chg:" + comp)
+}
+function onRemove(ctx, comp) {
+    let n = ctx.varGet("removes", 0)
+    ctx.varSet("removes", n + 1)
+    ctx.log("rem:" + comp)
+}
+function onDespawn(ctx) {
+    ctx.varSet("despawned", 1)
+    ctx.log("despawn")
+}
+"""
+    let sid = engine.register_script("lifecycle", src)?
+    let e = w.spawn()
+    assert engine.attach(mut w, e, sid)?
+    assert engine.has_script(w, e, sid)
+    assert engine.recent_logs().len() == 1u64
+    assert engine.recent_logs()[0].contains("spawn")
+
+    // Add and mutate watched component `hp`.
+    w.set_word(e, c_hp, 100u64)?
+    let actions: Vec<PendingHostCall> = []
+    let _ = engine.step(mut w, 0.016, mut actions)
+
+    let vars1 = decode_vars(w.get_blob(e, engine.c_script_vars)?)?
+    assert (vars1.lookup("spawned") ?? Val.Num { value: 0.0 }).to_num() == 1.0
+    assert (vars1.lookup("adds") ?? Val.Num { value: 0.0 }).to_num() == 1.0
+    assert (vars1.lookup("changes") ?? Val.Num { value: 0.0 }).to_num() == 1.0
+
+    // Mutate `hp` again to fire only `onChange`.
+    let _ = w.advance_tick()
+    w.set_word(e, c_hp, 80u64)?
+    let _ = engine.step(mut w, 0.016, mut actions)
+
+    let vars2 = decode_vars(w.get_blob(e, engine.c_script_vars)?)?
+    assert (vars2.lookup("changes") ?? Val.Num { value: 0.0 }).to_num() == 2.0
+
+    // Remove `hp` to fire `onRemove`.
+    let _ = w.advance_tick()
+    assert w.remove_component(e, c_hp)?
+    let _ = engine.step(mut w, 0.016, mut actions)
+
+    let vars3 = decode_vars(w.get_blob(e, engine.c_script_vars)?)?
+    assert (vars3.lookup("removes") ?? Val.Num { value: 0.0 }).to_num() == 1.0
+
+    // Detach fires `onDespawn` immediately.
+    assert engine.detach(mut w, e, sid)?
+    assert !engine.has_script(w, e, sid)
+    let vars4 = decode_vars(w.get_blob(e, engine.c_script_vars)?)?
+    assert (vars4.lookup("despawned") ?? Val.Num { value: 0.0 }).to_num() == 1.0
+    let last_log = engine.recent_logs()[engine.recent_logs().len() - 1u64]
+    assert last_log.contains("despawn")
+}
+
+test "ecs: onTick, onEvery, onEvent, PendingHostCall, and ScriptVars persistence" {
+    let (w, engine, c_hp, _, _) = setup_test_world_and_engine()?
+    let src = """
+function onTick(ctx) {
+    let t = ctx.varGet("ticks", 0)
+    ctx.varSet("ticks", t + 1)
+}
+export const interval = 3
+function onEvery(ctx) {
+    let n = ctx.varGet("every3", 0)
+    ctx.varSet("every3", n + 1)
+    ctx.call("pulse", ctx.self, n + 1)
+}
+function onEvent(ctx, topic, val) {
+    if (topic == "boost") {
+        let s = ctx.varGet("evt_sum", 0)
+        ctx.varSet("evt_sum", s + val)
+        ctx.set("hp", s + val)
+    }
+}
+"""
+    let sid = engine.register_script("scheduler", src)?
+    let e = w.spawn()
+    w.set_word(e, c_hp, 0u64)?
+    assert engine.attach(mut w, e, sid)?
+
+    let actions: Vec<PendingHostCall> = []
+    // Step 7 ticks starting at w.tick == 1 (1..=7): onEvery(3) fires on ticks 3 and 6.
+    for step_i in 0..7 {
+        if (step_i == 2) {
+            engine.emit_event("boost", e, 5.0)
+        }
+        if (step_i == 4) {
+            // Broadcast event targets all entities with `onEvent`.
+            engine.emit_event("boost", cells.EntityId.null(), 7.0)
+        }
+        let _ = engine.step(mut w, 0.016, mut actions)
+        let _ = w.advance_tick()
+    }
+
+    let vars = decode_vars(w.get_blob(e, engine.c_script_vars)?)?
+    assert (vars.lookup("ticks") ?? Val.Num { value: 0.0 }).to_num() == 7.0
+    assert (vars.lookup("every3") ?? Val.Num { value: 0.0 }).to_num() == 2.0
+    assert (vars.lookup("evt_sum") ?? Val.Num { value: 0.0 }).to_num() == 12.0
+    assert w.get_word(e, c_hp)? == 12u64
+    assert actions.len() == 2u64
+    assert actions[0].action == "pulse"
+    assert actions[0].entity == e
+}
+
+test "ecs: coroutines await ctx.waitTicks(5) and await ctx.waitEvent" {
+    let (w, engine, c_hp, _, _) = setup_test_world_and_engine()?
+
+    let ticks_src = """
+async function onSpawn(ctx) {
+    ctx.set("hp", 1)
+    await ctx.waitTicks(5)
+    ctx.set("hp", 2)
+}
+"""
+    let sid_t = engine.register_script("wait_ticks", ticks_src)?
+    let e1 = w.spawn()
+    w.set_word(e1, c_hp, 0u64)?
+    assert engine.attach(mut w, e1, sid_t)?
+    assert w.get_word(e1, c_hp)? == 1u64
+    assert w.has_component(e1, engine.c_script_fiber)
+    assert engine.stats().active_fibers == 1u64
+
+    let actions: Vec<PendingHostCall> = []
+    for _ in 0..4 {
+        let _ = w.advance_tick()
+        let _ = engine.step(mut w, 0.016, mut actions)
+        assert w.get_word(e1, c_hp)? == 1u64
+        assert engine.stats().active_fibers == 1u64
+    }
+    let _ = w.advance_tick() // tick == 5
+    let stats_done = engine.step(mut w, 0.016, mut actions)
+    assert w.get_word(e1, c_hp)? == 2u64
+    assert stats_done.active_fibers == 0u64
+    assert !w.has_component(e1, engine.c_script_fiber)
+
+    // waitEvent("go") resumes with the emitted event's numeric value.
+    let evt_src = """
+async function onSpawn(ctx) {
+    ctx.set("hp", 10)
+    let v = await ctx.waitEvent("go")
+    ctx.set("hp", v)
+}
+"""
+    let sid_e = engine.register_script("wait_event", evt_src)?
+    let e2 = w.spawn()
+    w.set_word(e2, c_hp, 0u64)?
+    assert engine.attach(mut w, e2, sid_e)?
+    assert w.get_word(e2, c_hp)? == 10u64
+    assert w.has_component(e2, engine.c_script_fiber)
+
+    let _ = w.advance_tick()
+    let _ = engine.step(mut w, 0.016, mut actions)
+    assert w.get_word(e2, c_hp)? == 10u64
+    assert w.has_component(e2, engine.c_script_fiber)
+
+    engine.emit_event("go", e2, 42.0)
+    let _ = w.advance_tick()
+    let stats_evt = engine.step(mut w, 0.016, mut actions)
+    assert w.get_word(e2, c_hp)? == 42u64
+    assert stats_evt.active_fibers == 0u64
+    assert !w.has_component(e2, engine.c_script_fiber)
+}
+
+test "ecs: multi-script attachment and per-entity enable toggle" {
+    let w = cells.World.new()
+    let c_a = w.register_component(cells.ComponentSpec {
+        key: "a",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    })?
+    let c_b = w.register_component(cells.ComponentSpec {
+        key: "b",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    })?
+    let engine = ScriptEngine.new(mut w, Limits.default())?
+    engine.bind_word("a", c_a)
+    engine.bind_word("b", c_b)
+
+    let sid_a = engine.register_script("inc_a", "function onTick(ctx) { ctx.set(\"a\", ctx.get(\"a\") + 10) }")?
+    let sid_b = engine.register_script("inc_b", "function onTick(ctx) { ctx.set(\"b\", ctx.get(\"b\") + 1) }")?
+
+    let e = w.spawn()
+    w.set_word(e, c_a, 0u64)?
+    w.set_word(e, c_b, 0u64)?
+    assert engine.attach(mut w, e, sid_a)?
+    assert engine.attach(mut w, e, sid_b)?
+    assert engine.has_script(w, e, sid_a)
+    assert engine.has_script(w, e, sid_b)
+
+    let actions: Vec<PendingHostCall> = []
+    let _ = engine.step(mut w, 0.016, mut actions)
+    assert w.get_word(e, c_a)? == 10u64
+    assert w.get_word(e, c_b)? == 1u64
+
+    assert engine.set_entity_enabled(mut w, e, sid_b, false)?
+    let _ = w.advance_tick()
+    let _ = engine.step(mut w, 0.016, mut actions)
+    assert w.get_word(e, c_a)? == 20u64
+    assert w.get_word(e, c_b)? == 1u64
+}
+
+test "ecs: upsert_script preserves prior bytecode on compile error" {
+    let (w, engine, c_hp, _, _) = setup_test_world_and_engine()?
+    let sid = engine.register_script("counter", "function onTick(ctx) { ctx.set(\"hp\", ctx.get(\"hp\") + 1) }")?
+    let e = w.spawn()
+    w.set_word(e, c_hp, 0u64)?
+    assert engine.attach(mut w, e, sid)?
+
+    let actions: Vec<PendingHostCall> = []
+    let _ = engine.step(mut w, 0.016, mut actions)
+    assert w.get_word(e, c_hp)? == 1u64
+
+    // Broken reload records error and keeps the working bytecode.
+    assert !engine.upsert_script(sid, "counter_bad", "function onTick(ctx) { @@@ invalid")
+    assert !engine.script_last_error(sid).is_empty()
+    let _ = w.advance_tick()
+    let _ = engine.step(mut w, 0.016, mut actions)
+    assert w.get_word(e, c_hp)? == 2u64
+
+    // Valid reload clears error and replaces bytecode.
+    assert engine.upsert_script(sid, "counter_v2", "function onTick(ctx) { ctx.set(\"hp\", ctx.get(\"hp\") + 10) }")
+    assert engine.script_last_error(sid).is_empty()
+    let _ = w.advance_tick()
+    let _ = engine.step(mut w, 0.016, mut actions)
+    assert w.get_word(e, c_hp)? == 12u64
+}
+
+test "ecs: RollbackRing snapshot and rewind restores ScriptVars and suspended ScriptFiber" {
+    let (w, engine, c_hp, _, _) = setup_test_world_and_engine()?
+    let src = """
+async function onSpawn(ctx) {
+    ctx.varSet("acc", 1)
+    ctx.set("hp", 1)
+    await ctx.waitTicks(3)
+    ctx.varSet("acc", 2)
+    ctx.set("hp", 2)
+}
+"""
+    let sid = engine.register_script("rb_fiber", src)?
+    let e = w.spawn()
+    w.set_word(e, c_hp, 0u64)?
+    assert engine.attach(mut w, e, sid)?
+
+    let snap_tick = w.tick
+    assert w.get_word(e, c_hp)? == 1u64
+    assert w.has_component(e, engine.c_script_fiber)
+
+    let ring = cells.net.RollbackRing.new(8u64)?
+    ring.capture(w)?
+
+    // Advance past tick 3 so the fiber completes and clears `c_script_fiber`.
+    let actions: Vec<PendingHostCall> = []
+    for _ in 0..3 {
+        let _ = w.advance_tick()
+        let _ = engine.step(mut w, 0.016, mut actions)
+    }
+    assert w.get_word(e, c_hp)? == 2u64
+    assert !w.has_component(e, engine.c_script_fiber)
+    let vars_after = decode_vars(w.get_blob(e, engine.c_script_vars)?)?
+    assert (vars_after.lookup("acc") ?? Val.Num { value: 0.0 }).to_num() == 2.0
+
+    // Rewind to snap_tick: both ScriptVars and suspended ScriptFiber must return cleanly.
+    ring.restore(mut w, snap_tick)?
+    assert w.tick == snap_tick
+    assert w.get_word(e, c_hp)? == 1u64
+    assert w.has_component(e, engine.c_script_fiber)
+    let vars_rewound = decode_vars(w.get_blob(e, engine.c_script_vars)?)?
+    assert (vars_rewound.lookup("acc") ?? Val.Num { value: 0.0 }).to_num() == 1.0
+
+    // Replay past tick 3 and verify deterministic re-completion.
+    for _ in 0..3 {
+        let _ = w.advance_tick()
+        let _ = engine.step(mut w, 0.016, mut actions)
+    }
+    assert w.get_word(e, c_hp)? == 2u64
+    assert !w.has_component(e, engine.c_script_fiber)
+    let vars_replayed = decode_vars(w.get_blob(e, engine.c_script_vars)?)?
+    assert (vars_replayed.lookup("acc") ?? Val.Num { value: 0.0 }).to_num() == 2.0
+}

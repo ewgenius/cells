@@ -1,0 +1,1078 @@
+namespace plasmascript
+
+// =============================================================================
+// Compile-Time Constant Folding & Symbol Tables
+// =============================================================================
+
+priv enum ConstLit {
+    Null,
+    Undef,
+    Bool { value: bool },
+    Num { value: f64 },
+    Str { value: str },
+}
+
+priv struct LocalSlot {
+    priv name: str
+    priv slot: u32
+    priv depth: u32
+}
+
+priv struct LoopCtx {
+    priv break_jumps: Vec<u64>
+    priv continue_jumps: Vec<u64>
+}
+
+@derive(Copy, Eq)
+priv struct FuncMeta {
+    priv idx: u32
+    priv param_count: u32
+}
+
+priv struct ScriptConstPool {
+    priv nums: Vec<f64>
+    priv strs: Vec<str>
+    priv str_map: Map<str, i32>
+}
+
+priv fn intern_num(mut pool: ScriptConstPool, v: f64) -> i32 {
+    if (v == v) {
+        let n = pool.nums.len()
+        for i in 0u64..n {
+            if (pool.nums[i] == v) {
+                return i.to_i32()
+            }
+        }
+    }
+    let idx = pool.nums.len().to_i32()
+    pool.nums.push(v)
+    idx
+}
+
+priv fn intern_str(mut pool: ScriptConstPool, s: str) -> i32 {
+    if pool.str_map.lookup(s) is .Some(idx) {
+        return idx
+    }
+    let idx = pool.strs.len().to_i32()
+    pool.strs.push(s.clone())
+    pool.str_map.insert(s.clone(), idx)
+    idx
+}
+
+priv fn eval_const_lit(prog: Program, expr_idx: i32) -> Option<ConstLit> {
+    if (expr_idx < 0) {
+        return .None
+    }
+    let idx = expr_idx.to_u64()
+    if (idx >= prog.exprs.len()) {
+        return .None
+    }
+    match prog.exprs[idx].kind {
+        ExprKind.Null => .Some(ConstLit.Null),
+        ExprKind.Undef => .Some(ConstLit.Undef),
+        ExprKind.Bool { value } => .Some(ConstLit.Bool { value }),
+        ExprKind.Num { value } => .Some(ConstLit.Num { value }),
+        ExprKind.Str { value } => .Some(ConstLit.Str { value: value.clone() }),
+        ExprKind.Unary { op, operand } => {
+            if (op == UnOp.Neg) {
+                if eval_const_lit(prog, operand) is .Some(ConstLit.Num { value }) {
+                    return .Some(ConstLit.Num { value: -value })
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn hook_info(name: str) -> Option<(u64, u16)> {
+    match name {
+        "onSpawn" => .Some((HOOK_SLOT_SPAWN, HOOK_SPAWN)),
+        "onDespawn" => .Some((HOOK_SLOT_DESPAWN, HOOK_DESPAWN)),
+        "onTick" => .Some((HOOK_SLOT_TICK, HOOK_TICK)),
+        "onEvery" => .Some((HOOK_SLOT_EVERY, HOOK_EVERY)),
+        "every" => .Some((HOOK_SLOT_EVERY, HOOK_EVERY)),
+        "onAdd" => .Some((HOOK_SLOT_ADD, HOOK_ADD)),
+        "onChange" => .Some((HOOK_SLOT_CHANGE, HOOK_CHANGE)),
+        "onRemove" => .Some((HOOK_SLOT_REMOVE, HOOK_REMOVE)),
+        "onEnable" => .Some((HOOK_SLOT_ENABLE, HOOK_ENABLE)),
+        "onDisable" => .Some((HOOK_SLOT_DISABLE, HOOK_DISABLE)),
+        "onEvent" => .Some((HOOK_SLOT_EVENT, HOOK_EVENT)),
+        _ => .None,
+    }
+}
+
+priv fn host_prop_id(prop: str) -> Option<i32> {
+    match prop {
+        "self" => .Some(HOST_SELF),
+        "tick" => .Some(HOST_TICK),
+        "dt" => .Some(HOST_DT),
+        _ => .None,
+    }
+}
+
+priv fn host_method_spec(method: str) -> Option<(i32, u64, u64)> {
+    match method {
+        "get" => .Some((HOST_GET, 1u64, 1u64)),
+        "getOf" => .Some((HOST_GET_OF, 2u64, 2u64)),
+        "has" => .Some((HOST_HAS, 1u64, 1u64)),
+        "hasOf" => .Some((HOST_HAS_OF, 2u64, 2u64)),
+        "set" => .Some((HOST_SET, 2u64, 2u64)),
+        "setOf" => .Some((HOST_SET_OF, 3u64, 3u64)),
+        "addTag" => .Some((HOST_ADD_TAG, 1u64, 1u64)),
+        "remove" => .Some((HOST_REMOVE, 1u64, 1u64)),
+        "despawn" => .Some((HOST_DESPAWN, 0u64, 0u64)),
+        "despawnOf" => .Some((HOST_DESPAWN_OF, 1u64, 1u64)),
+        "varGet" => .Some((HOST_VAR_GET, 1u64, 2u64)),
+        "varSet" => .Some((HOST_VAR_SET, 2u64, 2u64)),
+        "emit" => .Some((HOST_EMIT, 1u64, 3u64)),
+        "call" => .Some((HOST_CALL, 1u64, 4u64)),
+        "log" => .Some((HOST_LOG, 1u64, 1u64)),
+        _ => .None,
+    }
+}
+
+priv fn await_method_spec(method: str) -> Option<(i32, u64)> {
+    match method {
+        "waitTicks" => .Some((HOST_WAIT_TICKS, 1u64)),
+        "waitEvent" => .Some((HOST_WAIT_EVENT, 1u64)),
+        _ => .None,
+    }
+}
+
+priv fn math_spec(name: str) -> Option<(i32, u64)> {
+    match name {
+        "abs" => .Some((MATH_ABS, 1u64)),
+        "min" => .Some((MATH_MIN, 2u64)),
+        "max" => .Some((MATH_MAX, 2u64)),
+        "floor" => .Some((MATH_FLOOR, 1u64)),
+        "ceil" => .Some((MATH_CEIL, 1u64)),
+        "round" => .Some((MATH_ROUND, 1u64)),
+        "sqrt" => .Some((MATH_SQRT, 1u64)),
+        "sin" => .Some((MATH_SIN, 1u64)),
+        "cos" => .Some((MATH_COS, 1u64)),
+        "clamp" => .Some((MATH_CLAMP, 3u64)),
+        _ => .None,
+    }
+}
+
+priv fn assign_arith_op(op: AssignOp) -> Op {
+    match op {
+        AssignOp.AddSet => Op.Add,
+        AssignOp.SubSet => Op.Sub,
+        AssignOp.MulSet => Op.Mul,
+        AssignOp.DivSet => Op.Div,
+        AssignOp.Set => Op.Add,
+    }
+}
+
+// =============================================================================
+// Per-Function Bytecode Compiler State
+// =============================================================================
+
+priv struct FuncCompiler {
+    priv code: Vec<Inst>
+    priv locals: Vec<LocalSlot>
+    priv next_slot: u32
+    priv scope_depth: u32
+    priv loops: Vec<LoopCtx>
+    priv is_async: bool
+    priv ctx_name: str
+}
+
+priv fn new_func_compiler(is_async: bool, ctx_name: str) -> FuncCompiler {
+    FuncCompiler {
+        code: Vec.new(),
+        locals: Vec.new(),
+        next_slot: 0u32,
+        scope_depth: 0u32,
+        loops: Vec.new(),
+        is_async,
+        ctx_name: ctx_name.clone(),
+    }
+}
+
+priv fn emit(mut fc: FuncCompiler, op: Op, a: i32, b: i32, line: u32) {
+    fc.code.push(Inst { op, a, b, line })
+}
+
+priv fn emit_jump(mut fc: FuncCompiler, op: Op, line: u32) -> u64 {
+    let idx = fc.code.len()
+    fc.code.push(Inst { op, a: -1, b: 0, line })
+    idx
+}
+
+priv fn patch_jump(mut fc: FuncCompiler, jump_idx: u64, target_pc: u64) {
+    let old = fc.code[jump_idx]
+    fc.code[jump_idx] = Inst {
+        op: old.op,
+        a: target_pc.to_i32(),
+        b: old.b,
+        line: old.line,
+    }
+}
+
+priv fn alloc_temp_slot(mut fc: FuncCompiler) -> i32 {
+    let slot = fc.next_slot
+    fc.next_slot += 1u32
+    slot.to_i32()
+}
+
+priv fn push_scope(mut fc: FuncCompiler) {
+    fc.scope_depth += 1u32
+}
+
+priv fn pop_scope(mut fc: FuncCompiler) {
+    let d = fc.scope_depth
+    while (fc.locals.len() > 0u64) {
+        let last = fc.locals.len() - 1u64
+        if (fc.locals[last].depth < d) {
+            break
+        }
+        fc.locals.truncate(last)
+    }
+    if (d > 0u32) {
+        fc.scope_depth = d - 1u32
+    }
+}
+
+priv fn declare_local(mut fc: FuncCompiler, name: str, line: u32) -> i32 fails { ScriptError } {
+    let d = fc.scope_depth
+    let n = fc.locals.len()
+    let i: u64 = n
+    while (i > 0u64) {
+        i -= 1u64
+        if (fc.locals[i].depth < d) {
+            break
+        }
+        if (fc.locals[i].name == name) {
+            fail ScriptError.Compile {
+                line,
+                msg: "duplicate variable '$name' in scope",
+            }
+        }
+    }
+    let slot = fc.next_slot
+    fc.next_slot += 1u32
+    fc.locals.push(LocalSlot { name: name.clone(), slot, depth: d })
+    slot.to_i32()
+}
+
+priv fn find_local(fc: FuncCompiler, name: str) -> Option<(u32, u32)> {
+    let i: u64 = fc.locals.len()
+    while (i > 0u64) {
+        i -= 1u64
+        if (fc.locals[i].name == name) {
+            return .Some((fc.locals[i].slot, fc.locals[i].depth))
+        }
+    }
+    .None
+}
+
+priv fn is_ctx_ident(prog: Program, fc: FuncCompiler, expr_idx: i32) -> bool {
+    if (fc.ctx_name.is_empty() || expr_idx < 0) {
+        return false
+    }
+    let idx = expr_idx.to_u64()
+    if (idx >= prog.exprs.len()) {
+        return false
+    }
+    match prog.exprs[idx].kind {
+        ExprKind.Ident { name } => {
+            if (name != fc.ctx_name) {
+                return false
+            }
+            match find_local(fc, name) {
+                .Some((_, depth)) => depth == 0u32,
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn is_math_ident(prog: Program, fc: FuncCompiler, expr_idx: i32) -> bool {
+    if (expr_idx < 0) {
+        return false
+    }
+    let idx = expr_idx.to_u64()
+    if (idx >= prog.exprs.len()) {
+        return false
+    }
+    match prog.exprs[idx].kind {
+        ExprKind.Ident { name } => {
+            name == "Math" && find_local(fc, "Math").is_none()
+        },
+        _ => false,
+    }
+}
+
+priv fn emit_const_lit(mut fc: FuncCompiler, mut pool: ScriptConstPool, lit: ConstLit, line: u32) {
+    match lit {
+        ConstLit.Null => emit(mut fc, Op.PushNull, 0, 0, line),
+        ConstLit.Undef => emit(mut fc, Op.PushUndef, 0, 0, line),
+        ConstLit.Bool { value } => emit(mut fc, Op.PushBool, if (value) { 1 } else { 0 }, 0, line),
+        ConstLit.Num { value } => {
+            let idx = intern_num(mut pool, value)
+            emit(mut fc, Op.PushNum, idx, 0, line)
+        },
+        ConstLit.Str { value } => {
+            let idx = intern_str(mut pool, value)
+            emit(mut fc, Op.PushStr, idx, 0, line)
+        },
+    }
+}
+
+// =============================================================================
+// Expression Compilation
+// =============================================================================
+
+priv fn compile_args(
+    prog: Program,
+    mut fc: FuncCompiler,
+    mut pool: ScriptConstPool,
+    func_map: Map<str, FuncMeta>,
+    top_consts: Map<str, ConstLit>,
+    args_start: u64,
+    args_len: u64,
+) fails { ScriptError } {
+    for i in 0u64..args_len {
+        let arg_expr = prog.expr_ids[args_start + i]
+        compile_expr(prog, mut fc, mut pool, func_map, top_consts, arg_expr, true)?
+    }
+}
+
+priv fn compile_assign(
+    prog: Program,
+    mut fc: FuncCompiler,
+    mut pool: ScriptConstPool,
+    func_map: Map<str, FuncMeta>,
+    top_consts: Map<str, ConstLit>,
+    op: AssignOp,
+    target_idx: i32,
+    value_idx: i32,
+    want_value: bool,
+    line: u32,
+) fails { ScriptError } {
+    let t_u = target_idx.to_u64()
+    match prog.exprs[t_u].kind {
+        ExprKind.Ident { name } => {
+            let .Some((slot_u, _)) = find_local(fc, name) else {
+                fail ScriptError.Compile {
+                    line,
+                    msg: "undefined variable '$name'",
+                }
+            }
+            let slot = slot_u.to_i32()
+            if (op == AssignOp.Set) {
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, value_idx, true)?
+            } else {
+                emit(mut fc, Op.LoadLocal, slot, 0, line)
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, value_idx, true)?
+                emit(mut fc, assign_arith_op(op), 0, 0, line)
+            }
+            if (want_value) {
+                emit(mut fc, Op.Dup, 0, 0, line)
+            }
+            emit(mut fc, Op.StoreLocal, slot, 0, line)
+        },
+        ExprKind.Member { object, prop } => {
+            let prop_idx = intern_str(mut pool, prop)
+            if (op == AssignOp.Set) {
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, object, true)?
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, value_idx, true)?
+            } else {
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, object, true)?
+                emit(mut fc, Op.Dup, 0, 0, line)
+                emit(mut fc, Op.GetProp, prop_idx, 0, line)
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, value_idx, true)?
+                emit(mut fc, assign_arith_op(op), 0, 0, line)
+            }
+            if (want_value) {
+                let tmp = alloc_temp_slot(mut fc)
+                emit(mut fc, Op.Dup, 0, 0, line)
+                emit(mut fc, Op.StoreLocal, tmp, 0, line)
+                emit(mut fc, Op.SetProp, prop_idx, 0, line)
+                emit(mut fc, Op.LoadLocal, tmp, 0, line)
+            } else {
+                emit(mut fc, Op.SetProp, prop_idx, 0, line)
+            }
+        },
+        ExprKind.Index { object, index } => {
+            if (op == AssignOp.Set) {
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, object, true)?
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, index, true)?
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, value_idx, true)?
+            } else {
+                let obj_tmp = alloc_temp_slot(mut fc)
+                let idx_tmp = alloc_temp_slot(mut fc)
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, object, true)?
+                emit(mut fc, Op.StoreLocal, obj_tmp, 0, line)
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, index, true)?
+                emit(mut fc, Op.StoreLocal, idx_tmp, 0, line)
+                emit(mut fc, Op.LoadLocal, obj_tmp, 0, line)
+                emit(mut fc, Op.LoadLocal, idx_tmp, 0, line)
+                emit(mut fc, Op.LoadLocal, obj_tmp, 0, line)
+                emit(mut fc, Op.LoadLocal, idx_tmp, 0, line)
+                emit(mut fc, Op.GetIndex, 0, 0, line)
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, value_idx, true)?
+                emit(mut fc, assign_arith_op(op), 0, 0, line)
+            }
+            if (want_value) {
+                let val_tmp = alloc_temp_slot(mut fc)
+                emit(mut fc, Op.Dup, 0, 0, line)
+                emit(mut fc, Op.StoreLocal, val_tmp, 0, line)
+                emit(mut fc, Op.SetIndex, 0, 0, line)
+                emit(mut fc, Op.LoadLocal, val_tmp, 0, line)
+            } else {
+                emit(mut fc, Op.SetIndex, 0, 0, line)
+            }
+        },
+        _ => fail ScriptError.Compile {
+            line,
+            msg: "invalid assignment target",
+        },
+    }
+}
+
+priv fn compile_inc_dec(
+    prog: Program,
+    mut fc: FuncCompiler,
+    mut pool: ScriptConstPool,
+    func_map: Map<str, FuncMeta>,
+    top_consts: Map<str, ConstLit>,
+    target_idx: i32,
+    is_inc: bool,
+    is_prefix: bool,
+    want_value: bool,
+    line: u32,
+) fails { ScriptError } {
+    let arith = if (is_inc) { Op.Add } else { Op.Sub }
+    let one_idx = intern_num(mut pool, 1.0)
+    let t_u = target_idx.to_u64()
+    match prog.exprs[t_u].kind {
+        ExprKind.Ident { name } => {
+            let .Some((slot_u, _)) = find_local(fc, name) else {
+                fail ScriptError.Compile {
+                    line,
+                    msg: "undefined variable '$name'",
+                }
+            }
+            let slot = slot_u.to_i32()
+            emit(mut fc, Op.LoadLocal, slot, 0, line)
+            if (want_value && !is_prefix) {
+                emit(mut fc, Op.Dup, 0, 0, line)
+            }
+            emit(mut fc, Op.PushNum, one_idx, 0, line)
+            emit(mut fc, arith, 0, 0, line)
+            if (want_value && is_prefix) {
+                emit(mut fc, Op.Dup, 0, 0, line)
+            }
+            emit(mut fc, Op.StoreLocal, slot, 0, line)
+        },
+        ExprKind.Member { object, prop } => {
+            let prop_idx = intern_str(mut pool, prop)
+            compile_expr(prog, mut fc, mut pool, func_map, top_consts, object, true)?
+            emit(mut fc, Op.Dup, 0, 0, line)
+            emit(mut fc, Op.GetProp, prop_idx, 0, line)
+            if (want_value) {
+                let res_tmp = alloc_temp_slot(mut fc)
+                if (!is_prefix) {
+                    emit(mut fc, Op.Dup, 0, 0, line)
+                    emit(mut fc, Op.StoreLocal, res_tmp, 0, line)
+                }
+                emit(mut fc, Op.PushNum, one_idx, 0, line)
+                emit(mut fc, arith, 0, 0, line)
+                if (is_prefix) {
+                    emit(mut fc, Op.Dup, 0, 0, line)
+                    emit(mut fc, Op.StoreLocal, res_tmp, 0, line)
+                }
+                emit(mut fc, Op.SetProp, prop_idx, 0, line)
+                emit(mut fc, Op.LoadLocal, res_tmp, 0, line)
+            } else {
+                emit(mut fc, Op.PushNum, one_idx, 0, line)
+                emit(mut fc, arith, 0, 0, line)
+                emit(mut fc, Op.SetProp, prop_idx, 0, line)
+            }
+        },
+        ExprKind.Index { object, index } => {
+            let obj_tmp = alloc_temp_slot(mut fc)
+            let idx_tmp = alloc_temp_slot(mut fc)
+            compile_expr(prog, mut fc, mut pool, func_map, top_consts, object, true)?
+            emit(mut fc, Op.StoreLocal, obj_tmp, 0, line)
+            compile_expr(prog, mut fc, mut pool, func_map, top_consts, index, true)?
+            emit(mut fc, Op.StoreLocal, idx_tmp, 0, line)
+            emit(mut fc, Op.LoadLocal, obj_tmp, 0, line)
+            emit(mut fc, Op.LoadLocal, idx_tmp, 0, line)
+            emit(mut fc, Op.LoadLocal, obj_tmp, 0, line)
+            emit(mut fc, Op.LoadLocal, idx_tmp, 0, line)
+            emit(mut fc, Op.GetIndex, 0, 0, line)
+            if (want_value) {
+                let res_tmp = alloc_temp_slot(mut fc)
+                if (!is_prefix) {
+                    emit(mut fc, Op.Dup, 0, 0, line)
+                    emit(mut fc, Op.StoreLocal, res_tmp, 0, line)
+                }
+                emit(mut fc, Op.PushNum, one_idx, 0, line)
+                emit(mut fc, arith, 0, 0, line)
+                if (is_prefix) {
+                    emit(mut fc, Op.Dup, 0, 0, line)
+                    emit(mut fc, Op.StoreLocal, res_tmp, 0, line)
+                }
+                emit(mut fc, Op.SetIndex, 0, 0, line)
+                emit(mut fc, Op.LoadLocal, res_tmp, 0, line)
+            } else {
+                emit(mut fc, Op.PushNum, one_idx, 0, line)
+                emit(mut fc, arith, 0, 0, line)
+                emit(mut fc, Op.SetIndex, 0, 0, line)
+            }
+        },
+        _ => fail ScriptError.Compile {
+            line,
+            msg: "invalid increment/decrement target",
+        },
+    }
+}
+
+priv fn compile_call(
+    prog: Program,
+    mut fc: FuncCompiler,
+    mut pool: ScriptConstPool,
+    func_map: Map<str, FuncMeta>,
+    top_consts: Map<str, ConstLit>,
+    callee_idx: i32,
+    args_start: u64,
+    args_len: u64,
+    line: u32,
+) fails { ScriptError } {
+    let c_u = callee_idx.to_u64()
+    match prog.exprs[c_u].kind {
+        ExprKind.Member { object, prop } => {
+            if (is_ctx_ident(prog, fc, object)) {
+                if await_method_spec(prop) is .Some(_) {
+                    fail ScriptError.Compile {
+                        line,
+                        msg: "ctx.$prop must be called with 'await'",
+                    }
+                }
+                let .Some((host_id, min_args, max_args)) = host_method_spec(prop) else {
+                    fail ScriptError.Compile {
+                        line,
+                        msg: "unknown ctx method '$prop'",
+                    }
+                }
+                if (args_len < min_args || args_len > max_args) {
+                    fail ScriptError.Compile {
+                        line,
+                        msg: "ctx.$prop expects $min_args..=$max_args args, got $args_len",
+                    }
+                }
+                compile_args(prog, mut fc, mut pool, func_map, top_consts, args_start, args_len)?
+                emit(mut fc, Op.CallHost, host_id, args_len.to_i32(), line)
+                return
+            }
+            if (is_math_ident(prog, fc, object)) {
+                let .Some((math_id, expected_argc)) = math_spec(prop) else {
+                    fail ScriptError.Compile {
+                        line,
+                        msg: "unknown Math function '$prop'",
+                    }
+                }
+                if (args_len != expected_argc) {
+                    fail ScriptError.Compile {
+                        line,
+                        msg: "Math.$prop expects $expected_argc args, got $args_len",
+                    }
+                }
+                compile_args(prog, mut fc, mut pool, func_map, top_consts, args_start, args_len)?
+                emit(mut fc, Op.CallMath, math_id, args_len.to_i32(), line)
+                return
+            }
+            fail ScriptError.Compile {
+                line,
+                msg: "unsupported method call '.$prop'",
+            }
+        },
+        ExprKind.Ident { name } => {
+            let .Some(meta) = func_map.lookup(name) else {
+                fail ScriptError.Compile {
+                    line,
+                    msg: "unknown function '$name'",
+                }
+            }
+            if (args_len != meta.param_count.to_u64()) {
+                fail ScriptError.Compile {
+                    line,
+                    msg: "function '$name' expects ${meta.param_count} args, got $args_len",
+                }
+            }
+            compile_args(prog, mut fc, mut pool, func_map, top_consts, args_start, args_len)?
+            emit(mut fc, Op.CallFunc, meta.idx.to_i32(), args_len.to_i32(), line)
+        },
+        _ => fail ScriptError.Compile {
+            line,
+            msg: "callee must be a function name, ctx method, or Math intrinsic",
+        },
+    }
+}
+
+priv fn compile_expr(
+    prog: Program,
+    mut fc: FuncCompiler,
+    mut pool: ScriptConstPool,
+    func_map: Map<str, FuncMeta>,
+    top_consts: Map<str, ConstLit>,
+    expr_idx: i32,
+    want_value: bool,
+) fails { ScriptError } {
+    let idx = expr_idx.to_u64()
+    let line = prog.exprs[idx].line
+    match prog.exprs[idx].kind {
+        ExprKind.Assign { op, target, value } => {
+            compile_assign(prog, mut fc, mut pool, func_map, top_consts, op, target, value, want_value, line)?
+            return
+        },
+        ExprKind.IncDec { target, is_inc, is_prefix } => {
+            compile_inc_dec(prog, mut fc, mut pool, func_map, top_consts, target, is_inc, is_prefix, want_value, line)?
+            return
+        },
+        ExprKind.Null => emit(mut fc, Op.PushNull, 0, 0, line),
+        ExprKind.Undef => emit(mut fc, Op.PushUndef, 0, 0, line),
+        ExprKind.Bool { value } => emit(mut fc, Op.PushBool, if (value) { 1 } else { 0 }, 0, line),
+        ExprKind.Num { value } => {
+            let cidx = intern_num(mut pool, value)
+            emit(mut fc, Op.PushNum, cidx, 0, line)
+        },
+        ExprKind.Str { value } => {
+            let cidx = intern_str(mut pool, value)
+            emit(mut fc, Op.PushStr, cidx, 0, line)
+        },
+        ExprKind.Ident { name } => {
+            if find_local(fc, name) is .Some((slot, _)) {
+                emit(mut fc, Op.LoadLocal, slot.to_i32(), 0, line)
+            } else if top_consts.get_view(name) is .Some(lit) {
+                emit_const_lit(mut fc, mut pool, lit, line)
+            } else {
+                fail ScriptError.Compile {
+                    line,
+                    msg: "undefined variable '$name'",
+                }
+            }
+        },
+        ExprKind.Unary { op, operand } => {
+            compile_expr(prog, mut fc, mut pool, func_map, top_consts, operand, true)?
+            match op {
+                UnOp.Neg => emit(mut fc, Op.Neg, 0, 0, line),
+                UnOp.Not => emit(mut fc, Op.Not, 0, 0, line),
+            }
+        },
+        ExprKind.Binary { op, lhs, rhs } => {
+            if (op == BinOp.And) {
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, lhs, true)?
+                emit(mut fc, Op.Dup, 0, 0, line)
+                let end_jump = emit_jump(mut fc, Op.JumpIfFalse, line)
+                emit(mut fc, Op.Pop, 0, 0, line)
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, rhs, true)?
+                patch_jump(mut fc, end_jump, fc.code.len())
+            } else if (op == BinOp.Or) {
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, lhs, true)?
+                emit(mut fc, Op.Dup, 0, 0, line)
+                let end_jump = emit_jump(mut fc, Op.JumpIfTrue, line)
+                emit(mut fc, Op.Pop, 0, 0, line)
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, rhs, true)?
+                patch_jump(mut fc, end_jump, fc.code.len())
+            } else {
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, lhs, true)?
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, rhs, true)?
+                let b_op = match op {
+                    BinOp.Add => Op.Add,
+                    BinOp.Sub => Op.Sub,
+                    BinOp.Mul => Op.Mul,
+                    BinOp.Div => Op.Div,
+                    BinOp.Mod => Op.Mod,
+                    BinOp.Eq => Op.Eq,
+                    BinOp.Neq => Op.Neq,
+                    BinOp.Lt => Op.Lt,
+                    BinOp.Lte => Op.Lte,
+                    BinOp.Gt => Op.Gt,
+                    BinOp.Gte => Op.Gte,
+                    BinOp.And => Op.Eq,
+                    BinOp.Or => Op.Eq,
+                }
+                emit(mut fc, b_op, 0, 0, line)
+            }
+        },
+        ExprKind.Ternary { cond, then_expr, else_expr } => {
+            compile_expr(prog, mut fc, mut pool, func_map, top_consts, cond, true)?
+            let else_jump = emit_jump(mut fc, Op.JumpIfFalse, line)
+            compile_expr(prog, mut fc, mut pool, func_map, top_consts, then_expr, true)?
+            let end_jump = emit_jump(mut fc, Op.Jump, line)
+            patch_jump(mut fc, else_jump, fc.code.len())
+            compile_expr(prog, mut fc, mut pool, func_map, top_consts, else_expr, true)?
+            patch_jump(mut fc, end_jump, fc.code.len())
+        },
+        ExprKind.Member { object, prop } => {
+            if (is_ctx_ident(prog, fc, object)) {
+                let .Some(host_id) = host_prop_id(prop) else {
+                    fail ScriptError.Compile {
+                        line,
+                        msg: "unknown ctx property '$prop'",
+                    }
+                }
+                emit(mut fc, Op.CallHost, host_id, 0, line)
+            } else {
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, object, true)?
+                let prop_idx = intern_str(mut pool, prop)
+                emit(mut fc, Op.GetProp, prop_idx, 0, line)
+            }
+        },
+        ExprKind.Index { object, index } => {
+            compile_expr(prog, mut fc, mut pool, func_map, top_consts, object, true)?
+            compile_expr(prog, mut fc, mut pool, func_map, top_consts, index, true)?
+            emit(mut fc, Op.GetIndex, 0, 0, line)
+        },
+        ExprKind.Call { callee, args_start, args_len } => {
+            compile_call(prog, mut fc, mut pool, func_map, top_consts, callee, args_start, args_len, line)?
+        },
+        ExprKind.Await { inner } => {
+            if (!fc.is_async) {
+                fail ScriptError.Compile {
+                    line,
+                    msg: "'await' is only allowed inside async functions",
+                }
+            }
+            let inner_u = inner.to_u64()
+            match prog.exprs[inner_u].kind {
+                ExprKind.Call { callee, args_start, args_len } => {
+                    let c_u = callee.to_u64()
+                    match prog.exprs[c_u].kind {
+                        ExprKind.Member { object, prop } => {
+                            if (!is_ctx_ident(prog, fc, object)) {
+                                fail ScriptError.Compile {
+                                    line,
+                                    msg: "await only supports ctx.waitTicks(n) and ctx.waitEvent(topic)",
+                                }
+                            }
+                            let .Some((host_id, expected_argc)) = await_method_spec(prop) else {
+                                fail ScriptError.Compile {
+                                    line,
+                                    msg: "await only supports ctx.waitTicks(n) and ctx.waitEvent(topic)",
+                                }
+                            }
+                            if (args_len != expected_argc) {
+                                fail ScriptError.Compile {
+                                    line,
+                                    msg: "ctx.$prop expects $expected_argc args, got $args_len",
+                                }
+                            }
+                            compile_args(prog, mut fc, mut pool, func_map, top_consts, args_start, args_len)?
+                            emit(mut fc, Op.AwaitHost, host_id, args_len.to_i32(), line)
+                        },
+                        _ => fail ScriptError.Compile {
+                            line,
+                            msg: "await only supports ctx.waitTicks(n) and ctx.waitEvent(topic)",
+                        },
+                    }
+                },
+                _ => fail ScriptError.Compile {
+                    line,
+                    msg: "await only supports ctx.waitTicks(n) and ctx.waitEvent(topic)",
+                },
+            }
+        },
+        ExprKind.Array { elems_start, elems_len } => {
+            for i in 0u64..elems_len {
+                let elem = prog.expr_ids[elems_start + i]
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, elem, true)?
+            }
+            emit(mut fc, Op.NewArr, elems_len.to_i32(), 0, line)
+        },
+        ExprKind.Object { fields_start, fields_len } => {
+            for i in 0u64..fields_len {
+                let key_idx = intern_str(mut pool, prog.obj_fields[fields_start + i].key)
+                emit(mut fc, Op.PushStr, key_idx, 0, line)
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, prog.obj_fields[fields_start + i].val_expr, true)?
+            }
+            emit(mut fc, Op.NewObj, fields_len.to_i32(), 0, line)
+        },
+    }
+    if (!want_value) {
+        emit(mut fc, Op.Pop, 0, 0, line)
+    }
+}
+
+// =============================================================================
+// Statement Compilation
+// =============================================================================
+
+priv fn compile_stmt(
+    prog: Program,
+    mut fc: FuncCompiler,
+    mut pool: ScriptConstPool,
+    func_map: Map<str, FuncMeta>,
+    top_consts: Map<str, ConstLit>,
+    stmt_idx: i32,
+) fails { ScriptError } {
+    if (stmt_idx < 0) {
+        return
+    }
+    let idx = stmt_idx.to_u64()
+    let line = prog.stmts[idx].line
+    match prog.stmts[idx].kind {
+        StmtKind.Empty => {},
+        StmtKind.Block { stmts_start, stmts_len } => {
+            push_scope(mut fc)
+            for i in 0u64..stmts_len {
+                let s = prog.stmt_ids[stmts_start + i]
+                compile_stmt(prog, mut fc, mut pool, func_map, top_consts, s)?
+            }
+            pop_scope(mut fc)
+        },
+        StmtKind.VarDecl { name, init, .. } => {
+            if (init != NO_NODE) {
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, init, true)?
+            } else {
+                emit(mut fc, Op.PushUndef, 0, 0, line)
+            }
+            let slot = declare_local(mut fc, name, line)?
+            emit(mut fc, Op.StoreLocal, slot, 0, line)
+        },
+        StmtKind.Expr { expr } => {
+            compile_expr(prog, mut fc, mut pool, func_map, top_consts, expr, false)?
+        },
+        StmtKind.If { cond, then_stmt, else_stmt } => {
+            compile_expr(prog, mut fc, mut pool, func_map, top_consts, cond, true)?
+            let else_jump = emit_jump(mut fc, Op.JumpIfFalse, line)
+            compile_stmt(prog, mut fc, mut pool, func_map, top_consts, then_stmt)?
+            if (else_stmt != NO_NODE) {
+                let end_jump = emit_jump(mut fc, Op.Jump, line)
+                patch_jump(mut fc, else_jump, fc.code.len())
+                compile_stmt(prog, mut fc, mut pool, func_map, top_consts, else_stmt)?
+                patch_jump(mut fc, end_jump, fc.code.len())
+            } else {
+                patch_jump(mut fc, else_jump, fc.code.len())
+            }
+        },
+        StmtKind.While { cond, body } => {
+            let start_pc = fc.code.len()
+            compile_expr(prog, mut fc, mut pool, func_map, top_consts, cond, true)?
+            let exit_jump = emit_jump(mut fc, Op.JumpIfFalse, line)
+            fc.loops.push(LoopCtx { break_jumps: Vec.new(), continue_jumps: Vec.new() })
+            compile_stmt(prog, mut fc, mut pool, func_map, top_consts, body)?
+            emit(mut fc, Op.Jump, start_pc.to_i32(), 0, line)
+            let after_pc = fc.code.len()
+            patch_jump(mut fc, exit_jump, after_pc)
+            let lp = fc.loops.pop() catch {
+                std.NotFound { .. } => LoopCtx { break_jumps: Vec.new(), continue_jumps: Vec.new() },
+            }
+            for i in 0u64..lp.continue_jumps.len() {
+                patch_jump(mut fc, lp.continue_jumps[i], start_pc)
+            }
+            for i in 0u64..lp.break_jumps.len() {
+                patch_jump(mut fc, lp.break_jumps[i], after_pc)
+            }
+        },
+        StmtKind.For { init, cond, update, body } => {
+            push_scope(mut fc)
+            if (init != NO_NODE) {
+                compile_stmt(prog, mut fc, mut pool, func_map, top_consts, init)?
+            }
+            let cond_pc = fc.code.len()
+            let exit_jump_opt: Option<u64> = if (cond != NO_NODE) {
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, cond, true)?
+                .Some(emit_jump(mut fc, Op.JumpIfFalse, line))
+            } else {
+                .None
+            }
+            fc.loops.push(LoopCtx { break_jumps: Vec.new(), continue_jumps: Vec.new() })
+            compile_stmt(prog, mut fc, mut pool, func_map, top_consts, body)?
+            let update_pc = fc.code.len()
+            if (update != NO_NODE) {
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, update, false)?
+            }
+            emit(mut fc, Op.Jump, cond_pc.to_i32(), 0, line)
+            let after_pc = fc.code.len()
+            if exit_jump_opt is .Some(exit_jump) {
+                patch_jump(mut fc, exit_jump, after_pc)
+            }
+            let lp = fc.loops.pop() catch {
+                std.NotFound { .. } => LoopCtx { break_jumps: Vec.new(), continue_jumps: Vec.new() },
+            }
+            for i in 0u64..lp.continue_jumps.len() {
+                patch_jump(mut fc, lp.continue_jumps[i], update_pc)
+            }
+            for i in 0u64..lp.break_jumps.len() {
+                patch_jump(mut fc, lp.break_jumps[i], after_pc)
+            }
+            pop_scope(mut fc)
+        },
+        StmtKind.Break => {
+            if (fc.loops.is_empty()) {
+                fail ScriptError.Compile {
+                    line,
+                    msg: "'break' outside loop",
+                }
+            }
+            let jump_idx = emit_jump(mut fc, Op.Jump, line)
+            let top = fc.loops.len() - 1u64
+            fc.loops[top].break_jumps.push(jump_idx)
+        },
+        StmtKind.Continue => {
+            if (fc.loops.is_empty()) {
+                fail ScriptError.Compile {
+                    line,
+                    msg: "'continue' outside loop",
+                }
+            }
+            let jump_idx = emit_jump(mut fc, Op.Jump, line)
+            let top = fc.loops.len() - 1u64
+            fc.loops[top].continue_jumps.push(jump_idx)
+        },
+        StmtKind.Return { value } => {
+            if (value != NO_NODE) {
+                compile_expr(prog, mut fc, mut pool, func_map, top_consts, value, true)?
+            } else {
+                emit(mut fc, Op.PushUndef, 0, 0, line)
+            }
+            emit(mut fc, Op.Return, 0, 0, line)
+        },
+    }
+}
+
+priv fn choose_ctx_name(func_name: str, params: Vec<str>) -> str {
+    if (hook_info(func_name).is_some() && !params.is_empty()) {
+        return params[0].clone()
+    }
+    for i in 0u64..params.len() {
+        if (params[i] == "ctx") {
+            return "ctx"
+        }
+    }
+    ""
+}
+
+// =============================================================================
+// Public Compiler Entry Point
+// =============================================================================
+
+/// Lexes, parses, and compiles PlasmaScript source into deterministic bytecode.
+pub fn compile_source(id: u32, name: str, source: str) -> CompiledScript fails { ScriptError } {
+    let tokens = lex_source(source)?
+    let prog = parse_tokens(tokens)?
+
+    let pool = ScriptConstPool {
+        nums: Vec.new(),
+        strs: Vec.new(),
+        str_map: Map.new(),
+    }
+
+    let interval_ticks: u32 = 30u32
+    let top_consts: Map<str, ConstLit> = Map.new()
+    for i in 0u64..prog.consts.len() {
+        let c = prog.consts[i]
+        if eval_const_lit(prog, c.init) is .Some(lit) {
+            if (c.name == "interval" || c.name == "EVERY") {
+                match lit {
+                    ConstLit.Num { value } => {
+                        if (value >= 1.0 && value <= 4_294_967_295.0 && value == value) {
+                            interval_ticks = value.to_u32()
+                        } else {
+                            fail ScriptError.Compile {
+                                line: c.line,
+                                msg: "interval must be a positive number",
+                            }
+                        }
+                    },
+                    _ => fail ScriptError.Compile {
+                        line: c.line,
+                        msg: "interval must be a numeric literal",
+                    },
+                }
+            }
+            top_consts.insert(c.name.clone(), lit)
+        } else if (c.name == "interval" || c.name == "EVERY") {
+            fail ScriptError.Compile {
+                line: c.line,
+                msg: "interval must be a numeric literal",
+            }
+        }
+    }
+
+    let hook_mask: u16 = 0u16
+    let hook_funcs = empty_hook_funcs()
+    let compiled_funcs: Vec<FuncProto> = Vec.new()
+    let func_map: Map<str, FuncMeta> = Map.new()
+
+    if (prog.funcs.is_empty()) {
+        // Implicit onTick(ctx) wrapping all top-level statements
+        let fc = new_func_compiler(false, "ctx")
+        let _ = declare_local(mut fc, "ctx", 1u32)?
+        for i in 0u64..prog.top_stmts.len() {
+            compile_stmt(prog, mut fc, mut pool, func_map, top_consts, prog.top_stmts[i])?
+        }
+        emit(mut fc, Op.PushUndef, 0, 0, 1u32)
+        emit(mut fc, Op.Return, 0, 0, 1u32)
+        compiled_funcs.push(FuncProto {
+            name: "onTick",
+            param_count: 1u32,
+            local_count: fc.next_slot,
+            is_async: false,
+            code: fc.code,
+        })
+        hook_mask |= HOOK_TICK
+        hook_funcs[HOOK_SLOT_TICK] = 0
+    } else {
+        // First pass: register all function declarations
+        for i in 0u64..prog.funcs.len() {
+            let f = prog.funcs[i]
+            if (func_map.contains(f.name)) {
+                fail ScriptError.Compile {
+                    line: f.line,
+                    msg: "duplicate function '${f.name}'",
+                }
+            }
+            func_map.insert(f.name.clone(), FuncMeta {
+                idx: i.to_u32(),
+                param_count: f.params.len().to_u32(),
+            })
+        }
+
+        // Second pass: compile each function body and wire hook slots
+        for i in 0u64..prog.funcs.len() {
+            let f = prog.funcs[i]
+            let ctx_name = choose_ctx_name(f.name, f.params)
+            let fc = new_func_compiler(f.is_async, ctx_name)
+            for pi in 0u64..f.params.len() {
+                let _ = declare_local(mut fc, f.params[pi], f.line)?
+            }
+            compile_stmt(prog, mut fc, mut pool, func_map, top_consts, f.body)?
+            emit(mut fc, Op.PushUndef, 0, 0, f.line)
+            emit(mut fc, Op.Return, 0, 0, f.line)
+
+            compiled_funcs.push(FuncProto {
+                name: f.name.clone(),
+                param_count: f.params.len().to_u32(),
+                local_count: fc.next_slot,
+                is_async: f.is_async,
+                code: fc.code,
+            })
+
+            if hook_info(f.name) is .Some((slot, bit)) {
+                hook_mask |= bit
+                hook_funcs[slot] = i.to_i32()
+            }
+        }
+    }
+
+    CompiledScript {
+        id,
+        name: name.clone(),
+        source: source.clone(),
+        const_nums: pool.nums,
+        const_strs: pool.strs,
+        funcs: compiled_funcs,
+        hook_mask,
+        interval_ticks,
+        hook_funcs,
+    }
+}

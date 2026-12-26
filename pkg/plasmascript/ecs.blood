@@ -1,0 +1,1368 @@
+namespace plasmascript
+
+priv const REF_STRIDE: u32 = 36u32
+priv const REF_STRIDE_U64: u64 = 36u64
+priv const REF_FLAG_ENABLED: u32 = 1u32
+priv const OBSERVER_TAG_BASE: u64 = 0x5053_0000u64
+
+/// Public metadata snapshot for a registered script slot.
+pub struct ScriptSlotInfo {
+    pub id: u32
+    pub name: str
+    pub enabled: bool
+    pub last_error: str
+    pub invocations: u64
+    pub active_fibers: u64
+}
+
+priv struct ScriptEntry {
+    pub compiled: CompiledScript
+    pub enabled: bool
+    pub last_error: str
+    pub invocations: u64
+    pub active_fibers: u64
+}
+
+/// Deterministic, rollback-safe PlasmaScript engine backed by sparse `cells` components.
+pub struct ScriptEngine {
+    pub c_script_ref: cells.ComponentId
+    pub c_script_vars: cells.ComponentId
+    pub c_script_fiber: cells.ComponentId
+    pub fields: FieldRegistry
+    priv limits: Limits
+    priv scripts: Vec<ScriptEntry>
+    priv watched_comps: Vec<u32>
+    priv event_front: Vec<ScriptEvent>
+    priv event_back: Vec<ScriptEvent>
+    priv logs: Vec<str>
+    priv stats: ScriptStats
+    priv q_refs: cells.QueryHandle
+    priv q_fibers: cells.QueryHandle
+}
+
+// =============================================================================
+// Byte / Numeric Helpers
+// =============================================================================
+
+priv fn put_u32_le(mut dst: Vec<u8>, off: u64, val: u32) {
+    dst[off] = (val & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+priv fn clamp_f64_to_u64(v: f64) -> u64 {
+    if (v != v || v <= 0.0) {
+        return 0u64
+    }
+    v.to_u64()
+}
+
+priv fn clamp_f64_to_u32(v: f64) -> u32 {
+    if (v != v || v <= 0.0) {
+        return 0u32
+    }
+    if (v >= 4294967295.0) {
+        return 4294967295u32
+    }
+    v.to_u32()
+}
+
+priv fn clamp_f64_to_u8(v: f64) -> u8 {
+    if (v != v || v <= 0.0) {
+        return 0u8
+    }
+    if (v >= 255.0) {
+        return 255u8
+    }
+    v.to_u8()
+}
+
+priv fn clone_entity_map(src: Map<u32, cells.EntityId>) -> Map<u32, cells.EntityId> {
+    let out: Map<u32, cells.EntityId> = Map.new()
+    for k in src.keys_view() {
+        if (src.lookup(k) is .Some(v)) {
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
+priv fn build_entity_by_idx(w: cells.World) -> Map<u32, cells.EntityId> {
+    let map: Map<u32, cells.EntityId> = Map.new()
+    let live = w.all_live_entities()
+    for eid in live {
+        map.insert(eid.index(), eid)
+    }
+    map
+}
+
+priv fn hook_kind_to_script_hook(kind: cells.HookKind) -> (u16, u64) {
+    match kind {
+        cells.HookKind.OnAdd => (HOOK_ADD, HOOK_SLOT_ADD),
+        cells.HookKind.OnChange => (HOOK_CHANGE, HOOK_SLOT_CHANGE),
+        cells.HookKind.OnRemove => (HOOK_REMOVE, HOOK_SLOT_REMOVE),
+        cells.HookKind.OnEnable => (HOOK_ENABLE, HOOK_SLOT_ENABLE),
+        cells.HookKind.OnDisable => (HOOK_DISABLE, HOOK_SLOT_DISABLE),
+    }
+}
+
+// =============================================================================
+// Sparse ScriptRef / ScriptVars / ScriptFiber Storage Helpers
+// =============================================================================
+
+priv fn read_script_refs(w: cells.World, c_ref: cells.ComponentId, entity: cells.EntityId) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if (!w.is_alive(entity) || !w.has_component(entity, c_ref)) {
+        return out
+    }
+    let bs = w.get_bytes(entity, c_ref) catch {
+        err => {
+            let _ = err
+            return out
+        },
+    }
+    if (bs.len() < 4u64) {
+        return out
+    }
+    let raw_count = std.bytes.load_u32_le(bs, 0u64).to_u64()
+    let count = if (raw_count > MAX_ENTITY_SCRIPTS) { MAX_ENTITY_SCRIPTS } else { raw_count }
+    for i in 0..count {
+        let base = 4u64 + i * 8u64
+        if (base + 8u64 > bs.len()) {
+            break
+        }
+        let sid = std.bytes.load_u32_le(bs, base)
+        let flags = std.bytes.load_u32_le(bs, base + 4u64)
+        out.push((sid, flags))
+    }
+    out
+}
+
+priv fn write_script_refs(
+    mut w: cells.World,
+    c_ref: cells.ComponentId,
+    entity: cells.EntityId,
+    entries: [(u32, u32)],
+) fails { cells.Error } {
+    let buf: Vec<u8> = Vec.with_capacity(REF_STRIDE_U64)
+    for _ in 0..REF_STRIDE_U64 {
+        buf.push(0u8)
+    }
+    let count = if (entries.len() > MAX_ENTITY_SCRIPTS) { MAX_ENTITY_SCRIPTS } else { entries.len() }
+    put_u32_le(mut buf, 0u64, count.to_u32())
+    for i in 0..count {
+        let base = 4u64 + i * 8u64
+        put_u32_le(mut buf, base, entries[i].0)
+        put_u32_le(mut buf, base + 4u64, entries[i].1)
+    }
+    w.set_bytes(entity, c_ref, buf.view_of())?
+}
+
+priv fn read_blob_copy(w: cells.World, entity: cells.EntityId, comp: cells.ComponentId) -> Vec<u8> {
+    if (!w.is_alive(entity) || !w.has_component(entity, comp)) {
+        return []
+    }
+    let bs = w.get_blob(entity, comp) catch {
+        err => {
+            let _ = err
+            return []
+        },
+    }
+    clone_bytes(bs)
+}
+
+priv fn load_vars_copied(w: cells.World, c_vars: cells.ComponentId, entity: cells.EntityId) -> Map<str, Val> {
+    let copy = read_blob_copy(w, entity, c_vars)
+    if (copy.is_empty()) {
+        return Map.new()
+    }
+    decode_vars(copy.view_of()) catch {
+        err => {
+            let _ = err
+            Map.new()
+        },
+    }
+}
+
+priv fn save_entity_vars(
+    mut w: cells.World,
+    c_vars: cells.ComponentId,
+    entity: cells.EntityId,
+    vars: Map<str, Val>,
+) fails { cells.Error } {
+    if (!w.is_alive(entity)) {
+        return
+    }
+    let encoded = encode_vars(vars)
+    w.set_blob(entity, c_vars, encoded.view_of())?
+}
+
+priv fn save_entity_fiber(
+    mut w: cells.World,
+    c_fiber: cells.ComponentId,
+    entity: cells.EntityId,
+    fiber: FiberSnapshot,
+) fails { cells.Error } {
+    if (!w.is_alive(entity)) {
+        return
+    }
+    let encoded = encode_fiber(fiber)
+    w.set_blob(entity, c_fiber, encoded.view_of())?
+}
+
+priv fn clear_entity_fiber(mut w: cells.World, c_fiber: cells.ComponentId, entity: cells.EntityId) {
+    if (!w.is_alive(entity) || !w.has_component(entity, c_fiber)) {
+        return
+    }
+    let _ = w.remove_component(entity, c_fiber) catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+}
+
+priv fn push_log_entry(mut e: ScriptEngine, msg: str) {
+    let cap = e.limits.max_log_entries.to_u64()
+    if (cap == 0u64) {
+        return
+    }
+    e.logs.push(msg.clone())
+    if (e.logs.len() > cap) {
+        let drop_n = e.logs.len() - cap
+        let keep_n = cap
+        for i in 0..keep_n {
+            e.logs.swap(i, i + drop_n)
+        }
+        e.logs.truncate(keep_n)
+    }
+}
+
+priv fn record_script_error(mut e: ScriptEngine, slot_idx: u64, tick: u64, err: ScriptError) {
+    let desc = err.describe()
+    e.stats.errors += 1u64
+    if (slot_idx < e.scripts.len()) {
+        e.scripts[slot_idx].last_error = desc.clone()
+    }
+    push_log_entry(mut e, "[T$tick] $desc")
+}
+
+// =============================================================================
+// Effect Application
+// =============================================================================
+
+priv fn apply_set_field(
+    fields: FieldRegistry,
+    mut w: cells.World,
+    entity: cells.EntityId,
+    field_name: str,
+    value: f64,
+) fails { ScriptError } {
+    let .Some(binding) = fields.lookup_field(field_name) else {
+        fail ScriptError.UnknownField { name: field_name.clone() }
+    }
+    if (!w.is_alive(entity)) {
+        return
+    }
+    match binding.kind {
+        FieldKind.FloatLane { lane } => {
+            if (!w.has_component(entity, binding.component)) {
+                return
+            }
+            let vals = w.get_floats(entity, binding.component) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+            if (lane >= vals.len()) {
+                return
+            }
+            vals[lane] = value.to_f32()
+            w.set_floats(entity, binding.component, vals.view_of()) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+        },
+        FieldKind.Word => {
+            w.set_word(entity, binding.component, clamp_f64_to_u64(value)) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+        },
+        FieldKind.ByteU8 { offset } => {
+            if (!w.has_component(entity, binding.component)) {
+                return
+            }
+            let copy = {
+                let raw = w.get_bytes(entity, binding.component) catch {
+                    err => fail ScriptError.Ecs { msg: std.text.show(err) },
+                }
+                clone_bytes(raw)
+            }
+            if (offset >= copy.len()) {
+                return
+            }
+            copy[offset] = clamp_f64_to_u8(value)
+            w.set_bytes(entity, binding.component, copy.view_of()) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+        },
+        FieldKind.ByteU32 { offset } => {
+            if (!w.has_component(entity, binding.component)) {
+                return
+            }
+            let copy = {
+                let raw = w.get_bytes(entity, binding.component) catch {
+                    err => fail ScriptError.Ecs { msg: std.text.show(err) },
+                }
+                clone_bytes(raw)
+            }
+            if (offset + 4u64 > copy.len()) {
+                return
+            }
+            put_u32_le(mut copy, offset, clamp_f64_to_u32(value))
+            w.set_bytes(entity, binding.component, copy.view_of()) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+        },
+        FieldKind.ByteU32Bits { offset, shift, mask } => {
+            if (!w.has_component(entity, binding.component)) {
+                return
+            }
+            let copy = {
+                let raw = w.get_bytes(entity, binding.component) catch {
+                    err => fail ScriptError.Ecs { msg: std.text.show(err) },
+                }
+                clone_bytes(raw)
+            }
+            if (offset + 4u64 > copy.len()) {
+                return
+            }
+            let prev = std.bytes.load_u32_le(copy.view_of(), offset)
+            let sh = shift & 31u32
+            let shifted_mask = mask << sh
+            let field_bits = (clamp_f64_to_u32(value) & mask) << sh
+            let updated = (prev & ~shifted_mask) | field_bits
+            put_u32_le(mut copy, offset, updated)
+            w.set_bytes(entity, binding.component, copy.view_of()) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+        },
+        FieldKind.Tag => {
+            w.add_tag(entity, binding.component) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+        },
+    }
+}
+
+priv fn apply_single_effect(
+    mut e: ScriptEngine,
+    mut w: cells.World,
+    move effect: ScriptEffect,
+    emit_actions: bool,
+    mut out_actions: Vec<PendingHostCall>,
+) {
+    match effect {
+        ScriptEffect.SetField { entity, field, value } => {
+            if (!w.is_alive(entity)) {
+                return
+            }
+            apply_set_field(e.fields, mut w, entity, field, value) catch {
+                err => {
+                    e.stats.errors += 1u64
+                    push_log_entry(mut e, "[T${w.tick}] ${err.describe()}")
+                    return
+                },
+            }
+            e.stats.effects_applied += 1u64
+        },
+        ScriptEffect.AddTag { entity, comp } => {
+            if (!w.is_alive(entity)) {
+                return
+            }
+            let .Some(cid) = e.fields.lookup_comp(comp) else {
+                return
+            }
+            w.add_tag(entity, cid) catch {
+                err => {
+                    e.stats.errors += 1u64
+                    push_log_entry(mut e, "[T${w.tick}] ${std.text.show(err)}")
+                    return
+                },
+            }
+            e.stats.effects_applied += 1u64
+        },
+        ScriptEffect.RemoveComp { entity, comp } => {
+            if (!w.is_alive(entity)) {
+                return
+            }
+            let .Some(cid) = e.fields.lookup_comp(comp) else {
+                return
+            }
+            let _ = w.remove_component(entity, cid) catch {
+                err => {
+                    e.stats.errors += 1u64
+                    push_log_entry(mut e, "[T${w.tick}] ${std.text.show(err)}")
+                    return
+                },
+            }
+            e.stats.effects_applied += 1u64
+        },
+        ScriptEffect.Despawn { entity } => {
+            if (!w.is_alive(entity)) {
+                return
+            }
+            w.despawn(entity) catch {
+                err => {
+                    e.stats.errors += 1u64
+                    push_log_entry(mut e, "[T${w.tick}] ${std.text.show(err)}")
+                    return
+                },
+            }
+            e.stats.effects_applied += 1u64
+        },
+        ScriptEffect.EmitEvent { topic, entity, value } => {
+            e.event_back.push(ScriptEvent { topic: topic.clone(), entity, value })
+            e.stats.effects_applied += 1u64
+        },
+        ScriptEffect.CallAction { action, entity, arg0, arg1 } => {
+            if (emit_actions) {
+                out_actions.push(PendingHostCall { action, entity, arg0, arg1 })
+            }
+            e.stats.effects_applied += 1u64
+        },
+        ScriptEffect.Log { entity: _, msg } => {
+            push_log_entry(mut e, "[T${w.tick}] $msg")
+            e.stats.effects_applied += 1u64
+        },
+    }
+}
+
+priv fn take_cached_vars(
+    w: cells.World,
+    c_vars: cells.ComponentId,
+    entity: cells.EntityId,
+    mut vars_cache: Map<u64, Map<str, Val>>,
+) -> Map<str, Val> {
+    match vars_cache.remove(entity.raw) {
+        .Some(existing) => existing,
+        .None => load_vars_copied(w, c_vars, entity),
+    }
+}
+
+priv fn put_cached_vars(
+    entity: cells.EntityId,
+    move vars: Map<str, Val>,
+    dirty: bool,
+    mut vars_cache: Map<u64, Map<str, Val>>,
+    mut dirty_set: Set<u64>,
+    mut dirty_order: Vec<cells.EntityId>,
+) {
+    if (dirty && dirty_set.insert(entity.raw)) {
+        dirty_order.push(entity)
+    }
+    vars_cache.insert(entity.raw, move vars)
+}
+
+priv fn run_hook_deferred(
+    mut e: ScriptEngine,
+    w: cells.World,
+    entity: cells.EntityId,
+    slot_idx: u64,
+    func_idx: u32,
+    move args: Vec<Val>,
+    dt: f64,
+    entity_by_idx: Map<u32, cells.EntityId>,
+    mut vars_cache: Map<u64, Map<str, Val>>,
+    mut dirty_set: Set<u64>,
+    mut dirty_order: Vec<cells.EntityId>,
+    mut pending_effects: Vec<ScriptEffect>,
+    mut pending_fibers: Vec<(cells.EntityId, FiberSnapshot)>,
+) {
+    let vars = take_cached_vars(w, e.c_script_vars, entity, mut vars_cache)
+    let ctx = VmExecCtx.new(entity, w.tick, dt, e.limits, move vars, clone_entity_map(entity_by_idx))
+    e.stats.invocations += 1u64
+    e.scripts[slot_idx].invocations += 1u64
+    let outcome = vm_exec_func(e.scripts[slot_idx].compiled, func_idx, args, w, e.fields, mut ctx) catch {
+        err => {
+            record_script_error(mut e, slot_idx, w.tick, err)
+            let saved_vars = std.mem.replace(mut ctx.vars, Map.new())
+            put_cached_vars(entity, move saved_vars, ctx.vars_dirty, mut vars_cache, mut dirty_set, mut dirty_order)
+            return
+        },
+    }
+    match outcome {
+        VmOutcome.Done { value: _, steps } => {
+            e.stats.steps_total += steps.to_u64()
+        },
+        VmOutcome.Suspended { fiber, steps } => {
+            e.stats.steps_total += steps.to_u64()
+            pending_fibers.push((entity, move fiber))
+        },
+    }
+    let emitted = std.mem.replace(mut ctx.effects, [])
+    for eff in move emitted {
+        pending_effects.push(move eff)
+    }
+    let saved_vars = std.mem.replace(mut ctx.vars, Map.new())
+    put_cached_vars(entity, move saved_vars, ctx.vars_dirty, mut vars_cache, mut dirty_set, mut dirty_order)
+}
+
+priv fn run_hook_immediate(
+    mut e: ScriptEngine,
+    mut w: cells.World,
+    entity: cells.EntityId,
+    slot_idx: u64,
+    func_idx: u32,
+    move args: Vec<Val>,
+) fails { ScriptError } {
+    let entity_by_idx = build_entity_by_idx(w)
+    let vars = load_vars_copied(w, e.c_script_vars, entity)
+    let ctx = VmExecCtx.new(entity, w.tick, 0.0, e.limits, move vars, entity_by_idx)
+    e.stats.invocations += 1u64
+    e.scripts[slot_idx].invocations += 1u64
+    let outcome = vm_exec_func(e.scripts[slot_idx].compiled, func_idx, args, w, e.fields, mut ctx) catch {
+        err => {
+            record_script_error(mut e, slot_idx, w.tick, err)
+            return
+        },
+    }
+    let suspended_fiber: Option<FiberSnapshot> = match outcome {
+        VmOutcome.Done { value: _, steps } => {
+            e.stats.steps_total += steps.to_u64()
+            .None
+        },
+        VmOutcome.Suspended { fiber, steps } => {
+            e.stats.steps_total += steps.to_u64()
+            .Some(move fiber)
+        },
+    }
+    let no_actions: Vec<PendingHostCall> = []
+    let emitted = std.mem.replace(mut ctx.effects, [])
+    for eff in move emitted {
+        apply_single_effect(mut e, mut w, move eff, false, mut no_actions)
+    }
+    if (ctx.vars_dirty && w.is_alive(entity)) {
+        save_entity_vars(mut w, e.c_script_vars, entity, ctx.vars) catch {
+            err => fail ScriptError.Ecs { msg: std.text.show(err) },
+        }
+    }
+    if (suspended_fiber is .Some(fib)) {
+        if (w.is_alive(entity)) {
+            save_entity_fiber(mut w, e.c_script_fiber, entity, fib) catch {
+                err => fail ScriptError.Ecs { msg: std.text.show(err) },
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Public Constructors & Reflection API
+// =============================================================================
+
+/// Registers sparse rollback-flagged script components and initializes a new `ScriptEngine`.
+pub fn ScriptEngine.new(mut w: cells.World, limits: Limits) -> ScriptEngine fails { cells.Error } {
+    let rb_flags = cells.ComponentFlags.from_bits(cells.COMP_FLAG_ROLLBACK)
+    let c_script_ref = w.register_component(cells.ComponentSpec {
+        key: "plasmascript.ref",
+        storage: cells.StorageMode.Sparse,
+        layout: cells.ColumnKind.Bytes { stride: REF_STRIDE, align: 4u32 },
+        flags: rb_flags,
+    })?
+    let c_script_vars = w.register_component(cells.ComponentSpec {
+        key: "plasmascript.vars",
+        storage: cells.StorageMode.Sparse,
+        layout: cells.ColumnKind.Blobs,
+        flags: rb_flags,
+    })?
+    let c_script_fiber = w.register_component(cells.ComponentSpec {
+        key: "plasmascript.fiber",
+        storage: cells.StorageMode.Sparse,
+        layout: cells.ColumnKind.Blobs,
+        flags: rb_flags,
+    })?
+    let q_refs = w.register_query(cells.QueryFilter {
+        with_comps: [c_script_ref],
+    })?
+    let q_fibers = w.register_query(cells.QueryFilter {
+        with_comps: [c_script_fiber],
+    })?
+    ScriptEngine {
+        c_script_ref,
+        c_script_vars,
+        c_script_fiber,
+        fields: FieldRegistry.new(),
+        limits,
+        scripts: [],
+        watched_comps: [],
+        event_front: [],
+        event_back: [],
+        logs: [],
+        stats: ScriptStats.zero(),
+        q_refs,
+        q_fibers,
+    }
+}
+
+pub fn ScriptEngine.bind_float_lane(mut e: ScriptEngine, name: str, comp: cells.ComponentId, lane: u64) {
+    e.fields.bind_field(name, comp, FieldKind.FloatLane { lane })
+}
+
+pub fn ScriptEngine.bind_word(mut e: ScriptEngine, name: str, comp: cells.ComponentId) {
+    e.fields.bind_field(name, comp, FieldKind.Word)
+}
+
+pub fn ScriptEngine.bind_u8_byte(mut e: ScriptEngine, name: str, comp: cells.ComponentId, offset: u64) {
+    e.fields.bind_field(name, comp, FieldKind.ByteU8 { offset })
+}
+
+pub fn ScriptEngine.bind_u32_byte(mut e: ScriptEngine, name: str, comp: cells.ComponentId, offset: u64) {
+    e.fields.bind_field(name, comp, FieldKind.ByteU32 { offset })
+}
+
+pub fn ScriptEngine.bind_u32_bits(
+    mut e: ScriptEngine,
+    name: str,
+    comp: cells.ComponentId,
+    offset: u64,
+    shift: u32,
+    mask: u32,
+) {
+    e.fields.bind_field(name, comp, FieldKind.ByteU32Bits { offset, shift, mask })
+}
+
+pub fn ScriptEngine.bind_tag(mut e: ScriptEngine, name: str, comp: cells.ComponentId) {
+    e.fields.bind_field(name, comp, FieldKind.Tag)
+}
+
+pub fn ScriptEngine.register_comp_name(mut e: ScriptEngine, name: str, comp: cells.ComponentId) {
+    e.fields.register_comp_name(name, comp)
+}
+
+/// Registers lifecycle observers for `comp` tagged with `0x5053_0000 | comp.raw`.
+/// Duplicate registrations for the same component are ignored.
+pub fn ScriptEngine.watch_component(
+    mut e: ScriptEngine,
+    mut w: cells.World,
+    comp: cells.ComponentId,
+) fails { cells.Error } {
+    if (e.watched_comps.contains(comp.raw)) {
+        return
+    }
+    let tag = OBSERVER_TAG_BASE | comp.raw.to_u64()
+    let kinds: [cells.HookKind; 5] = [
+        cells.HookKind.OnAdd,
+        cells.HookKind.OnChange,
+        cells.HookKind.OnRemove,
+        cells.HookKind.OnEnable,
+        cells.HookKind.OnDisable,
+    ]
+    for kind in kinds {
+        let _ = w.observe(cells.ObserverSpec {
+            kind,
+            component: .Some(comp),
+            tag,
+        })?
+    }
+    e.watched_comps.push(comp.raw)
+}
+
+// =============================================================================
+// Script Registry & Entity Attachment API
+// =============================================================================
+
+pub fn ScriptEngine.register_script(mut e: ScriptEngine, name: str, source: str) -> u32 fails { ScriptError } {
+    let id = e.scripts.len().to_u32()
+    let compiled = compile_source(id, name, source)?
+    e.scripts.push(ScriptEntry {
+        compiled,
+        enabled: true,
+        last_error: "",
+        invocations: 0u64,
+        active_fibers: 0u64,
+    })
+    id
+}
+
+/// Compiles and replaces `slot_id`. On compile error, preserves the previous bytecode and returns `false`.
+pub fn ScriptEngine.upsert_script(mut e: ScriptEngine, slot_id: u32, name: str, source: str) -> bool {
+    let idx = slot_id.to_u64()
+    if (idx >= e.scripts.len()) {
+        return false
+    }
+    let compiled = compile_source(slot_id, name, source) catch {
+        err => {
+            e.scripts[idx].last_error = err.describe()
+            e.stats.errors += 1u64
+            return false
+        },
+    }
+    e.scripts[idx].compiled = compiled
+    e.scripts[idx].last_error = ""
+    true
+}
+
+pub fn ScriptEngine.set_script_enabled(mut e: ScriptEngine, slot_id: u32, enabled: bool) -> bool {
+    let idx = slot_id.to_u64()
+    if (idx >= e.scripts.len()) {
+        return false
+    }
+    e.scripts[idx].enabled = enabled
+    true
+}
+
+pub fn ScriptEngine.is_script_enabled(e: ScriptEngine, slot_id: u32) -> bool {
+    let idx = slot_id.to_u64()
+    if (idx >= e.scripts.len()) {
+        return false
+    }
+    e.scripts[idx].enabled
+}
+
+pub fn ScriptEngine.script_count(e: ScriptEngine) -> u32 {
+    e.scripts.len().to_u32()
+}
+
+pub fn ScriptEngine.script_name(e: ScriptEngine, slot_id: u32) -> str {
+    let idx = slot_id.to_u64()
+    if (idx >= e.scripts.len()) {
+        return ""
+    }
+    e.scripts[idx].compiled.name.clone()
+}
+
+pub fn ScriptEngine.script_source(e: ScriptEngine, slot_id: u32) -> str {
+    let idx = slot_id.to_u64()
+    if (idx >= e.scripts.len()) {
+        return ""
+    }
+    e.scripts[idx].compiled.source.clone()
+}
+
+pub fn ScriptEngine.script_last_error(e: ScriptEngine, slot_id: u32) -> str {
+    let idx = slot_id.to_u64()
+    if (idx >= e.scripts.len()) {
+        return ""
+    }
+    e.scripts[idx].last_error.clone()
+}
+
+pub fn ScriptEngine.script_info(e: ScriptEngine, slot_id: u32) -> Option<ScriptSlotInfo> {
+    let idx = slot_id.to_u64()
+    if (idx >= e.scripts.len()) {
+        return .None
+    }
+    let entry = e.scripts[idx]
+    .Some(ScriptSlotInfo {
+        id: slot_id,
+        name: entry.compiled.name.clone(),
+        enabled: entry.enabled,
+        last_error: entry.last_error.clone(),
+        invocations: entry.invocations,
+        active_fibers: entry.active_fibers,
+    })
+}
+
+/// Attaches `script_id` to `entity` (up to `MAX_ENTITY_SCRIPTS` = 4 scripts per entity).
+/// Runs `onSpawn` immediately if the script is enabled and defines `HOOK_SPAWN`.
+pub fn ScriptEngine.attach(
+    mut e: ScriptEngine,
+    mut w: cells.World,
+    entity: cells.EntityId,
+    script_id: u32,
+) -> bool fails { ScriptError } {
+    let idx = script_id.to_u64()
+    if (idx >= e.scripts.len()) {
+        fail ScriptError.UnknownScript { id: script_id }
+    }
+    if (!w.is_alive(entity)) {
+        fail ScriptError.Ecs { msg: "cannot attach script to dead entity" }
+    }
+    let entries = read_script_refs(w, e.c_script_ref, entity)
+    for pair in entries {
+        if (pair.0 == script_id) {
+            return false
+        }
+    }
+    if (entries.len() >= MAX_ENTITY_SCRIPTS) {
+        fail ScriptError.Ecs { msg: "entity reached MAX_ENTITY_SCRIPTS (4)" }
+    }
+    entries.push((script_id, REF_FLAG_ENABLED))
+    write_script_refs(mut w, e.c_script_ref, entity, entries.view_of()) catch {
+        err => fail ScriptError.Ecs { msg: std.text.show(err) },
+    }
+    if (e.scripts[idx].enabled && e.scripts[idx].compiled.has_hook(HOOK_SPAWN)) {
+        let fidx = e.scripts[idx].compiled.hook_func(HOOK_SLOT_SPAWN)
+        if (fidx >= 0) {
+            run_hook_immediate(mut e, mut w, entity, idx, fidx.to_u32(), [])?
+        }
+    }
+    recompute_active_fibers(mut e, w)
+    true
+}
+
+/// Detaches `script_id` from `entity`. Runs `onDespawn` if enabled and defines `HOOK_DESPAWN`.
+pub fn ScriptEngine.detach(
+    mut e: ScriptEngine,
+    mut w: cells.World,
+    entity: cells.EntityId,
+    script_id: u32,
+) -> bool fails { ScriptError } {
+    if (!w.is_alive(entity)) {
+        return false
+    }
+    let entries = read_script_refs(w, e.c_script_ref, entity)
+    let found_pos: Option<u64> = .None
+    let found_enabled = false
+    for i in 0..entries.len() {
+        if (entries[i].0 == script_id) {
+            found_pos = .Some(i)
+            found_enabled = (entries[i].1 & REF_FLAG_ENABLED) != 0u32
+            break
+        }
+    }
+    let .Some(pos) = found_pos else {
+        return false
+    }
+    let idx = script_id.to_u64()
+    if (found_enabled && idx < e.scripts.len() && e.scripts[idx].enabled && e.scripts[idx].compiled.has_hook(HOOK_DESPAWN)) {
+        let fidx = e.scripts[idx].compiled.hook_func(HOOK_SLOT_DESPAWN)
+        if (fidx >= 0) {
+            run_hook_immediate(mut e, mut w, entity, idx, fidx.to_u32(), [])?
+        }
+    }
+    let remaining: Vec<(u32, u32)> = []
+    for i in 0..entries.len() {
+        if (i != pos) {
+            remaining.push(entries[i])
+        }
+    }
+    if (remaining.is_empty()) {
+        let _ = w.remove_component(entity, e.c_script_ref) catch {
+            err => fail ScriptError.Ecs { msg: std.text.show(err) },
+        }
+    } else {
+        write_script_refs(mut w, e.c_script_ref, entity, remaining.view_of()) catch {
+            err => fail ScriptError.Ecs { msg: std.text.show(err) },
+        }
+    }
+    let fib_bytes = read_blob_copy(w, entity, e.c_script_fiber)
+    if (!fib_bytes.is_empty()) {
+        let fib_sid: Option<u32> = try {
+            let fib = decode_fiber(fib_bytes.view_of())?
+            .Some(fib.script_id)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        let drop_fib = match fib_sid {
+            .Some(fsid) => fsid == script_id,
+            .None => true,
+        }
+        if (drop_fib) {
+            clear_entity_fiber(mut w, e.c_script_fiber, entity)
+        }
+    }
+    recompute_active_fibers(mut e, w)
+    true
+}
+
+pub fn ScriptEngine.set_entity_enabled(
+    e: ScriptEngine,
+    mut w: cells.World,
+    entity: cells.EntityId,
+    script_id: u32,
+    enabled: bool,
+) -> bool fails { ScriptError } {
+    if (!w.is_alive(entity)) {
+        return false
+    }
+    let entries = read_script_refs(w, e.c_script_ref, entity)
+    let updated = for i in 0..entries.len() {
+        if (entries[i].0 == script_id) {
+            let next_flags = if (enabled) {
+                entries[i].1 | REF_FLAG_ENABLED
+            } else {
+                entries[i].1 & ~REF_FLAG_ENABLED
+            }
+            entries[i] = (script_id, next_flags)
+            break true
+        }
+    } else {
+        false
+    }
+    if (!updated) {
+        return false
+    }
+    write_script_refs(mut w, e.c_script_ref, entity, entries.view_of()) catch {
+        err => fail ScriptError.Ecs { msg: std.text.show(err) },
+    }
+    true
+}
+
+pub fn ScriptEngine.has_script(e: ScriptEngine, w: cells.World, entity: cells.EntityId, script_id: u32) -> bool {
+    let entries = read_script_refs(w, e.c_script_ref, entity)
+    for pair in entries {
+        if (pair.0 == script_id) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ScriptEngine.emit_event(mut e: ScriptEngine, topic: str, entity: cells.EntityId, value: f64) {
+    e.event_back.push(ScriptEvent { topic: topic.clone(), entity, value })
+}
+
+pub fn ScriptEngine.recent_logs(e: ScriptEngine) -> [str] from { e } {
+    e.logs.view_of()
+}
+
+pub fn ScriptEngine.clear_logs(mut e: ScriptEngine) {
+    e.logs.clear()
+}
+
+pub fn ScriptEngine.stats(e: ScriptEngine) -> ScriptStats {
+    e.stats
+}
+
+// =============================================================================
+// Deterministic Step Execution Loop
+// =============================================================================
+
+priv fn recompute_active_fibers(mut e: ScriptEngine, w: cells.World) {
+    for entry in mut e.scripts {
+        entry.active_fibers = 0u64
+    }
+    let fiber_entities: Vec<cells.EntityId> = []
+    w.query_for_each_entity(e.q_fibers) { eid => fiber_entities.push(eid) } catch {
+        err => {
+            e.stats.errors += 1u64
+            push_log_entry(mut e, "fiber query error: ${std.text.show(err)}")
+        },
+    }
+    let total: u64 = 0u64
+    for eid in fiber_entities {
+        let bs = read_blob_copy(w, eid, e.c_script_fiber)
+        if (bs.is_empty()) {
+            continue
+        }
+        let fib = decode_fiber(bs.view_of()) catch {
+            err => {
+                e.stats.errors += 1u64
+                push_log_entry(mut e, "fiber decode error: ${err.describe()}")
+                continue
+            },
+        }
+        let idx = fib.script_id.to_u64()
+        if (idx < e.scripts.len()) {
+            e.scripts[idx].active_fibers += 1u64
+        }
+        total += 1u64
+    }
+    e.stats.active_fibers = total
+}
+
+priv fn find_matching_event_value(events: [ScriptEvent], topic: str, entity: cells.EntityId) -> Option<f64> {
+    for i in 0..events.len() {
+        let ev = events[i]
+        if (ev.topic == topic && (ev.entity.is_null() || ev.entity == entity)) {
+            return .Some(ev.value)
+        }
+    }
+    .None
+}
+
+priv fn is_entity_script_enabled(entries: [(u32, u32)], script_id: u32) -> bool {
+    for pair in entries {
+        if (pair.0 == script_id) {
+            return (pair.1 & REF_FLAG_ENABLED) != 0u32
+        }
+    }
+    false
+}
+
+/// Runs one deterministic script simulation step:
+/// 1. Snapshot `entity_by_idx`
+/// 2. Swap `event_back` -> `event_front`
+/// 3. Drain script-owned `World` observer triggers (`onAdd`/`onChange`/`onRemove`/`onEnable`/`onDisable`)
+/// 4. Resume eligible suspended fibers (`WaitTicks` / `WaitEvent`)
+/// 5. Dispatch `onEvent`
+/// 6. Dispatch `onTick` and `onEvery(N)`
+/// 7. Apply deferred `ScriptEffect`s
+/// 8. Persist dirty `ScriptVars` blobs
+/// 9. Recompute per-script and total `active_fibers`
+pub fn ScriptEngine.step(
+    mut e: ScriptEngine,
+    mut w: cells.World,
+    dt: f64,
+    mut out_actions: Vec<PendingHostCall>,
+) -> ScriptStats {
+    // 1. Snapshot entity index mapping for deterministic `ctx.getOf` / `ctx.setOf` / `ctx.despawnOf`.
+    let entity_by_idx = build_entity_by_idx(w)
+
+    // 2. Swap event buffers so events emitted during this tick fire next tick.
+    e.event_front = std.mem.replace(mut e.event_back, [])
+
+    let vars_cache: Map<u64, Map<str, Val>> = Map.new()
+    let dirty_set: Set<u64> = Set.new()
+    let dirty_order: Vec<cells.EntityId> = []
+    let pending_effects: Vec<ScriptEffect> = []
+    let pending_fibers: Vec<(cells.EntityId, FiberSnapshot)> = []
+    let fibers_to_clear: Vec<cells.EntityId> = []
+
+    // 3. Drain observer triggers belonging to watched components.
+    let triggers = w.drain_observer_triggers()
+    for trig in triggers {
+        let expected_tag = OBSERVER_TAG_BASE | trig.event.component.raw.to_u64()
+        if (trig.tag != expected_tag) {
+            continue
+        }
+        let ent = trig.event.entity
+        if (!w.is_alive(ent) || !w.has_component(ent, e.c_script_ref)) {
+            continue
+        }
+        let (hook_bit, hook_slot) = hook_kind_to_script_hook(trig.event.kind)
+        let comp_name = e.fields.comp_name_of(trig.event.component)
+        let refs = read_script_refs(w, e.c_script_ref, ent)
+        for pair in refs {
+            let sid = pair.0
+            let flags = pair.1
+            if ((flags & REF_FLAG_ENABLED) == 0u32) {
+                continue
+            }
+            let sidx = sid.to_u64()
+            if (sidx >= e.scripts.len() || !e.scripts[sidx].enabled) {
+                continue
+            }
+            if (!e.scripts[sidx].compiled.has_hook(hook_bit)) {
+                continue
+            }
+            let fidx = e.scripts[sidx].compiled.hook_func(hook_slot)
+            if (fidx < 0) {
+                continue
+            }
+            let args: Vec<Val> = [Val.Undefined, Val.Str { value: comp_name.clone() }]
+            run_hook_deferred(
+                mut e,
+                w,
+                ent,
+                sidx,
+                fidx.to_u32(),
+                move args,
+                dt,
+                entity_by_idx,
+                mut vars_cache,
+                mut dirty_set,
+                mut dirty_order,
+                mut pending_effects,
+                mut pending_fibers,
+            )
+        }
+    }
+
+    // 4. Resume eligible suspended fibers in deterministic query order.
+    let fiber_entities: Vec<cells.EntityId> = []
+    w.query_for_each_entity(e.q_fibers) { eid => fiber_entities.push(eid) } catch {
+        err => {
+            e.stats.errors += 1u64
+            push_log_entry(mut e, "fiber query error: ${std.text.show(err)}")
+        },
+    }
+    for ent in fiber_entities {
+        let bs = read_blob_copy(w, ent, e.c_script_fiber)
+        if (bs.is_empty()) {
+            fibers_to_clear.push(ent)
+            continue
+        }
+        let fib = decode_fiber(bs.view_of()) catch {
+            err => {
+                e.stats.errors += 1u64
+                push_log_entry(mut e, "fiber decode error: ${err.describe()}")
+                fibers_to_clear.push(ent)
+                continue
+            },
+        }
+        let sidx = fib.script_id.to_u64()
+        if (sidx >= e.scripts.len() || !e.scripts[sidx].enabled) {
+            fibers_to_clear.push(ent)
+            continue
+        }
+        let refs = read_script_refs(w, e.c_script_ref, ent)
+        if (!is_entity_script_enabled(refs.view_of(), fib.script_id)) {
+            fibers_to_clear.push(ent)
+            continue
+        }
+        let fidx_u64 = fib.func_idx.to_u64()
+        if (fidx_u64 >= e.scripts[sidx].compiled.funcs.len()) {
+            fibers_to_clear.push(ent)
+            continue
+        }
+        if (fib.pc.to_u64() > e.scripts[sidx].compiled.funcs[fidx_u64].code.len()) {
+            fibers_to_clear.push(ent)
+            continue
+        }
+        let resume_val: Option<Val> = match fib.wait {
+            WaitKind.Ticks { resume_tick } => {
+                if (w.tick >= resume_tick) {
+                    .Some(Val.Num { value: w.tick.to_f64() })
+                } else {
+                    .None
+                }
+            },
+            WaitKind.Event { topic } => {
+                match find_matching_event_value(e.event_front.view_of(), topic, ent) {
+                    .Some(v) => .Some(Val.Num { value: v }),
+                    .None => .None,
+                }
+            },
+        }
+        let .Some(rv) = resume_val else {
+            continue
+        }
+        let vars = take_cached_vars(w, e.c_script_vars, ent, mut vars_cache)
+        let ctx = VmExecCtx.new(ent, w.tick, dt, e.limits, move vars, clone_entity_map(entity_by_idx))
+        e.stats.invocations += 1u64
+        e.scripts[sidx].invocations += 1u64
+        let outcome = vm_resume_fiber(e.scripts[sidx].compiled, fib, rv, w, e.fields, mut ctx) catch {
+            err => {
+                record_script_error(mut e, sidx, w.tick, err)
+                fibers_to_clear.push(ent)
+                let saved_vars = std.mem.replace(mut ctx.vars, Map.new())
+                put_cached_vars(ent, move saved_vars, ctx.vars_dirty, mut vars_cache, mut dirty_set, mut dirty_order)
+                continue
+            },
+        }
+        match outcome {
+            VmOutcome.Done { value: _, steps } => {
+                e.stats.steps_total += steps.to_u64()
+                fibers_to_clear.push(ent)
+            },
+            VmOutcome.Suspended { fiber: next_fib, steps } => {
+                e.stats.steps_total += steps.to_u64()
+                pending_fibers.push((ent, move next_fib))
+            },
+        }
+        let emitted = std.mem.replace(mut ctx.effects, [])
+        for eff in move emitted {
+            pending_effects.push(move eff)
+        }
+        let saved_vars = std.mem.replace(mut ctx.vars, Map.new())
+        put_cached_vars(ent, move saved_vars, ctx.vars_dirty, mut vars_cache, mut dirty_set, mut dirty_order)
+    }
+
+    // Snapshot all entities carrying script refs once for steps 5 and 6.
+    let ref_entities: Vec<cells.EntityId> = []
+    w.query_for_each_entity(e.q_refs) { eid => ref_entities.push(eid) } catch {
+        err => {
+            e.stats.errors += 1u64
+            push_log_entry(mut e, "script ref query error: ${std.text.show(err)}")
+        },
+    }
+
+    // 5. Dispatch `onEvent` handlers for events in `event_front`.
+    let ev_count = e.event_front.len()
+    for ei in 0..ev_count {
+        let ev_topic = e.event_front[ei].topic.clone()
+        let ev_entity = e.event_front[ei].entity
+        let ev_value = e.event_front[ei].value
+        if (ev_entity.is_null()) {
+            for ent in ref_entities {
+                if (!w.is_alive(ent)) {
+                    continue
+                }
+                let refs = read_script_refs(w, e.c_script_ref, ent)
+                for pair in refs {
+                    let sid = pair.0
+                    let flags = pair.1
+                    if ((flags & REF_FLAG_ENABLED) == 0u32) {
+                        continue
+                    }
+                    let sidx = sid.to_u64()
+                    if (sidx >= e.scripts.len() || !e.scripts[sidx].enabled) {
+                        continue
+                    }
+                    if (!e.scripts[sidx].compiled.has_hook(HOOK_EVENT)) {
+                        continue
+                    }
+                    let fidx = e.scripts[sidx].compiled.hook_func(HOOK_SLOT_EVENT)
+                    if (fidx < 0) {
+                        continue
+                    }
+                    let args: Vec<Val> = [
+                        Val.Undefined,
+                        Val.Str { value: ev_topic.clone() },
+                        Val.Num { value: ev_value },
+                    ]
+                    run_hook_deferred(
+                        mut e,
+                        w,
+                        ent,
+                        sidx,
+                        fidx.to_u32(),
+                        move args,
+                        dt,
+                        entity_by_idx,
+                        mut vars_cache,
+                        mut dirty_set,
+                        mut dirty_order,
+                        mut pending_effects,
+                        mut pending_fibers,
+                    )
+                }
+            }
+        } else {
+            if (!w.is_alive(ev_entity) || !w.has_component(ev_entity, e.c_script_ref)) {
+                continue
+            }
+            let refs = read_script_refs(w, e.c_script_ref, ev_entity)
+            for pair in refs {
+                let sid = pair.0
+                let flags = pair.1
+                if ((flags & REF_FLAG_ENABLED) == 0u32) {
+                    continue
+                }
+                let sidx = sid.to_u64()
+                if (sidx >= e.scripts.len() || !e.scripts[sidx].enabled) {
+                    continue
+                }
+                if (!e.scripts[sidx].compiled.has_hook(HOOK_EVENT)) {
+                    continue
+                }
+                let fidx = e.scripts[sidx].compiled.hook_func(HOOK_SLOT_EVENT)
+                if (fidx < 0) {
+                    continue
+                }
+                let args: Vec<Val> = [
+                    Val.Undefined,
+                    Val.Str { value: ev_topic.clone() },
+                    Val.Num { value: ev_value },
+                ]
+                run_hook_deferred(
+                    mut e,
+                    w,
+                    ev_entity,
+                    sidx,
+                    fidx.to_u32(),
+                    move args,
+                    dt,
+                    entity_by_idx,
+                    mut vars_cache,
+                    mut dirty_set,
+                    mut dirty_order,
+                    mut pending_effects,
+                    mut pending_fibers,
+                )
+            }
+        }
+    }
+
+    // 6. Dispatch `onTick` and `onEvery(N)` in deterministic query order.
+    for ent in ref_entities {
+        if (!w.is_alive(ent)) {
+            continue
+        }
+        let refs = read_script_refs(w, e.c_script_ref, ent)
+        for pair in refs {
+            let sid = pair.0
+            let flags = pair.1
+            if ((flags & REF_FLAG_ENABLED) == 0u32) {
+                continue
+            }
+            let sidx = sid.to_u64()
+            if (sidx >= e.scripts.len() || !e.scripts[sidx].enabled) {
+                continue
+            }
+            if (e.scripts[sidx].compiled.has_hook(HOOK_TICK)) {
+                let fidx = e.scripts[sidx].compiled.hook_func(HOOK_SLOT_TICK)
+                if (fidx >= 0) {
+                    run_hook_deferred(
+                        mut e,
+                        w,
+                        ent,
+                        sidx,
+                        fidx.to_u32(),
+                        [],
+                        dt,
+                        entity_by_idx,
+                        mut vars_cache,
+                        mut dirty_set,
+                        mut dirty_order,
+                        mut pending_effects,
+                        mut pending_fibers,
+                    )
+                }
+            }
+            let interval = e.scripts[sidx].compiled.interval_ticks.to_u64()
+            if (e.scripts[sidx].compiled.has_hook(HOOK_EVERY) && interval > 0u64 && (w.tick % interval) == 0u64) {
+                let fidx = e.scripts[sidx].compiled.hook_func(HOOK_SLOT_EVERY)
+                if (fidx >= 0) {
+                    run_hook_deferred(
+                        mut e,
+                        w,
+                        ent,
+                        sidx,
+                        fidx.to_u32(),
+                        [],
+                        dt,
+                        entity_by_idx,
+                        mut vars_cache,
+                        mut dirty_set,
+                        mut dirty_order,
+                        mut pending_effects,
+                        mut pending_fibers,
+                    )
+                }
+            }
+        }
+    }
+
+    // Apply fiber state transitions before persisting effects & vars.
+    for ent in fibers_to_clear {
+        clear_entity_fiber(mut w, e.c_script_fiber, ent)
+    }
+    for pair in move pending_fibers {
+        let ent = pair.0
+        let fib = pair.1
+        if (w.is_alive(ent)) {
+            save_entity_fiber(mut w, e.c_script_fiber, ent, fib) catch {
+                err => {
+                    e.stats.errors += 1u64
+                    push_log_entry(mut e, "[T${w.tick}] ${std.text.show(err)}")
+                },
+            }
+        }
+    }
+
+    // 7. Apply all collected deferred effects cleanly.
+    for eff in move pending_effects {
+        apply_single_effect(mut e, mut w, move eff, true, mut out_actions)
+    }
+
+    // 8. Persist dirty `ScriptVars` blobs in deterministic order.
+    for ent in dirty_order {
+        if (!w.is_alive(ent)) {
+            continue
+        }
+        if (vars_cache.remove(ent.raw) is .Some(vars)) {
+            save_entity_vars(mut w, e.c_script_vars, ent, vars) catch {
+                err => {
+                    e.stats.errors += 1u64
+                    push_log_entry(mut e, "[T${w.tick}] ${std.text.show(err)}")
+                },
+            }
+        }
+    }
+
+    // 9. Recompute per-script and total active fiber counts.
+    recompute_active_fibers(mut e, w)
+    e.stats
+}

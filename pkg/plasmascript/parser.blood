@@ -1,0 +1,944 @@
+namespace plasmascript
+
+// =============================================================================
+// Flat-Arena AST Representation (Zero Recursive Box<Expr>)
+// =============================================================================
+
+pub const NO_NODE: i32 = -1
+
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    And,
+    Or,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AssignOp {
+    Set,
+    AddSet,
+    SubSet,
+    MulSet,
+    DivSet,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+@derive(Eq, Show)
+pub struct ObjField {
+    pub key: str
+    pub val_expr: i32
+}
+
+pub enum ExprKind {
+    Null,
+    Undef,
+    Bool { value: bool },
+    Num { value: f64 },
+    Str { value: str },
+    Ident { name: str },
+    Unary { op: UnOp, operand: i32 },
+    Binary { op: BinOp, lhs: i32, rhs: i32 },
+    Ternary { cond: i32, then_expr: i32, else_expr: i32 },
+    Assign { op: AssignOp, target: i32, value: i32 },
+    IncDec { target: i32, is_inc: bool, is_prefix: bool },
+    Member { object: i32, prop: str },
+    Index { object: i32, index: i32 },
+    Call { callee: i32, args_start: u64, args_len: u64 },
+    Await { inner: i32 },
+    Array { elems_start: u64, elems_len: u64 },
+    Object { fields_start: u64, fields_len: u64 },
+}
+
+pub struct ExprNode {
+    pub kind: ExprKind
+    pub line: u32
+}
+
+pub enum StmtKind {
+    Block { stmts_start: u64, stmts_len: u64 },
+    VarDecl { name: str, init: i32, is_const: bool },
+    Expr { expr: i32 },
+    If { cond: i32, then_stmt: i32, else_stmt: i32 },
+    While { cond: i32, body: i32 },
+    For { init: i32, cond: i32, update: i32, body: i32 },
+    Break,
+    Continue,
+    Return { value: i32 },
+    Empty,
+}
+
+pub struct StmtNode {
+    pub kind: StmtKind
+    pub line: u32
+}
+
+pub struct FuncDecl {
+    pub name: str
+    pub params: Vec<str>
+    pub body: i32
+    pub is_async: bool
+    pub is_export: bool
+    pub line: u32
+}
+
+pub struct ConstDecl {
+    pub name: str
+    pub init: i32
+    pub is_export: bool
+    pub line: u32
+}
+
+pub struct Program {
+    pub exprs: Vec<ExprNode>
+    pub stmts: Vec<StmtNode>
+    pub expr_ids: Vec<i32>
+    pub stmt_ids: Vec<i32>
+    pub obj_fields: Vec<ObjField>
+    pub funcs: Vec<FuncDecl>
+    pub consts: Vec<ConstDecl>
+    pub top_stmts: Vec<i32>
+}
+
+// =============================================================================
+// Parser State & Arena Helpers
+// =============================================================================
+
+priv struct Parser {
+    priv tokens: Vec<Token>
+    priv pos: u64
+    priv exprs: Vec<ExprNode>
+    priv stmts: Vec<StmtNode>
+    priv expr_ids: Vec<i32>
+    priv stmt_ids: Vec<i32>
+    priv obj_fields: Vec<ObjField>
+    priv funcs: Vec<FuncDecl>
+    priv consts: Vec<ConstDecl>
+    priv top_stmts: Vec<i32>
+}
+
+priv fn peek_kind(p: Parser) -> TokenKind {
+    if (p.pos >= p.tokens.len()) {
+        return TokenKind.Eof
+    }
+    p.tokens[p.pos].kind
+}
+
+priv fn peek_line(p: Parser) -> u32 {
+    if (p.pos >= p.tokens.len()) {
+        let n = p.tokens.len()
+        if (n == 0u64) { return 1u32 }
+        return p.tokens[n - 1u64].line
+    }
+    p.tokens[p.pos].line
+}
+
+priv fn peek_nl_before(p: Parser) -> bool {
+    if (p.pos >= p.tokens.len()) {
+        return true
+    }
+    p.tokens[p.pos].has_newline_before
+}
+
+priv fn peek_lexeme(p: Parser) -> str {
+    if (p.pos >= p.tokens.len()) {
+        return ""
+    }
+    p.tokens[p.pos].lexeme.clone()
+}
+
+priv fn peek_num(p: Parser) -> f64 {
+    if (p.pos >= p.tokens.len()) {
+        return 0.0
+    }
+    p.tokens[p.pos].num_val
+}
+
+priv fn advance(mut p: Parser) {
+    if (p.pos < p.tokens.len()) {
+        p.pos += 1u64
+    }
+}
+
+priv fn match_tok(mut p: Parser, kind: TokenKind) -> bool {
+    if (peek_kind(p) == kind) {
+        advance(mut p)
+        return true
+    }
+    false
+}
+
+priv fn expect_tok(mut p: Parser, kind: TokenKind, what: str) fails { ScriptError } {
+    if (peek_kind(p) == kind) {
+        advance(mut p)
+        return
+    }
+    let got = peek_lexeme(p)
+    let line = peek_line(p)
+    fail ScriptError.Parse {
+        line,
+        msg: "expected $what, got '$got'",
+    }
+}
+
+priv fn expect_ident(mut p: Parser, what: str) -> str fails { ScriptError } {
+    if (peek_kind(p) == TokenKind.Ident) {
+        let name = peek_lexeme(p)
+        advance(mut p)
+        return name
+    }
+    let got = peek_lexeme(p)
+    let line = peek_line(p)
+    fail ScriptError.Parse {
+        line,
+        msg: "expected $what, got '$got'",
+    }
+}
+
+priv fn is_prop_name_token(k: TokenKind) -> bool {
+    match k {
+        TokenKind.Ident => true,
+        TokenKind.KwExport => true,
+        TokenKind.KwAsync => true,
+        TokenKind.KwAwait => true,
+        TokenKind.KwFunction => true,
+        TokenKind.KwLet => true,
+        TokenKind.KwConst => true,
+        TokenKind.KwVar => true,
+        TokenKind.KwIf => true,
+        TokenKind.KwElse => true,
+        TokenKind.KwWhile => true,
+        TokenKind.KwFor => true,
+        TokenKind.KwBreak => true,
+        TokenKind.KwContinue => true,
+        TokenKind.KwReturn => true,
+        TokenKind.KwTrue => true,
+        TokenKind.KwFalse => true,
+        TokenKind.KwNull => true,
+        TokenKind.KwUndefined => true,
+        _ => false,
+    }
+}
+
+priv fn expect_prop_name(mut p: Parser) -> str fails { ScriptError } {
+    let k = peek_kind(p)
+    if (is_prop_name_token(k)) {
+        let name = peek_lexeme(p)
+        advance(mut p)
+        return name
+    }
+    let got = peek_lexeme(p)
+    let line = peek_line(p)
+    fail ScriptError.Parse {
+        line,
+        msg: "expected property name, got '$got'",
+    }
+}
+
+priv fn consume_stmt_end(mut p: Parser) fails { ScriptError } {
+    if (match_tok(mut p, TokenKind.Semicolon)) {
+        return
+    }
+    let k = peek_kind(p)
+    if (k == TokenKind.Eof || k == TokenKind.RBrace || peek_nl_before(p)) {
+        return
+    }
+    let got = peek_lexeme(p)
+    let line = peek_line(p)
+    fail ScriptError.Parse {
+        line,
+        msg: "expected ';' or newline, got '$got'",
+    }
+}
+
+priv fn add_expr(mut p: Parser, kind: ExprKind, line: u32) -> i32 {
+    let idx = p.exprs.len().to_i32()
+    p.exprs.push(ExprNode { kind: kind.clone(), line })
+    idx
+}
+
+priv fn add_stmt(mut p: Parser, kind: StmtKind, line: u32) -> i32 {
+    let idx = p.stmts.len().to_i32()
+    p.stmts.push(StmtNode { kind: kind.clone(), line })
+    idx
+}
+
+priv fn push_expr_ids(mut p: Parser, items: Vec<i32>) -> (u64, u64) {
+    let start = p.expr_ids.len()
+    let len = items.len()
+    for i in 0u64..len {
+        p.expr_ids.push(items[i])
+    }
+    (start, len)
+}
+
+priv fn push_stmt_ids(mut p: Parser, items: Vec<i32>) -> (u64, u64) {
+    let start = p.stmt_ids.len()
+    let len = items.len()
+    for i in 0u64..len {
+        p.stmt_ids.push(items[i])
+    }
+    (start, len)
+}
+
+priv fn push_obj_fields(mut p: Parser, items: Vec<ObjField>) -> (u64, u64) {
+    let start = p.obj_fields.len()
+    let len = items.len()
+    for i in 0u64..len {
+        p.obj_fields.push(ObjField {
+            key: items[i].key.clone(),
+            val_expr: items[i].val_expr,
+        })
+    }
+    (start, len)
+}
+
+priv fn is_assign_target(p: Parser, expr_idx: i32) -> bool {
+    if (expr_idx < 0) {
+        return false
+    }
+    let idx = expr_idx.to_u64()
+    if (idx >= p.exprs.len()) {
+        return false
+    }
+    match p.exprs[idx].kind {
+        ExprKind.Ident { .. } => true,
+        ExprKind.Member { .. } => true,
+        ExprKind.Index { .. } => true,
+        _ => false,
+    }
+}
+
+// =============================================================================
+// Expression Parsing (JS Precedence Hierarchy)
+// =============================================================================
+
+priv fn parse_expr(mut p: Parser) -> i32 fails { ScriptError } {
+    parse_assign(mut p)?
+}
+
+priv fn parse_assign(mut p: Parser) -> i32 fails { ScriptError } {
+    let lhs = parse_ternary(mut p)?
+    let k = peek_kind(p)
+    let op_opt: Option<AssignOp> = match k {
+        TokenKind.Eq => .Some(AssignOp.Set),
+        TokenKind.PlusEq => .Some(AssignOp.AddSet),
+        TokenKind.MinusEq => .Some(AssignOp.SubSet),
+        TokenKind.StarEq => .Some(AssignOp.MulSet),
+        TokenKind.SlashEq => .Some(AssignOp.DivSet),
+        _ => .None,
+    }
+    let .Some(op) = op_opt else {
+        return lhs
+    }
+    let line = peek_line(p)
+    if (!is_assign_target(p, lhs)) {
+        fail ScriptError.Parse {
+            line,
+            msg: "invalid assignment target",
+        }
+    }
+    advance(mut p)
+    let rhs = parse_assign(mut p)?
+    add_expr(mut p, ExprKind.Assign { op, target: lhs, value: rhs }, line)
+}
+
+priv fn parse_ternary(mut p: Parser) -> i32 fails { ScriptError } {
+    let cond = parse_or(mut p)?
+    if (!match_tok(mut p, TokenKind.Question)) {
+        return cond
+    }
+    let line = peek_line(p)
+    let then_expr = parse_assign(mut p)?
+    expect_tok(mut p, TokenKind.Colon, "':'")?
+    let else_expr = parse_assign(mut p)?
+    add_expr(mut p, ExprKind.Ternary { cond, then_expr, else_expr }, line)
+}
+
+priv fn parse_or(mut p: Parser) -> i32 fails { ScriptError } {
+    let lhs: i32 = parse_and(mut p)?
+    while (peek_kind(p) == TokenKind.PipePipe) {
+        let line = peek_line(p)
+        advance(mut p)
+        let rhs = parse_and(mut p)?
+        lhs = add_expr(mut p, ExprKind.Binary { op: BinOp.Or, lhs, rhs }, line)
+    }
+    lhs
+}
+
+priv fn parse_and(mut p: Parser) -> i32 fails { ScriptError } {
+    let lhs: i32 = parse_equality(mut p)?
+    while (peek_kind(p) == TokenKind.AmpAmp) {
+        let line = peek_line(p)
+        advance(mut p)
+        let rhs = parse_equality(mut p)?
+        lhs = add_expr(mut p, ExprKind.Binary { op: BinOp.And, lhs, rhs }, line)
+    }
+    lhs
+}
+
+priv fn parse_equality(mut p: Parser) -> i32 fails { ScriptError } {
+    let lhs: i32 = parse_comparison(mut p)?
+    while (true) {
+        let k = peek_kind(p)
+        let op_opt: Option<BinOp> = match k {
+            TokenKind.EqEq => .Some(BinOp.Eq),
+            TokenKind.EqEqEq => .Some(BinOp.Eq),
+            TokenKind.BangEq => .Some(BinOp.Neq),
+            TokenKind.BangEqEq => .Some(BinOp.Neq),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else {
+            break
+        }
+        let line = peek_line(p)
+        advance(mut p)
+        let rhs = parse_comparison(mut p)?
+        lhs = add_expr(mut p, ExprKind.Binary { op, lhs, rhs }, line)
+    }
+    lhs
+}
+
+priv fn parse_comparison(mut p: Parser) -> i32 fails { ScriptError } {
+    let lhs: i32 = parse_add(mut p)?
+    while (true) {
+        let k = peek_kind(p)
+        let op_opt: Option<BinOp> = match k {
+            TokenKind.Lt => .Some(BinOp.Lt),
+            TokenKind.Lte => .Some(BinOp.Lte),
+            TokenKind.Gt => .Some(BinOp.Gt),
+            TokenKind.Gte => .Some(BinOp.Gte),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else {
+            break
+        }
+        let line = peek_line(p)
+        advance(mut p)
+        let rhs = parse_add(mut p)?
+        lhs = add_expr(mut p, ExprKind.Binary { op, lhs, rhs }, line)
+    }
+    lhs
+}
+
+priv fn parse_add(mut p: Parser) -> i32 fails { ScriptError } {
+    let lhs: i32 = parse_mul(mut p)?
+    while (true) {
+        let k = peek_kind(p)
+        let op_opt: Option<BinOp> = match k {
+            TokenKind.Plus => .Some(BinOp.Add),
+            TokenKind.Minus => .Some(BinOp.Sub),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else {
+            break
+        }
+        let line = peek_line(p)
+        advance(mut p)
+        let rhs = parse_mul(mut p)?
+        lhs = add_expr(mut p, ExprKind.Binary { op, lhs, rhs }, line)
+    }
+    lhs
+}
+
+priv fn parse_mul(mut p: Parser) -> i32 fails { ScriptError } {
+    let lhs: i32 = parse_unary(mut p)?
+    while (true) {
+        let k = peek_kind(p)
+        let op_opt: Option<BinOp> = match k {
+            TokenKind.Star => .Some(BinOp.Mul),
+            TokenKind.Slash => .Some(BinOp.Div),
+            TokenKind.Percent => .Some(BinOp.Mod),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else {
+            break
+        }
+        let line = peek_line(p)
+        advance(mut p)
+        let rhs = parse_unary(mut p)?
+        lhs = add_expr(mut p, ExprKind.Binary { op, lhs, rhs }, line)
+    }
+    lhs
+}
+
+priv fn parse_unary(mut p: Parser) -> i32 fails { ScriptError } {
+    let k = peek_kind(p)
+    let line = peek_line(p)
+    if (k == TokenKind.Bang) {
+        advance(mut p)
+        let operand = parse_unary(mut p)?
+        return add_expr(mut p, ExprKind.Unary { op: UnOp.Not, operand }, line)
+    }
+    if (k == TokenKind.Minus) {
+        advance(mut p)
+        let operand = parse_unary(mut p)?
+        return add_expr(mut p, ExprKind.Unary { op: UnOp.Neg, operand }, line)
+    }
+    if (k == TokenKind.KwAwait) {
+        advance(mut p)
+        let inner = parse_unary(mut p)?
+        return add_expr(mut p, ExprKind.Await { inner }, line)
+    }
+    if (k == TokenKind.PlusPlus || k == TokenKind.MinusMinus) {
+        let is_inc = k == TokenKind.PlusPlus
+        advance(mut p)
+        let target = parse_postfix(mut p)?
+        if (!is_assign_target(p, target)) {
+            fail ScriptError.Parse {
+                line,
+                msg: "invalid increment/decrement target",
+            }
+        }
+        return add_expr(mut p, ExprKind.IncDec { target, is_inc, is_prefix: true }, line)
+    }
+    parse_postfix(mut p)?
+}
+
+priv fn parse_postfix(mut p: Parser) -> i32 fails { ScriptError } {
+    let expr: i32 = parse_primary(mut p)?
+    while (true) {
+        let k = peek_kind(p)
+        let line = peek_line(p)
+        if (k == TokenKind.Dot) {
+            advance(mut p)
+            let prop = expect_prop_name(mut p)?
+            expr = add_expr(mut p, ExprKind.Member { object: expr, prop }, line)
+        } else if (k == TokenKind.LBracket) {
+            advance(mut p)
+            let index = parse_expr(mut p)?
+            expect_tok(mut p, TokenKind.RBracket, "']'")?
+            expr = add_expr(mut p, ExprKind.Index { object: expr, index }, line)
+        } else if (k == TokenKind.LParen) {
+            advance(mut p)
+            let args: Vec<i32> = Vec.new()
+            if (peek_kind(p) != TokenKind.RParen) {
+                while (true) {
+                    let arg = parse_assign(mut p)?
+                    args.push(arg)
+                    if (!match_tok(mut p, TokenKind.Comma)) {
+                        break
+                    }
+                    if (peek_kind(p) == TokenKind.RParen) {
+                        break
+                    }
+                }
+            }
+            expect_tok(mut p, TokenKind.RParen, "')'")?
+            let (args_start, args_len) = push_expr_ids(mut p, args)
+            expr = add_expr(mut p, ExprKind.Call { callee: expr, args_start, args_len }, line)
+        } else if ((k == TokenKind.PlusPlus || k == TokenKind.MinusMinus) && !peek_nl_before(p)) {
+            let is_inc = k == TokenKind.PlusPlus
+            if (!is_assign_target(p, expr)) {
+                fail ScriptError.Parse {
+                    line,
+                    msg: "invalid increment/decrement target",
+                }
+            }
+            advance(mut p)
+            expr = add_expr(mut p, ExprKind.IncDec { target: expr, is_inc, is_prefix: false }, line)
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn parse_primary(mut p: Parser) -> i32 fails { ScriptError } {
+    let k = peek_kind(p)
+    let line = peek_line(p)
+    match k {
+        TokenKind.KwNull => {
+            advance(mut p)
+            add_expr(mut p, ExprKind.Null, line)
+        },
+        TokenKind.KwUndefined => {
+            advance(mut p)
+            add_expr(mut p, ExprKind.Undef, line)
+        },
+        TokenKind.KwTrue => {
+            advance(mut p)
+            add_expr(mut p, ExprKind.Bool { value: true }, line)
+        },
+        TokenKind.KwFalse => {
+            advance(mut p)
+            add_expr(mut p, ExprKind.Bool { value: false }, line)
+        },
+        TokenKind.Num => {
+            let value = peek_num(p)
+            advance(mut p)
+            add_expr(mut p, ExprKind.Num { value }, line)
+        },
+        TokenKind.Str => {
+            let value = peek_lexeme(p)
+            advance(mut p)
+            add_expr(mut p, ExprKind.Str { value }, line)
+        },
+        TokenKind.Ident => {
+            let name = peek_lexeme(p)
+            advance(mut p)
+            add_expr(mut p, ExprKind.Ident { name }, line)
+        },
+        TokenKind.LParen => {
+            advance(mut p)
+            let inner = parse_expr(mut p)?
+            expect_tok(mut p, TokenKind.RParen, "')'")?
+            inner
+        },
+        TokenKind.LBracket => {
+            advance(mut p)
+            let elems: Vec<i32> = Vec.new()
+            if (peek_kind(p) != TokenKind.RBracket) {
+                while (true) {
+                    let elem = parse_assign(mut p)?
+                    elems.push(elem)
+                    if (!match_tok(mut p, TokenKind.Comma)) {
+                        break
+                    }
+                    if (peek_kind(p) == TokenKind.RBracket) {
+                        break
+                    }
+                }
+            }
+            expect_tok(mut p, TokenKind.RBracket, "']'")?
+            let (elems_start, elems_len) = push_expr_ids(mut p, elems)
+            add_expr(mut p, ExprKind.Array { elems_start, elems_len }, line)
+        },
+        TokenKind.LBrace => {
+            advance(mut p)
+            let fields: Vec<ObjField> = Vec.new()
+            if (peek_kind(p) != TokenKind.RBrace) {
+                while (true) {
+                    let fk = peek_kind(p)
+                    let key_line = peek_line(p)
+                    let key: str = if (fk == TokenKind.Str || fk == TokenKind.Num) {
+                        let s = peek_lexeme(p)
+                        advance(mut p)
+                        s
+                    } else {
+                        expect_prop_name(mut p)?
+                    }
+                    if (match_tok(mut p, TokenKind.Colon)) {
+                        let val_expr = parse_assign(mut p)?
+                        fields.push(ObjField { key, val_expr })
+                    } else if (fk == TokenKind.Ident) {
+                        let val_expr = add_expr(mut p, ExprKind.Ident { name: key.clone() }, key_line)
+                        fields.push(ObjField { key, val_expr })
+                    } else {
+                        fail ScriptError.Parse {
+                            line: key_line,
+                            msg: "expected ':' after object key '$key'",
+                        }
+                    }
+                    if (!match_tok(mut p, TokenKind.Comma)) {
+                        break
+                    }
+                    if (peek_kind(p) == TokenKind.RBrace) {
+                        break
+                    }
+                }
+            }
+            expect_tok(mut p, TokenKind.RBrace, "'}'")?
+            let (fields_start, fields_len) = push_obj_fields(mut p, fields)
+            add_expr(mut p, ExprKind.Object { fields_start, fields_len }, line)
+        },
+        _ => {
+            let got = peek_lexeme(p)
+            fail ScriptError.Parse {
+                line,
+                msg: "unexpected token '$got' in expression",
+            }
+        },
+    }
+}
+
+// =============================================================================
+// Statement & Declaration Parsing
+// =============================================================================
+
+priv fn parse_block(mut p: Parser) -> i32 fails { ScriptError } {
+    let line = peek_line(p)
+    expect_tok(mut p, TokenKind.LBrace, "'{'")?
+    let items: Vec<i32> = Vec.new()
+    while (peek_kind(p) != TokenKind.RBrace && peek_kind(p) != TokenKind.Eof) {
+        let s = parse_stmt(mut p)?
+        items.push(s)
+    }
+    expect_tok(mut p, TokenKind.RBrace, "'}'")?
+    let (stmts_start, stmts_len) = push_stmt_ids(mut p, items)
+    add_stmt(mut p, StmtKind.Block { stmts_start, stmts_len }, line)
+}
+
+priv fn parse_var_decl(mut p: Parser, is_const: bool, require_end: bool) -> (i32, str, i32, u32) fails { ScriptError } {
+    let line = peek_line(p)
+    let name = expect_ident(mut p, "variable name")?
+    let init: i32 = if (match_tok(mut p, TokenKind.Eq)) {
+        parse_assign(mut p)?
+    } else if (is_const) {
+        fail ScriptError.Parse {
+            line,
+            msg: "const '$name' requires an initializer",
+        }
+    } else {
+        NO_NODE
+    }
+    if (require_end) {
+        consume_stmt_end(mut p)?
+    }
+    let idx = add_stmt(mut p, StmtKind.VarDecl { name: name.clone(), init, is_const }, line)
+    (idx, name, init, line)
+}
+
+priv fn parse_stmt(mut p: Parser) -> i32 fails { ScriptError } {
+    let k = peek_kind(p)
+    let line = peek_line(p)
+    match k {
+        TokenKind.Semicolon => {
+            advance(mut p)
+            add_stmt(mut p, StmtKind.Empty, line)
+        },
+        TokenKind.LBrace => parse_block(mut p)?,
+        TokenKind.KwLet => {
+            advance(mut p)
+            let (idx, _, _, _) = parse_var_decl(mut p, false, true)?
+            idx
+        },
+        TokenKind.KwVar => {
+            advance(mut p)
+            let (idx, _, _, _) = parse_var_decl(mut p, false, true)?
+            idx
+        },
+        TokenKind.KwConst => {
+            advance(mut p)
+            let (idx, _, _, _) = parse_var_decl(mut p, true, true)?
+            idx
+        },
+        TokenKind.KwIf => {
+            advance(mut p)
+            expect_tok(mut p, TokenKind.LParen, "'('")?
+            let cond = parse_expr(mut p)?
+            expect_tok(mut p, TokenKind.RParen, "')'")?
+            let then_stmt = parse_stmt(mut p)?
+            let else_stmt: i32 = if (match_tok(mut p, TokenKind.KwElse)) {
+                parse_stmt(mut p)?
+            } else {
+                NO_NODE
+            }
+            add_stmt(mut p, StmtKind.If { cond, then_stmt, else_stmt }, line)
+        },
+        TokenKind.KwWhile => {
+            advance(mut p)
+            expect_tok(mut p, TokenKind.LParen, "'('")?
+            let cond = parse_expr(mut p)?
+            expect_tok(mut p, TokenKind.RParen, "')'")?
+            let body = parse_stmt(mut p)?
+            add_stmt(mut p, StmtKind.While { cond, body }, line)
+        },
+        TokenKind.KwFor => {
+            advance(mut p)
+            expect_tok(mut p, TokenKind.LParen, "'('")?
+            let init: i32 = match peek_kind(p) {
+                TokenKind.Semicolon => {
+                    advance(mut p)
+                    NO_NODE
+                },
+                TokenKind.KwLet => {
+                    advance(mut p)
+                    let (idx, _, _, _) = parse_var_decl(mut p, false, false)?
+                    expect_tok(mut p, TokenKind.Semicolon, "';'")?
+                    idx
+                },
+                TokenKind.KwVar => {
+                    advance(mut p)
+                    let (idx, _, _, _) = parse_var_decl(mut p, false, false)?
+                    expect_tok(mut p, TokenKind.Semicolon, "';'")?
+                    idx
+                },
+                TokenKind.KwConst => {
+                    advance(mut p)
+                    let (idx, _, _, _) = parse_var_decl(mut p, true, false)?
+                    expect_tok(mut p, TokenKind.Semicolon, "';'")?
+                    idx
+                },
+                _ => {
+                    let e_line = peek_line(p)
+                    let e = parse_expr(mut p)?
+                    expect_tok(mut p, TokenKind.Semicolon, "';'")?
+                    add_stmt(mut p, StmtKind.Expr { expr: e }, e_line)
+                },
+            }
+            let cond: i32 = if (peek_kind(p) == TokenKind.Semicolon) {
+                advance(mut p)
+                NO_NODE
+            } else {
+                let c = parse_expr(mut p)?
+                expect_tok(mut p, TokenKind.Semicolon, "';'")?
+                c
+            }
+            let update: i32 = if (peek_kind(p) == TokenKind.RParen) {
+                NO_NODE
+            } else {
+                parse_expr(mut p)?
+            }
+            expect_tok(mut p, TokenKind.RParen, "')'")?
+            let body = parse_stmt(mut p)?
+            add_stmt(mut p, StmtKind.For { init, cond, update, body }, line)
+        },
+        TokenKind.KwBreak => {
+            advance(mut p)
+            consume_stmt_end(mut p)?
+            add_stmt(mut p, StmtKind.Break, line)
+        },
+        TokenKind.KwContinue => {
+            advance(mut p)
+            consume_stmt_end(mut p)?
+            add_stmt(mut p, StmtKind.Continue, line)
+        },
+        TokenKind.KwReturn => {
+            advance(mut p)
+            let nk = peek_kind(p)
+            let value: i32 = if (
+                nk == TokenKind.Semicolon ||
+                nk == TokenKind.RBrace ||
+                nk == TokenKind.Eof ||
+                peek_nl_before(p)
+            ) {
+                NO_NODE
+            } else {
+                parse_expr(mut p)?
+            }
+            consume_stmt_end(mut p)?
+            add_stmt(mut p, StmtKind.Return { value }, line)
+        },
+        TokenKind.KwFunction => fail ScriptError.Parse {
+            line,
+            msg: "nested function declarations are not supported",
+        },
+        TokenKind.KwExport => fail ScriptError.Parse {
+            line,
+            msg: "'export' is only allowed at top level",
+        },
+        _ => {
+            let expr = parse_expr(mut p)?
+            consume_stmt_end(mut p)?
+            add_stmt(mut p, StmtKind.Expr { expr }, line)
+        },
+    }
+}
+
+priv fn parse_func_decl(mut p: Parser, is_export: bool, is_async: bool) -> FuncDecl fails { ScriptError } {
+    let line = peek_line(p)
+    expect_tok(mut p, TokenKind.KwFunction, "'function'")?
+    let name = expect_ident(mut p, "function name")?
+    expect_tok(mut p, TokenKind.LParen, "'('")?
+    let params: Vec<str> = Vec.new()
+    if (peek_kind(p) != TokenKind.RParen) {
+        while (true) {
+            let pname = expect_ident(mut p, "parameter name")?
+            params.push(pname)
+            if (!match_tok(mut p, TokenKind.Comma)) {
+                break
+            }
+            if (peek_kind(p) == TokenKind.RParen) {
+                break
+            }
+        }
+    }
+    expect_tok(mut p, TokenKind.RParen, "')'")?
+    let body = parse_block(mut p)?
+    FuncDecl {
+        name,
+        params,
+        body,
+        is_async,
+        is_export,
+        line,
+    }
+}
+
+// =============================================================================
+// Public Parser Entry Point
+// =============================================================================
+
+/// Parses a flat token stream into a flat-arena PlasmaScript `Program`.
+pub fn parse_tokens(tokens: Vec<Token>) -> Program fails { ScriptError } {
+    let p = Parser {
+        tokens: tokens.clone(),
+        pos: 0u64,
+        exprs: Vec.new(),
+        stmts: Vec.new(),
+        expr_ids: Vec.new(),
+        stmt_ids: Vec.new(),
+        obj_fields: Vec.new(),
+        funcs: Vec.new(),
+        consts: Vec.new(),
+        top_stmts: Vec.new(),
+    }
+
+    while (peek_kind(p) != TokenKind.Eof) {
+        let k = peek_kind(p)
+        if (k == TokenKind.KwExport) {
+            advance(mut p)
+            let nk = peek_kind(p)
+            if (nk == TokenKind.KwAsync) {
+                advance(mut p)
+                let f = parse_func_decl(mut p, true, true)?
+                p.funcs.push(f)
+            } else if (nk == TokenKind.KwFunction) {
+                let f = parse_func_decl(mut p, true, false)?
+                p.funcs.push(f)
+            } else if (nk == TokenKind.KwConst) {
+                advance(mut p)
+                let (stmt_idx, name, init, line) = parse_var_decl(mut p, true, true)?
+                p.consts.push(ConstDecl { name, init, is_export: true, line })
+                p.top_stmts.push(stmt_idx)
+            } else {
+                let line = peek_line(p)
+                fail ScriptError.Parse {
+                    line,
+                    msg: "expected 'function', 'async function', or 'const' after 'export'",
+                }
+            }
+        } else if (k == TokenKind.KwAsync) {
+            advance(mut p)
+            let f = parse_func_decl(mut p, false, true)?
+            p.funcs.push(f)
+        } else if (k == TokenKind.KwFunction) {
+            let f = parse_func_decl(mut p, false, false)?
+            p.funcs.push(f)
+        } else if (k == TokenKind.KwConst) {
+            advance(mut p)
+            let (stmt_idx, name, init, line) = parse_var_decl(mut p, true, true)?
+            p.consts.push(ConstDecl { name, init, is_export: false, line })
+            p.top_stmts.push(stmt_idx)
+        } else {
+            let s = parse_stmt(mut p)?
+            p.top_stmts.push(s)
+        }
+    }
+
+    Program {
+        exprs: p.exprs,
+        stmts: p.stmts,
+        expr_ids: p.expr_ids,
+        stmt_ids: p.stmt_ids,
+        obj_fields: p.obj_fields,
+        funcs: p.funcs,
+        consts: p.consts,
+        top_stmts: p.top_stmts,
+    }
+}

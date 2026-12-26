@@ -912,3 +912,317 @@ test "lobes breathe independently, resting O2 stays below 100%, and TOOL_BREATH 
     assert sim.apply_tool(TOOL_BREATH, lx0, ly0)? == TOOL_RES_OK
     assert sim.apply_tool(TOOL_BREATH, bx0, by0)? == TOOL_RES_OK
 }
+
+priv fn force_lobe_hypoxia_death(mut sim: BloodSim, target_lobe: u8, blood_vol: f32) fails { cells.Error } {
+    let lobe_list: Vec<cells.EntityId> = []
+    sim.w.query_for_each_entity(sim.q_lobes) { eid => lobe_list.push(eid) }?
+    for le in lobe_list {
+        let bs = sim.w.get_bytes(le, sim.c_meta)?
+        if (bs[1] == target_lobe) {
+            let aux = std.bytes.load_u32_le(bs, 4u64)
+            let new_aux = (aux & 0xFF00_FFFFu32) | (DEATH_HYPOXIA.to_u32() << 16u32)
+            let nb: [u8; 8] = [
+                bs[0], bs[1], bs[2], bs[3],
+                (new_aux & 0xFFu32).to_u8(),
+                ((new_aux >> 8u32) & 0xFFu32).to_u8(),
+                ((new_aux >> 16u32) & 0xFFu32).to_u8(),
+                ((new_aux >> 24u32) & 0xFFu32).to_u8(),
+            ]
+            sim.w.set_bytes(le, sim.c_meta, nb)?
+            sim.w.set_floats(le, sim.c_phys, [0.1, blood_vol, 0.0, 0.0])?
+            sim.w.set_floats(le, sim.c_vitals, [0.0, 32.5, 0.0, 0.0])?
+        }
+    }
+}
+
+test "plasmascript Pain Hyperventilation accelerates breathing and gasps on multiple cuts" {
+    let sim = BloodSim.new(0xD3F1_B001u64, 2u32)?
+    assert sim.script_count() == 4u32
+    let status0 = sim.script_status_json()
+    assert status0.contains("\"Vocal Cries\"")
+    assert status0.contains("\"id\":0,\"name\":\"Vocal Cries\",\"enabled\":true")
+    assert status0.contains("\"Pain Hyperventilation\"")
+    assert status0.contains("\"id\":1,\"name\":\"Pain Hyperventilation\",\"enabled\":true")
+    assert sim.script_read_source(1u32).contains("lobe.breath_rate")
+
+    // Slice multiple cuts across the fused lobes to trigger pain shock.
+    assert sim.apply_cut_segment(460.0, 320.0, 790.0, 440.0)?
+    assert sim.apply_cut_segment(460.0, 420.0, 790.0, 340.0)?
+    sim.step()?
+    sim.step()?
+
+    let shock_status = sim.script_status_json()
+    assert shock_status.contains("Pain shock")
+    assert shock_status.contains("\"activeFibers\":")
+
+    // Verify at least one lobe received elevated breath_rate multiplier >= 2.0.
+    let lobe_list: Vec<cells.EntityId> = []
+    sim.w.query_for_each_entity(sim.q_lobes) { eid => lobe_list.push(eid) }?
+    let max_rate: f32 = 0.0
+    for le in lobe_list {
+        let r = sim.w.get_float_lane(le, sim.c_lobe_fx, 2u64)?
+        if (r > max_rate) { max_rate = r }
+    }
+    assert max_rate >= 2.0
+
+    // Advance past the 14-tick coroutine delay so gasp fires cleanly.
+    for _ in 0..18 {
+        sim.step()?
+    }
+    assert sim.script_status_json().contains("Pain shock")
+}
+
+test "plasmascript live upsert, Panic Adrenaline event hook, reset persistence, and WASM FFI" {
+    let sim = BloodSim.new(0x5C21_9701u64, 1u32)?
+    let orig_src = sim.script_read_source(2u32)
+    assert orig_src.contains("adrenaline")
+
+    // Enable Panic Adrenaline (slot 2) and slice a cut -> onEvent("cut") fires adrenaline + log.
+    assert sim.script_set_enabled(2u32, true)
+    assert sim.apply_cut_segment(560.0, 330.0, 720.0, 430.0)?
+    for _ in 0..3 {
+        sim.step()?
+    }
+    assert sim.script_status_json().contains("Fight-or-flight on cut")
+
+    // Invalid script returns false, preserves previous source, and records error in status JSON.
+    assert !sim.script_upsert(2u32, true, "export function onTick(ctx) { if ( }")
+    assert sim.script_read_source(2u32) == orig_src
+    let err_status = sim.script_status_json()
+    assert !err_status.contains("\"id\":2,\"name\":\"Panic Adrenaline\",\"enabled\":true,\"error\":\"\"")
+
+    // Valid custom script replaces slot 2, clears error, and executes on next tick.
+    let custom_src = """
+export function onTick(ctx) {
+  if (ctx.varGet("ran", 0) == 0) {
+    ctx.varSet("ran", 1)
+    ctx.log("custom-ok")
+  }
+}
+"""
+    assert sim.script_upsert(2u32, true, custom_src)
+    for _ in 0..2 {
+        sim.step()?
+    }
+    let ok_status = sim.script_status_json()
+    assert ok_status.contains("custom-ok")
+    assert ok_status.contains("\"id\":2,\"name\":\"Panic Adrenaline\",\"enabled\":true,\"error\":\"\"")
+
+    // Reset preserves custom script source and enabled state across world rebuild.
+    sim.reset(2u32)?
+    assert sim.creature_count() == 2u32
+    assert sim.script_read_source(2u32).contains("custom-ok")
+    assert sim.script_status_json().contains("\"enabled\":true")
+
+    // WASM FFI script bridge smoke check.
+    let h = bloodstream_open(0x5C21_9702u64, 1u32)
+    assert h != 0u64
+    assert bloodstream_script_count(h) == 4u32
+    let empty_buf: [u8; 0] = []
+    let need_src = bloodstream_script_read_source(h, 0u32, mut empty_buf)
+    assert need_src > 0u32
+    let src_buf: Vec<u8> = Vec.with_capacity(need_src.to_u64())
+    for _ in 0..need_src.to_u64() {
+        src_buf.push(0u8)
+    }
+    assert bloodstream_script_read_source(h, 0u32, mut src_buf.items.slice_mut(0u64, need_src.to_u64())) == need_src
+    assert bloodstream_script_set_enabled(h, 2u32, 1u32) == 1u32
+    let bad_bytes = std.bytes.of_str("function (")
+    assert bloodstream_script_upsert(h, 2u32, 1u32, bad_bytes.view_of()) == 0u32
+    let good_bytes = std.bytes.of_str(custom_src)
+    assert bloodstream_script_upsert(h, 2u32, 1u32, good_bytes.view_of()) == 1u32
+    let need_status = bloodstream_script_read_status(h, mut empty_buf)
+    assert need_status > 0u32
+    let st_buf: Vec<u8> = Vec.with_capacity(need_status.to_u64())
+    for _ in 0..need_status.to_u64() {
+        st_buf.push(0u8)
+    }
+    assert bloodstream_script_read_status(h, mut st_buf.items.slice_mut(0u64, need_status.to_u64())) == need_status
+    assert bloodstream_close(h) == 1u32
+}
+
+test "plasmascript Vocal Cries emits parameterized ECS audio cues and responds to live script control" {
+    let sim = BloodSim.new(0xA0D1_0001u64, 2u32)?
+    assert sim.script_count() == 4u32
+    assert sim.script_read_source(0u32).contains("scream")
+
+    // Drain any initial silence.
+    assert sim.peek_audio_cue_len() == 0u32
+
+    // Cutting emits a parameterized AUDIO_CUE_SCREAM cue via slot 0.
+    assert sim.apply_cut_segment(560.0, 330.0, 720.0, 430.0)?
+    sim.step()?
+    let cues = sim.drain_audio_cues()
+    assert cues.len() >= AUDIO_CUE_STRIDE
+    assert (cues.len() % AUDIO_CUE_STRIDE) == 0u64
+    assert cues[0] == AUDIO_CUE_SCREAM
+    assert cues[3] > 0.5
+    assert sim.peek_audio_cue_len() == 0u32
+
+    // Disabling slot 0 silences new vocal cues completely.
+    assert sim.script_set_enabled(0u32, false)
+    assert sim.script_set_enabled(1u32, false)
+    assert sim.apply_cut_segment(460.0, 330.0, 620.0, 430.0)?
+    sim.step()?
+    assert sim.peek_audio_cue_len() == 0u32
+
+    // Live script override changes emitted pitch multiplier immediately via c_vocal + action arg1.
+    let high_pitch_src = """
+export function onEvent(ctx, topic, val) {
+  if (topic == "cut") {
+    ctx.set("lobe.voice_pitch", 1.5)
+    ctx.call("scream", ctx.self, 1.2, 1.3)
+  }
+}
+"""
+    assert sim.script_upsert(0u32, true, high_pitch_src)
+    assert sim.apply_cut_segment(520.0, 350.0, 680.0, 420.0)?
+    sim.step()?
+    let hi_cues = sim.drain_audio_cues()
+    assert hi_cues.len() >= AUDIO_CUE_STRIDE
+    assert hi_cues[0] == AUDIO_CUE_SCREAM
+    assert hi_cues[3] > 1.8
+
+    // WASM FFI audio cue length-query and drain smoke test.
+    let h = bloodstream_open(0xA0D1_0002u64, 1u32)
+    assert h != 0u64
+    assert bloodstream_apply_cut_segment(h, 560.0, 330.0, 720.0, 430.0) == 1u32
+    assert bloodstream_step(h, 1u32) == 1u32
+    let empty_f32: [f32; 0] = []
+    let need = bloodstream_drain_audio_cues(h, mut empty_f32)
+    assert need >= AUDIO_CUE_STRIDE.to_u32()
+    assert (need.to_u64() % AUDIO_CUE_STRIDE) == 0u64
+    let out_buf: Vec<f32> = Vec.with_capacity(need.to_u64())
+    for _ in 0..need.to_u64() {
+        out_buf.push(0.0)
+    }
+    let copied = bloodstream_drain_audio_cues(h, mut out_buf.items.slice_mut(0u64, need.to_u64()))
+    assert copied == need
+    assert out_buf[0] == AUDIO_CUE_SCREAM
+    assert bloodstream_drain_audio_cues(h, mut empty_f32) == 0u32
+    assert bloodstream_close(h) == 1u32
+}
+
+test "plasmascript fiber and vars rewind cleanly with rewind_to_index" {
+    let sim = BloodSim.new(0x2E71_4D01u64, 2u32)?
+    assert sim.script_set_enabled(0u32, false)
+    assert sim.script_set_enabled(1u32, false)
+    force_lobe_hypoxia_death(mut sim, 0u8, 0.72)?
+
+    let auto_defib = """
+export async function onTick(ctx) {
+  let armed_until = ctx.varGet("defib_armed_until", 0)
+  if (ctx.get("lobe.dead") > 0 && ctx.get("lobe.vol") >= 0.28 && ctx.tick >= armed_until) {
+    ctx.varSet("defib_armed_until", ctx.tick + 25)
+    ctx.log("Auto-Defib armed")
+    await ctx.waitTicks(20)
+    ctx.varSet("defib_armed_until", ctx.tick + 2)
+    if (ctx.get("lobe.dead") > 0) {
+      ctx.call("defib", ctx.self, 0)
+    }
+  }
+}
+"""
+    assert sim.script_upsert(1u32, false, auto_defib)
+
+    // BloodSim.new starts at tick 1 -> 10 steps reaches tick 11 (snapshot 1 captured at tick 10).
+    for _ in 0..10 {
+        sim.step()?
+    }
+    assert sim.telemetry()?.dead_lobes == 1u32
+
+    // Enable Auto-Defib and step 1 tick (tick 12 -> fiber armed, resume_tick = 32).
+    assert sim.script_set_enabled(1u32, true)
+    sim.step()?
+    assert sim.script_status_json().contains("\"activeFibers\":1")
+
+    // Step 18 more ticks to tick 30 (snapshot 3): lobe 0 is still dead with 2 ticks left on fiber.
+    for _ in 0..18 {
+        sim.step()?
+    }
+    assert sim.tick() == 30u64
+    assert sim.telemetry()?.dead_lobes == 1u32
+
+    // Step 5 more ticks (tick 35): Auto-Defib fires at tick 32 and revives lobe 0.
+    for _ in 0..5 {
+        sim.step()?
+    }
+    assert sim.telemetry()?.dead_lobes == 0u32
+    assert sim.telemetry()?.alive_lobes == 2u32
+
+    // Rewind to snapshot 3 (tick 30): dead lobe AND armed fiber are restored.
+    assert sim.rewind_to_index(3u64)?
+    assert sim.tick() == 30u64
+    assert sim.telemetry()?.dead_lobes == 1u32
+
+    // Advancing 5 ticks again deterministically re-fires the rewound fiber and revives lobe 0.
+    for _ in 0..5 {
+        sim.step()?
+    }
+    assert sim.telemetry()?.dead_lobes == 0u32
+    assert sim.telemetry()?.alive_lobes == 2u32
+
+    // Rewind to initial snapshot 0 restores both lobes alive cleanly.
+    assert sim.rewind_to_index(0u64)?
+    assert sim.telemetry()?.dead_lobes == 0u32
+    assert sim.telemetry()?.alive_lobes == 2u32
+}
+
+test "cuts drive lobe vocal distress into crying and screaming mouth expressions" {
+    let sim = BloodSim.new(0x5C2E_A301u64, 2u32)?
+    for _ in 0..20 {
+        sim.step()?
+    }
+
+    let p_calm = RenderPlanes.new()
+    sim.pack_planes(mut p_calm)?
+    let oi: u64 = 0u64
+    let calm_max_distress: f32 = 0.0
+    while (oi < p_calm.organs.len()) {
+        if (p_calm.organs[oi + 3u64] == KIND_MOUTH.to_f32()) {
+            let d = p_calm.organs[oi + 7u64]
+            if (d > calm_max_distress) { calm_max_distress = d }
+        }
+        oi += ORGAN_STRIDE
+    }
+    assert calm_max_distress < 0.25
+
+    // Slice multiple cuts across the body to trigger immediate scream spike + sustained crying
+    assert sim.apply_cut_segment(460.0, 320.0, 790.0, 440.0)?
+    assert sim.apply_cut_segment(460.0, 420.0, 790.0, 340.0)?
+    sim.step()?
+
+    let p_scream = RenderPlanes.new()
+    sim.pack_planes(mut p_scream)?
+    let max_scream: f32 = 0.0
+    let max_open: f32 = 0.0
+    let si: u64 = 0u64
+    while (si < p_scream.organs.len()) {
+        if (p_scream.organs[si + 3u64] == KIND_MOUTH.to_f32()) {
+            let d = p_scream.organs[si + 7u64]
+            let op = p_scream.organs[si + 8u64]
+            if (d > max_scream) { max_scream = d }
+            if (op > max_open) { max_open = op }
+        }
+        si += ORGAN_STRIDE
+    }
+    assert max_scream >= 0.72
+    assert max_open >= 0.70
+
+    // Let acute pain spike decay; multi-cut lobe must remain crying (>= 0.45)
+    for _ in 0..85 {
+        sim.step()?
+    }
+    let p_cry = RenderPlanes.new()
+    sim.pack_planes(mut p_cry)?
+    let max_cry: f32 = 0.0
+    let ci: u64 = 0u64
+    while (ci < p_cry.organs.len()) {
+        if (p_cry.organs[ci + 3u64] == KIND_MOUTH.to_f32()) {
+            let d = p_cry.organs[ci + 7u64]
+            if (d > max_cry) { max_cry = d }
+        }
+        ci += ORGAN_STRIDE
+    }
+    assert max_cry >= 0.45
+}

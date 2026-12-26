@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-  <title>Bloodstream — cells ECS</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23160408'/%3E%3Ccircle cx='16' cy='16' r='10' fill='%23ff3547'/%3E%3Ccircle cx='13' cy='13' r='4' fill='%23ff8a8a' opacity='0.55'/%3E%3C/svg%3E">
+  <title>Cells — Pure-Blood Entity Component System</title>
+  <link rel="icon" type="image/svg+xml" href="./logo.svg">
   <style>
     :root {
       --bg-void: #050102;
@@ -25,59 +25,379 @@
       --plum: #a45193;
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
       --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --debug-h: 280px;
     }
 
     *, *::before, *::after {
       box-sizing: border-box;
     }
 
-    html, body {
+    html {
       margin: 0;
       padding: 0;
-      width: 100vw;
-      height: 100vh;
-      height: 100dvh;
-      overflow: hidden;
       background: var(--bg-void);
-      color: var(--text-main);
-      font-family: var(--sans);
-      user-select: none;
-      -webkit-user-select: none;
-      -webkit-font-smoothing: antialiased;
-      overscroll-behavior: none;
+      scroll-behavior: smooth;
     }
 
     body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      min-height: 100vh;
+      min-height: 100dvh;
+      overflow-x: hidden;
+      overflow-y: auto;
       display: flex;
       flex-direction: column;
+      background:
+        radial-gradient(ellipse 75% 42% at 50% -6%, rgba(112, 16, 26, 0.28), transparent 70%),
+        var(--bg-void);
+      color: var(--text-main);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+      overscroll-behavior-y: none;
+    }
+
+    body.debug-open {
+      padding-bottom: var(--debug-h, 280px);
+    }
+
+    body.demo-fullscreen {
+      overflow: hidden;
+    }
+
+    body.demo-fullscreen #site-nav,
+    body.demo-fullscreen #hero,
+    body.demo-fullscreen #demo-intro,
+    body.demo-fullscreen #site-footer {
+      display: none;
+    }
+
+    /* Top Site Navigation */
+    #site-nav {
+      width: 100%;
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 16px 24px 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .nav-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      color: var(--text-main);
+      text-decoration: none;
+      flex: 0 0 auto;
+    }
+
+    .nav-brand img {
+      width: 24px;
+      height: 24px;
+      display: block;
+    }
+
+    .nav-name {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #fff4f1;
+    }
+
+    .nav-pill {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      color: var(--text-dim);
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(255, 112, 102, 0.08);
+      border: 1px solid rgba(255, 112, 102, 0.22);
+      white-space: nowrap;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      font-size: 13px;
+    }
+
+    .nav-links a {
+      color: var(--text-dim);
+      text-decoration: none;
+      font-weight: 500;
+      transition: color 120ms ease;
+    }
+
+    .nav-links a:hover {
+      color: #fff4f1;
+    }
+
+    .nav-disabled {
+      color: var(--text-faint);
+      cursor: default;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .nav-soon {
+      font-family: var(--mono);
+      font-size: 9px;
+      line-height: 1;
+      padding: 2px 5px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 112, 102, 0.18);
+      color: var(--text-faint);
+      letter-spacing: 0.03em;
+    }
+
+    #site-footer {
+      width: 100%;
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 18px 24px 26px;
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.02em;
+      color: var(--text-faint);
+      text-align: center;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    #site-footer a {
+      color: inherit;
+      text-decoration: none;
+      transition: color 120ms ease;
+    }
+
+    #site-footer a:hover {
+      color: var(--text-dim);
+    }
+
+    /* Generous Left-Aligned Editorial Hero */
+    #hero {
+      width: 100%;
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: clamp(72px, 11vw, 132px) 24px clamp(56px, 8.5vw, 104px);
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      text-align: left;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .hero-lockup {
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      gap: 18px;
+      margin-bottom: 18px;
+    }
+
+    .hero-lockup img {
+      width: 64px;
+      height: 64px;
+      display: block;
+      flex: 0 0 auto;
+    }
+
+    .hero-title {
+      margin: 0;
+      font-size: clamp(48px, 6vw, 74px);
+      font-weight: 700;
+      letter-spacing: -0.045em;
+      line-height: 1;
+      color: #fff4f1;
+    }
+
+    .hero-lead {
+      margin: 0;
+      max-width: 48ch;
+      font-size: clamp(19px, 2.2vw, 24px);
+      font-weight: 450;
+      letter-spacing: -0.015em;
+      line-height: 1.4;
+      color: #cfb5b0;
+    }
+
+    /* Frameless Demo Intro (same open ground as page) */
+    #demo-intro {
+      width: 100%;
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 0 24px 18px;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .demo-intro-head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 9px;
+    }
+
+    .demo-intro-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--scarlet);
+      box-shadow: 0 0 8px rgba(255, 53, 71, 0.85);
+      flex: 0 0 auto;
+    }
+
+    .demo-intro-title {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      color: #f6e7e3;
+    }
+
+    .demo-intro-meta {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #8f716c;
+    }
+
+    .demo-intro-desc {
+      margin: 6px 0 0;
+      max-width: 68ch;
+      font-size: 14.5px;
+      line-height: 1.55;
+      color: var(--text-dim);
+    }
+
+    /* Full-Bleed Seamless Interactive Demo */
+    #demo {
+      width: 100%;
+      max-width: none;
+      margin: 0;
+      border: none;
+      border-radius: 0;
+      background: transparent;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      box-shadow: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    body.demo-fullscreen #demo {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      max-width: none;
+      margin: 0;
+      border: none;
+      border-radius: 0;
+      box-shadow: none;
+      z-index: 30;
+    }
+
+    body.demo-fullscreen.debug-open #demo {
+      bottom: var(--debug-h, 280px);
     }
 
     #viewport-wrap {
       position: relative;
-      flex: 1 1 auto;
-      min-height: 260px;
+      flex: 0 0 auto;
+      height: clamp(560px, 82svh, 880px);
+      min-height: 180px;
       width: 100%;
       overflow: hidden;
+      background: transparent;
+    }
+
+    #viewport-wrap::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 0;
+      height: 56px;
+      background: linear-gradient(to bottom, #050102 0%, rgba(5, 1, 2, 0) 100%);
+      pointer-events: none;
+      z-index: 2;
+    }
+
+    body.demo-fullscreen #viewport-wrap {
+      flex: 1 1 auto;
+      height: auto;
+    }
+
+    body.demo-fullscreen #viewport-wrap::before {
+      display: none;
     }
 
     #debug-panel {
       display: none;
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: var(--debug-h, 280px);
       flex-direction: column;
-      flex: 0 0 272px;
-      gap: 6px;
+      gap: 0;
       width: 100%;
-      padding: 6px 10px max(8px, env(safe-area-inset-bottom));
-      padding-left: max(10px, env(safe-area-inset-left));
-      padding-right: max(10px, env(safe-area-inset-right));
-      border-top: 1px solid var(--hud-border-hi);
-      background: linear-gradient(180deg, rgba(16, 4, 7, 0.96), rgba(8, 2, 4, 0.99));
-      box-shadow: 0 -10px 28px rgba(0, 0, 0, 0.65);
+      padding: 0;
+      padding-bottom: env(safe-area-inset-bottom);
+      border-top: 1px solid rgba(255, 130, 120, 0.34);
+      border-radius: 0;
+      background: #0a0204;
+      box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.65);
+      font-family: var(--mono);
       overflow: hidden;
-      z-index: 25;
+      z-index: 40;
+    }
+
+    #debug-panel,
+    #debug-panel * {
+      font-family: var(--mono);
+      border-radius: 0;
     }
 
     #debug-panel.open {
       display: flex;
+    }
+
+    #debug-resizer {
+      flex: 0 0 6px;
+      width: 100%;
+      cursor: ns-resize;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: transparent;
+      touch-action: none;
+      user-select: none;
+    }
+
+    #debug-resizer::after {
+      content: "";
+      width: 36px;
+      height: 2px;
+      background: rgba(255, 156, 136, 0.28);
+      transition: background 120ms ease, width 120ms ease;
+    }
+
+    #debug-resizer:hover::after,
+    #debug-resizer.dragging::after {
+      width: 56px;
+      background: rgba(89, 227, 245, 0.78);
     }
 
     #debug-controls {
@@ -86,11 +406,26 @@
       justify-content: space-between;
       flex-wrap: wrap;
       gap: 8px;
-      padding: 6px 10px;
-      border-radius: 10px;
-      background: linear-gradient(180deg, rgba(26, 7, 11, 0.9), rgba(13, 3, 6, 0.94));
-      border: 1px solid rgba(255, 112, 102, 0.24);
+      padding: 4px 10px;
+      padding-left: max(10px, env(safe-area-inset-left));
+      padding-right: max(10px, env(safe-area-inset-right));
+      border: none;
+      border-bottom: 1px solid rgba(255, 112, 102, 0.16);
+      border-radius: 0;
+      background: #120407;
       flex: 0 0 auto;
+    }
+
+    #debug-controls .btn {
+      border-radius: 0;
+      padding: 3px 7px;
+      font-size: 10px;
+      background: transparent;
+      border-color: rgba(255, 112, 102, 0.22);
+    }
+
+    #debug-controls .btn:hover {
+      background: rgba(255, 190, 180, 0.1);
     }
 
     #debug-controls .dock-group {
@@ -152,7 +487,7 @@
       position: absolute;
       top: 10px;
       left: 12px;
-      right: 62px;
+      right: 110px;
       display: flex;
       align-items: center;
       gap: 10px;
@@ -163,8 +498,9 @@
       overflow: hidden;
     }
 
-    /* Top-right sound icon button */
-    .sound-fab {
+    /* Top-right fullscreen + sound icon buttons */
+    .sound-fab,
+    .fs-fab {
       position: absolute;
       top: 10px;
       right: 12px;
@@ -181,19 +517,43 @@
       transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 80ms ease;
     }
 
-    .sound-fab:hover {
+    .fs-fab {
+      right: 60px;
+    }
+
+    .sound-fab:hover,
+    .fs-fab:hover {
       background: linear-gradient(180deg, rgba(46, 12, 18, 0.9), rgba(22, 6, 10, 0.92));
       border-color: var(--hud-border-hi);
       color: #fff6f4;
     }
 
-    .sound-fab:active {
+    .sound-fab:active,
+    .fs-fab:active {
       transform: scale(0.95);
     }
 
-    .sound-fab svg {
+    .sound-fab svg,
+    .fs-fab svg {
       width: 20px;
       height: 20px;
+      display: block;
+    }
+
+    .fs-fab svg {
+      width: 18px;
+      height: 18px;
+    }
+
+    .fs-fab .icon-fs-exit {
+      display: none;
+    }
+
+    .fs-fab.is-fs .icon-fs-enter {
+      display: none;
+    }
+
+    .fs-fab.is-fs .icon-fs-exit {
       display: block;
     }
 
@@ -1122,13 +1482,13 @@
 
     /* Status / Error Overlay */
     #status-overlay {
-      position: fixed;
+      position: absolute;
       inset: 0;
       display: flex;
       align-items: center;
       justify-content: center;
       background: radial-gradient(circle at 50% 45%, rgba(44, 7, 12, 0.72), rgba(5, 1, 2, 0.94));
-      z-index: 50;
+      z-index: 35;
       padding: 20px;
       transition: opacity 260ms ease;
     }
@@ -1221,10 +1581,37 @@
 
     /* Mobile phones & narrow tablets */
     @media (max-width: 860px) {
+      #site-nav {
+        padding: 11px 14px;
+      }
+      .nav-links {
+        gap: 12px;
+        font-size: 12px;
+      }
+      #hero {
+        padding: 48px 16px 36px;
+      }
+      .hero-lockup {
+        gap: 14px;
+        margin-bottom: 14px;
+      }
+      .hero-lockup img {
+        width: 46px;
+        height: 46px;
+      }
+      #demo-intro {
+        padding: 0 16px 14px;
+      }
+      .demo-intro-desc {
+        font-size: 13.5px;
+      }
+      #viewport-wrap {
+        height: clamp(500px, 78dvh, 720px);
+      }
       #top-hud {
         top: max(6px, env(safe-area-inset-top));
         left: max(6px, env(safe-area-inset-left));
-        right: max(50px, calc(env(safe-area-inset-right) + 46px));
+        right: max(94px, calc(env(safe-area-inset-right) + 88px));
         flex-wrap: nowrap;
         gap: 6px;
         padding: 5px 8px;
@@ -1235,14 +1622,19 @@
         scrollbar-width: none;
       }
       #top-hud::-webkit-scrollbar { display: none; }
-      .sound-fab {
+      .sound-fab,
+      .fs-fab {
         top: max(6px, env(safe-area-inset-top));
         right: max(6px, env(safe-area-inset-right));
         width: 38px;
         height: 38px;
         border-radius: 11px;
       }
+      .fs-fab {
+        right: max(50px, calc(env(safe-area-inset-right) + 44px));
+      }
       .sound-fab svg { width: 18px; height: 18px; }
+      .fs-fab svg { width: 16px; height: 16px; }
       .brand { padding-right: 7px; gap: 6px; }
       .brand-sub { display: none; }
       .brand-title { font-size: 12px; }
@@ -1338,13 +1730,11 @@
     }
 
     @media (max-width: 768px) {
-      #debug-panel {
-        flex: 0 0 42dvh;
-        min-height: 225px;
-        max-height: 320px;
+      :root {
+        --debug-h: min(42dvh, 280px);
       }
       #debug-controls {
-        padding: 5px 7px;
+        padding: 4px 7px;
         gap: 5px;
       }
       #debug-controls .scrubber-group {
@@ -1363,7 +1753,6 @@
       #top-hud { top: 4px; padding: 3px 7px; }
       #bottom-dock { bottom: 4px; padding: 4px 7px; }
       .btn { min-height: 30px; padding: 4px 7px; }
-      #debug-panel { flex: 0 0 42dvh; }
     }
 
     @media (hover: none) and (pointer: coarse) {
@@ -1373,6 +1762,41 @@
   </style>
 </head>
 <body>
+  <!-- Minimal Top Navigation Bar -->
+  <nav id="site-nav" aria-label="Primary">
+    <a class="nav-brand" href="#">
+      <img src="./logo.svg" alt="" width="24" height="24">
+      <span class="nav-name">Cells</span>
+      <span class="nav-pill">Blood 0.0.19+</span>
+    </a>
+    <div class="nav-links">
+      <a href="#demo">Demo</a>
+      <span class="nav-disabled" aria-disabled="true" title="Coming soon">GitHub <span class="nav-soon">soon</span></span>
+      <a href="https://github.com/anomalyco/blood" target="_blank" rel="noopener noreferrer">Blood</a>
+    </div>
+  </nav>
+
+  <!-- Generous Left-Aligned Hero -->
+  <section id="hero" aria-labelledby="hero-heading">
+    <div class="hero-lockup">
+      <img src="./logo.svg" alt="Cells logo" width="64" height="64">
+      <h1 class="hero-title" id="hero-heading">Cells</h1>
+    </div>
+    <p class="hero-lead">An entity component system in pure Blood.</p>
+  </section>
+
+  <!-- Live Interactive Demo Section -->
+  <section id="demo" aria-label="Live Bloodstream ECS simulation">
+    <div id="demo-intro">
+      <div class="demo-intro-head">
+        <span class="demo-intro-dot" aria-hidden="true"></span>
+        <span class="demo-intro-title">Bloodstream</span>
+        <span class="demo-intro-meta">Live demo &middot; wasm32 &middot; WebGPU</span>
+      </div>
+      <p class="demo-intro-desc">
+        A live vascular simulation built on Cells, compiled from Blood to WebAssembly with zero JS imports and rendered on WebGPU. Slice vessels, inject bacteria, seal airways, graft or sever lobes, or open Debug to inspect live entities, scrub rollback snapshots, and edit PlasmaScripts.
+      </p>
+    </div>
   <div id="viewport-wrap">
   <canvas id="stage-webgpu" aria-hidden="true"></canvas>
   <canvas id="stage" aria-label="Bloodstream simulation canvas"></canvas>
@@ -1447,7 +1871,16 @@
     </div>
   </div>
 
-  <!-- Top-Right Sound Icon Button -->
+  <!-- Top-Right Fullscreen & Sound Icon Buttons -->
+  <button id="btn-fullscreen" class="hud-surface fs-fab" type="button" aria-pressed="false" aria-label="Enter fullscreen demo" title="Toggle fullscreen demo (F)">
+    <svg class="icon-fs-enter" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/>
+    </svg>
+    <svg class="icon-fs-exit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/>
+    </svg>
+  </button>
+
   <button id="btn-audio" class="hud-surface sound-fab" title="Mute bio-audio SFX (M)" aria-label="Toggle sound" aria-pressed="true">
     <svg class="icon-sound-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M11 5 6 9H3v6h3l5 4V5Z"/>
@@ -1575,10 +2008,26 @@
 
   <!-- Floating Status Toast -->
   <div id="toast" role="status" aria-live="polite"></div>
-  </div>
 
-  <!-- Expandable Debug Panel (playback, speed, time travel, zoom & live ECS telemetry) -->
+  <!-- Loading / Error Banner (scoped to demo viewport so hero renders immediately) -->
+  <div id="status-overlay">
+    <div class="status-card">
+      <div class="spinner" id="status-spinner"></div>
+      <h1 id="status-title">Loading Bloodstream&hellip;</h1>
+      <p id="status-body">Loading pure-Blood WASM bloodstream simulation.</p>
+      <code id="status-cmd" style="display:none;">cd apps/web &amp;&amp; pnpm dev</code>
+      <p class="status-error" id="status-err" style="display:none;"></p>
+    </div>
+  </div>
+  </div>
+  </section>
+
+  <!-- Minimalist Footer -->
+  <footer id="site-footer">@ <span id="footer-year">2026</span> <a href="https://ewgenius.me" target="_blank" rel="noopener noreferrer">ewgenius.me</a></footer>
+
+  <!-- Expandable Debug Panel (fixed bottom stripe, resizable, minimal monospace) -->
   <section id="debug-panel" aria-label="Realtime ECS debug panel">
+    <div id="debug-resizer" title="Drag to resize panel (double-click to reset)" role="separator" aria-orientation="horizontal"></div>
     <div id="debug-controls">
       <div class="dock-group" role="group" aria-label="Playback">
         <button class="btn icon-btn" id="btn-play" title="Play / Pause (Space)">Pause</button>
@@ -1603,17 +2052,6 @@
     </div>
     <div id="debug-ecs-mount"></div>
   </section>
-
-  <!-- Loading / Error Banner -->
-  <div id="status-overlay">
-    <div class="status-card">
-      <div class="spinner" id="status-spinner"></div>
-      <h1 id="status-title">Loading Bloodstream&hellip;</h1>
-      <p id="status-body">Loading pure-Blood WASM bloodstream simulation.</p>
-      <code id="status-cmd" style="display:none;">cd apps/web &amp;&amp; pnpm dev</code>
-      <p class="status-error" id="status-err" style="display:none;"></p>
-    </div>
-  </div>
 
   <script type="module" src="./renderer.js"></script>
 </body>
