@@ -214,7 +214,7 @@ async function runSimulationFrame() {
 function buildHtml(data, logoSvg) {
   const logoInline = logoSvg.replace(
     /<svg\b/,
-    '<svg class="logo" width="84" height="84" aria-hidden="true"',
+    '<svg class="logo" width="90" height="90" aria-hidden="true"',
   );
   const fontRegular = pathToFileURL(path.join(FONTS_DIR, 'OpenMonoKinky-Regular.woff2')).href;
   const fontMedium = pathToFileURL(path.join(FONTS_DIR, 'OpenMonoKinky-Medium.woff2')).href;
@@ -292,7 +292,7 @@ function buildHtml(data, logoSvg) {
     display: flex;
     align-items: center;
     gap: 24px;
-    margin-bottom: 24px;
+    margin-bottom: 28px;
   }
   .logo {
     flex-shrink: 0;
@@ -301,10 +301,10 @@ function buildHtml(data, logoSvg) {
   .title-group {
     display: flex;
     align-items: baseline;
-    gap: 18px;
+    gap: 20px;
   }
   h1 {
-    font-size: 96px;
+    font-size: 100px;
     font-weight: 700;
     letter-spacing: -0.045em;
     line-height: 0.92;
@@ -313,23 +313,22 @@ function buildHtml(data, logoSvg) {
   }
   .version {
     font-family: "OpenMono", ui-monospace, monospace;
-    font-size: 18px;
+    font-size: 28px;
     font-weight: 500;
     letter-spacing: 0.04em;
-    color: #ffccd1;
-    padding: 5px 12px;
-    border-radius: 6px;
-    border: 1px solid rgba(255, 86, 102, 0.44);
+    color: #ffdce0;
+    padding: 7px 16px;
+    border-radius: 8px;
+    border: 1.5px solid rgba(255, 92, 108, 0.52);
     background: rgba(26, 4, 8, 0.72);
-    transform: translateY(-6px);
+    transform: translateY(-4px);
   }
   .subtitle {
-    font-size: 25px;
+    font-size: 38px;
     font-weight: 400;
-    line-height: 1.3;
+    line-height: 1.28;
     letter-spacing: -0.01em;
     color: rgba(255, 224, 227, 0.92);
-    white-space: nowrap;
     text-shadow: 0 4px 22px rgba(0, 0, 0, 0.68);
   }
 </style>
@@ -346,7 +345,7 @@ function buildHtml(data, logoSvg) {
           <span class="version">${VERSION}</span>
         </div>
       </div>
-      <p class="subtitle">Entity Component System written in Blood.</p>
+      <p class="subtitle">Entity Component System<br>written in Blood.</p>
     </div>
   </main>
 
