@@ -25,7 +25,7 @@ priv fn print_telemetry(label: str, tel: BloodTelemetry) needs { std.sys.Stdio }
 priv fn run_headless(creatures: u32, show_browser_hint: bool) -> u8 needs { std.sys.Stdio } fails { cells.Error } {
     write_line("cells bloodstream headless simulation (creatures=$creatures, abi=$ABI_VERSION, seed=$DEFAULT_SEED)")
     if (show_browser_hint) {
-        write_line("tip: build and launch the browser WASM demo with: examples/bloodstream/web/build_wasm.sh --serve")
+        write_line("tip: build and launch the browser WASM demo with: cd apps/web && pnpm dev (or ./apps/web/build_wasm.sh --serve)")
     }
 
     let sim = BloodSim.new(DEFAULT_SEED, creatures)?

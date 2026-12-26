@@ -7,7 +7,7 @@
 
 # Build artifacts
 /out/
-examples/bloodstream/web/bloodstream.wasm
+apps/web/public/bloodstream.wasm
 
 # Benchmark lock files
 benches/baselines/*.lock

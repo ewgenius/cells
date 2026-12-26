@@ -2,31 +2,24 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-OUT_WASM="$SCRIPT_DIR/bloodstream.wasm"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+OUT_WASM="$SCRIPT_DIR/public/bloodstream.wasm"
 
 SERVE=0
-PORT=8080
-PORT_EXPLICIT=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --serve)
             SERVE=1
             shift
-            if [[ $# -gt 0 && "$1" =~ ^[0-9]+$ ]]; then
-                PORT="$1"
-                PORT_EXPLICIT=1
-                shift
-            fi
             ;;
         -h|--help)
-            echo "usage: $(basename "$0") [--serve [PORT]]"
+            echo "usage: $(basename "$0") [--serve]"
             exit 0
             ;;
         *)
             echo "error: unknown argument: $1" >&2
-            echo "usage: $(basename "$0") [--serve [PORT]]" >&2
+            echo "usage: $(basename "$0") [--serve]" >&2
             exit 2
             ;;
     esac
@@ -75,6 +68,8 @@ fi
 echo "Using BLOOD_WASM_LD=$BLOOD_WASM_LD"
 echo "Building bloodstream WASM module -> $OUT_WASM"
 
+mkdir -p "$SCRIPT_DIR/public"
+
 (
     cd "$REPO_ROOT"
     blood build example-bloodstream --target wasm32-unknown-unknown --emit cdylib --release -o "$OUT_WASM"
@@ -89,23 +84,5 @@ else
 fi
 
 if [[ "$SERVE" -eq 1 ]]; then
-    if [[ "$PORT_EXPLICIT" -eq 0 ]]; then
-        PORT="$(python3 -c '
-import socket
-for p in range(8080, 8100):
-    with socket.socket() as s:
-        try:
-            s.bind(("127.0.0.1", p))
-            print(p)
-            break
-        except OSError:
-            continue
-else:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        print(s.getsockname()[1])
-')"
-    fi
-    echo "Serving $SCRIPT_DIR at http://127.0.0.1:$PORT"
-    exec python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$SCRIPT_DIR"
+    (cd "$SCRIPT_DIR" && exec cf dev)
 fi
