@@ -1,0 +1,219 @@
+namespace examples.bloodstream
+
+test "ABI v2 strides, dense blood cells, intact skin gate, severed veins, bleeding, links, and rewind" {
+    assert ABI_VERSION == 2u32
+    assert LOBE_STRIDE == 18u64
+    assert VESSEL_STRIDE == 12u64
+    assert TELEMETRY_LEN == 30u64
+
+    let sim = BloodSim.new(0xB100_DC31u64, 4u32)?
+    assert sim.creature_count() == 4u32
+
+    for _ in 0..40 {
+        sim.step()?
+    }
+    let base = sim.telemetry()?
+    assert base.erythrocytes >= 400u32
+    assert base.thrombocytes >= 80u32
+    assert base.leukocytes >= 48u32
+    assert base.avg_o2 > 0.2
+    assert base.avg_pressure > 80.0
+    assert base.avg_temp_c >= 35.0 && base.avg_temp_c <= 39.0
+    assert base.alive_lobes == 4u32
+    assert base.dead_lobes == 0u32
+    assert base.bacteria == 0u32
+
+    // 1. Bacteria on intact skin must be blocked and spawn zero bacteria.
+    let blocked = sim.apply_tool(TOOL_BACTERIA, 640.0, 396.0)?
+    assert blocked == TOOL_RES_BLOCKED
+    let after_blocked = sim.telemetry()?
+    assert after_blocked.bacteria == 0u32
+
+    // 2. Continuous multi-segment cut severs veins and unlocks bacteria entry right at the open wound.
+    let cut_placed = sim.apply_cut_segment(460.0, 260.0, 760.0, 500.0)?
+    assert cut_placed
+    let infected = sim.apply_tool(TOOL_BACTERIA, 590.0, 355.0)?
+    assert infected == TOOL_RES_OK
+    let wounded = sim.telemetry()?
+    assert wounded.wounds >= 4u32
+    assert wounded.bacteria >= 1u32
+    assert wounded.hooks_fired > 0u64
+
+    let cut_planes = RenderPlanes.new()
+    sim.pack_planes(mut cut_planes)?
+    let severed_count: u64 = 0u64
+    let svi: u64 = 0u64
+    while (svi < cut_planes.vessels.len()) {
+        if (cut_planes.vessels[svi + 11u64] > 0.5) {
+            severed_count += 1u64
+        }
+        svi += VESSEL_STRIDE
+    }
+    assert severed_count >= 1u64
+
+    assert sim.apply_tool(TOOL_BREATH, 640.0, 396.0)? == TOOL_RES_OK
+    assert sim.apply_tool(TOOL_SURGE, 640.0, 396.0)? == TOOL_RES_OK
+
+    // 3. Stepping after an open cut visibly reduces avg_blood_vol and avg_pressure, emits droplets.
+    for _ in 0..100 {
+        sim.step()?
+    }
+    let after = sim.telemetry()?
+    assert after.snapshots >= 8u64
+    assert after.rel_edges > 0u64
+    assert after.avg_blood_vol < 0.99
+    assert after.avg_pressure < base.avg_pressure
+
+    let planes = RenderPlanes.new()
+    sim.pack_planes(mut planes)?
+    assert planes.lobes.len() == 4u64 * LOBE_STRIDE
+    assert planes.vessels.len() % VESSEL_STRIDE == 0u64
+    assert planes.organs.len() % ORGAN_STRIDE == 0u64
+    assert planes.cells.len() % CELL_STRIDE == 0u64
+    assert planes.links.len() % LINK_STRIDE == 0u64
+    assert planes.telemetry.len() == TELEMETRY_LEN
+
+    // Verify bleeding droplets were emitted in the cells plane (kind == KIND_DROPLET).
+    let droplets: u64 = 0u64
+    let ci: u64 = 0u64
+    while (ci < planes.cells.len()) {
+        if (planes.cells[ci + 4u64] == KIND_DROPLET.to_f32()) {
+            droplets += 1u64
+        }
+        ci += CELL_STRIDE
+    }
+    assert droplets >= 1u64
+
+    // 4. Every emitted link in planes.links must have length <= 26.0.
+    let li: u64 = 0u64
+    while (li < planes.links.len()) {
+        let dx = planes.links[li + 2u64] - planes.links[li]
+        let dy = planes.links[li + 3u64] - planes.links[li + 1u64]
+        assert dx * dx + dy * dy <= 26.0 * 26.0
+        li += LINK_STRIDE
+    }
+
+    // 5. Rewind restores earlier clean state cleanly.
+    let tick_before = sim.tick()
+    assert sim.rewind_one()?
+    assert sim.tick() < tick_before
+
+    assert sim.rewind_to_index(2u64)?
+    assert sim.tick() == 2u64 * SNAPSHOT_STRIDE
+    let restored = sim.telemetry()?
+    assert restored.wounds == 0u32
+    assert restored.alive_lobes == 4u32
+}
+
+test "dynamic cube grafting, excision with stump wounds, last-cube protection, and rewind" {
+    let sim = BloodSim.new(0xADD_C0BEu64, 4u32)?
+    assert sim.creature_count() == 4u32
+
+    assert sim.add_cube_at(-1.0, -1.0)? == TOOL_RES_OK
+    assert sim.creature_count() == 5u32
+
+    let added_planes = RenderPlanes.new()
+    sim.pack_planes(mut added_planes)?
+    assert added_planes.lobes.len() == 5u64 * LOBE_STRIDE
+
+    // Excise the outermost cube — leaves bleeding sever-wounds at exposed neighbor stumps.
+    assert sim.remove_cube_at(-1.0, -1.0)? == TOOL_RES_OK
+    assert sim.creature_count() == 4u32
+    let after_rem = sim.telemetry()?
+    assert after_rem.wounds >= 1u32
+
+    // Rewind back to the 5-cube snapshot restores the excised cube cleanly.
+    assert sim.rewind_one()?
+    assert sim.creature_count() == 5u32
+
+    // Last-cube protection: cannot remove the final remaining cube.
+    let solo = BloodSim.new(0x5010_0001u64, 1u32)?
+    assert solo.creature_count() == 1u32
+    assert solo.remove_cube_at(-1.0, -1.0)? == TOOL_RES_BLOCKED
+    assert solo.creature_count() == 1u32
+}
+
+test "severe lethal bleeding causes cube death and rewind revives" {
+    let sim = BloodSim.new(0xDEAD_BEEFu64, 1u32)?
+    // Multiple deep slashes across the solo cube to trigger severe hemorrhage
+    assert sim.apply_cut_segment(560.0, 320.0, 720.0, 320.0)?
+    assert sim.apply_cut_segment(560.0, 380.0, 720.0, 380.0)?
+    assert sim.apply_cut_segment(560.0, 440.0, 720.0, 440.0)?
+    assert sim.apply_cut_segment(640.0, 310.0, 640.0, 480.0)?
+
+    let saw_dead = for _ in 0..360 {
+        sim.step()?
+        let t = sim.telemetry()?
+        if (t.dead_lobes >= 1u32) {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_dead
+
+    let dead_tel = sim.telemetry()?
+    assert dead_tel.alive_lobes == 0u32
+    assert dead_tel.dead_lobes == 1u32
+    assert dead_tel.organism_death_cause > 0u8
+    assert dead_tel.heart_bpm == 0.0
+    assert dead_tel.ekg_sample == 0.0
+
+    let planes = RenderPlanes.new()
+    sim.pack_planes(mut planes)?
+    assert planes.lobes[14u64] == 0.0
+    assert planes.lobes[15u64] > 0.0
+
+    // Rewind to initial snapshot revives the dead cube.
+    assert sim.rewind_to_index(0u64)?
+    let revived = sim.telemetry()?
+    assert revived.alive_lobes == 1u32
+    assert revived.dead_lobes == 0u32
+    assert revived.organism_death_cause == DEATH_NONE
+}
+
+test "variable fused creature counts 1, 2, 4, 6, 9" {
+    let sim = BloodSim.new(0xC0DE_F00Du64, 1u32)?
+    let planes = RenderPlanes.new()
+    let layouts: [u32; 5] = [1u32, 2u32, 4u32, 6u32, 9u32]
+
+    for n in layouts {
+        sim.reset(n)?
+        assert sim.creature_count() == n
+        sim.pack_planes(mut planes)?
+        assert planes.lobes.len() == n.to_u64() * LOBE_STRIDE
+        assert planes.vessels.len() > 0u64
+        assert planes.organs.len() > 0u64
+        assert planes.cells.len() > 0u64
+    }
+}
+
+test "wasm export handle lifecycle smoke" {
+    let h = bloodstream_open(42u64, 4u32)
+    assert h != 0u64
+
+    assert bloodstream_step(h, 20u32) == 1u32
+    assert bloodstream_apply_tool(h, TOOL_BACTERIA, 640.0, 396.0) == TOOL_RES_BLOCKED
+    assert bloodstream_apply_cut_segment(h, 520.0, 320.0, 680.0, 410.0) == 1u32
+    assert bloodstream_apply_tool(h, TOOL_BACTERIA, 600.0, 365.0) == TOOL_RES_OK
+
+    assert bloodstream_add_cube(h, -1.0, -1.0) == TOOL_RES_OK
+    assert bloodstream_remove_cube(h, -1.0, -1.0) == TOOL_RES_OK
+    // Rewind back before add/remove so lobe count is 4 for frame check
+    assert bloodstream_rewind_to(h, 0u32) == 1u32
+
+    let counts: [u32; 6] = [0u32; 6]
+    assert bloodstream_frame_counts(h, mut counts) == 6u32
+    assert counts[0] == 72u32
+    assert counts[5] == 30u32
+
+    let lobes: [f32; 72] = [0.0; 72]
+    assert bloodstream_read_lobes(h, mut lobes) == 72u32
+    assert lobes[0] > 0.0
+
+    let tel: [f32; 30] = [0.0; 30]
+    assert bloodstream_read_telemetry(h, mut tel) == 30u32
+
+    assert bloodstream_close(h) == 1u32
+    assert bloodstream_close(h) == 0u32
+}

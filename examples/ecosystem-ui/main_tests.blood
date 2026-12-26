@@ -1,0 +1,93 @@
+namespace examples.ecosystem_ui
+
+test "ecosystem-ui: sim runs 90 ticks with SoA, spatial AOI, relations, hooks, brushes, and rewind" {
+    let sim = Sim.new(0x51C0_FFEE_B007_2026u64)?
+    assert sim.tel.entities == 245u64
+    assert sim.tel.prey == 160u64
+    assert sim.tel.predators == 12u64
+    assert sim.tel.food == 70u64
+    assert sim.tel.edges == 9u64
+    assert sim.tel.snapshots == 1u64
+
+    let early_tick = sim.tel.tick
+    let early_hash = sim.tel.checksum
+    for _ in 0..90 {
+        sim.step()?
+    }
+    assert sim.tel.tick == early_tick + 90u64
+    assert sim.tel.checksum != early_hash
+    assert sim.tel.snapshots >= 3u64
+    assert sim.w.query_count(sim.q_living)? == sim.tel.prey + sim.tel.predators
+    assert sim.prey_draw.len() == sim.tel.prey
+    assert sim.pred_draw.len() == sim.tel.predators
+    assert sim.beacon_draw.len() == 3u64
+
+    // Exercise all 4 interactive brushes
+    let food_before = sim.tel.food
+    sim.apply_brush(Brush.Food, 400.0, 300.0)?
+    assert sim.tel.food == food_before + 5u64
+
+    let prey_before = sim.tel.prey
+    sim.apply_brush(Brush.Prey, 350.0, 260.0)?
+    assert sim.tel.prey == prey_before + 8u64
+
+    let pred_before = sim.tel.predators
+    sim.apply_brush(Brush.Predator, 500.0, 320.0)?
+    assert sim.tel.predators == pred_before + 3u64
+
+    sim.apply_brush(Brush.Pulse, 360.0, 270.0)?
+    assert !sim.ripples.is_empty()
+
+    // Rewind restores an earlier snapshot cleanly
+    let cur_tick = sim.tel.tick
+    assert sim.rewind()?
+    assert sim.tel.tick < cur_tick
+
+    // Reset restores seeded counts
+    sim.reset()?
+    assert sim.tel.entities == 245u64
+    assert sim.tel.prey == 160u64
+}
+
+test "ecosystem-ui: headless tui runtime renders canvas, telemetry, and routes controls" {
+    let app = AppState.new()?
+    let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+    let rt = tui.Runtime.new<Msg>(116u16, 30u16, ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+    let canvas_area = ui.tokens.Area.zero()
+    let bytes = rt.render_with_canvas(
+        0u64,
+        { mut v => draw_ui(app, mut v) },
+        { d, l, mut g =>
+            if (tui.canvas_area_by_tag(d, l, ARENA_TAG) is .Some(area)) {
+                canvas_area = area
+                paint_arena(app, area, mut g)
+            }
+        },
+    )
+    app.last_canvas = canvas_area
+    assert bytes > 0u64
+    assert !app.last_canvas.is_empty()
+    let screen = rt.capture_text()
+    assert std.text.contains(screen, "cells Ecosystem")
+    assert std.text.contains(screen, "Prey (SoA)")
+    assert std.text.contains(screen, "Predators")
+
+    // Exercise keyboard controls, brush switch, canvas mouse click, pause, step, and quit
+    let _ = handle_event(mut app, terminal.Event.Key { code: 49u32, mods: 0u8, kind: terminal.KEY_PRESS })
+    assert app.brush is Brush.Food
+    let food0 = app.sim.tel.food
+    let _ = handle_event(mut app, terminal.Event.Mouse {
+        kind: terminal.MOUSE_PRESS,
+        button: 0u8,
+        col: app.last_canvas.x.to_u32() + 10u32,
+        row: app.last_canvas.y.to_u32() + 10u32,
+        mods: 0u8,
+    })
+    assert app.sim.tel.food == food0 + 5u64
+    let _ = apply_msg(mut app, Msg.TogglePause)
+    assert app.paused
+    let _ = apply_msg(mut app, Msg.StepOnce)
+    assert app.sim.tel.tick == 2u64
+    let q_act = handle_event(mut app, terminal.Event.Key { code: 113u32, mods: 0u8, kind: terminal.KEY_PRESS })
+    assert q_act is tui.Action.Quit
+}

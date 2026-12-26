@@ -1,0 +1,13 @@
+Package {
+    name: "example-bloodstream"
+    entry: "examples.bloodstream.main"
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+        Dep { name: "cells.spatial", source: .Path { path: "../../pkg/cells-spatial" } }
+        Dep { name: "cells.net", source: .Path { path: "../../pkg/cells-net" } }
+        Dep { name: "bitmap", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["bloodstream_*"]
+    }
+}

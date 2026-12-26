@@ -1,0 +1,148 @@
+namespace examples.bloodstream
+
+const DEFAULT_SEED: u64 = 0xB100_DC31_1520_26u64
+const DEFAULT_CREATURES: u32 = 4u32
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$msg\n") catch {
+        err => {
+            std.sys.Stdio.eprintln("write_out failed: ${std.text.show(err)}")
+        },
+    }
+}
+
+priv fn fmt_pct(v: f32) -> str {
+    let pct = (v * 100.0 + 0.5).to_i64()
+    "$pct%"
+}
+
+priv fn print_telemetry(label: str, tel: BloodTelemetry) needs { std.sys.Stdio } {
+    write_line("[$label] tick=${tel.tick} alive=${tel.alive_lobes}/${tel.creature_count} bpm=${tel.heart_bpm} bp=${tel.avg_pressure.to_i64()}mmHg temp=${tel.avg_temp_c}C hp=${fmt_pct(tel.avg_health)} vol=${fmt_pct(tel.avg_blood_vol)} o2=${fmt_pct(tel.avg_o2)} infl=${fmt_pct(tel.avg_inflammation)} death=${tel.organism_death_cause}")
+    write_line("  cells: rbc=${tel.erythrocytes} plt=${tel.thrombocytes} wbc=${tel.leukocytes} bac=${tel.bacteria} wounds=${tel.wounds} clots=${tel.clots_sealed} kills=${tel.bacteria_killed}")
+    write_line("  ecs: entities=${tel.total_entities} arch=${tel.archetypes} rel=${tel.rel_edges} aoi=${tel.aoi_visible} sparse_infl=${tel.sparse_inflamed} hooks=${tel.hooks_fired} snaps=${tel.snapshots}/${tel.max_snapshots} checksum=${tel.checksum}")
+}
+
+priv fn run_headless(creatures: u32, show_browser_hint: bool) -> u8 needs { std.sys.Stdio } fails { cells.Error } {
+    write_line("cells bloodstream headless simulation (creatures=$creatures, abi=$ABI_VERSION, seed=$DEFAULT_SEED)")
+    if (show_browser_hint) {
+        write_line("tip: build and launch the browser WASM demo with: examples/bloodstream/web/build_wasm.sh --serve")
+    }
+
+    let sim = BloodSim.new(DEFAULT_SEED, creatures)?
+    for _ in 0..30 {
+        sim.step()?
+    }
+    let baseline = sim.telemetry()?
+    print_telemetry("baseline+30", baseline)
+
+    // Dynamic topology: graft a cube (4 -> 5) and excise it (5 -> 4).
+    let add_res = sim.add_cube_at(-1.0, -1.0)?
+    let after_add = sim.telemetry()?
+    write_line("[add_cube] res=$add_res count=${sim.creature_count()} rbc=${after_add.erythrocytes} plt=${after_add.thrombocytes} wbc=${after_add.leukocytes}")
+    let rem_res = sim.remove_cube_at(-1.0, -1.0)?
+    let after_rem = sim.telemetry()?
+    write_line("[remove_cube] res=$rem_res count=${sim.creature_count()} wounds=${after_rem.wounds}")
+
+    // Bacteria on intact skin must be blocked.
+    let blocked_res = sim.apply_tool(TOOL_BACTERIA, 640.0, 396.0)?
+    let blocked_tel = sim.telemetry()?
+    write_line("[intact+bac] res=$blocked_res (expected $TOOL_RES_BLOCKED) bac=${blocked_tel.bacteria}")
+
+    // Slice a continuous multi-segment slash across the fused creature body, then infect the open cut.
+    let cut_ok = sim.apply_cut_segment(520.0, 310.0, 690.0, 410.0)?
+    let infect_res = sim.apply_tool(TOOL_BACTERIA, 600.0, 360.0)?
+    write_line("[cut+infect] cut_ok=$cut_ok infect_res=$infect_res (expected $TOOL_RES_OK)")
+
+    for _ in 0..90 {
+        sim.step()?
+    }
+    let wounded = sim.telemetry()?
+    print_telemetry("cut+bac+90", wounded)
+
+    let planes = RenderPlanes.new()
+    sim.pack_planes(mut planes)?
+    let max_link_len: f32 = 0.0
+    let li: u64 = 0u64
+    while (li < planes.links.len()) {
+        let dx = planes.links[li + 2u64] - planes.links[li]
+        let dy = planes.links[li + 3u64] - planes.links[li + 1u64]
+        let d = std.f32.sqrt(dx * dx + dy * dy)
+        if (d > max_link_len) { max_link_len = d }
+        li += LINK_STRIDE
+    }
+    let severed_segs: u64 = 0u64
+    let vi: u64 = 0u64
+    while (vi < planes.vessels.len()) {
+        if (planes.vessels[vi + 11u64] > 0.5) { severed_segs += 1u64 }
+        vi += VESSEL_STRIDE
+    }
+    write_line("  links: count=${planes.links.len() / LINK_STRIDE} max_len=$max_link_len severed_vessels=$severed_segs")
+
+    // Trigger a marrow surge to flush fresh erythrocytes, thrombocytes, and leukocytes.
+    let _ = sim.apply_tool(TOOL_SURGE, 640.0, 360.0)?
+    for _ in 0..60 {
+        sim.step()?
+    }
+    let surged = sim.telemetry()?
+    print_telemetry("surge+60", surged)
+
+    // Verify deterministic rollback rewind restores an earlier snapshot.
+    let rewound = sim.rewind_to_index(2u64)?
+    let restored = sim.telemetry()?
+    write_line("[rewind(2)] ok=$rewound tick=${sim.tick()} creatures=${sim.creature_count()} wounds=${restored.wounds} bac=${restored.bacteria} checksum=${restored.checksum}")
+
+    // Verify resetting to 9 fused creatures runs cleanly.
+    sim.reset(9u32)?
+    for _ in 0..10 {
+        sim.step()?
+    }
+    let fused9 = sim.telemetry()?
+    write_line("[reset(9)+10] creatures=${sim.creature_count()} tick=${fused9.tick} entities=${fused9.total_entities} rbc=${fused9.erythrocytes} plt=${fused9.thrombocytes} wbc=${fused9.leukocytes}")
+    0u8
+}
+
+priv fn usage_error(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $msg")
+    std.sys.Stdio.eprintln("usage: bloodstream [--headless] [--creatures N]")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let creatures = DEFAULT_CREATURES
+        let explicit_headless = false
+
+        let i: u64 = 0u64
+        while (i < args.len()) {
+            let arg = args[i]
+            if (arg == "--headless") {
+                explicit_headless = true
+                i += 1u64
+            } else if (arg == "--creatures") {
+                if (i + 1u64 >= args.len()) {
+                    return usage_error("missing value for --creatures")
+                }
+                let parsed = std.num.parse_u32(args[i + 1u64]) catch {
+                    std.Malformed { .. } => return usage_error("invalid integer for --creatures"),
+                    std.Overflow { .. } => return usage_error("value out of range for --creatures"),
+                }
+                if (parsed == 0u32) {
+                    return usage_error("--creatures must be >= 1")
+                }
+                creatures = parsed
+                i += 2u64
+            } else {
+                return usage_error("unknown argument: $arg")
+            }
+        }
+
+        let show_hint = !explicit_headless && args.len() == 0u64
+        run_headless(creatures, show_hint) catch {
+            err => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(err)}")
+                1u8
+            },
+        }
+    }
+}

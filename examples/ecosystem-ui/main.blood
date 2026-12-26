@@ -1,0 +1,121 @@
+namespace examples.ecosystem_ui
+
+priv fn print_snapshot_frame(mut app: AppState) -> u8 needs { std.sys.Stdio } {
+    for _ in 0..60 {
+        app.sim.step() catch { err => { let _ = err; return 1u8 } }
+    }
+    let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+    let rt = tui.Runtime.new<Msg>(116u16, 30u16, ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+    let canvas_area = ui.tokens.Area.zero()
+    let _ = rt.render_with_canvas(
+        0u64,
+        { mut v => draw_ui(app, mut v) },
+        { d, l, mut g =>
+            if (tui.canvas_area_by_tag(d, l, ARENA_TAG) is .Some(area)) {
+                canvas_area = area
+                paint_arena(app, area, mut g)
+            }
+        },
+    )
+    app.last_canvas = canvas_area
+    let text = rt.capture_text()
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1u8 }
+    std.sys.Stdio.write_out("\n(non-TTY snapshot after 60 ticks — run in an interactive terminal for live 30/60 Hz animation)\n") catch { std.sys.IoError { .. } => return 1u8 }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+        let app = AppState.new() catch {
+            err => {
+                let _ = err
+                return 2u8
+            },
+        }
+        let cfg = tui.RunConfig {
+            alt_screen: true,
+            mouse: true,
+            tick_ms: 33u64,
+            title: "cells — Ecosystem Simulation",
+        }
+        let h = tui.open_host(cfg)
+        if (!h.is_tty()) {
+            let _ = terminal.Host.close(move h)
+            return print_snapshot_frame(mut app)
+        }
+        defer {
+            let _ = terminal.Host.close(move h)
+        }
+        let wch = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wch)
+
+        let ws = h.size()
+        let cols: u16 = if (ws.ws_col > 0u16) { ws.ws_col } else { 116u16 }
+        let rows: u16 = if (ws.ws_row > 0u16) { ws.ws_row } else { 32u16 }
+        let caps = terminal.caps_from_env()
+        let rt = tui.Runtime.new<Msg>(cols, rows, ui.tokens.Theme.Dark, caps, cfg)
+        let _ = h.apply(mut rt.modes)
+        let scratch: [u8; 4096] = [0u8; 4096]
+        let evs: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(32u64)
+
+        let running = true
+        let next_tick = h.now()
+        while (running && h.is_tty()) {
+            let now = h.now()
+            if (!app.paused && now >= next_tick) {
+                app.sim.step() catch { err => { let _ = err } }
+                let step_ns: u64 = if (app.fast) { 16_000_000u64 } else { 33_000_000u64 }
+                next_tick = now.wrapping_add(step_ns)
+                rt.mark_dirty()
+            }
+            if (rt.is_dirty()) {
+                let canvas_area = ui.tokens.Area.zero()
+                let _ = rt.render_with_canvas(
+                    now,
+                    { mut v => draw_ui(app, mut v) },
+                    { d, l, mut g =>
+                        if (tui.canvas_area_by_tag(d, l, ARENA_TAG) is .Some(area)) {
+                            canvas_area = area
+                            paint_arena(app, area, mut g)
+                        }
+                    },
+                )
+                app.last_canvas = canvas_area
+                if (!rt.flush(mut h)) {
+                    break
+                }
+            }
+            let dl = if (app.paused) { 0u64 } else { next_tick }
+            let ready = rt.poll_host(mut h, wch, dl, mut scratch)
+            if (ready < 0i32) {
+                break
+            }
+            if ((ready & terminal.WAIT_INPUT) != 0i32 || rt.rx.len() > 0u64) {
+                evs.clear()
+                let ev_now = h.now()
+                loop {
+                    let ev = terminal.decode(mut rt.keys, rt.rx.view_of(), ev_now)
+                    if (ev is terminal.Event.None) { break }
+                    evs.push(ev)
+                }
+                rt.rx.clear()
+                for ev in evs {
+                    let act = match rt.route_event(ev) {
+                        .Some(ix) => match rt.msg_at(ix) {
+                            .Some(msg) => apply_msg(mut app, msg),
+                            .None => handle_event(mut app, ev),
+                        },
+                        .None => handle_event(mut app, ev),
+                    }
+                    if (act is tui.Action.Quit) {
+                        running = false
+                        break
+                    } else if (act is tui.Action.Redraw) {
+                        rt.mark_dirty()
+                    }
+                }
+            }
+        }
+        0u8
+    }
+}

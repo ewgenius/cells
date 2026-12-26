@@ -1,0 +1,1949 @@
+namespace examples.rts_gpu
+
+pub const WORLD_W: f32 = 1280.0
+pub const WORLD_H: f32 = 720.0
+pub const DAY_CYCLE_TICKS: u64 = 900u64
+pub const SNAPSHOT_STRIDE: u64 = 10u64
+pub const MAX_SNAPSHOTS: u64 = 120u64
+
+pub const KIND_BASE: u8 = 0u8
+pub const KIND_BARRACKS: u8 = 1u8
+pub const KIND_TURRET: u8 = 2u8
+pub const KIND_CRYSTAL: u8 = 3u8
+pub const KIND_WORKER: u8 = 4u8
+pub const KIND_TROOPER: u8 = 5u8
+pub const KIND_TANK: u8 = 6u8
+pub const KIND_PROJECTILE: u8 = 7u8
+pub const KIND_FX_RING: u8 = 8u8
+pub const KIND_SPARK: u8 = 9u8
+pub const KIND_ROCK: u8 = 10u8
+pub const KIND_RANGE_CIRCLE: u8 = 11u8
+
+pub const FACTION_NEUTRAL: u8 = 0u8
+pub const FACTION_BLUE: u8 = 1u8
+pub const FACTION_RED: u8 = 2u8
+
+pub const TOOL_BLUE_SQUAD: u8 = 1u8
+pub const TOOL_RED_SQUAD: u8 = 2u8
+pub const TOOL_TURRET: u8 = 3u8
+pub const TOOL_CRYSTALS: u8 = 4u8
+pub const TOOL_EMP: u8 = 5u8
+
+const CELL_SIZE: f32 = 64.0
+const DT: f32 = 1.0 / 60.0
+const INITIAL_DAY_TICK: u64 = 340u64
+
+const STATE_IDLE: u8 = 0u8
+const STATE_MOVE_HARVEST: u8 = 1u8
+const STATE_RETURNING: u8 = 2u8
+const STATE_ATTACKING: u8 = 3u8
+
+const FLAG_UNDER_FIRE: u8 = 1u8
+const FLAG_CARGO: u8 = 2u8
+
+const FX_EMP: u32 = 0u32
+const FX_BLUE: u32 = 1u32
+const FX_RED: u32 = 2u32
+const FX_GOLD: u32 = 3u32
+const FX_BLAST: u32 = 4u32
+
+const BASE_RANGE: f32 = 260.0
+const TURRET_RANGE: f32 = 170.0
+const TANK_RANGE: f32 = 152.0
+const TROOPER_RANGE: f32 = 108.0
+const BASE_AOI_R: f32 = 310.0
+
+const MAX_COMBAT_PER_SIDE: u64 = 32u64
+const MAX_PROJECTILES: u64 = 64u64
+const MAX_FX_RINGS: u64 = 24u64
+const MAX_SPARKS: u64 = 64u64
+const MAX_CRYSTALS: u64 = 48u64
+
+const TROOPER_COST: u32 = 35u32
+const TANK_COST: u32 = 75u32
+
+const BRIDGE_NORTH_Y: f32 = 200.0
+const BRIDGE_SOUTH_Y: f32 = 520.0
+const RIVER_X: f32 = 640.0
+
+/// Live telemetry snapshot exposed to the HUD and tests (non-Copy since > 64 bytes).
+pub struct RtsTelemetry {
+    pub tick: u64
+    pub day_num: u64
+    pub hour: u64
+    pub minute: u64
+    pub sun_phase: f32
+    pub is_night: bool
+    pub blue_crystals: u32
+    pub red_crystals: u32
+    pub blue_units: u32
+    pub red_units: u32
+    pub total_entities: u64
+    pub archetypes: u64
+    pub rel_edges: u64
+    pub aoi_visible: u64
+    pub sparse_under_fire: u64
+    pub hooks_fired: u64
+    pub blue_kills: u32
+    pub red_kills: u32
+    pub snapshots: u64
+    pub max_snapshots: u64
+    pub checksum: u64
+}
+
+@derive(Copy)
+priv struct Meta {
+    kind: u8
+    faction: u8
+    state: u8
+    flags: u8
+    aux_u32: u32
+}
+
+@derive(Copy)
+priv struct PendingShot {
+    faction: u8
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+    damage: f32
+    radius: f32
+    life: f32
+    color_tag: u32
+}
+
+@derive(Copy)
+priv struct PendingFx {
+    is_ring: bool
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+    radius: f32
+    max_radius: f32
+    life: f32
+    color_tag: u32
+}
+
+@derive(Copy)
+priv struct PendingUnit {
+    kind: u8
+    faction: u8
+    x: f32
+    y: f32
+    lane: f32
+}
+
+@derive(Copy)
+priv struct CrystalNode {
+    x: f32
+    y: f32
+}
+
+@derive(Copy)
+priv struct RockNode {
+    x: f32
+    y: f32
+    radius: f32
+}
+
+priv struct SnapshotMeta {
+    tick: u64
+    day_tick: u64
+    blue_crystals: u32
+    red_crystals: u32
+    blue_kills: u32
+    red_kills: u32
+    hooks_fired: u64
+    rng: u64
+    edges: Vec<cells.SnapshotEdge>
+}
+
+priv fn empty_snapshot_meta() -> SnapshotMeta {
+    SnapshotMeta {
+        tick: 0u64,
+        day_tick: INITIAL_DAY_TICK,
+        blue_crystals: 0u32,
+        red_crystals: 0u32,
+        blue_kills: 0u32,
+        red_kills: 0u32,
+        hooks_fired: 0u64,
+        rng: 1u64,
+        edges: [],
+    }
+}
+
+/// Complete deterministic pure-Blood RTS simulation built on `cells`, `cells.spatial`, and `cells.net`.
+pub struct RtsSim {
+    pub w: cells.World
+    pub day_tick: u64
+    pub c_pos: cells.ComponentId
+    pub c_vel: cells.ComponentId
+    pub c_stats: cells.ComponentId
+    pub c_aux: cells.ComponentId
+    pub c_meta: cells.ComponentId
+    pub c_under_fire: cells.ComponentId
+    pub c_combat: cells.ComponentId
+    pub c_harvester: cells.ComponentId
+    pub c_building: cells.ComponentId
+    pub c_projectile: cells.ComponentId
+    pub c_fx: cells.ComponentId
+    pub c_crystal: cells.ComponentId
+    pub c_rock: cells.ComponentId
+    pub r_child_of: cells.RelationId
+    pub r_target: cells.RelationId
+    pub q_combat: cells.QueryHandle
+    pub q_harvesters: cells.QueryHandle
+    pub q_buildings: cells.QueryHandle
+    pub q_projectiles: cells.QueryHandle
+    pub q_fx: cells.QueryHandle
+    pub q_crystals: cells.QueryHandle
+    pub q_rocks: cells.QueryHandle
+    pub q_movers: cells.QueryHandle
+    pub q_under_fire: cells.QueryHandle
+    pub grid: cells.spatial.Grid2D
+    pub aoi: cells.spatial.AoiTracker
+    pub rollback: cells.net.RollbackRing
+    priv saved_meta: Vec<SnapshotMeta>
+    priv blue_base: cells.EntityId
+    priv red_base: cells.EntityId
+    priv blue_crystals: u32
+    priv red_crystals: u32
+    priv blue_kills: u32
+    priv red_kills: u32
+    priv hooks_fired: u64
+    priv aoi_visible_count: u64
+    priv rng: u64
+    priv seed: u64
+}
+
+@overflow(wrap)
+priv fn rng_next_u64(mut s: RtsSim) -> u64 {
+    let x = s.rng
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s.rng = x
+    x
+}
+
+priv fn rng_f32(mut s: RtsSim) -> f32 {
+    let u = rng_next_u64(mut s) >> 40u64
+    u.to_f32() / 16_777_216.0
+}
+
+priv fn rng_range(mut s: RtsSim, lo: f32, hi: f32) -> f32 {
+    lo + rng_f32(mut s) * (hi - lo)
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if (v < lo) { lo } else if (v > hi) { hi } else { v }
+}
+
+priv fn abs_f32(v: f32) -> f32 {
+    std.f32.abs(v)
+}
+
+priv fn limit_vec(vx: f32, vy: f32, max_speed: f32) -> (f32, f32) {
+    let sq = vx * vx + vy * vy
+    if (sq > max_speed * max_speed && sq > 0.0001) {
+        let sc = max_speed / std.f32.sqrt(sq)
+        (vx * sc, vy * sc)
+    } else {
+        (vx, vy)
+    }
+}
+
+priv fn normalize_or(dx: f32, dy: f32, fx: f32, fy: f32) -> (f32, f32) {
+    let sq = dx * dx + dy * dy
+    if (sq > 0.0001) {
+        let inv = 1.0 / std.f32.sqrt(sq)
+        (dx * inv, dy * inv)
+    } else {
+        (fx, fy)
+    }
+}
+
+priv fn enemy_faction(f: u8) -> u8 {
+    if (f == FACTION_BLUE) { FACTION_RED } else if (f == FACTION_RED) { FACTION_BLUE } else { FACTION_NEUTRAL }
+}
+
+priv fn faction_color(f: u8) -> (f32, f32, f32, f32) {
+    if (f == FACTION_BLUE) {
+        (0.22, 0.62, 1.0, 1.0)
+    } else if (f == FACTION_RED) {
+        (1.0, 0.30, 0.26, 1.0)
+    } else {
+        (0.95, 0.85, 0.32, 1.0)
+    }
+}
+
+priv fn fx_color(tag: u32) -> (f32, f32, f32) {
+    if (tag == FX_BLUE) {
+        (0.28, 0.72, 1.0)
+    } else if (tag == FX_RED) {
+        (1.0, 0.36, 0.28)
+    } else if (tag == FX_GOLD) {
+        (1.0, 0.86, 0.28)
+    } else if (tag == FX_BLAST) {
+        (1.0, 0.62, 0.22)
+    } else {
+        (0.42, 0.96, 1.0)
+    }
+}
+
+priv fn read_meta(w: cells.World, eid: cells.EntityId, c_meta: cells.ComponentId) -> Meta fails { cells.Error } {
+    let bs = w.get_bytes(eid, c_meta)?
+    Meta {
+        kind: bs[0],
+        faction: bs[1],
+        state: bs[2],
+        flags: bs[3],
+        aux_u32: std.bytes.load_u32_le(bs, 4u64),
+    }
+}
+
+priv fn write_meta(mut w: cells.World, eid: cells.EntityId, c_meta: cells.ComponentId, m: Meta) fails { cells.Error } {
+    let b: [u8; 8] = [
+        m.kind,
+        m.faction,
+        m.state,
+        m.flags,
+        (m.aux_u32 & 0xFFu32).to_u8(),
+        ((m.aux_u32 >> 8u32) & 0xFFu32).to_u8(),
+        ((m.aux_u32 >> 16u32) & 0xFFu32).to_u8(),
+        ((m.aux_u32 >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    w.set_bytes(eid, c_meta, b)?
+}
+
+priv fn set_under_fire(mut s: RtsSim, eid: cells.EntityId, ticks: u64) fails { cells.Error } {
+    if (!s.w.is_alive(eid)) {
+        return
+    }
+    s.w.set_word(eid, s.c_under_fire, ticks)?
+    let m = read_meta(s.w, eid, s.c_meta)?
+    let nf = m.flags | FLAG_UNDER_FIRE
+    if (nf != m.flags) {
+        write_meta(mut s.w, eid, s.c_meta, Meta {
+            kind: m.kind, faction: m.faction, state: m.state, flags: nf, aux_u32: m.aux_u32,
+        })?
+    }
+}
+
+priv fn is_unit_kind(kind: u8) -> bool {
+    kind == KIND_WORKER || kind == KIND_TROOPER || kind == KIND_TANK
+}
+
+priv fn is_building_kind(kind: u8) -> bool {
+    kind == KIND_BASE || kind == KIND_BARRACKS || kind == KIND_TURRET
+}
+
+priv fn clear_target_rel(mut s: RtsSim, eid: cells.EntityId) fails { cells.Error } {
+    let targets = s.w.relation_targets(eid, s.r_target)
+    if (!targets.is_empty()) {
+        let _ = s.w.unlink(eid, s.r_target, targets[0])?
+    }
+}
+
+priv fn spawn_base(mut s: RtsSim, faction: u8, x: f32, y: f32) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_stats, s.c_aux, s.c_meta, s.c_building, s.c_combat])?
+    let ang = if (faction == FACTION_BLUE) { 0.0 } else { 3.14159265 }
+    s.w.set_floats(e, s.c_pos, [x, y])?
+    s.w.set_floats(e, s.c_stats, [1200.0, 1200.0, ang, 0.4])?
+    s.w.set_floats(e, s.c_aux, [30.0, 0.0, x, y])?
+    write_meta(mut s.w, e, s.c_meta, Meta {
+        kind: KIND_BASE, faction, state: STATE_IDLE, flags: 0u8, aux_u32: 0u32,
+    })?
+    e
+}
+
+priv fn spawn_barracks(
+    mut s: RtsSim,
+    faction: u8,
+    x: f32,
+    y: f32,
+    lane_y: f32,
+    parent: cells.EntityId,
+) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_stats, s.c_aux, s.c_meta, s.c_building])?
+    let ang = if (faction == FACTION_BLUE) { 0.0 } else { 3.14159265 }
+    let init_cd = rng_range(mut s, 0.8, 2.2)
+    s.w.set_floats(e, s.c_pos, [x, y])?
+    s.w.set_floats(e, s.c_stats, [520.0, 520.0, ang, init_cd])?
+    s.w.set_floats(e, s.c_aux, [20.0, 0.0, x, lane_y])?
+    write_meta(mut s.w, e, s.c_meta, Meta {
+        kind: KIND_BARRACKS, faction, state: STATE_IDLE, flags: 0u8, aux_u32: 0u32,
+    })?
+    if (!parent.is_null() && s.w.is_alive(parent)) {
+        let _ = s.w.link(e, s.r_child_of, parent)?
+    }
+    e
+}
+
+priv fn spawn_turret(
+    mut s: RtsSim,
+    faction: u8,
+    x: f32,
+    y: f32,
+    parent: cells.EntityId,
+) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_stats, s.c_aux, s.c_meta, s.c_building, s.c_combat])?
+    let cx = clamp_f32(x, 36.0, WORLD_W - 36.0)
+    let cy = clamp_f32(y, 36.0, WORLD_H - 36.0)
+    let ang = if (faction == FACTION_BLUE) { 0.0 } else { 3.14159265 }
+    s.w.set_floats(e, s.c_pos, [cx, cy])?
+    s.w.set_floats(e, s.c_stats, [380.0, 380.0, ang, 0.2])?
+    s.w.set_floats(e, s.c_aux, [15.0, TURRET_RANGE, cx, cy])?
+    write_meta(mut s.w, e, s.c_meta, Meta {
+        kind: KIND_TURRET, faction, state: STATE_IDLE, flags: 0u8, aux_u32: 0u32,
+    })?
+    if (!parent.is_null() && s.w.is_alive(parent)) {
+        let _ = s.w.link(e, s.r_child_of, parent)?
+    }
+    e
+}
+
+priv fn spawn_crystal(mut s: RtsSim, x: f32, y: f32) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_stats, s.c_aux, s.c_meta, s.c_crystal])?
+    let cx = clamp_f32(x, 28.0, WORLD_W - 28.0)
+    let cy = clamp_f32(y, 28.0, WORLD_H - 28.0)
+    let ph = rng_range(mut s, 0.0, 6.28318)
+    let rad = rng_range(mut s, 11.5, 14.5)
+    s.w.set_floats(e, s.c_pos, [cx, cy])?
+    s.w.set_floats(e, s.c_stats, [1000.0, 1000.0, rng_range(mut s, 0.0, 6.28318), 0.0])?
+    s.w.set_floats(e, s.c_aux, [rad, ph, cx, cy])?
+    write_meta(mut s.w, e, s.c_meta, Meta {
+        kind: KIND_CRYSTAL, faction: FACTION_NEUTRAL, state: STATE_IDLE, flags: 0u8, aux_u32: 1000u32,
+    })?
+    e
+}
+
+priv fn spawn_rock(mut s: RtsSim, x: f32, y: f32, radius: f32) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_stats, s.c_aux, s.c_meta, s.c_rock])?
+    let seed_f = rng_range(mut s, 0.0, 100.0)
+    let ang = rng_range(mut s, 0.0, 6.28318)
+    s.w.set_floats(e, s.c_pos, [x, y])?
+    s.w.set_floats(e, s.c_stats, [9999.0, 9999.0, ang, 0.0])?
+    s.w.set_floats(e, s.c_aux, [radius, seed_f, x, y])?
+    write_meta(mut s.w, e, s.c_meta, Meta {
+        kind: KIND_ROCK, faction: FACTION_NEUTRAL, state: STATE_IDLE, flags: 0u8, aux_u32: 0u32,
+    })?
+    e
+}
+
+priv fn spawn_worker(mut s: RtsSim, faction: u8, x: f32, y: f32) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_vel, s.c_stats, s.c_aux, s.c_meta, s.c_harvester])?
+    let cx = clamp_f32(x, 22.0, WORLD_W - 22.0)
+    let cy = clamp_f32(y, 22.0, WORLD_H - 22.0)
+    let ph = rng_range(mut s, 0.0, 6.28318)
+    let ang = if (faction == FACTION_BLUE) { 3.14159265 } else { 0.0 }
+    s.w.set_floats(e, s.c_pos, [cx, cy])?
+    s.w.set_floats(e, s.c_vel, [0.0, 0.0])?
+    s.w.set_floats(e, s.c_stats, [70.0, 70.0, ang, 0.0])?
+    s.w.set_floats(e, s.c_aux, [7.8, ph, cx, cy])?
+    write_meta(mut s.w, e, s.c_meta, Meta {
+        kind: KIND_WORKER, faction, state: STATE_IDLE, flags: 0u8, aux_u32: 0u32,
+    })?
+    e
+}
+
+priv fn spawn_combat_unit(
+    mut s: RtsSim,
+    kind: u8,
+    faction: u8,
+    x: f32,
+    y: f32,
+    lane_y: f32,
+) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_vel, s.c_stats, s.c_aux, s.c_meta, s.c_combat])?
+    let cx = clamp_f32(x, 24.0, WORLD_W - 24.0)
+    let cy = clamp_f32(y, 24.0, WORLD_H - 24.0)
+    let ang = if (faction == FACTION_BLUE) { 0.0 } else { 3.14159265 }
+    let max_hp = if (kind == KIND_TANK) { 260.0 } else { 100.0 }
+    let rad = if (kind == KIND_TANK) { 13.0 } else { 8.0 }
+    let ph = rng_range(mut s, 0.0, 6.28318)
+    let goal_x = if (faction == FACTION_BLUE) { 1130.0 } else { 150.0 }
+    s.w.set_floats(e, s.c_pos, [cx, cy])?
+    s.w.set_floats(e, s.c_vel, [0.0, 0.0])?
+    s.w.set_floats(e, s.c_stats, [max_hp, max_hp, ang, rng_range(mut s, 0.0, 0.45)])?
+    s.w.set_floats(e, s.c_aux, [rad, ph, goal_x, lane_y])?
+    write_meta(mut s.w, e, s.c_meta, Meta {
+        kind, faction, state: STATE_MOVE_HARVEST, flags: 0u8, aux_u32: 0u32,
+    })?
+    e
+}
+
+priv fn spawn_projectile(mut s: RtsSim, p: PendingShot) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_vel, s.c_stats, s.c_aux, s.c_meta, s.c_projectile])?
+    let ang = std.f32.atan2(p.vy, p.vx)
+    s.w.set_floats(e, s.c_pos, [p.x, p.y])?
+    s.w.set_floats(e, s.c_vel, [p.vx, p.vy])?
+    s.w.set_floats(e, s.c_stats, [p.life, p.life, ang, p.life])?
+    s.w.set_floats(e, s.c_aux, [p.radius, p.damage, p.x, p.y])?
+    write_meta(mut s.w, e, s.c_meta, Meta {
+        kind: KIND_PROJECTILE, faction: p.faction, state: STATE_ATTACKING, flags: 0u8, aux_u32: p.color_tag,
+    })?
+    e
+}
+
+priv fn spawn_fx_ring(
+    mut s: RtsSim,
+    x: f32,
+    y: f32,
+    start_r: f32,
+    max_r: f32,
+    life: f32,
+    color_tag: u32,
+) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_vel, s.c_stats, s.c_aux, s.c_meta, s.c_fx])?
+    s.w.set_floats(e, s.c_pos, [x, y])?
+    s.w.set_floats(e, s.c_vel, [0.0, 0.0])?
+    s.w.set_floats(e, s.c_stats, [life, life, 0.0, life])?
+    s.w.set_floats(e, s.c_aux, [start_r, max_r, x, y])?
+    write_meta(mut s.w, e, s.c_meta, Meta {
+        kind: KIND_FX_RING, faction: FACTION_NEUTRAL, state: STATE_IDLE, flags: 0u8, aux_u32: color_tag,
+    })?
+    e
+}
+
+priv fn spawn_spark(
+    mut s: RtsSim,
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    life: f32,
+    color_tag: u32,
+) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_vel, s.c_stats, s.c_aux, s.c_meta, s.c_fx])?
+    let ang = std.f32.atan2(vy, vx)
+    s.w.set_floats(e, s.c_pos, [x, y])?
+    s.w.set_floats(e, s.c_vel, [vx, vy])?
+    s.w.set_floats(e, s.c_stats, [life, life, ang, life])?
+    s.w.set_floats(e, s.c_aux, [3.2, life, x, y])?
+    write_meta(mut s.w, e, s.c_meta, Meta {
+        kind: KIND_SPARK, faction: FACTION_NEUTRAL, state: STATE_IDLE, flags: 0u8, aux_u32: color_tag,
+    })?
+    e
+}
+
+priv fn burst_sparks(
+    mut fx_queue: Vec<PendingFx>,
+    x: f32,
+    y: f32,
+    count: u64,
+    speed: f32,
+    color_tag: u32,
+    mut s: RtsSim,
+) {
+    for i in 0..count {
+        let base_a = (i.to_f32() / count.to_f32()) * 6.28318
+        let ang = base_a + rng_range(mut s, -0.35, 0.35)
+        let spd = speed * rng_range(mut s, 0.45, 1.15)
+        fx_queue.push(PendingFx {
+            is_ring: false,
+            x, y,
+            vx: std.f32.cos(ang) * spd,
+            vy: std.f32.sin(ang) * spd,
+            radius: 3.0,
+            max_radius: 3.0,
+            life: rng_range(mut s, 0.28, 0.55),
+            color_tag,
+        })
+    }
+}
+
+priv fn capture_all_edges(w: cells.World) -> Vec<cells.SnapshotEdge> fails { cells.Error } {
+    let out: Vec<cells.SnapshotEdge> = []
+    let live = w.all_live_entities()
+    for eid in live {
+        let edges = w.entity_edges(eid)?
+        for ed in edges {
+            out.push(ed)
+        }
+    }
+    out
+}
+
+priv fn find_bases(mut s: RtsSim) fails { cells.Error } {
+    s.blue_base = cells.EntityId.null()
+    s.red_base = cells.EntityId.null()
+    let ids: Vec<cells.EntityId> = []
+    s.w.query_for_each_entity(s.q_buildings) { eid => ids.push(eid) }?
+    for eid in ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        if (m.kind == KIND_BASE) {
+            if (m.faction == FACTION_BLUE) {
+                s.blue_base = eid
+            } else if (m.faction == FACTION_RED) {
+                s.red_base = eid
+            }
+        }
+    }
+}
+
+priv fn rebuild_grid_and_aoi(mut s: RtsSim) fails { cells.Error } {
+    s.grid = cells.spatial.Grid2D.new(CELL_SIZE)?
+    let by_index: Map<u32, cells.EntityId> = Map.new()
+    let live = s.w.all_live_entities()
+    for eid in live {
+        if (s.w.has_component(eid, s.c_pos) && !s.w.has_component(eid, s.c_fx)) {
+            let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+            let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+            let _ = s.grid.upsert(eid.index(), px, py)
+            by_index.insert(eid.index(), eid)
+        }
+    }
+
+    let dirty_world = bitmap.Roaring.new()
+    let blue_seen = bitmap.Roaring.new()
+    let red_seen = bitmap.Roaring.new()
+    let all_seen = bitmap.Roaring.new()
+
+    let b_ids: Vec<cells.EntityId> = []
+    s.w.query_for_each_entity(s.q_buildings) { eid => b_ids.push(eid) }?
+    for be in b_ids {
+        let m = read_meta(s.w, be, s.c_meta)?
+        if (m.kind != KIND_BASE && m.kind != KIND_TURRET) {
+            continue
+        }
+        let rad = if (m.kind == KIND_BASE) { BASE_AOI_R } else { TURRET_RANGE + 20.0 }
+        let r2 = rad * rad
+        let bx = s.w.get_float_lane(be, s.c_pos, 0u64)?
+        let by = s.w.get_float_lane(be, s.c_pos, 1u64)?
+        let hits = s.grid.query_aabb(bx - rad, by - rad, bx + rad, by + rad)
+        let cur = hits.next_set(0u32)
+        while (cur is .Some(e_idx)) {
+            if (by_index.lookup(e_idx) is .Some(target)) {
+                let tm = read_meta(s.w, target, s.c_meta)?
+                if (tm.faction == enemy_faction(m.faction) && is_unit_kind(tm.kind)) {
+                    let tx = s.w.get_float_lane(target, s.c_pos, 0u64)?
+                    let ty = s.w.get_float_lane(target, s.c_pos, 1u64)?
+                    let dx = tx - bx
+                    let dy = ty - by
+                    if (dx * dx + dy * dy <= r2) {
+                        let _ = all_seen.insert(e_idx)
+                        if (m.faction == FACTION_BLUE) {
+                            let _ = blue_seen.insert(e_idx)
+                        } else {
+                            let _ = red_seen.insert(e_idx)
+                        }
+                    }
+                }
+            }
+            if (e_idx == std.u32.MAX) { break }
+            cur = hits.next_set(e_idx + 1u32)
+        }
+    }
+
+    let _ = s.aoi.update_observer(1u64, blue_seen, dirty_world)
+    let _ = s.aoi.update_observer(2u64, red_seen, dirty_world)
+    s.aoi_visible_count = all_seen.len()
+}
+
+priv fn push_snapshot(mut s: RtsSim) fails { cells.Error } {
+    s.rollback.capture(s.w)?
+    let edges = capture_all_edges(s.w)?
+    s.saved_meta.push(SnapshotMeta {
+        tick: s.w.tick,
+        day_tick: s.day_tick,
+        blue_crystals: s.blue_crystals,
+        red_crystals: s.red_crystals,
+        blue_kills: s.blue_kills,
+        red_kills: s.red_kills,
+        hooks_fired: s.hooks_fired,
+        rng: s.rng,
+        edges,
+    })
+    if (s.saved_meta.len() > MAX_SNAPSHOTS) {
+        let _ = s.saved_meta.remove(0u64) catch { std.NotFound => empty_snapshot_meta() }
+    }
+}
+
+priv fn populate_initial_world(mut s: RtsSim) fails { cells.Error } {
+    s.day_tick = INITIAL_DAY_TICK
+    s.blue_crystals = 140u32
+    s.red_crystals = 140u32
+    s.blue_kills = 0u32
+    s.red_kills = 0u32
+    s.hooks_fired = 0u64
+    s.saved_meta.clear()
+
+    // Command Bases
+    s.blue_base = spawn_base(mut s, FACTION_BLUE, 150.0, 360.0)?
+    s.red_base = spawn_base(mut s, FACTION_RED, 1130.0, 360.0)?
+
+    // Barracks (ChildOf Command Base)
+    let _ = spawn_barracks(mut s, FACTION_BLUE, 235.0, 255.0, BRIDGE_NORTH_Y, s.blue_base)?
+    let _ = spawn_barracks(mut s, FACTION_BLUE, 235.0, 465.0, BRIDGE_SOUTH_Y, s.blue_base)?
+    let _ = spawn_barracks(mut s, FACTION_RED, 1045.0, 255.0, BRIDGE_NORTH_Y, s.red_base)?
+    let _ = spawn_barracks(mut s, FACTION_RED, 1045.0, 465.0, BRIDGE_SOUTH_Y, s.red_base)?
+
+    // Defensive Turrets guarding bridge approaches (ChildOf Command Base)
+    let _ = spawn_turret(mut s, FACTION_BLUE, 370.0, 215.0, s.blue_base)?
+    let _ = spawn_turret(mut s, FACTION_BLUE, 370.0, 505.0, s.blue_base)?
+    let _ = spawn_turret(mut s, FACTION_RED, 910.0, 215.0, s.red_base)?
+    let _ = spawn_turret(mut s, FACTION_RED, 910.0, 505.0, s.red_base)?
+
+    // Crystal Fields (West, East, and rich contested center canyon)
+    let west_n: [(f32, f32); 5] = [(76.0, 185.0), (108.0, 200.0), (72.0, 224.0), (102.0, 240.0), (80.0, 266.0)]
+    let west_s: [(f32, f32); 5] = [(76.0, 454.0), (102.0, 480.0), (72.0, 496.0), (108.0, 520.0), (80.0, 536.0)]
+    let east_n: [(f32, f32); 5] = [(1204.0, 185.0), (1172.0, 200.0), (1208.0, 224.0), (1178.0, 240.0), (1200.0, 266.0)]
+    let east_s: [(f32, f32); 5] = [(1204.0, 454.0), (1178.0, 480.0), (1208.0, 496.0), (1172.0, 520.0), (1200.0, 536.0)]
+    let center_c: [(f32, f32); 6] = [
+        (640.0, 322.0), (612.0, 348.0), (668.0, 348.0),
+        (612.0, 376.0), (668.0, 376.0), (640.0, 398.0),
+    ]
+    for p in west_n { let _ = spawn_crystal(mut s, p.0, p.1)? }
+    for p in west_s { let _ = spawn_crystal(mut s, p.0, p.1)? }
+    for p in east_n { let _ = spawn_crystal(mut s, p.0, p.1)? }
+    for p in east_s { let _ = spawn_crystal(mut s, p.0, p.1)? }
+    for p in center_c { let _ = spawn_crystal(mut s, p.0, p.1)? }
+
+    // Terrain landmark rocks flanking river banks while leaving wide north/south bridge corridors
+    let rocks: [RockNode; 12] = [
+        RockNode { x: 580.0, y: 62.0, radius: 24.0 },
+        RockNode { x: 700.0, y: 72.0, radius: 26.0 },
+        RockNode { x: 602.0, y: 118.0, radius: 20.0 },
+        RockNode { x: 682.0, y: 122.0, radius: 19.0 },
+        RockNode { x: 565.0, y: 285.0, radius: 22.0 },
+        RockNode { x: 715.0, y: 285.0, radius: 22.0 },
+        RockNode { x: 565.0, y: 435.0, radius: 22.0 },
+        RockNode { x: 715.0, y: 435.0, radius: 22.0 },
+        RockNode { x: 582.0, y: 650.0, radius: 24.0 },
+        RockNode { x: 702.0, y: 642.0, radius: 26.0 },
+        RockNode { x: 604.0, y: 598.0, radius: 19.0 },
+        RockNode { x: 684.0, y: 592.0, radius: 20.0 },
+    ]
+    for rk in rocks {
+        let _ = spawn_rock(mut s, rk.x, rk.y, rk.radius)?
+    }
+
+    // 7 Blue Workers + 7 Red Workers (starting near crystal clusters for immediate beams)
+    for wi in 0..7 {
+        let north = wi < 4u64
+        let cy = if (north) { 195.0 + (wi.to_f32() * 20.0) } else { 468.0 + ((wi - 4u64).to_f32() * 24.0) }
+        let _ = spawn_worker(mut s, FACTION_BLUE, 118.0 + (wi % 2u64).to_f32() * 14.0, cy)?
+        let _ = spawn_worker(mut s, FACTION_RED, 1162.0 - (wi % 2u64).to_f32() * 14.0, cy)?
+    }
+
+    // Starting combat patrols: 10 Troopers + 3 Tanks per faction staging along both bridges
+    for ti in 0..10 {
+        let north = ti < 5u64
+        let lane = if (north) { BRIDGE_NORTH_Y } else { BRIDGE_SOUTH_Y }
+        let row = (ti % 5u64).to_f32()
+        let bx = 420.0 + (ti % 2u64).to_f32() * 34.0 + row * 12.0
+        let by = lane + (row - 2.0) * 20.0
+        let _ = spawn_combat_unit(mut s, KIND_TROOPER, FACTION_BLUE, bx, by, lane)?
+        let _ = spawn_combat_unit(mut s, KIND_TROOPER, FACTION_RED, WORLD_W - bx, by, lane)?
+    }
+    let blue_tanks: [(f32, f32, f32); 3] = [
+        (465.0, 198.0, BRIDGE_NORTH_Y),
+        (465.0, 522.0, BRIDGE_SOUTH_Y),
+        (395.0, 360.0, BRIDGE_NORTH_Y),
+    ]
+    for bt in blue_tanks {
+        let _ = spawn_combat_unit(mut s, KIND_TANK, FACTION_BLUE, bt.0, bt.1, bt.2)?
+        let _ = spawn_combat_unit(mut s, KIND_TANK, FACTION_RED, WORLD_W - bt.0, bt.1, bt.2)?
+    }
+
+    let _ = s.w.drain_observer_triggers()
+    rebuild_grid_and_aoi(mut s)?
+    push_snapshot(mut s)?
+}
+
+/// Creates a freshly seeded RTS simulation ready for GPU rendering and rollback time-travel.
+pub fn RtsSim.new(seed: u64) -> RtsSim fails { cells.Error } {
+    let w = cells.World.new()
+    let rb = cells.ComponentFlags.none().with(cells.COMP_FLAG_ROLLBACK)
+    let rb_en = rb.with(cells.COMP_FLAG_ENABLEABLE)
+
+    let c_pos = w.register_component(cells.ComponentSpec {
+        key: "pos", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 2u32 }, flags: rb,
+    })?
+    let c_vel = w.register_component(cells.ComponentSpec {
+        key: "vel", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 2u32 }, flags: rb,
+    })?
+    let c_stats = w.register_component(cells.ComponentSpec {
+        key: "stats", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 4u32 }, flags: rb,
+    })?
+    let c_aux = w.register_component(cells.ComponentSpec {
+        key: "aux", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 4u32 }, flags: rb,
+    })?
+    let c_meta = w.register_component(cells.ComponentSpec {
+        key: "meta", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 8u32, align: 4u32 }, flags: rb,
+    })?
+    let c_under_fire = w.register_component(cells.ComponentSpec {
+        key: "under_fire", storage: cells.StorageMode.Sparse, layout: cells.ColumnKind.Words, flags: rb,
+    })?
+
+    let c_combat = w.register_component(cells.ComponentSpec {
+        key: "combat", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: rb_en,
+    })?
+    let c_harvester = w.register_component(cells.ComponentSpec {
+        key: "harvester", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: rb,
+    })?
+    let c_building = w.register_component(cells.ComponentSpec {
+        key: "building", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: rb,
+    })?
+    let c_projectile = w.register_component(cells.ComponentSpec {
+        key: "projectile", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: rb,
+    })?
+    let c_fx = w.register_component(cells.ComponentSpec {
+        key: "fx", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: rb,
+    })?
+    let c_crystal = w.register_component(cells.ComponentSpec {
+        key: "crystal", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: rb,
+    })?
+    let c_rock = w.register_component(cells.ComponentSpec {
+        key: "rock", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: rb,
+    })?
+
+    let r_child_of = cells.RelationId.new(cells.REL_CHILD_OF)
+    let r_target = w.register_relation(cells.RelationSpec { key: "target", exclusive: true })?
+
+    let q_combat = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_stats, c_aux, c_meta, c_combat] })?
+    let q_harvesters = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_stats, c_aux, c_meta, c_harvester] })?
+    let q_buildings = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_stats, c_aux, c_meta, c_building] })?
+    let q_projectiles = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_stats, c_aux, c_meta, c_projectile] })?
+    let q_fx = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_stats, c_aux, c_meta, c_fx] })?
+    let q_crystals = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_stats, c_aux, c_meta, c_crystal] })?
+    let q_rocks = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_aux, c_meta, c_rock] })?
+    let q_movers = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel] })?
+    let q_under_fire = w.register_query(cells.QueryFilter { with_comps: [c_meta, c_under_fire] })?
+
+    let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnAdd, component: .Some(c_combat), tag: 1u64 })?
+    let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnRemove, component: .Some(c_combat), tag: 2u64 })?
+    let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnAdd, component: .Some(c_building), tag: 3u64 })?
+    let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnRemove, component: .Some(c_crystal), tag: 4u64 })?
+    let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnAdd, component: .Some(c_projectile), tag: 5u64 })?
+
+    let init_seed = if (seed == 0u64) { 0x51C0_FFEE_B007_2026u64 } else { seed }
+    // Capacity = MAX_SNAPSHOTS * SNAPSHOT_STRIDE avoids modulo collisions across stride-10 ticks.
+    let rollback = cells.net.RollbackRing.new(MAX_SNAPSHOTS * SNAPSHOT_STRIDE)?
+
+    let sim = RtsSim {
+        w,
+        day_tick: INITIAL_DAY_TICK,
+        c_pos, c_vel, c_stats, c_aux, c_meta, c_under_fire,
+        c_combat, c_harvester, c_building, c_projectile, c_fx, c_crystal, c_rock,
+        r_child_of, r_target,
+        q_combat, q_harvesters, q_buildings, q_projectiles, q_fx, q_crystals, q_rocks, q_movers, q_under_fire,
+        grid: cells.spatial.Grid2D.new(CELL_SIZE)?,
+        aoi: cells.spatial.AoiTracker.new(),
+        rollback,
+        saved_meta: [],
+        blue_base: cells.EntityId.null(),
+        red_base: cells.EntityId.null(),
+        blue_crystals: 140u32,
+        red_crystals: 140u32,
+        blue_kills: 0u32,
+        red_kills: 0u32,
+        hooks_fired: 0u64,
+        aoi_visible_count: 0u64,
+        rng: init_seed,
+        seed: init_seed,
+    }
+    populate_initial_world(mut sim)?
+    sim
+}
+
+/// Resets the RTS world back to its initial deterministic seed and snapshot history.
+pub fn RtsSim.reset(mut s: RtsSim) fails { cells.Error } {
+    s = RtsSim.new(s.seed)?
+}
+
+/// Returns the current simulation tick.
+pub fn RtsSim.tick(s: RtsSim) -> u64 {
+    s.w.tick
+}
+
+/// Returns the index of the latest saved snapshot (`0` when only initial snapshot exists).
+pub fn RtsSim.current_snap_index(s: RtsSim) -> u64 {
+    if (s.saved_meta.is_empty()) { 0u64 } else { s.saved_meta.len() - 1u64 }
+}
+
+/// Returns normalized solar phase in `[0, 1)`: `0.0`=midnight, `0.25`=dawn, `0.5`=noon, `0.75`=dusk.
+pub fn RtsSim.sun_phase(s: RtsSim) -> f32 {
+    (s.day_tick % DAY_CYCLE_TICKS).to_f32() / DAY_CYCLE_TICKS.to_f32()
+}
+
+/// Returns in-game `(hour, minute)` clock derived from `day_tick`.
+pub fn RtsSim.clock_hm(s: RtsSim) -> (u64, u64) {
+    let total_mins = ((s.day_tick % DAY_CYCLE_TICKS) * 1440u64) / DAY_CYCLE_TICKS
+    (total_mins / 60u64, total_mins % 60u64)
+}
+
+/// Returns `true` when the battlefield is under night lighting (brighter crystals, tighter sensors).
+pub fn RtsSim.is_night(s: RtsSim) -> bool {
+    let sp = s.sun_phase()
+    sp < 0.23 || sp > 0.77
+}
+
+/// Jumps the day-night cycle forward by one quarter day (6 in-game hours).
+pub fn RtsSim.advance_day_quarter(mut s: RtsSim) {
+    s.day_tick += DAY_CYCLE_TICKS / 4u64
+}
+
+/// Returns the number of captured rollback snapshots currently available for time-travel.
+pub fn RtsSim.snapshot_count(s: RtsSim) -> u64 {
+    s.saved_meta.len()
+}
+
+/// Rewinds simulation state, entities, economy, relations, and time-of-day to snapshot `idx`.
+pub fn RtsSim.rewind_to_index(mut s: RtsSim, idx: u64) -> bool fails { cells.Error } {
+    if (s.saved_meta.is_empty() || idx >= s.saved_meta.len()) {
+        return false
+    }
+    let target_tick = s.saved_meta[idx].tick
+    if (!s.rollback.has_tick(target_tick)) {
+        return false
+    }
+    let target_day_tick = s.saved_meta[idx].day_tick
+    let target_blue_c = s.saved_meta[idx].blue_crystals
+    let target_red_c = s.saved_meta[idx].red_crystals
+    let target_blue_k = s.saved_meta[idx].blue_kills
+    let target_red_k = s.saved_meta[idx].red_kills
+    let target_hooks = s.saved_meta[idx].hooks_fired
+    let target_rng = s.saved_meta[idx].rng
+
+    let live = s.w.all_live_entities()
+    let _ = s.w.despawn_batch(live.view_of())?
+    let _ = s.w.drain_observer_triggers()
+
+    s.rollback.restore(mut s.w, target_tick)?
+    let en = s.saved_meta[idx].edges.len()
+    for ei in 0..en {
+        let ed = s.saved_meta[idx].edges[ei]
+        if (s.w.is_alive(ed.src) && s.w.is_alive(ed.dst)) {
+            let _ = s.w.link(ed.src, ed.rel, ed.dst)?
+        }
+    }
+    s.w.tick = target_tick
+    s.day_tick = target_day_tick
+    s.blue_crystals = target_blue_c
+    s.red_crystals = target_red_c
+    s.blue_kills = target_blue_k
+    s.red_kills = target_red_k
+    s.hooks_fired = target_hooks
+    s.rng = target_rng
+
+    let drop_n = s.saved_meta.len() - (idx + 1u64)
+    for _ in 0..drop_n {
+        let _ = s.saved_meta.pop() catch { std.NotFound => empty_snapshot_meta() }
+    }
+
+    let _ = s.w.drain_observer_triggers()
+    find_bases(mut s)?
+    rebuild_grid_and_aoi(mut s)?
+    true
+}
+
+/// Steps history back by one snapshot interval.
+pub fn RtsSim.rewind_one(mut s: RtsSim) -> bool fails { cells.Error } {
+    if (s.saved_meta.len() <= 1u64) {
+        return false
+    }
+    s.rewind_to_index(s.saved_meta.len() - 2u64)?
+}
+
+priv fn steer_across_bridges(px: f32, py: f32, gx: f32, gy: f32) -> (f32, f32) {
+    let crossing = (px < RIVER_X - 24.0 && gx > RIVER_X + 24.0)
+        || (px > RIVER_X + 24.0 && gx < RIVER_X - 24.0)
+    if (!crossing) {
+        return (gx, gy)
+    }
+    let dn = abs_f32(py - BRIDGE_NORTH_Y)
+    let ds = abs_f32(py - BRIDGE_SOUTH_Y)
+    if (dn <= 52.0 || ds <= 52.0) {
+        return (gx, gy)
+    }
+    let chosen_y = if (dn <= ds) { BRIDGE_NORTH_Y } else { BRIDGE_SOUTH_Y }
+    (RIVER_X, chosen_y)
+}
+
+/// Advances the RTS world by one deterministic simulation tick (`dt = 1/60s`).
+pub fn RtsSim.step(mut s: RtsSim) fails { cells.Error } {
+    let _ = s.w.advance_tick()
+    s.day_tick += 1u64
+    let night = s.is_night()
+    let range_mul: f32 = if (night) { 0.82 } else { 1.0 }
+
+    // Passive base income keeps both armies fighting forever
+    if (s.w.tick % 24u64 == 0u64) {
+        if (!s.blue_base.is_null() && s.w.is_alive(s.blue_base)) { s.blue_crystals += 1u32 }
+        if (!s.red_base.is_null() && s.w.is_alive(s.red_base)) { s.red_crystals += 1u32 }
+    }
+
+    // Collect entity lists in deterministic query order
+    let by_index: Map<u32, cells.EntityId> = Map.new()
+    let combat_ids: Vec<cells.EntityId> = []
+    let worker_ids: Vec<cells.EntityId> = []
+    let building_ids: Vec<cells.EntityId> = []
+    let proj_ids: Vec<cells.EntityId> = []
+    let fx_ids: Vec<cells.EntityId> = []
+    let crystal_ids: Vec<cells.EntityId> = []
+    let rock_ids: Vec<cells.EntityId> = []
+    let crystals: Vec<CrystalNode> = []
+    let rocks: Vec<RockNode> = []
+
+    s.w.query_for_each_entity(s.q_combat) { eid => combat_ids.push(eid); by_index.insert(eid.index(), eid) }?
+    s.w.query_for_each_entity(s.q_harvesters) { eid => worker_ids.push(eid); by_index.insert(eid.index(), eid) }?
+    s.w.query_for_each_entity(s.q_buildings) { eid => building_ids.push(eid); by_index.insert(eid.index(), eid) }?
+    s.w.query_for_each_entity(s.q_projectiles) { eid => proj_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_fx) { eid => fx_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_crystals) { eid => crystal_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_rocks) { eid => rock_ids.push(eid) }?
+
+    for ce in crystal_ids {
+        let cx = s.w.get_float_lane(ce, s.c_pos, 0u64)?
+        let cy = s.w.get_float_lane(ce, s.c_pos, 1u64)?
+        let ph = s.w.get_float_lane(ce, s.c_aux, 1u64)? + DT * (if (night) { 3.8 } else { 2.4 })
+        let rad = s.w.get_float_lane(ce, s.c_aux, 0u64)?
+        s.w.set_floats(ce, s.c_aux, [rad, ph, cx, cy])?
+        let cm = read_meta(s.w, ce, s.c_meta)?
+        if (s.w.tick % 45u64 == 0u64 && cm.aux_u32 < 1000u32) {
+            let ny = cm.aux_u32 + 12u32
+            let clamped = if (ny > 1000u32) { 1000u32 } else { ny }
+            write_meta(mut s.w, ce, s.c_meta, Meta {
+                kind: cm.kind, faction: cm.faction, state: cm.state, flags: cm.flags, aux_u32: clamped,
+            })?
+        }
+        crystals.push(CrystalNode { x: cx, y: cy })
+    }
+
+    for re in rock_ids {
+        rocks.push(RockNode {
+            x: s.w.get_float_lane(re, s.c_pos, 0u64)?,
+            y: s.w.get_float_lane(re, s.c_pos, 1u64)?,
+            radius: s.w.get_float_lane(re, s.c_aux, 0u64)?,
+        })
+    }
+
+    // Count live combat units & workers per faction
+    let blue_combat_n: u64 = 0u64
+    let red_combat_n: u64 = 0u64
+    let blue_worker_n: u64 = 0u64
+    let red_worker_n: u64 = 0u64
+    for eid in combat_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        if (m.kind == KIND_TROOPER || m.kind == KIND_TANK) {
+            if (m.faction == FACTION_BLUE) { blue_combat_n += 1u64 } else if (m.faction == FACTION_RED) { red_combat_n += 1u64 }
+        }
+    }
+    for eid in worker_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        if (m.faction == FACTION_BLUE) { blue_worker_n += 1u64 } else if (m.faction == FACTION_RED) { red_worker_n += 1u64 }
+    }
+
+    let shots: Vec<PendingShot> = []
+    let fx_queue: Vec<PendingFx> = []
+    let spawns: Vec<PendingUnit> = []
+    let to_despawn: Vec<cells.EntityId> = []
+    let despawn_set: Set<cells.EntityId> = Set.new()
+
+    // 1. Workers harvest crystals and return cargo to their Command Base (+50% at night!)
+    let harvest_gain: u32 = if (night) { 15u32 } else { 10u32 }
+    for we in worker_ids {
+        let m = read_meta(s.w, we, s.c_meta)?
+        let px = s.w.get_float_lane(we, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(we, s.c_pos, 1u64)?
+        let hp = s.w.get_float_lane(we, s.c_stats, 0u64)?
+        let max_hp = s.w.get_float_lane(we, s.c_stats, 1u64)?
+        let ang = s.w.get_float_lane(we, s.c_stats, 2u64)?
+        let cd = s.w.get_float_lane(we, s.c_stats, 3u64)?
+        let rad = s.w.get_float_lane(we, s.c_aux, 0u64)?
+        let ph = s.w.get_float_lane(we, s.c_aux, 1u64)? + DT * 6.0
+        let tx = s.w.get_float_lane(we, s.c_aux, 2u64)?
+        let ty = s.w.get_float_lane(we, s.c_aux, 3u64)?
+
+        let home = if (m.faction == FACTION_BLUE) { s.blue_base } else { s.red_base }
+        let hx = if (!home.is_null() && s.w.is_alive(home)) { s.w.get_float_lane(home, s.c_pos, 0u64)? } else if (m.faction == FACTION_BLUE) { 150.0 } else { 1130.0 }
+        let hy = if (!home.is_null() && s.w.is_alive(home)) { s.w.get_float_lane(home, s.c_pos, 1u64)? } else { 360.0 }
+
+        let nvx: f32 = 0.0
+        let nvy: f32 = 0.0
+        let nstate = m.state
+        let nflags = m.flags
+        let naux = m.aux_u32
+        let ncd = cd
+
+        if (m.state == STATE_RETURNING) {
+            let dx = hx - px
+            let dy = hy - py
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if (d <= 44.0) {
+                if (m.faction == FACTION_BLUE) { s.blue_crystals += harvest_gain } else { s.red_crystals += harvest_gain }
+                nflags = nflags & (255u8 ^ FLAG_CARGO)
+                nstate = STATE_IDLE
+                naux = 0u32
+                tx = px
+                ty = py
+                fx_queue.push(PendingFx {
+                    is_ring: true, x: hx, y: hy, vx: 0.0, vy: 0.0,
+                    radius: 18.0, max_radius: 42.0, life: 0.40, color_tag: FX_GOLD,
+                })
+            } else {
+                let (ux, uy) = normalize_or(dx, dy, 1.0, 0.0)
+                nvx = ux * 86.0
+                nvy = uy * 86.0
+                ang = std.f32.atan2(nvy, nvx)
+                tx = hx
+                ty = hy
+            }
+        } else {
+            // Pick nearest crystal cluster
+            let best_d2: f32 = 9999999.0
+            let bx = tx
+            let by = ty
+            let found = false
+            for cn in crystals {
+                let dx = cn.x - px
+                let dy = cn.y - py
+                let d2 = dx * dx + dy * dy
+                // Bias slightly toward own side so workers don't suicide across the river
+                let side_pen = if (m.faction == FACTION_BLUE && cn.x > 520.0) { 180000.0 }
+                    else if (m.faction == FACTION_RED && cn.x < 760.0) { 180000.0 }
+                    else { 0.0 }
+                if (d2 + side_pen < best_d2) {
+                    best_d2 = d2 + side_pen
+                    bx = cn.x
+                    by = cn.y
+                    found = true
+                }
+            }
+            if (found) {
+                let dx = bx - px
+                let dy = by - py
+                let d = std.f32.sqrt(dx * dx + dy * dy)
+                tx = bx
+                ty = by
+                if (d <= 44.0) {
+                    nstate = STATE_MOVE_HARVEST
+                    ang = std.f32.atan2(dy, dx)
+                    ncd += DT
+                    if (ncd >= 1.35) {
+                        ncd = 0.0
+                        nstate = STATE_RETURNING
+                        nflags = nflags | FLAG_CARGO
+                        naux = harvest_gain
+                    }
+                } else {
+                    nstate = STATE_IDLE
+                    ncd = 0.0
+                    let (ux, uy) = normalize_or(dx, dy, 1.0, 0.0)
+                    nvx = ux * 84.0
+                    nvy = uy * 84.0
+                    ang = std.f32.atan2(nvy, nvx)
+                }
+            }
+        }
+
+        s.w.set_floats(we, s.c_vel, [nvx, nvy])?
+        s.w.set_floats(we, s.c_stats, [hp, max_hp, ang, ncd])?
+        s.w.set_floats(we, s.c_aux, [rad, ph, tx, ty])?
+        write_meta(mut s.w, we, s.c_meta, Meta {
+            kind: m.kind, faction: m.faction, state: nstate, flags: nflags, aux_u32: naux,
+        })?
+    }
+
+    // 2. Barracks unit production + gentle base emergency nanorepair
+    for be in building_ids {
+        let m = read_meta(s.w, be, s.c_meta)?
+        let hp = s.w.get_float_lane(be, s.c_stats, 0u64)?
+        let max_hp = s.w.get_float_lane(be, s.c_stats, 1u64)?
+        let ang = s.w.get_float_lane(be, s.c_stats, 2u64)?
+        let cd = s.w.get_float_lane(be, s.c_stats, 3u64)?
+
+        if (m.kind == KIND_BASE && hp > 0.0 && hp < max_hp * 0.35) {
+            let nhp = hp + DT * 6.0
+            s.w.set_floats(be, s.c_stats, [if (nhp > max_hp) { max_hp } else { nhp }, max_hp, ang, cd])?
+        }
+
+        if (m.kind == KIND_BARRACKS) {
+            let bx = s.w.get_float_lane(be, s.c_pos, 0u64)?
+            let by = s.w.get_float_lane(be, s.c_pos, 1u64)?
+            let lane_y = s.w.get_float_lane(be, s.c_aux, 3u64)?
+            let ncd = cd - DT
+            let cnt = if (m.faction == FACTION_BLUE) { blue_combat_n } else { red_combat_n }
+            let wcnt = if (m.faction == FACTION_BLUE) { blue_worker_n } else { red_worker_n }
+            let funds = if (m.faction == FACTION_BLUE) { s.blue_crystals } else { s.red_crystals }
+
+            if (ncd <= 0.0 && cnt < MAX_COMBAT_PER_SIDE) {
+                let spawn_x = bx + (if (m.faction == FACTION_BLUE) { 30.0 } else { -30.0 })
+                let spawn_y = by + rng_range(mut s, -14.0, 14.0)
+                let prod_idx = m.aux_u32
+                let spawned = false
+                if (wcnt < 5u64 && funds >= 25u32) {
+                    if (m.faction == FACTION_BLUE) { s.blue_crystals -= 25u32; blue_worker_n += 1u64 }
+                    else { s.red_crystals -= 25u32; red_worker_n += 1u64 }
+                    spawns.push(PendingUnit { kind: KIND_WORKER, faction: m.faction, x: spawn_x, y: spawn_y, lane: lane_y })
+                    spawned = true
+                } else if (prod_idx % 3u32 == 2u32 && funds >= TANK_COST) {
+                    if (m.faction == FACTION_BLUE) { s.blue_crystals -= TANK_COST; blue_combat_n += 1u64 }
+                    else { s.red_crystals -= TANK_COST; red_combat_n += 1u64 }
+                    spawns.push(PendingUnit { kind: KIND_TANK, faction: m.faction, x: spawn_x, y: spawn_y, lane: lane_y })
+                    spawned = true
+                } else if (funds >= TROOPER_COST || cnt < 4u64) {
+                    if (funds >= TROOPER_COST) {
+                        if (m.faction == FACTION_BLUE) { s.blue_crystals -= TROOPER_COST } else { s.red_crystals -= TROOPER_COST }
+                    }
+                    if (m.faction == FACTION_BLUE) { blue_combat_n += 1u64 } else { red_combat_n += 1u64 }
+                    spawns.push(PendingUnit { kind: KIND_TROOPER, faction: m.faction, x: spawn_x, y: spawn_y, lane: lane_y })
+                    spawned = true
+                }
+                if (spawned) {
+                    let next_cd = if (cnt < 6u64) { 1.9 } else { 3.4 }
+                    s.w.set_floats(be, s.c_stats, [hp, max_hp, ang, next_cd])?
+                    write_meta(mut s.w, be, s.c_meta, Meta {
+                        kind: m.kind, faction: m.faction, state: STATE_MOVE_HARVEST, flags: m.flags, aux_u32: prod_idx + 1u32,
+                    })?
+                    fx_queue.push(PendingFx {
+                        is_ring: true, x: spawn_x, y: spawn_y, vx: 0.0, vy: 0.0,
+                        radius: 6.0, max_radius: 26.0, life: 0.34,
+                        color_tag: if (m.faction == FACTION_BLUE) { FX_BLUE } else { FX_RED },
+                    })
+                } else {
+                    s.w.set_floats(be, s.c_stats, [hp, max_hp, ang, 0.5])?
+                }
+            } else {
+                s.w.set_floats(be, s.c_stats, [hp, max_hp, ang, if (ncd < 0.0) { 0.0 } else { ncd }])?
+            }
+        }
+    }
+
+    // 3. Combat entities (Bases, Turrets, Troopers, Tanks): spatial target acquisition, exclusive `r_target`, bridge steering, firing
+    for ce in combat_ids {
+        let m = read_meta(s.w, ce, s.c_meta)?
+        let px = s.w.get_float_lane(ce, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(ce, s.c_pos, 1u64)?
+        let hp = s.w.get_float_lane(ce, s.c_stats, 0u64)?
+        let max_hp = s.w.get_float_lane(ce, s.c_stats, 1u64)?
+        let ang = s.w.get_float_lane(ce, s.c_stats, 2u64)?
+        let cd = s.w.get_float_lane(ce, s.c_stats, 3u64)? - DT
+        let rad = s.w.get_float_lane(ce, s.c_aux, 0u64)?
+        let ph = s.w.get_float_lane(ce, s.c_aux, 1u64)? + DT * 5.0
+        let gx = s.w.get_float_lane(ce, s.c_aux, 2u64)?
+        let gy = s.w.get_float_lane(ce, s.c_aux, 3u64)?
+
+        let atk_range = if (m.kind == KIND_BASE) { BASE_RANGE * range_mul }
+            else if (m.kind == KIND_TURRET) { TURRET_RANGE * range_mul }
+            else if (m.kind == KIND_TANK) { TANK_RANGE * range_mul }
+            else { TROOPER_RANGE * range_mul }
+        let sense_range = atk_range + (if (is_unit_kind(m.kind)) { 95.0 } else { 0.0 })
+        let e_fac = enemy_faction(m.faction)
+
+        let hits = s.grid.query_aabb(px - sense_range, py - sense_range, px + sense_range, py + sense_range)
+        let best_tgt = cells.EntityId.null()
+        let best_d2: f32 = 9999999.0
+        let tx = px
+        let ty = py
+        let sep_x: f32 = 0.0
+        let sep_y: f32 = 0.0
+        let mobile = m.kind == KIND_TROOPER || m.kind == KIND_TANK
+
+        let cur = hits.next_set(0u32)
+        while (cur is .Some(n_idx)) {
+            if (n_idx != ce.index()) {
+                if (by_index.lookup(n_idx) is .Some(other)) {
+                    if (!despawn_set.contains(other) && s.w.is_alive(other)) {
+                        let om = read_meta(s.w, other, s.c_meta)?
+                        let ox = s.w.get_float_lane(other, s.c_pos, 0u64)?
+                        let oy = s.w.get_float_lane(other, s.c_pos, 1u64)?
+                        let dx = ox - px
+                        let dy = oy - py
+                        let d2 = dx * dx + dy * dy
+                        if (om.faction == e_fac && (is_unit_kind(om.kind) || is_building_kind(om.kind))) {
+                            if (d2 <= sense_range * sense_range && d2 < best_d2) {
+                                best_d2 = d2
+                                best_tgt = other
+                                tx = ox
+                                ty = oy
+                            }
+                        } else if (mobile && om.faction == m.faction && (om.kind == KIND_TROOPER || om.kind == KIND_TANK)) {
+                            let min_sep = rad + s.w.get_float_lane(other, s.c_aux, 0u64)? + 6.0
+                            if (d2 > 0.01 && d2 < min_sep * min_sep) {
+                                let d = std.f32.sqrt(d2)
+                                let push = (min_sep - d) / min_sep
+                                sep_x -= (dx / d) * push * 88.0
+                                sep_y -= (dy / d) * push * 88.0
+                            }
+                        }
+                    }
+                }
+            }
+            if (n_idx == std.u32.MAX) { break }
+            cur = hits.next_set(n_idx + 1u32)
+        }
+
+        let nstate = STATE_IDLE
+        let nvx: f32 = 0.0
+        let nvy: f32 = 0.0
+
+        if (!best_tgt.is_null()) {
+            let _ = s.w.link(ce, s.r_target, best_tgt)?
+            let dx = tx - px
+            let dy = ty - py
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            ang = std.f32.atan2(dy, dx)
+
+            if (d <= atk_range) {
+                nstate = STATE_ATTACKING
+                if (cd <= 0.0 && proj_ids.len() + shots.len() < MAX_PROJECTILES) {
+                    let (ux, uy) = normalize_or(dx, dy, 1.0, 0.0)
+                    let proj_spd = if (m.kind == KIND_TURRET) { 400.0 }
+                        else if (m.kind == KIND_BASE) { 360.0 }
+                        else if (m.kind == KIND_TANK) { 320.0 }
+                        else { 370.0 }
+                    let dmg = if (m.kind == KIND_TANK) { 34.0 }
+                        else if (m.kind == KIND_TURRET) { 18.0 }
+                        else if (m.kind == KIND_BASE) { 16.0 }
+                        else { 14.0 }
+                    let pr = if (m.kind == KIND_TANK) { 5.2 } else if (m.kind == KIND_BASE) { 4.8 } else { 3.6 }
+                    let reset_cd = if (m.kind == KIND_TANK) { 1.15 }
+                        else if (m.kind == KIND_TURRET) { 0.62 }
+                        else if (m.kind == KIND_BASE) { 0.92 }
+                        else { 0.68 }
+                    let ctag = if (m.faction == FACTION_BLUE) { FX_BLUE } else { FX_RED }
+                    shots.push(PendingShot {
+                        faction: m.faction,
+                        x: px + ux * (rad + 4.0),
+                        y: py + uy * (rad + 4.0),
+                        vx: ux * proj_spd,
+                        vy: uy * proj_spd,
+                        damage: dmg,
+                        radius: pr,
+                        life: 1.15,
+                        color_tag: ctag,
+                    })
+                    cd = reset_cd
+                }
+            } else if (mobile) {
+                nstate = STATE_MOVE_HARVEST
+                let (wx, wy) = steer_across_bridges(px, py, tx, ty)
+                let (ux, uy) = normalize_or(wx - px, wy - py, 1.0, 0.0)
+                let spd = if (m.kind == KIND_TANK) { 54.0 } else { 82.0 }
+                nvx = ux * spd + sep_x
+                nvy = uy * spd + sep_y
+                ang = std.f32.atan2(uy, ux)
+            }
+        } else {
+            clear_target_rel(mut s, ce)?
+            if (mobile) {
+                nstate = STATE_MOVE_HARVEST
+                let enemy_b = if (m.faction == FACTION_BLUE) { s.red_base } else { s.blue_base }
+                let ex = if (!enemy_b.is_null() && s.w.is_alive(enemy_b)) { s.w.get_float_lane(enemy_b, s.c_pos, 0u64)? } else { gx }
+                let ey = if (!enemy_b.is_null() && s.w.is_alive(enemy_b)) { s.w.get_float_lane(enemy_b, s.c_pos, 1u64)? } else { gy }
+                let (wx, wy) = steer_across_bridges(px, py, ex, gy)
+                let target_x = if (abs_f32(px - ex) < 180.0) { ex } else { wx }
+                let target_y = if (abs_f32(px - ex) < 180.0) { ey } else { wy }
+                let (ux, uy) = normalize_or(target_x - px, target_y - py, 1.0, 0.0)
+                let spd = if (m.kind == KIND_TANK) { 54.0 } else { 80.0 }
+                nvx = ux * spd + sep_x
+                nvy = uy * spd + sep_y
+                ang = std.f32.atan2(uy, ux)
+            }
+        }
+
+        if (mobile) {
+            // Soft obstacle push from rocks so units flow around canyon walls
+            for rk in rocks {
+                let rdx = px - rk.x
+                let rdy = py - rk.y
+                let min_d = rk.radius + rad + 6.0
+                let d2 = rdx * rdx + rdy * rdy
+                if (d2 > 0.01 && d2 < min_d * min_d) {
+                    let d = std.f32.sqrt(d2)
+                    let push = (min_d - d) * 4.5
+                    nvx += (rdx / d) * push
+                    nvy += (rdy / d) * push
+                }
+            }
+            let max_sp = if (m.kind == KIND_TANK) { 60.0 } else { 88.0 }
+            let (lvx, lvy) = limit_vec(nvx, nvy, max_sp)
+            s.w.set_floats(ce, s.c_vel, [lvx, lvy])?
+        }
+
+        if (cd < 0.0) { cd = 0.0 }
+        s.w.set_floats(ce, s.c_stats, [hp, max_hp, ang, cd])?
+        s.w.set_floats(ce, s.c_aux, [rad, ph, gx, gy])?
+        if (m.state != nstate) {
+            write_meta(mut s.w, ce, s.c_meta, Meta {
+                kind: m.kind, faction: m.faction, state: nstate, flags: m.flags, aux_u32: m.aux_u32,
+            })?
+        }
+    }
+
+    // 4. Planar SoA physics integration (`pos[i] += vel[i] * DT`) across all moving archetypes
+    s.w.for_each_archetype_floats_rw(s.q_movers, s.c_vel, s.c_pos) { _, n, vel, mut pos =>
+        for i in 0..n {
+            pos[i] = pos[i] + vel[i] * DT
+        }
+    }?
+
+    // Clamp live units inside world bounds
+    for eid in combat_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        if (m.kind == KIND_TROOPER || m.kind == KIND_TANK) {
+            let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+            let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+            let cx = clamp_f32(px, 22.0, WORLD_W - 22.0)
+            let cy = clamp_f32(py, 22.0, WORLD_H - 22.0)
+            if (cx != px || cy != py) {
+                s.w.set_floats(eid, s.c_pos, [cx, cy])?
+            }
+        }
+    }
+    for eid in worker_ids {
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let cx = clamp_f32(px, 20.0, WORLD_W - 20.0)
+        let cy = clamp_f32(py, 20.0, WORLD_H - 20.0)
+        if (cx != px || cy != py) {
+            s.w.set_floats(eid, s.c_pos, [cx, cy])?
+        }
+    }
+
+    // 5. Projectile impacts & lifetime decay
+    for pr in proj_ids {
+        let pm = read_meta(s.w, pr, s.c_meta)?
+        let px = s.w.get_float_lane(pr, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(pr, s.c_pos, 1u64)?
+        let life = s.w.get_float_lane(pr, s.c_stats, 3u64)? - DT
+        let max_life = s.w.get_float_lane(pr, s.c_stats, 1u64)?
+        let ang = s.w.get_float_lane(pr, s.c_stats, 2u64)?
+        let dmg = s.w.get_float_lane(pr, s.c_aux, 1u64)?
+        let e_fac = enemy_faction(pm.faction)
+
+        let expired = life <= 0.0 || px < 0.0 || px > WORLD_W || py < 0.0 || py > WORLD_H
+        if (!expired) {
+            let hits = s.grid.query_aabb(px - 34.0, py - 34.0, px + 34.0, py + 34.0)
+            let hit_target = cells.EntityId.null()
+            let cur = hits.next_set(0u32)
+            while (cur is .Some(n_idx)) {
+                if (by_index.lookup(n_idx) is .Some(other)) {
+                    if (!despawn_set.contains(other) && s.w.is_alive(other)) {
+                        let om = read_meta(s.w, other, s.c_meta)?
+                        if (om.faction == e_fac && (is_unit_kind(om.kind) || is_building_kind(om.kind))) {
+                            let ox = s.w.get_float_lane(other, s.c_pos, 0u64)?
+                            let oy = s.w.get_float_lane(other, s.c_pos, 1u64)?
+                            let orad = s.w.get_float_lane(other, s.c_aux, 0u64)? + 6.0
+                            let dx = ox - px
+                            let dy = oy - py
+                            if (dx * dx + dy * dy <= orad * orad) {
+                                hit_target = other
+                                break
+                            }
+                        }
+                    }
+                }
+                if (n_idx == std.u32.MAX) { break }
+                cur = hits.next_set(n_idx + 1u32)
+            }
+
+            if (!hit_target.is_null()) {
+                expired = true
+                let t_hp = s.w.get_float_lane(hit_target, s.c_stats, 0u64)? - dmg
+                let t_max = s.w.get_float_lane(hit_target, s.c_stats, 1u64)?
+                let t_ang = s.w.get_float_lane(hit_target, s.c_stats, 2u64)?
+                let t_cd = s.w.get_float_lane(hit_target, s.c_stats, 3u64)?
+                set_under_fire(mut s, hit_target, 10u64)?
+                fx_queue.push(PendingFx {
+                    is_ring: false, x: px, y: py,
+                    vx: rng_range(mut s, -55.0, 55.0), vy: rng_range(mut s, -55.0, 55.0),
+                    radius: 2.6, max_radius: 2.6, life: 0.22, color_tag: FX_BLAST,
+                })
+                if (t_hp <= 0.0) {
+                    let tm = read_meta(s.w, hit_target, s.c_meta)?
+                    let hx = s.w.get_float_lane(hit_target, s.c_pos, 0u64)?
+                    let hy = s.w.get_float_lane(hit_target, s.c_pos, 1u64)?
+                    let _ = despawn_set.insert(hit_target)
+                    to_despawn.push(hit_target)
+                    if (pm.faction == FACTION_BLUE) { s.blue_kills += 1u32 } else { s.red_kills += 1u32 }
+                    let ring_max = if (tm.kind == KIND_BASE) { 120.0 }
+                        else if (tm.kind == KIND_TANK || is_building_kind(tm.kind)) { 52.0 }
+                        else { 28.0 }
+                    fx_queue.push(PendingFx {
+                        is_ring: true, x: hx, y: hy, vx: 0.0, vy: 0.0,
+                        radius: 6.0, max_radius: ring_max, life: 0.45, color_tag: FX_BLAST,
+                    })
+                    burst_sparks(mut fx_queue, hx, hy, if (tm.kind == KIND_TANK) { 8u64 } else { 4u64 }, 110.0, FX_BLAST, mut s)
+                } else {
+                    s.w.set_floats(hit_target, s.c_stats, [t_hp, t_max, t_ang, t_cd])?
+                }
+            } else {
+                s.w.set_floats(pr, s.c_stats, [life, max_life, ang, life])?
+            }
+        }
+
+        if (expired && !despawn_set.contains(pr)) {
+            let _ = despawn_set.insert(pr)
+            to_despawn.push(pr)
+        }
+    }
+
+    // 6. Animate FX rings and sparks
+    let active_rings: u64 = 0u64
+    let active_sparks: u64 = 0u64
+    for fe in fx_ids {
+        let fm = read_meta(s.w, fe, s.c_meta)?
+        let life = s.w.get_float_lane(fe, s.c_stats, 3u64)? - DT
+        let max_life = s.w.get_float_lane(fe, s.c_stats, 1u64)?
+        let ang = s.w.get_float_lane(fe, s.c_stats, 2u64)?
+        if (life <= 0.0) {
+            if (!despawn_set.contains(fe)) {
+                let _ = despawn_set.insert(fe)
+                to_despawn.push(fe)
+            }
+        } else {
+            let cur_r = s.w.get_float_lane(fe, s.c_aux, 0u64)?
+            let max_r = s.w.get_float_lane(fe, s.c_aux, 1u64)?
+            let tx = s.w.get_float_lane(fe, s.c_aux, 2u64)?
+            let ty = s.w.get_float_lane(fe, s.c_aux, 3u64)?
+            if (fm.kind == KIND_FX_RING) {
+                active_rings += 1u64
+                let p = 1.0 - clamp_f32(life / max_life, 0.0, 1.0)
+                let nr = max_r * p
+                s.w.set_floats(fe, s.c_aux, [nr, max_r, tx, ty])?
+            } else {
+                active_sparks += 1u64
+                let vx = s.w.get_float_lane(fe, s.c_vel, 0u64)? * 0.94
+                let vy = s.w.get_float_lane(fe, s.c_vel, 1u64)? * 0.94
+                s.w.set_floats(fe, s.c_vel, [vx, vy])?
+                let nr = cur_r * 0.97
+                s.w.set_floats(fe, s.c_aux, [nr, max_r, tx, ty])?
+            }
+            s.w.set_floats(fe, s.c_stats, [life, max_life, ang, life])?
+        }
+    }
+
+    // 7. Decay sparse `c_under_fire` countdown (zero archetype moves)
+    let uf_ids: Vec<cells.EntityId> = []
+    s.w.query_for_each_entity(s.q_under_fire) { eid => uf_ids.push(eid) }?
+    for ue in uf_ids {
+        if (despawn_set.contains(ue)) { continue }
+        let rem = s.w.get_word(ue, s.c_under_fire)?
+        if (rem <= 1u64) {
+            let _ = s.w.remove_component(ue, s.c_under_fire)?
+            let m = read_meta(s.w, ue, s.c_meta)?
+            let nf = m.flags & (255u8 ^ FLAG_UNDER_FIRE)
+            write_meta(mut s.w, ue, s.c_meta, Meta {
+                kind: m.kind, faction: m.faction, state: m.state, flags: nf, aux_u32: m.aux_u32,
+            })?
+        } else {
+            s.w.set_word(ue, s.c_under_fire, rem - 1u64)?
+        }
+    }
+
+    // 8. Flush despawns and queued spawns
+    let _ = s.w.despawn_batch(to_despawn.view_of())?
+    for sp in spawns {
+        if (sp.kind == KIND_WORKER) {
+            let _ = spawn_worker(mut s, sp.faction, sp.x, sp.y)?
+        } else {
+            let _ = spawn_combat_unit(mut s, sp.kind, sp.faction, sp.x, sp.y, sp.lane)?
+        }
+    }
+    for sh in shots {
+        let _ = spawn_projectile(mut s, sh)?
+    }
+    for fx in fx_queue {
+        if (fx.is_ring) {
+            if (active_rings < MAX_FX_RINGS) {
+                let _ = spawn_fx_ring(mut s, fx.x, fx.y, fx.radius, fx.max_radius, fx.life, fx.color_tag)?
+                active_rings += 1u64
+            }
+        } else if (active_sparks < MAX_SPARKS) {
+            let _ = spawn_spark(mut s, fx.x, fx.y, fx.vx, fx.vy, fx.life, fx.color_tag)?
+            active_sparks += 1u64
+        }
+    }
+
+    // 9. Drain lifecycle observer triggers into `hooks_fired`
+    let triggers = s.w.drain_observer_triggers()
+    s.hooks_fired += triggers.len()
+
+    // 10. Rebuild spatial hash grid and AOI visibility bitmaps
+    rebuild_grid_and_aoi(mut s)?
+
+    // 11. Periodic rollback snapshot capture
+    if (s.w.tick % SNAPSHOT_STRIDE == 0u64) {
+        push_snapshot(mut s)?
+    }
+}
+
+/// Applies an interactive battlefield tool at world coordinates `(wx, wy)`.
+pub fn RtsSim.apply_tool(mut s: RtsSim, tool: u8, wx: f32, wy: f32) fails { cells.Error } {
+    let x = clamp_f32(wx, 34.0, WORLD_W - 34.0)
+    let y = clamp_f32(wy, 34.0, WORLD_H - 34.0)
+    let lane = if (y < WORLD_H * 0.5) { BRIDGE_NORTH_Y } else { BRIDGE_SOUTH_Y }
+
+    if (tool == TOOL_BLUE_SQUAD || tool == TOOL_RED_SQUAD) {
+        let fac = if (tool == TOOL_BLUE_SQUAD) { FACTION_BLUE } else { FACTION_RED }
+        let ctag = if (fac == FACTION_BLUE) { FX_BLUE } else { FX_RED }
+        let _ = spawn_combat_unit(mut s, KIND_TANK, fac, x, y, lane)?
+        let _ = spawn_combat_unit(mut s, KIND_TROOPER, fac, x - 22.0, y - 16.0, lane)?
+        let _ = spawn_combat_unit(mut s, KIND_TROOPER, fac, x + 22.0, y - 16.0, lane)?
+        let _ = spawn_combat_unit(mut s, KIND_TROOPER, fac, x, y + 22.0, lane)?
+        let _ = spawn_fx_ring(mut s, x, y, 8.0, 56.0, 0.50, ctag)?
+    } else if (tool == TOOL_TURRET) {
+        let fac = if (x < WORLD_W * 0.5) { FACTION_BLUE } else { FACTION_RED }
+        let parent = if (fac == FACTION_BLUE) { s.blue_base } else { s.red_base }
+        let ctag = if (fac == FACTION_BLUE) { FX_BLUE } else { FX_RED }
+        let _ = spawn_turret(mut s, fac, x, y, parent)?
+        let _ = spawn_fx_ring(mut s, x, y, 8.0, 52.0, 0.48, ctag)?
+    } else if (tool == TOOL_CRYSTALS) {
+        let existing: Vec<cells.EntityId> = []
+        s.w.query_for_each_entity(s.q_crystals) { eid => existing.push(eid) }?
+        if (existing.len() + 3u64 <= MAX_CRYSTALS) {
+            let _ = spawn_crystal(mut s, x - 18.0, y + 8.0)?
+            let _ = spawn_crystal(mut s, x + 18.0, y + 8.0)?
+            let _ = spawn_crystal(mut s, x, y - 16.0)?
+        } else {
+            let _ = spawn_crystal(mut s, x, y)?
+        }
+        let _ = spawn_fx_ring(mut s, x, y, 8.0, 48.0, 0.48, FX_GOLD)?
+    } else if (tool == TOOL_EMP) {
+        let emp_r: f32 = 155.0
+        let _ = spawn_fx_ring(mut s, x, y, 10.0, emp_r, 0.65, FX_EMP)?
+        let hits = s.grid.query_aabb(x - emp_r, y - emp_r, x + emp_r, y + emp_r)
+        let by_index: Map<u32, cells.EntityId> = Map.new()
+        let live = s.w.all_live_entities()
+        for eid in live {
+            by_index.insert(eid.index(), eid)
+        }
+        let fx_queue: Vec<PendingFx> = []
+        let cur = hits.next_set(0u32)
+        while (cur is .Some(n_idx)) {
+            if (by_index.lookup(n_idx) is .Some(target)) {
+                if (s.w.is_alive(target) && s.w.has_component(target, s.c_meta)) {
+                    let tm = read_meta(s.w, target, s.c_meta)?
+                    if (is_unit_kind(tm.kind) || is_building_kind(tm.kind)) {
+                        let tx = s.w.get_float_lane(target, s.c_pos, 0u64)?
+                        let ty = s.w.get_float_lane(target, s.c_pos, 1u64)?
+                        let dx = tx - x
+                        let dy = ty - y
+                        if (dx * dx + dy * dy <= emp_r * emp_r) {
+                            set_under_fire(mut s, target, 28u64)?
+                            clear_target_rel(mut s, target)?
+                            let hp = s.w.get_float_lane(target, s.c_stats, 0u64)?
+                            let max_hp = s.w.get_float_lane(target, s.c_stats, 1u64)?
+                            let ang = s.w.get_float_lane(target, s.c_stats, 2u64)?
+                            let cd = s.w.get_float_lane(target, s.c_stats, 3u64)?
+                            let dmg = if (tm.kind == KIND_BASE) { 10.0 } else { 22.0 }
+                            let nhp = if (hp - dmg < 12.0) { 12.0 } else { hp - dmg }
+                            s.w.set_floats(target, s.c_stats, [nhp, max_hp, ang, cd + 0.8])?
+                        }
+                    }
+                }
+            }
+            if (n_idx == std.u32.MAX) { break }
+            cur = hits.next_set(n_idx + 1u32)
+        }
+        burst_sparks(mut fx_queue, x, y, 14u64, 155.0, FX_EMP, mut s)
+        for fx in fx_queue {
+            let _ = spawn_spark(mut s, fx.x, fx.y, fx.vx, fx.vy, fx.life, fx.color_tag)?
+        }
+    }
+
+    let triggers = s.w.drain_observer_triggers()
+    s.hooks_fired += triggers.len()
+    rebuild_grid_and_aoi(mut s)?
+}
+
+/// Computes live HUD telemetry including deterministic FNV-1a checksum and ECS stats.
+pub fn RtsSim.telemetry(s: RtsSim) -> RtsTelemetry fails { cells.Error } {
+    let (hour, minute) = s.clock_hm()
+    let blue_units: u32 = 0u32
+    let red_units: u32 = 0u32
+    let c_ids: Vec<cells.EntityId> = []
+    let w_ids: Vec<cells.EntityId> = []
+    s.w.query_for_each_entity(s.q_combat) { eid => c_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_harvesters) { eid => w_ids.push(eid) }?
+    for eid in c_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        if (m.kind == KIND_TROOPER || m.kind == KIND_TANK) {
+            if (m.faction == FACTION_BLUE) { blue_units += 1u32 } else if (m.faction == FACTION_RED) { red_units += 1u32 }
+        }
+    }
+    for eid in w_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        if (m.faction == FACTION_BLUE) { blue_units += 1u32 } else if (m.faction == FACTION_RED) { red_units += 1u32 }
+    }
+    let uf_count = s.w.query_count(s.q_under_fire)?
+    let checksum = cells.net.full_checksum(s.w)?
+    RtsTelemetry {
+        tick: s.w.tick,
+        day_num: 1u64 + (s.day_tick / DAY_CYCLE_TICKS),
+        hour,
+        minute,
+        sun_phase: s.sun_phase(),
+        is_night: s.is_night(),
+        blue_crystals: s.blue_crystals,
+        red_crystals: s.red_crystals,
+        blue_units,
+        red_units,
+        total_entities: s.w.live_count(),
+        archetypes: s.w.archetype_count(),
+        rel_edges: s.w.edge_count(),
+        aoi_visible: s.aoi_visible_count,
+        sparse_under_fire: uf_count,
+        hooks_fired: s.hooks_fired,
+        blue_kills: s.blue_kills,
+        red_kills: s.red_kills,
+        snapshots: s.saved_meta.len(),
+        max_snapshots: MAX_SNAPSHOTS,
+        checksum,
+    }
+}
+
+/// Packs all renderable ECS entities and world lines into flat GPU instance/line buffers.
+pub fn RtsSim.pack_render(
+    s: RtsSim,
+    show_ranges: bool,
+    mut out_inst: std.bytes.Bytes,
+    mut out_lines: std.bytes.Bytes,
+) fails { cells.Error } {
+    out_inst.clear()
+    out_lines.clear()
+    let night = s.is_night()
+
+    let b_ids: Vec<cells.EntityId> = []
+    let r_ids: Vec<cells.EntityId> = []
+    let cr_ids: Vec<cells.EntityId> = []
+    let w_ids: Vec<cells.EntityId> = []
+    let c_ids: Vec<cells.EntityId> = []
+    let p_ids: Vec<cells.EntityId> = []
+    let fx_ids: Vec<cells.EntityId> = []
+    s.w.query_for_each_entity(s.q_buildings) { eid => b_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_rocks) { eid => r_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_crystals) { eid => cr_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_harvesters) { eid => w_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_combat) { eid => c_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_projectiles) { eid => p_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_fx) { eid => fx_ids.push(eid) }?
+
+    // 1. Optional range/AOI circles around Bases and Turrets
+    if (show_ranges) {
+        for eid in b_ids {
+            let m = read_meta(s.w, eid, s.c_meta)?
+            if (m.kind != KIND_BASE && m.kind != KIND_TURRET) { continue }
+            let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+            let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+            let (cr, cg, cb, _) = faction_color(m.faction)
+            let ring_r = if (m.kind == KIND_BASE) { BASE_RANGE } else { TURRET_RANGE }
+            let style_f = if (m.kind == KIND_BASE) { 0.0 } else { 1.0 }
+            push_instance(
+                mut out_inst, px, py, ring_r, 0.0,
+                cr, cg, cb, if (m.kind == KIND_BASE) { 0.22 } else { 0.26 },
+                KIND_RANGE_CIRCLE.to_f32(), 1.0, m.faction.to_f32(), 0.0, style_f, 0.0,
+                0.0, 0.0,
+            )
+        }
+    }
+
+    // 2. Terrain landmark rocks
+    for eid in r_ids {
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let ang = s.w.get_float_lane(eid, s.c_stats, 2u64)?
+        let rad = s.w.get_float_lane(eid, s.c_aux, 0u64)?
+        let seed_f = s.w.get_float_lane(eid, s.c_aux, 1u64)?
+        push_instance(
+            mut out_inst, px, py, rad, ang,
+            0.28, 0.32, 0.34, 1.0,
+            KIND_ROCK.to_f32(), 1.0, FACTION_NEUTRAL.to_f32(), 0.0, seed_f, 0.0,
+            0.0, 0.0,
+        )
+    }
+
+    // 3. Crystal fields (luminous gold/amber, glowing brighter at night)
+    for eid in cr_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let ang = s.w.get_float_lane(eid, s.c_stats, 2u64)?
+        let rad = s.w.get_float_lane(eid, s.c_aux, 0u64)?
+        let ph = s.w.get_float_lane(eid, s.c_aux, 1u64)?
+        let pulse = 0.5 + 0.5 * std.f32.sin(ph)
+        let y_ratio = clamp_f32(m.aux_u32.to_f32() / 1000.0, 0.25, 1.0)
+        push_instance(
+            mut out_inst, px, py, rad, ang,
+            1.0, 0.84, 0.24, 1.0,
+            KIND_CRYSTAL.to_f32(), 1.0, FACTION_NEUTRAL.to_f32(), 0.0, pulse, y_ratio,
+            95.0 + pulse * 20.0, if (night) { 1.15 + pulse * 0.25 } else { 0.45 },
+        )
+    }
+
+    // 4. World lines: ChildOf base tethers, mining beams, and exclusive `r_target` lock-on sightlines
+    if (show_ranges) {
+        for eid in b_ids {
+            if (s.w.parent_of(eid) is .Some(parent)) {
+                if (s.w.is_alive(parent) && s.w.has_component(parent, s.c_pos)) {
+                    let m = read_meta(s.w, eid, s.c_meta)?
+                    let ax = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+                    let ay = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+                    let bx = s.w.get_float_lane(parent, s.c_pos, 0u64)?
+                    let by = s.w.get_float_lane(parent, s.c_pos, 1u64)?
+                    let (cr, cg, cb, _) = faction_color(m.faction)
+                    push_line(mut out_lines, ax, ay, bx, by, cr, cg, cb, 0.24, 1.6)
+                }
+            }
+        }
+    }
+
+    for eid in w_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        if (m.state == STATE_MOVE_HARVEST) {
+            let ax = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+            let ay = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+            let bx = s.w.get_float_lane(eid, s.c_aux, 2u64)?
+            let by = s.w.get_float_lane(eid, s.c_aux, 3u64)?
+            push_line(mut out_lines, ax, ay, bx, by, 1.0, 0.86, 0.30, if (night) { 0.85 } else { 0.65 }, 2.2)
+        }
+    }
+
+    for eid in c_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        if (m.kind == KIND_BASE) { continue }
+        let targets = s.w.relation_targets(eid, s.r_target)
+        if (!targets.is_empty()) {
+            let tgt = targets[0]
+            if (s.w.is_alive(tgt) && s.w.has_component(tgt, s.c_pos)) {
+                let ax = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+                let ay = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+                let bx = s.w.get_float_lane(tgt, s.c_pos, 0u64)?
+                let by = s.w.get_float_lane(tgt, s.c_pos, 1u64)?
+                let is_heavy = m.kind == KIND_TURRET || m.kind == KIND_TANK
+                let alpha = if (is_heavy) { if (night) { 0.50 } else { 0.36 } } else { 0.16 }
+                let width = if (m.kind == KIND_TURRET) { 1.8 } else if (m.kind == KIND_TANK) { 1.4 } else { 1.0 }
+                if (m.faction == FACTION_BLUE) {
+                    push_line(mut out_lines, ax, ay, bx, by, 0.35, 0.78, 1.0, alpha, width)
+                } else {
+                    push_line(mut out_lines, ax, ay, bx, by, 1.0, 0.42, 0.36, alpha, width)
+                }
+            }
+        }
+    }
+
+    // 5. Buildings: Base, Barracks, Turret
+    for eid in b_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let hp = s.w.get_float_lane(eid, s.c_stats, 0u64)?
+        let max_hp = s.w.get_float_lane(eid, s.c_stats, 1u64)?
+        let ang = s.w.get_float_lane(eid, s.c_stats, 2u64)?
+        let rad = s.w.get_float_lane(eid, s.c_aux, 0u64)?
+        let ph = s.w.get_float_lane(eid, s.c_aux, 1u64)?
+        let (cr, cg, cb, ca) = faction_color(m.faction)
+        let hp_r = clamp_f32(hp / max_hp, 0.0, 1.0)
+        let lr = if (m.kind == KIND_BASE) { 250.0 } else if (m.kind == KIND_TURRET) { 165.0 } else { 120.0 }
+        let li = if (m.kind == KIND_BASE) {
+            if (night) { 1.35 } else { 0.40 }
+        } else if (m.kind == KIND_TURRET) {
+            if (night) { 1.05 } else { 0.28 }
+        } else {
+            if (night) { 0.90 } else { 0.25 }
+        }
+        push_instance(
+            mut out_inst, px, py, rad, ang,
+            cr, cg, cb, ca,
+            m.kind.to_f32(), hp_r, m.faction.to_f32(), m.flags.to_f32(), ph, m.state.to_f32(),
+            lr, li,
+        )
+    }
+
+    // 6. Workers, Troopers, Tanks
+    for eid in w_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let hp = s.w.get_float_lane(eid, s.c_stats, 0u64)?
+        let max_hp = s.w.get_float_lane(eid, s.c_stats, 1u64)?
+        let ang = s.w.get_float_lane(eid, s.c_stats, 2u64)?
+        let rad = s.w.get_float_lane(eid, s.c_aux, 0u64)?
+        let ph = s.w.get_float_lane(eid, s.c_aux, 1u64)?
+        let (cr, cg, cb, ca) = faction_color(m.faction)
+        let has_cargo = (m.flags & FLAG_CARGO) != 0u8
+        let lr = if (has_cargo) { 78.0 } else { 52.0 }
+        let li = if (night) { if (has_cargo) { 0.85 } else { 0.50 } } else { if (has_cargo) { 0.28 } else { 0.10 } }
+        push_instance(
+            mut out_inst, px, py, rad, ang,
+            cr, cg, cb, ca,
+            KIND_WORKER.to_f32(), clamp_f32(hp / max_hp, 0.0, 1.0), m.faction.to_f32(), m.flags.to_f32(), ph, m.state.to_f32(),
+            lr, li,
+        )
+    }
+
+    for eid in c_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        if (m.kind != KIND_TROOPER && m.kind != KIND_TANK) { continue }
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let hp = s.w.get_float_lane(eid, s.c_stats, 0u64)?
+        let max_hp = s.w.get_float_lane(eid, s.c_stats, 1u64)?
+        let ang = s.w.get_float_lane(eid, s.c_stats, 2u64)?
+        let rad = s.w.get_float_lane(eid, s.c_aux, 0u64)?
+        let ph = s.w.get_float_lane(eid, s.c_aux, 1u64)?
+        let (cr, cg, cb, ca) = faction_color(m.faction)
+        let lr = if (m.kind == KIND_TANK) { 92.0 } else { 62.0 }
+        let li = if (m.kind == KIND_TANK) {
+            if (night) { 0.80 } else { 0.18 }
+        } else {
+            if (night) { 0.58 } else { 0.12 }
+        }
+        push_instance(
+            mut out_inst, px, py, rad, ang,
+            cr, cg, cb, ca,
+            m.kind.to_f32(), clamp_f32(hp / max_hp, 0.0, 1.0), m.faction.to_f32(), m.flags.to_f32(), ph, m.state.to_f32(),
+            lr, li,
+        )
+    }
+
+    // 7. Projectiles, FX Rings, Sparks
+    for eid in p_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let ang = s.w.get_float_lane(eid, s.c_stats, 2u64)?
+        let rad = s.w.get_float_lane(eid, s.c_aux, 0u64)?
+        let (cr, cg, cb) = fx_color(m.aux_u32)
+        push_instance(
+            mut out_inst, px, py, rad, ang,
+            cr, cg, cb, 1.0,
+            KIND_PROJECTILE.to_f32(), 1.0, m.faction.to_f32(), 0.0, 0.0, m.aux_u32.to_f32(),
+            72.0, if (night) { 1.25 } else { 0.55 },
+        )
+    }
+
+    for eid in fx_ids {
+        let m = read_meta(s.w, eid, s.c_meta)?
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let life = s.w.get_float_lane(eid, s.c_stats, 3u64)?
+        let max_life = s.w.get_float_lane(eid, s.c_stats, 1u64)?
+        let ang = s.w.get_float_lane(eid, s.c_stats, 2u64)?
+        let rad = s.w.get_float_lane(eid, s.c_aux, 0u64)?
+        let life_r = clamp_f32(life / max_life, 0.0, 1.0)
+        let (cr, cg, cb) = fx_color(m.aux_u32)
+        if (m.kind == KIND_FX_RING) {
+            let prog = 1.0 - life_r
+            push_instance(
+                mut out_inst, px, py, rad, 0.0,
+                cr, cg, cb, life_r,
+                KIND_FX_RING.to_f32(), 1.0, FACTION_NEUTRAL.to_f32(), 0.0, prog, m.aux_u32.to_f32(),
+                rad * 1.4 + 40.0, life_r * (if (night) { 1.45 } else { 0.70 }),
+            )
+        } else {
+            push_instance(
+                mut out_inst, px, py, rad, ang,
+                cr, cg, cb, life_r,
+                KIND_SPARK.to_f32(), 1.0, FACTION_NEUTRAL.to_f32(), 0.0, life_r, m.aux_u32.to_f32(),
+                38.0, life_r * (if (night) { 1.0 } else { 0.45 }),
+            )
+        }
+    }
+}

@@ -1,0 +1,179 @@
+namespace examples.rts_gpu
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$msg\n") catch {
+        err => { std.sys.Stdio.eprintln("write_out failed: ${std.text.show(err)}") },
+    }
+}
+
+priv fn run_headless() -> u8 needs { std.sys.Stdio } fails { cells.Error } {
+    let app = AppState.new(0x1234_5678u64)?
+    for _ in 0..180 {
+        app.sim.step()?
+    }
+    app.sim.apply_tool(TOOL_BLUE_SQUAD, 340.0, 260.0)?
+    app.sim.apply_tool(TOOL_RED_SQUAD, 940.0, 460.0)?
+    app.sim.apply_tool(TOOL_TURRET, 520.0, 360.0)?
+    app.sim.apply_tool(TOOL_CRYSTALS, 640.0, 240.0)?
+    app.sim.apply_tool(TOOL_EMP, 800.0, 360.0)?
+    app.sim.advance_day_quarter()
+
+    let before = app.sim.telemetry()?
+    let day_tick_before = app.sim.day_tick
+    let rewound = app.sim.rewind_to_index(5u64)?
+    let after = app.sim.telemetry()?
+
+    write_line("rts-gpu headless ok")
+    write_line("before: tick=${before.tick} day=${before.day_num} day_tick=$day_tick_before entities=${before.total_entities} snaps=${before.snapshots}/${before.max_snapshots} checksum=${before.checksum}")
+    write_line("after rewind(5): rewound=$rewound tick=${after.tick} day=${after.day_num} day_tick=${app.sim.day_tick} entities=${after.total_entities} snaps=${after.snapshots}/${after.max_snapshots} checksum=${after.checksum}")
+    0u8
+}
+
+priv fn run_smoke_frames(frames: u64) -> u8 needs { RtsGpuSys, std.sys.Stdio } fails { cells.Error } {
+    let app = AppState.new(0x1234_5678u64)?
+    let handle = RtsGpuSys.open(app.win_w, app.win_h, "cells RTS (GPU)")
+    if (handle <= 0i32) {
+        std.sys.Stdio.eprintln("error: RtsGpuSys.open failed (handle=$handle)\n")
+        return 1u8
+    }
+    defer RtsGpuSys.close(handle)
+
+    let inst = std.bytes.Bytes.with_capacity(65536u64)
+    let lines = std.bytes.Bytes.with_capacity(16384u64)
+    let hud = std.bytes.Bytes.with_capacity(16384u64)
+
+    let t0 = RtsGpuSys.time_sec()
+    for _ in 0..frames {
+        loop {
+            let k: i32 = EV_NONE
+            let a: i32 = 0i32
+            let b: i32 = 0i32
+            let c: i32 = 0i32
+            let got = RtsGpuSys.poll_event(handle, mut k, mut a, mut b, mut c)
+            if (got == 0i32 || k == EV_NONE) {
+                break
+            }
+            app.handle_event(k, a, b, c)?
+        }
+        app.sim.step()?
+        let tel = app.sim.telemetry()?
+        app.sim.pack_render(app.show_ranges, mut inst, mut lines)?
+        app.pack_hud(tel, mut hud)
+        let t_sec = (RtsGpuSys.time_sec() - t0).to_f32()
+        let rc = RtsGpuSys.render(
+            handle,
+            tel.sun_phase,
+            t_sec,
+            WORLD_W,
+            WORLD_H,
+            inst.view_of(),
+            lines.view_of(),
+            hud.view_of(),
+        )
+        if (rc != 0i32) {
+            std.sys.Stdio.eprintln("error: RtsGpuSys.render failed (rc=$rc)\n")
+            return 1u8
+        }
+    }
+
+    let final_tel = app.sim.telemetry()?
+    write_line("smoke ok: $frames frames, tick=${final_tel.tick}, entities=${final_tel.total_entities}")
+    0u8
+}
+
+priv fn run_live() -> u8 needs { RtsGpuSys, std.sys.Stdio } fails { cells.Error } {
+    let app = AppState.new(0x1234_5678u64)?
+    let handle = RtsGpuSys.open(app.win_w, app.win_h, "cells RTS (GPU)")
+    if (handle <= 0i32) {
+        std.sys.Stdio.eprintln("error: RtsGpuSys.open failed (handle=$handle)\n")
+        return 1u8
+    }
+    defer RtsGpuSys.close(handle)
+
+    let inst = std.bytes.Bytes.with_capacity(65536u64)
+    let lines = std.bytes.Bytes.with_capacity(16384u64)
+    let hud = std.bytes.Bytes.with_capacity(16384u64)
+
+    let t0 = RtsGpuSys.time_sec()
+    let last_time = t0
+    while (!app.quit) {
+        loop {
+            let k: i32 = EV_NONE
+            let a: i32 = 0i32
+            let b: i32 = 0i32
+            let c: i32 = 0i32
+            let got = RtsGpuSys.poll_event(handle, mut k, mut a, mut b, mut c)
+            if (got == 0i32 || k == EV_NONE) {
+                break
+            }
+            app.handle_event(k, a, b, c)?
+        }
+        if (app.quit) {
+            break
+        }
+        if (!app.paused) {
+            for _ in 0..app.speed {
+                app.sim.step()?
+            }
+        }
+        let now = RtsGpuSys.time_sec()
+        let dt = now - last_time
+        last_time = now
+        if (dt > 0.0001 && dt < 2.0) {
+            let inst_fps = (1.0 / dt).to_f32()
+            app.fps = app.fps * 0.85 + inst_fps * 0.15
+        }
+
+        let tel = app.sim.telemetry()?
+        app.sim.pack_render(app.show_ranges, mut inst, mut lines)?
+        app.pack_hud(tel, mut hud)
+        let t_sec = (now - t0).to_f32()
+        let rc = RtsGpuSys.render(
+            handle,
+            tel.sun_phase,
+            t_sec,
+            WORLD_W,
+            WORLD_H,
+            inst.view_of(),
+            lines.view_of(),
+            hud.view_of(),
+        )
+        if (rc != 0i32) {
+            std.sys.Stdio.eprintln("error: RtsGpuSys.render failed (rc=$rc)\n")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, RtsGpuSys } {
+        let args = std.os.args()
+        try {
+            if (args.len() == 0u64) {
+                run_live()?
+            } else if (args[0] == "--headless") {
+                run_headless()?
+            } else if (args[0] == "--smoke-frames") {
+                let n: u64 = if (args.len() > 1u64) {
+                    let parsed = std.num.parse_u64(args[1]) catch {
+                        std.Malformed { .. } => 15u64,
+                        std.Overflow { .. } => 15u64,
+                    }
+                    if (parsed == 0u64) { 1u64 } else { parsed }
+                } else {
+                    15u64
+                }
+                run_smoke_frames(n)?
+            } else {
+                std.sys.Stdio.eprintln("usage: rts-gpu [--headless | --smoke-frames [N]]\n")
+                2u8
+            }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(err)}\n")
+                1u8
+            },
+        }
+    }
+}

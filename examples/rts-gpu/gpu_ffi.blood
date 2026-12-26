@@ -1,0 +1,158 @@
+namespace examples.rts_gpu
+
+pub const EV_NONE: i32 = 0i32
+pub const EV_QUIT: i32 = 1i32
+pub const EV_RESIZE: i32 = 2i32
+pub const EV_KEY_DOWN: i32 = 3i32
+pub const EV_KEY_UP: i32 = 4i32
+pub const EV_MOUSE_DOWN: i32 = 5i32
+pub const EV_MOUSE_UP: i32 = 6i32
+pub const EV_MOUSE_MOVE: i32 = 7i32
+
+pub const KEY_LEFT: i32 = 1001i32
+pub const KEY_RIGHT: i32 = 1002i32
+pub const KEY_UP: i32 = 1003i32
+pub const KEY_DOWN: i32 = 1004i32
+pub const KEY_ESC: i32 = 27i32
+pub const KEY_SPACE: i32 = 32i32
+
+pub const HUD_TOP_BAR: f32 = 44.0f32
+pub const HUD_BOT_BAR: f32 = 72.0f32
+
+pub shareable extern service RtsGpuSys {
+    fn version() -> i32 = "blood_rts_gpu_version";
+    fn time_sec() -> f64 = "blood_rts_gpu_time_sec";
+    fn open(width: i32, height: i32, title: [u8]) -> i32 = "blood_rts_gpu_open";
+    fn close(handle: i32) = "blood_rts_gpu_close";
+    fn poll_event(handle: i32, mut out_kind: i32, mut out_a: i32, mut out_b: i32, mut out_c: i32) -> i32 = "blood_rts_gpu_poll_event";
+    fn render(handle: i32, sun_phase: f32, time_sec: f32, world_w: f32, world_h: f32, inst: [u8], lines: [u8], hud: [u8]) -> i32 = "blood_rts_gpu_render";
+}
+
+pub fn push_f32_le(mut buf: std.bytes.Bytes, v: f32) {
+    buf.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn push_instance(
+    mut buf: std.bytes.Bytes,
+    x: f32,
+    y: f32,
+    radius: f32,
+    angle: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    kind: f32,
+    hp_ratio: f32,
+    faction: f32,
+    flags: f32,
+    aux0: f32,
+    aux1: f32,
+    light_r: f32,
+    light_i: f32,
+) {
+    push_f32_le(mut buf, x)
+    push_f32_le(mut buf, y)
+    push_f32_le(mut buf, radius)
+    push_f32_le(mut buf, angle)
+    push_f32_le(mut buf, r)
+    push_f32_le(mut buf, g)
+    push_f32_le(mut buf, b)
+    push_f32_le(mut buf, a)
+    push_f32_le(mut buf, kind)
+    push_f32_le(mut buf, hp_ratio)
+    push_f32_le(mut buf, faction)
+    push_f32_le(mut buf, flags)
+    push_f32_le(mut buf, aux0)
+    push_f32_le(mut buf, aux1)
+    push_f32_le(mut buf, light_r)
+    push_f32_le(mut buf, light_i)
+}
+
+pub fn push_line(
+    mut buf: std.bytes.Bytes,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    width: f32,
+) {
+    push_f32_le(mut buf, x0)
+    push_f32_le(mut buf, y0)
+    push_f32_le(mut buf, x1)
+    push_f32_le(mut buf, y1)
+    push_f32_le(mut buf, r)
+    push_f32_le(mut buf, g)
+    push_f32_le(mut buf, b)
+    push_f32_le(mut buf, a)
+    push_f32_le(mut buf, width)
+}
+
+pub fn push_hud_rect(
+    mut buf: std.bytes.Bytes,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    buf.push_byte(1u8)
+    push_f32_le(mut buf, x)
+    push_f32_le(mut buf, y)
+    push_f32_le(mut buf, w)
+    push_f32_le(mut buf, h)
+    push_f32_le(mut buf, r)
+    push_f32_le(mut buf, g)
+    push_f32_le(mut buf, b)
+    push_f32_le(mut buf, a)
+}
+
+pub fn push_hud_text(
+    mut buf: std.bytes.Bytes,
+    x: f32,
+    y: f32,
+    scale: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    text: str,
+) {
+    let raw_len = text.len()
+    let clamped = if (raw_len > 255u64) { 255u64 } else { raw_len }
+    buf.push_byte(2u8)
+    push_f32_le(mut buf, x)
+    push_f32_le(mut buf, y)
+    push_f32_le(mut buf, scale)
+    push_f32_le(mut buf, r)
+    push_f32_le(mut buf, g)
+    push_f32_le(mut buf, b)
+    push_f32_le(mut buf, a)
+    buf.push_byte(clamped.to_u8())
+    if (clamped > 0u64) {
+        buf.push_str_range(text, 0u64, clamped)
+    }
+}
+
+pub fn world_to_arena_transform(win_w: i32, win_h: i32, world_w: f32, world_h: f32) -> (f32, f32, f32) {
+    let arena_w = win_w.to_f32()
+    let raw_h = win_h.to_f32() - HUD_TOP_BAR - HUD_BOT_BAR
+    let arena_h = if (raw_h < 64.0f32) { 64.0f32 } else { raw_h }
+    let safe_w = if (world_w < 1.0f32) { 1.0f32 } else { world_w }
+    let safe_h = if (world_h < 1.0f32) { 1.0f32 } else { world_h }
+    let sx = arena_w / safe_w
+    let sy = arena_h / safe_h
+    let scale = if (sx < sy) { sx } else { sy }
+    let draw_w = safe_w * scale
+    let draw_h = safe_h * scale
+    let ox = (arena_w - draw_w) * 0.5f32
+    let oy = HUD_TOP_BAR + (arena_h - draw_h) * 0.5f32
+    (ox, oy, scale)
+}

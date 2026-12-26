@@ -1,0 +1,1061 @@
+namespace examples.ecosystem_ui
+
+pub const ARENA_W: f32 = 820.0
+pub const ARENA_H: f32 = 620.0
+pub const CELL_SIZE: f32 = 48.0
+pub const BEACON_AOI_R: f32 = 105.0
+pub const PREY_CAP: u64 = 220u64
+pub const PREDATOR_CAP: u64 = 28u64
+pub const FOOD_CAP: u64 = 90u64
+pub const SNAPSHOT_INTERVAL: u64 = 12u64
+pub const ROLLBACK_CAP: u64 = 20u64
+
+/// Interactive brush applied on arena click/drag.
+@derive(Copy, Eq, Show)
+pub enum Brush {
+    Food,
+    Prey,
+    Predator,
+    Pulse,
+}
+
+/// Expanding visual ripple emitted by lifecycle hooks, predation, or user pulses.
+@derive(Copy)
+pub struct Ripple {
+    pub x: f32
+    pub y: f32
+    pub radius: f32
+    pub max_radius: f32
+    pub kind: u8
+}
+
+/// Cached render-ready snapshot of an entity for zero-lookup canvas painting.
+@derive(Copy)
+pub struct RenderPoint {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub energy: f32
+    pub radius: f32
+    pub phase: f32
+    pub alert: u64
+    pub in_aoi: bool
+    pub is_alpha: bool
+}
+
+/// Cached relation segment rendered between two entities (`kind`: `0` = hunting, `1` = pack ChildOf).
+@derive(Copy)
+pub struct LinkSeg {
+    pub ax: f32
+    pub ay: f32
+    pub bx: f32
+    pub by: f32
+    pub kind: u8
+}
+
+/// Live telemetry counters surfaced in the control sidebar.
+pub struct Telemetry {
+    pub tick: u64
+    pub entities: u64
+    pub archetypes: u64
+    pub edges: u64
+    pub prey: u64
+    pub predators: u64
+    pub hunting: u64
+    pub food: u64
+    pub aoi_visible: u64
+    pub alerted: u64
+    pub births: u64
+    pub predations: u64
+    pub harvests: u64
+    pub hook_events: u64
+    pub snapshots: u64
+    pub checksum: u64
+}
+
+@derive(Copy)
+priv struct PendingSpawn {
+    kind: u8
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+    parent: cells.EntityId
+}
+
+/// Complete live ecosystem ECS simulation exercising planar `Floats` SoA, sparse `Alert`,
+/// relations (`ChildOf` packs + exclusive `Hunting`), cached query algebra, lifecycle observers,
+/// spatial `Grid2D` + `AoiTracker` (`bitmap.Roaring`), and `RollbackRing` rewind.
+pub struct Sim {
+    pub w: cells.World
+    pub c_pos: cells.ComponentId
+    pub c_vel: cells.ComponentId
+    pub c_vitals: cells.ComponentId
+    pub c_prey: cells.ComponentId
+    pub c_predator: cells.ComponentId
+    pub c_alpha: cells.ComponentId
+    pub c_food: cells.ComponentId
+    pub c_beacon: cells.ComponentId
+    pub c_alert: cells.ComponentId
+    pub r_child_of: cells.RelationId
+    pub r_hunting: cells.RelationId
+    pub q_prey: cells.QueryHandle
+    pub q_predators: cells.QueryHandle
+    pub q_food: cells.QueryHandle
+    pub q_beacons: cells.QueryHandle
+    pub q_movers: cells.QueryHandle
+    pub q_hunting: cells.QueryHandle
+    pub q_alerted: cells.QueryHandle
+    pub q_living: cells.QueryHandle
+    pub grid: cells.spatial.Grid2D
+    pub aoi: cells.spatial.AoiTracker
+    pub aoi_visible: Set<cells.EntityId>
+    pub rollback: cells.net.RollbackRing
+    pub saved_ticks: Vec<u64>
+    pub saved_edges: Vec<Vec<cells.SnapshotEdge>>
+    pub ripples: Vec<Ripple>
+    pub prey_draw: Vec<RenderPoint>
+    pub pred_draw: Vec<RenderPoint>
+    pub food_draw: Vec<RenderPoint>
+    pub beacon_draw: Vec<RenderPoint>
+    pub links_draw: Vec<LinkSeg>
+    pub tel: Telemetry
+    priv rng: u64
+    priv births: u64
+    priv predations: u64
+    priv harvests: u64
+    priv hook_events: u64
+    priv last_positions: Map<cells.EntityId, (f32, f32)>
+}
+
+@overflow(wrap)
+priv fn rng_next_u64(mut s: Sim) -> u64 {
+    let x = s.rng
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s.rng = x
+    x
+}
+
+priv fn rng_f32(mut s: Sim) -> f32 {
+    let u = rng_next_u64(mut s) >> 40u64
+    u.to_f32() / 16_777_216.0
+}
+
+priv fn rng_range(mut s: Sim, lo: f32, hi: f32) -> f32 {
+    lo + rng_f32(mut s) * (hi - lo)
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if (v < lo) { lo } else if (v > hi) { hi } else { v }
+}
+
+priv fn limit_vec(vx: f32, vy: f32, max_speed: f32) -> (f32, f32) {
+    let sq = vx * vx + vy * vy
+    if (sq > max_speed * max_speed && sq > 0.0001) {
+        let scale = max_speed / std.f32.sqrt(sq)
+        (vx * scale, vy * scale)
+    } else {
+        (vx, vy)
+    }
+}
+
+priv fn min_speed_vec(vx: f32, vy: f32, min_speed: f32) -> (f32, f32) {
+    let sq = vx * vx + vy * vy
+    if (sq < min_speed * min_speed) {
+        if (sq > 0.0001) {
+            let scale = min_speed / std.f32.sqrt(sq)
+            (vx * scale, vy * scale)
+        } else {
+            (min_speed, 0.0)
+        }
+    } else {
+        (vx, vy)
+    }
+}
+
+priv fn push_ripple(mut ripples: Vec<Ripple>, x: f32, y: f32, max_radius: f32, kind: u8) {
+    if (ripples.len() >= 28u64) {
+        let _ = ripples.swap_remove(0u64) catch { std.NotFound => Ripple { x, y, radius: 0.0, max_radius, kind } }
+    }
+    ripples.push(Ripple { x, y, radius: 4.0, max_radius, kind })
+}
+
+priv fn spawn_prey_entity(mut s: Sim, x: f32, y: f32, vx: f32, vy: f32) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_vel, s.c_vitals, s.c_prey])?
+    let r = rng_range(mut s, 5.2, 6.6)
+    let ph = rng_range(mut s, 0.0, 6.28)
+    s.w.set_floats(e, s.c_pos, [clamp_f32(x, 12.0, ARENA_W - 12.0), clamp_f32(y, 12.0, ARENA_H - 12.0)])?
+    s.w.set_floats(e, s.c_vel, [vx, vy])?
+    s.w.set_floats(e, s.c_vitals, [1.0, r, ph])?
+    e
+}
+
+priv fn spawn_predator_entity(
+    mut s: Sim,
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    is_alpha: bool,
+    parent: cells.EntityId,
+) -> cells.EntityId fails { cells.Error } {
+    let e = if (is_alpha) {
+        s.w.spawn_with([s.c_pos, s.c_vel, s.c_vitals, s.c_predator, s.c_alpha])?
+    } else {
+        s.w.spawn_with([s.c_pos, s.c_vel, s.c_vitals, s.c_predator])?
+    }
+    let r = if (is_alpha) { 10.5 } else { 8.4 }
+    let ph = rng_range(mut s, 0.0, 6.28)
+    s.w.set_floats(e, s.c_pos, [clamp_f32(x, 16.0, ARENA_W - 16.0), clamp_f32(y, 16.0, ARENA_H - 16.0)])?
+    s.w.set_floats(e, s.c_vel, [vx, vy])?
+    s.w.set_floats(e, s.c_vitals, [1.2, r, ph])?
+    if (!is_alpha && !parent.is_null() && s.w.is_alive(parent)) {
+        let _ = s.w.link(e, s.r_child_of, parent)?
+    }
+    e
+}
+
+priv fn spawn_food_entity(mut s: Sim, x: f32, y: f32) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_vitals, s.c_food])?
+    let ph = rng_range(mut s, 0.0, 6.28)
+    s.w.set_floats(e, s.c_pos, [clamp_f32(x, 18.0, ARENA_W - 18.0), clamp_f32(y, 18.0, ARENA_H - 18.0)])?
+    s.w.set_floats(e, s.c_vitals, [1.0, 4.0, ph])?
+    e
+}
+
+priv fn spawn_beacon_entity(mut s: Sim, x: f32, y: f32, vx: f32, vy: f32, phase: f32) -> cells.EntityId fails { cells.Error } {
+    let e = s.w.spawn_with([s.c_pos, s.c_vel, s.c_vitals, s.c_beacon])?
+    s.w.set_floats(e, s.c_pos, [x, y])?
+    s.w.set_floats(e, s.c_vel, [vx, vy])?
+    s.w.set_floats(e, s.c_vitals, [1.0, 7.0, phase])?
+    e
+}
+
+priv fn rebuild_grid_and_aoi(mut s: Sim) fails { cells.Error } {
+    s.grid = cells.spatial.Grid2D.new(CELL_SIZE)?
+    let by_index: Map<u32, cells.EntityId> = Map.new()
+    let live = s.w.all_live_entities()
+    for eid in live {
+        if (s.w.has_component(eid, s.c_pos)) {
+            let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+            let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+            let _ = s.grid.upsert(eid.index(), px, py)
+            by_index.insert(eid.index(), eid)
+        }
+    }
+
+    s.aoi_visible.clear()
+    let dirty_world = bitmap.Roaring.new()
+    let beacons: Vec<cells.EntityId> = []
+    s.w.query_for_each_entity(s.q_beacons) { eid => beacons.push(eid) }?
+    let nb = beacons.len()
+    for bi in 0..nb {
+        let be = beacons[bi]
+        let bx = s.w.get_float_lane(be, s.c_pos, 0u64)?
+        let by = s.w.get_float_lane(be, s.c_pos, 1u64)?
+        let hits = s.grid.query_aabb(bx - BEACON_AOI_R, by - BEACON_AOI_R, bx + BEACON_AOI_R, by + BEACON_AOI_R)
+        let r2 = BEACON_AOI_R * BEACON_AOI_R
+        let exact = bitmap.Roaring.new()
+        let cursor = hits.next_set(0u32)
+        while (cursor is .Some(e_idx)) {
+            if (by_index.lookup(e_idx) is .Some(target)) {
+                if (s.w.has_component(target, s.c_prey)) {
+                    let tx = s.w.get_float_lane(target, s.c_pos, 0u64)?
+                    let ty = s.w.get_float_lane(target, s.c_pos, 1u64)?
+                    let dx = tx - bx
+                    let dy = ty - by
+                    if (dx * dx + dy * dy <= r2) {
+                        let _ = exact.insert(e_idx)
+                        let _ = s.aoi_visible.insert(target)
+                    }
+                }
+            }
+            if (e_idx == std.u32.MAX) {
+                break
+            }
+            cursor = hits.next_set(e_idx + 1u32)
+        }
+        let diff = s.aoi.update_observer(bi + 1u64, exact, dirty_world)
+        let ec = diff.entered.next_set(0u32)
+        while (ec is .Some(e_idx)) {
+            if (by_index.lookup(e_idx) is .Some(target)) {
+                if (s.w.is_alive(target)) {
+                    s.w.set_word(target, s.c_alert, 36u64)?
+                }
+            }
+            if (e_idx == std.u32.MAX) {
+                break
+            }
+            ec = diff.entered.next_set(e_idx + 1u32)
+        }
+    }
+}
+
+priv fn refresh_render_and_telemetry(mut s: Sim, recompute_checksum: bool) fails { cells.Error } {
+    s.prey_draw.clear()
+    s.pred_draw.clear()
+    s.food_draw.clear()
+    s.beacon_draw.clear()
+    s.links_draw.clear()
+
+    let prey_ids: Vec<cells.EntityId> = []
+    let pred_ids: Vec<cells.EntityId> = []
+    let food_ids: Vec<cells.EntityId> = []
+    let beacon_ids: Vec<cells.EntityId> = []
+    s.w.query_for_each_entity(s.q_prey) { eid => prey_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_predators) { eid => pred_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_food) { eid => food_ids.push(eid) }?
+    s.w.query_for_each_entity(s.q_beacons) { eid => beacon_ids.push(eid) }?
+
+    let prey_count: u64 = prey_ids.len()
+    let pred_count: u64 = pred_ids.len()
+    let food_count: u64 = food_ids.len()
+    let pos_cache: Map<cells.EntityId, (f32, f32)> = Map.new()
+
+    for eid in prey_ids {
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let vx = s.w.get_float_lane(eid, s.c_vel, 0u64)?
+        let vy = s.w.get_float_lane(eid, s.c_vel, 1u64)?
+        let en = s.w.get_float_lane(eid, s.c_vitals, 0u64)?
+        let rad = s.w.get_float_lane(eid, s.c_vitals, 1u64)?
+        let ph = s.w.get_float_lane(eid, s.c_vitals, 2u64)?
+        let alert = if (s.w.has_component(eid, s.c_alert)) {
+            s.w.get_word(eid, s.c_alert)?
+        } else {
+            0u64
+        }
+        pos_cache.insert(eid, (px, py))
+        s.prey_draw.push(RenderPoint {
+            x: px, y: py, vx, vy, energy: en, radius: rad, phase: ph, alert,
+            in_aoi: s.aoi_visible.contains(eid),
+            is_alpha: false,
+        })
+    }
+
+    for eid in pred_ids {
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let vx = s.w.get_float_lane(eid, s.c_vel, 0u64)?
+        let vy = s.w.get_float_lane(eid, s.c_vel, 1u64)?
+        let en = s.w.get_float_lane(eid, s.c_vitals, 0u64)?
+        let rad = s.w.get_float_lane(eid, s.c_vitals, 1u64)?
+        let ph = s.w.get_float_lane(eid, s.c_vitals, 2u64)?
+        let is_alpha = s.w.has_component(eid, s.c_alpha)
+        pos_cache.insert(eid, (px, py))
+        s.pred_draw.push(RenderPoint {
+            x: px, y: py, vx, vy, energy: en, radius: rad, phase: ph, alert: 0u64,
+            in_aoi: false,
+            is_alpha,
+        })
+    }
+
+    for pe in pred_ids {
+        if (pos_cache.lookup(pe) is .Some(ap)) {
+            if (s.w.parent_of(pe) is .Some(alpha)) {
+                if (pos_cache.lookup(alpha) is .Some(bp)) {
+                    s.links_draw.push(LinkSeg { ax: ap.0, ay: ap.1, bx: bp.0, by: bp.1, kind: 1u8 })
+                }
+            }
+            let targets = s.w.relation_targets(pe, s.r_hunting)
+            if (!targets.is_empty()) {
+                let tgt = targets[0]
+                if (pos_cache.lookup(tgt) is .Some(tp)) {
+                    s.links_draw.push(LinkSeg { ax: ap.0, ay: ap.1, bx: tp.0, by: tp.1, kind: 0u8 })
+                }
+            }
+        }
+    }
+
+    for eid in food_ids {
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let en = s.w.get_float_lane(eid, s.c_vitals, 0u64)?
+        let rad = s.w.get_float_lane(eid, s.c_vitals, 1u64)?
+        let ph = s.w.get_float_lane(eid, s.c_vitals, 2u64)?
+        pos_cache.insert(eid, (px, py))
+        s.food_draw.push(RenderPoint {
+            x: px, y: py, vx: 0.0, vy: 0.0, energy: en, radius: rad, phase: ph, alert: 0u64,
+            in_aoi: false,
+            is_alpha: false,
+        })
+    }
+
+    for eid in beacon_ids {
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let vx = s.w.get_float_lane(eid, s.c_vel, 0u64)?
+        let vy = s.w.get_float_lane(eid, s.c_vel, 1u64)?
+        let ph = s.w.get_float_lane(eid, s.c_vitals, 2u64)?
+        s.beacon_draw.push(RenderPoint {
+            x: px, y: py, vx, vy, energy: 1.0, radius: 7.0, phase: ph, alert: 0u64,
+            in_aoi: false,
+            is_alpha: false,
+        })
+    }
+
+    s.last_positions = pos_cache
+    let hunting_count = s.w.query_count(s.q_hunting)?
+    let alerted_count = s.w.query_count(s.q_alerted)?
+    let checksum = if (recompute_checksum) {
+        cells.net.full_checksum(s.w)?
+    } else {
+        s.tel.checksum
+    }
+
+    s.tel = Telemetry {
+        tick: s.w.tick,
+        entities: s.w.live_count(),
+        archetypes: s.w.archetype_count(),
+        edges: s.w.edge_count(),
+        prey: prey_count,
+        predators: pred_count,
+        hunting: hunting_count,
+        food: food_count,
+        aoi_visible: s.aoi_visible.len(),
+        alerted: alerted_count,
+        births: s.births,
+        predations: s.predations,
+        harvests: s.harvests,
+        hook_events: s.hook_events,
+        snapshots: s.saved_ticks.len(),
+        checksum,
+    }
+}
+
+priv fn capture_all_edges(w: cells.World) -> Vec<cells.SnapshotEdge> fails { cells.Error } {
+    let out: Vec<cells.SnapshotEdge> = []
+    let live = w.all_live_entities()
+    for eid in live {
+        let edges = w.entity_edges(eid)?
+        for ed in edges {
+            out.push(ed)
+        }
+    }
+    out
+}
+
+priv fn populate_initial_world(mut s: Sim) fails { cells.Error } {
+    // 3 shoals totaling 160 prey
+    let shoals: [(f32, f32); 3] = [(220.0, 210.0), (590.0, 195.0), (410.0, 445.0)]
+    for i in 0..160 {
+        let sh = shoals[i % 3u64]
+        let x = sh.0 + rng_range(mut s, -95.0, 95.0)
+        let y = sh.1 + rng_range(mut s, -75.0, 75.0)
+        let ang = rng_range(mut s, 0.0, 6.28318)
+        let spd = rng_range(mut s, 45.0, 88.0)
+        let _ = spawn_prey_entity(mut s, x, y, std.f32.cos(ang) * spd, std.f32.sin(ang) * spd)?
+    }
+
+    // 3 predator packs (each 1 Alpha + 3 ChildOf-linked Beta wingmen = 12 predators)
+    let packs: [(f32, f32); 3] = [(115.0, 505.0), (695.0, 485.0), (415.0, 105.0)]
+    for pi in 0..3 {
+        let p = packs[pi]
+        let ang = rng_range(mut s, 0.0, 6.28318)
+        let alpha = spawn_predator_entity(
+            mut s, p.0, p.1, std.f32.cos(ang) * 75.0, std.f32.sin(ang) * 75.0, true, cells.EntityId.null(),
+        )?
+        for wi in 0..3 {
+            let ox = (wi.to_f32() - 1.0) * 24.0
+            let oy = if (wi % 2u64 == 0u64) { 18.0 } else { -18.0 }
+            let _ = spawn_predator_entity(
+                mut s, p.0 + ox, p.1 + oy, std.f32.cos(ang) * 70.0, std.f32.sin(ang) * 70.0, false, alpha,
+            )?
+        }
+    }
+
+    // 70 energy blooms in 5 fertile clusters
+    let groves: [(f32, f32); 5] = [(145.0, 145.0), (675.0, 145.0), (410.0, 310.0), (195.0, 485.0), (630.0, 460.0)]
+    for fi in 0..70 {
+        let g = groves[fi % 5u64]
+        let x = g.0 + rng_range(mut s, -82.0, 82.0)
+        let y = g.1 + rng_range(mut s, -68.0, 68.0)
+        let _ = spawn_food_entity(mut s, x, y)?
+    }
+
+    // 3 roving AOI scanner beacons
+    let _ = spawn_beacon_entity(mut s, 260.0, 260.0, 40.0, 26.0, 0.0)?
+    let _ = spawn_beacon_entity(mut s, 560.0, 320.0, -34.0, 31.0, 2.1)?
+    let _ = spawn_beacon_entity(mut s, 410.0, 180.0, 28.0, -38.0, 4.2)?
+
+    // Drain initial spawn hooks so frame 0 starts with clean ripples
+    let _ = s.w.drain_observer_triggers()
+    rebuild_grid_and_aoi(mut s)?
+    s.rollback.capture(s.w)?
+    s.saved_ticks.push(s.w.tick)
+    s.saved_edges.push(capture_all_edges(s.w)?)
+    refresh_render_and_telemetry(mut s, true)?
+}
+
+/// Initializes a freshly seeded 245-entity ecosystem simulation.
+pub fn Sim.new(seed: u64) -> Sim fails { cells.Error } {
+    let w = cells.World.new()
+    let rb = cells.ComponentFlags.none().with(cells.COMP_FLAG_ROLLBACK)
+    let rb_en = rb.with(cells.COMP_FLAG_ENABLEABLE)
+
+    let c_pos = w.register_component(cells.ComponentSpec {
+        key: "pos", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 2u32 }, flags: rb,
+    })?
+    let c_vel = w.register_component(cells.ComponentSpec {
+        key: "vel", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 2u32 }, flags: rb,
+    })?
+    let c_vitals = w.register_component(cells.ComponentSpec {
+        key: "vitals", storage: cells.StorageMode.Table, layout: cells.ColumnKind.Floats { lanes: 3u32 }, flags: rb,
+    })?
+    let c_prey = w.register_component(cells.ComponentSpec {
+        key: "prey", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: rb_en,
+    })?
+    let c_predator = w.register_component(cells.ComponentSpec {
+        key: "predator", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: rb,
+    })?
+    let c_alpha = w.register_component(cells.ComponentSpec {
+        key: "alpha", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: rb,
+    })?
+    let c_food = w.register_component(cells.ComponentSpec {
+        key: "food", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: rb_en,
+    })?
+    let c_beacon = w.register_component(cells.ComponentSpec {
+        key: "beacon", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: rb,
+    })?
+    let c_alert = w.register_component(cells.ComponentSpec {
+        key: "alert", storage: cells.StorageMode.Sparse, layout: cells.ColumnKind.Words, flags: rb,
+    })?
+
+    let r_child_of = cells.RelationId.new(cells.REL_CHILD_OF)
+    let r_hunting = w.register_relation(cells.RelationSpec {
+        key: "hunting", exclusive: true,
+    })?
+
+    let q_prey = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_prey] })?
+    let q_predators = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_predator] })?
+    let q_food = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_food] })?
+    let q_beacons = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_beacon] })?
+    let q_movers = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel] })?
+    let q_hunting = w.register_query(cells.QueryFilter {
+        with_comps: [c_predator],
+        with_relations: [cells.RelationFilter { rel: r_hunting }],
+    })?
+    let q_alerted = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_alert] })?
+    let q_living = w.register_query(cells.QueryFilter { any_of: [c_prey, c_predator] })?
+
+    let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnAdd, component: .Some(c_prey), tag: 1u64 })?
+    let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnRemove, component: .Some(c_prey), tag: 2u64 })?
+    let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnRemove, component: .Some(c_food), tag: 3u64 })?
+    let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnAdd, component: .Some(c_predator), tag: 4u64 })?
+
+    let sim = Sim {
+        w,
+        c_pos, c_vel, c_vitals,
+        c_prey, c_predator, c_alpha, c_food, c_beacon, c_alert,
+        r_child_of, r_hunting,
+        q_prey, q_predators, q_food, q_beacons, q_movers, q_hunting, q_alerted, q_living,
+        grid: cells.spatial.Grid2D.new(CELL_SIZE)?,
+        aoi: cells.spatial.AoiTracker.new(),
+        aoi_visible: Set.new(),
+        rollback: cells.net.RollbackRing.new(ROLLBACK_CAP)?,
+        saved_ticks: [],
+        saved_edges: [],
+        ripples: [],
+        prey_draw: [],
+        pred_draw: [],
+        food_draw: [],
+        beacon_draw: [],
+        links_draw: [],
+        tel: Telemetry {
+            tick: 0u64, entities: 0u64, archetypes: 0u64, edges: 0u64,
+            prey: 0u64, predators: 0u64, hunting: 0u64, food: 0u64,
+            aoi_visible: 0u64, alerted: 0u64,
+            births: 0u64, predations: 0u64, harvests: 0u64, hook_events: 0u64,
+            snapshots: 0u64, checksum: 0u64,
+        },
+        rng: if (seed == 0u64) { 0x9E37_79B9_7F4A_7C15u64 } else { seed },
+        births: 0u64,
+        predations: 0u64,
+        harvests: 0u64,
+        hook_events: 0u64,
+        last_positions: Map.new(),
+    }
+    populate_initial_world(mut sim)?
+    sim
+}
+
+priv fn soft_wall_steer(px: f32, py: f32, margin: f32, strength: f32) -> (f32, f32) {
+    let fx: f32 = 0.0
+    let fy: f32 = 0.0
+    if (px < margin) { fx += (margin - px) / margin * strength }
+    if (px > ARENA_W - margin) { fx -= (px - (ARENA_W - margin)) / margin * strength }
+    if (py < margin) { fy += (margin - py) / margin * strength }
+    if (py > ARENA_H - margin) { fy -= (py - (ARENA_H - margin)) / margin * strength }
+    (fx, fy)
+}
+
+/// Advances the ecosystem by one deterministic simulation tick (`dt = 1/60s`).
+pub fn Sim.step(mut s: Sim) fails { cells.Error } {
+    let _ = s.w.advance_tick()
+    let dt: f32 = 1.0 / 60.0
+
+    // Decay and animate existing ripples
+    let kept: Vec<Ripple> = Vec.with_capacity(s.ripples.len())
+    for r in s.ripples {
+        let nr = r.radius + 1.85
+        if (nr < r.max_radius) {
+            kept.push(Ripple { x: r.x, y: r.y, radius: nr, max_radius: r.max_radius, kind: r.kind })
+        }
+    }
+    s.ripples = kept
+
+    rebuild_grid_and_aoi(mut s)?
+
+    let by_index: Map<u32, cells.EntityId> = Map.new()
+    let prey_list: Vec<cells.EntityId> = []
+    let pred_list: Vec<cells.EntityId> = []
+    let food_list: Vec<cells.EntityId> = []
+    let beacon_list: Vec<cells.EntityId> = []
+    s.w.query_for_each_entity(s.q_prey) { eid => prey_list.push(eid); by_index.insert(eid.index(), eid) }?
+    s.w.query_for_each_entity(s.q_predators) { eid => pred_list.push(eid); by_index.insert(eid.index(), eid) }?
+    s.w.query_for_each_entity(s.q_food) { eid => food_list.push(eid); by_index.insert(eid.index(), eid) }?
+    s.w.query_for_each_entity(s.q_beacons) { eid => beacon_list.push(eid) }?
+
+    let to_despawn: Vec<cells.EntityId> = []
+    let to_despawn_set: Set<cells.EntityId> = Set.new()
+    let to_spawn: Vec<PendingSpawn> = []
+    let cur_prey_n = prey_list.len()
+    let cur_pred_n = pred_list.len()
+    let cur_food_n = food_list.len()
+
+    // 1. Prey boids + food foraging + predator evasion
+    for pe in prey_list {
+        let px = s.w.get_float_lane(pe, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(pe, s.c_pos, 1u64)?
+        let vx = s.w.get_float_lane(pe, s.c_vel, 0u64)?
+        let vy = s.w.get_float_lane(pe, s.c_vel, 1u64)?
+        let energy = s.w.get_float_lane(pe, s.c_vitals, 0u64)?
+        let rad = s.w.get_float_lane(pe, s.c_vitals, 1u64)?
+        let ph = s.w.get_float_lane(pe, s.c_vitals, 2u64)? + dt * 5.0
+
+        let hits = s.grid.query_aabb(px - 68.0, py - 68.0, px + 68.0, py + 68.0)
+        let sep_x: f32 = 0.0; let sep_y: f32 = 0.0
+        let ali_x: f32 = 0.0; let ali_y: f32 = 0.0
+        let coh_x: f32 = 0.0; let coh_y: f32 = 0.0
+        let neighbors: u64 = 0u64
+        let flee_x: f32 = 0.0; let flee_y: f32 = 0.0
+        let saw_pred = false
+        let best_food = cells.EntityId.null()
+        let best_food_d2: f32 = 999999.0
+        let food_x: f32 = 0.0; let food_y: f32 = 0.0
+
+        let cur = hits.next_set(0u32)
+        while (cur is .Some(n_idx)) {
+            if (n_idx != pe.index()) {
+                if (by_index.lookup(n_idx) is .Some(other)) {
+                    let ox = s.w.get_float_lane(other, s.c_pos, 0u64)?
+                    let oy = s.w.get_float_lane(other, s.c_pos, 1u64)?
+                    let dx = ox - px
+                    let dy = oy - py
+                    let d2 = dx * dx + dy * dy
+                    if (d2 > 0.0001 && d2 < 68.0 * 68.0) {
+                        if (s.w.has_component(other, s.c_prey)) {
+                            let ovx = s.w.get_float_lane(other, s.c_vel, 0u64)?
+                            let ovy = s.w.get_float_lane(other, s.c_vel, 1u64)?
+                            ali_x += ovx; ali_y += ovy
+                            coh_x += ox; coh_y += oy
+                            neighbors += 1u64
+                            if (d2 < 24.0 * 24.0) {
+                                sep_x -= dx / d2 * 18.0
+                                sep_y -= dy / d2 * 18.0
+                            }
+                        } else if (s.w.has_component(other, s.c_predator)) {
+                            saw_pred = true
+                            flee_x -= dx / d2 * 950.0
+                            flee_y -= dy / d2 * 950.0
+                        } else if (s.w.has_component(other, s.c_food) && !to_despawn_set.contains(other)) {
+                            if (d2 < best_food_d2) {
+                                best_food_d2 = d2
+                                best_food = other
+                                food_x = ox
+                                food_y = oy
+                            }
+                        }
+                    }
+                }
+            }
+            if (n_idx == std.u32.MAX) { break }
+            cur = hits.next_set(n_idx + 1u32)
+        }
+
+        let ax: f32 = sep_x * 165.0
+        let ay: f32 = sep_y * 165.0
+        if (neighbors > 0u64) {
+            let nf = neighbors.to_f32()
+            ax += (ali_x / nf - vx) * 1.6 + ((coh_x / nf) - px) * 0.9
+            ay += (ali_y / nf - vy) * 1.6 + ((coh_y / nf) - py) * 0.9
+        }
+        if (saw_pred) {
+            ax += flee_x * 12.0
+            ay += flee_y * 12.0
+            s.w.set_word(pe, s.c_alert, 32u64)?
+        }
+        if (!best_food.is_null()) {
+            let dfx = food_x - px
+            let dfy = food_y - py
+            ax += dfx * 3.2
+            ay += dfy * 3.2
+            if (best_food_d2 < 144.0) {
+                let _ = to_despawn_set.insert(best_food)
+                to_despawn.push(best_food)
+                energy += 0.55
+            }
+        }
+        let (wx, wy) = soft_wall_steer(px, py, 54.0, 260.0)
+        ax += wx; ay += wy
+
+        let (nvx, nvy) = limit_vec(vx + ax * dt, vy + ay * dt, if (saw_pred) { 148.0 } else { 104.0 })
+        let (fv_x, fv_y) = min_speed_vec(nvx, nvy, 38.0)
+        s.w.set_floats(pe, s.c_vel, [fv_x, fv_y])?
+
+        energy -= dt * 0.015
+        if (energy < 0.25) { energy = 0.25 }
+        if (energy >= 1.75 && cur_prey_n + to_spawn.len() < PREY_CAP) {
+            energy = 0.95
+            to_spawn.push(PendingSpawn {
+                kind: 0u8,
+                x: px + rng_range(mut s, -8.0, 8.0),
+                y: py + rng_range(mut s, -8.0, 8.0),
+                vx: -fv_y * 0.8 + fv_x * 0.4,
+                vy: fv_x * 0.8 + fv_y * 0.4,
+                parent: cells.EntityId.null(),
+            })
+        }
+        s.w.set_floats(pe, s.c_vitals, [energy, rad, ph])?
+    }
+
+    // 2. Predator pack hunting (`ChildOf` flanking + exclusive `r_hunting` target lock-on)
+    for pr in pred_list {
+        let px = s.w.get_float_lane(pr, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(pr, s.c_pos, 1u64)?
+        let vx = s.w.get_float_lane(pr, s.c_vel, 0u64)?
+        let vy = s.w.get_float_lane(pr, s.c_vel, 1u64)?
+        let energy = s.w.get_float_lane(pr, s.c_vitals, 0u64)?
+        let rad = s.w.get_float_lane(pr, s.c_vitals, 1u64)?
+        let ph = s.w.get_float_lane(pr, s.c_vitals, 2u64)? + dt * 4.0
+
+        let hits = s.grid.query_aabb(px - 145.0, py - 145.0, px + 145.0, py + 145.0)
+        let best_prey = cells.EntityId.null()
+        let best_d2: f32 = 999999.0
+        let tx: f32 = px; let ty: f32 = py
+        let sep_x: f32 = 0.0; let sep_y: f32 = 0.0
+
+        let cur = hits.next_set(0u32)
+        while (cur is .Some(n_idx)) {
+            if (n_idx != pr.index()) {
+                if (by_index.lookup(n_idx) is .Some(other)) {
+                    let ox = s.w.get_float_lane(other, s.c_pos, 0u64)?
+                    let oy = s.w.get_float_lane(other, s.c_pos, 1u64)?
+                    let dx = ox - px
+                    let dy = oy - py
+                    let d2 = dx * dx + dy * dy
+                    if (s.w.has_component(other, s.c_prey) && !to_despawn_set.contains(other)) {
+                        if (d2 < best_d2) {
+                            best_d2 = d2
+                            best_prey = other
+                            tx = ox
+                            ty = oy
+                        }
+                    } else if (s.w.has_component(other, s.c_predator) && d2 > 0.0001 && d2 < 34.0 * 34.0) {
+                        sep_x -= dx / d2 * 60.0
+                        sep_y -= dy / d2 * 60.0
+                    }
+                }
+            }
+            if (n_idx == std.u32.MAX) { break }
+            cur = hits.next_set(n_idx + 1u32)
+        }
+
+        let ax: f32 = sep_x * 110.0
+        let ay: f32 = sep_y * 110.0
+        // Pack cohesion via built-in ChildOf hierarchy
+        if (s.w.parent_of(pr) is .Some(alpha)) {
+            if (s.w.is_alive(alpha)) {
+                let alx = s.w.get_float_lane(alpha, s.c_pos, 0u64)?
+                let aly = s.w.get_float_lane(alpha, s.c_pos, 1u64)?
+                let dx = alx - px
+                let dy = aly - py
+                let d2 = dx * dx + dy * dy
+                if (d2 > 46.0 * 46.0) {
+                    ax += dx * 1.4
+                    ay += dy * 1.4
+                }
+            }
+        }
+
+        if (!best_prey.is_null()) {
+            let _ = s.w.link(pr, s.r_hunting, best_prey)?
+            ax += (tx - px) * 3.8
+            ay += (ty - py) * 3.8
+            if (best_d2 < 144.0) {
+                let _ = to_despawn_set.insert(best_prey)
+                to_despawn.push(best_prey)
+                energy += 0.65
+            }
+        } else {
+            let prev = s.w.relation_targets(pr, s.r_hunting)
+            if (!prev.is_empty()) {
+                let _ = s.w.unlink(pr, s.r_hunting, prev[0])?
+            }
+        }
+
+        let (wx, wy) = soft_wall_steer(px, py, 60.0, 220.0)
+        ax += wx; ay += wy
+
+        let is_alpha = s.w.has_component(pr, s.c_alpha)
+        let max_sp = if (is_alpha) { 122.0 } else { 116.0 }
+        let (nvx, nvy) = limit_vec(vx + ax * dt, vy + ay * dt, max_sp)
+        let (fv_x, fv_y) = min_speed_vec(nvx, nvy, 44.0)
+        s.w.set_floats(pr, s.c_vel, [fv_x, fv_y])?
+
+        energy -= dt * 0.02
+        if (energy < 0.35) { energy = 0.35 }
+        if (energy >= 2.2 && cur_pred_n < PREDATOR_CAP) {
+            energy = 1.05
+            to_spawn.push(PendingSpawn {
+                kind: 1u8,
+                x: px + rng_range(mut s, -12.0, 12.0),
+                y: py + rng_range(mut s, -12.0, 12.0),
+                vx: fv_x * 0.9,
+                vy: fv_y * 0.9,
+                parent: if (is_alpha) { pr } else { s.w.parent_of(pr) ?? cells.EntityId.null() },
+            })
+        }
+        s.w.set_floats(pr, s.c_vitals, [energy, rad, ph])?
+    }
+
+    // 3. Planar SoA physics integration (`pos[i] += vel[i] * dt`) across all moving archetypes
+    s.w.for_each_archetype_floats_rw(s.q_movers, s.c_vel, s.c_pos) { _, n, vel, mut pos =>
+        for i in 0..n {
+            pos[i] = pos[i] + vel[i] * dt
+        }
+    }?
+
+    // Bounce beacons & clamp all movers cleanly inside the arena
+    for be in beacon_list {
+        let bx = s.w.get_float_lane(be, s.c_pos, 0u64)?
+        let by = s.w.get_float_lane(be, s.c_pos, 1u64)?
+        let bvx = s.w.get_float_lane(be, s.c_vel, 0u64)?
+        let bvy = s.w.get_float_lane(be, s.c_vel, 1u64)?
+        let ph = s.w.get_float_lane(be, s.c_vitals, 2u64)? + dt * 2.2
+        if (bx < 78.0 && bvx < 0.0) { bvx = -bvx }
+        if (bx > ARENA_W - 78.0 && bvx > 0.0) { bvx = -bvx }
+        if (by < 78.0 && bvy < 0.0) { bvy = -bvy }
+        if (by > ARENA_H - 78.0 && bvy > 0.0) { bvy = -bvy }
+        s.w.set_floats(be, s.c_pos, [clamp_f32(bx, 76.0, ARENA_W - 76.0), clamp_f32(by, 76.0, ARENA_H - 76.0)])?
+        s.w.set_floats(be, s.c_vel, [bvx, bvy])?
+        s.w.set_floats(be, s.c_vitals, [1.0, 7.0, ph])?
+    }
+
+    let living_ids: Vec<cells.EntityId> = []
+    s.w.query_for_each_entity(s.q_living) { eid => living_ids.push(eid) }?
+    for eid in living_ids {
+        let px = s.w.get_float_lane(eid, s.c_pos, 0u64)?
+        let py = s.w.get_float_lane(eid, s.c_pos, 1u64)?
+        let cx = clamp_f32(px, 12.0, ARENA_W - 12.0)
+        let cy = clamp_f32(py, 12.0, ARENA_H - 12.0)
+        if (cx != px || cy != py) {
+            s.w.set_floats(eid, s.c_pos, [cx, cy])?
+        }
+    }
+
+    // 4. Decay sparse `c_alert` countdown (zero archetype moves)
+    let alerted_ids: Vec<cells.EntityId> = []
+    s.w.query_for_each_entity(s.q_alerted) { eid => alerted_ids.push(eid) }?
+    for ae in alerted_ids {
+        let cur_a = s.w.get_word(ae, s.c_alert)?
+        if (cur_a <= 1u64) {
+            let _ = s.w.remove_component(ae, s.c_alert)?
+        } else {
+            s.w.set_word(ae, s.c_alert, cur_a - 1u64)?
+        }
+    }
+
+    // 5. Record pre-despawn positions for hook ripples, flush despawns & spawns
+    for de in to_despawn {
+        if (s.w.is_alive(de) && s.w.has_component(de, s.c_pos)) {
+            let dx = s.w.get_float_lane(de, s.c_pos, 0u64)?
+            let dy = s.w.get_float_lane(de, s.c_pos, 1u64)?
+            s.last_positions.insert(de, (dx, dy))
+        }
+    }
+    let _ = s.w.despawn_batch(to_despawn.view_of())?
+
+    for sp in to_spawn {
+        if (sp.kind == 0u8) {
+            let child = spawn_prey_entity(mut s, sp.x, sp.y, sp.vx, sp.vy)?
+            s.last_positions.insert(child, (sp.x, sp.y))
+        } else {
+            let child = spawn_predator_entity(mut s, sp.x, sp.y, sp.vx, sp.vy, false, sp.parent)?
+            s.last_positions.insert(child, (sp.x, sp.y))
+        }
+    }
+
+    // Keep ecosystem vibrant: regrow blooms and maintain a minimum prey shoal
+    if (cur_food_n < 72u64 && s.w.tick % 4u64 == 0u64) {
+        let fx = rng_range(mut s, 32.0, ARENA_W - 32.0)
+        let fy = rng_range(mut s, 32.0, ARENA_H - 32.0)
+        let _ = spawn_food_entity(mut s, fx, fy)?
+    }
+    if (cur_prey_n < 28u64 && s.w.tick % 10u64 == 0u64) {
+        let sx = rng_range(mut s, 80.0, ARENA_W - 80.0)
+        let sy = rng_range(mut s, 80.0, ARENA_H - 80.0)
+        for _ in 0..4 {
+            let ang = rng_range(mut s, 0.0, 6.28318)
+            let e = spawn_prey_entity(
+                mut s, sx + rng_range(mut s, -18.0, 18.0), sy + rng_range(mut s, -18.0, 18.0),
+                std.f32.cos(ang) * 70.0, std.f32.sin(ang) * 70.0,
+            )?
+            s.last_positions.insert(e, (sx, sy))
+        }
+    }
+
+    // 6. Drain lifecycle observer triggers into ripples + telemetry
+    let triggers = s.w.drain_observer_triggers()
+    for trig in triggers {
+        s.hook_events += 1u64
+        let pos = s.last_positions.lookup(trig.event.entity) ?? (ARENA_W * 0.5, ARENA_H * 0.5)
+        if (trig.tag == 1u64) {
+            s.births += 1u64
+            push_ripple(mut s.ripples, pos.0, pos.1, 22.0, 0u8)
+        } else if (trig.tag == 2u64) {
+            s.predations += 1u64
+            push_ripple(mut s.ripples, pos.0, pos.1, 34.0, 1u8)
+        } else if (trig.tag == 3u64) {
+            s.harvests += 1u64
+            push_ripple(mut s.ripples, pos.0, pos.1, 18.0, 2u8)
+        } else if (trig.tag == 4u64) {
+            push_ripple(mut s.ripples, pos.0, pos.1, 38.0, 3u8)
+        }
+    }
+
+    // 7. Capture rollback snapshot periodically
+    let took_snap = s.w.tick % SNAPSHOT_INTERVAL == 0u64
+    if (took_snap) {
+        s.rollback.capture(s.w)?
+        s.saved_ticks.push(s.w.tick)
+        s.saved_edges.push(capture_all_edges(s.w)?)
+        if (s.saved_ticks.len() > ROLLBACK_CAP) {
+            let _ = s.saved_ticks.remove(0u64) catch { std.NotFound => 0u64 }
+            let _ = s.saved_edges.remove(0u64) catch { std.NotFound => [] }
+        }
+    }
+
+    refresh_render_and_telemetry(mut s, took_snap)?
+}
+
+/// Applies an interactive brush at arena coordinates `(x, y)`.
+pub fn Sim.apply_brush(mut s: Sim, brush: Brush, x: f32, y: f32) fails { cells.Error } {
+    let bx = clamp_f32(x, 18.0, ARENA_W - 18.0)
+    let by = clamp_f32(y, 18.0, ARENA_H - 18.0)
+    match brush {
+        Brush.Food => {
+            for _ in 0..5 {
+                let fx = bx + rng_range(mut s, -28.0, 28.0)
+                let fy = by + rng_range(mut s, -28.0, 28.0)
+                let _ = spawn_food_entity(mut s, fx, fy)?
+            }
+            push_ripple(mut s.ripples, bx, by, 42.0, 2u8)
+        },
+        Brush.Prey => {
+            for _ in 0..8 {
+                let ang = rng_range(mut s, 0.0, 6.28318)
+                let px = bx + rng_range(mut s, -22.0, 22.0)
+                let py = by + rng_range(mut s, -22.0, 22.0)
+                let e = spawn_prey_entity(mut s, px, py, std.f32.cos(ang) * 78.0, std.f32.sin(ang) * 78.0)?
+                s.last_positions.insert(e, (px, py))
+            }
+            push_ripple(mut s.ripples, bx, by, 44.0, 0u8)
+        },
+        Brush.Predator => {
+            let ang = rng_range(mut s, 0.0, 6.28318)
+            let alpha = spawn_predator_entity(
+                mut s, bx, by, std.f32.cos(ang) * 84.0, std.f32.sin(ang) * 84.0, true, cells.EntityId.null(),
+            )?
+            s.last_positions.insert(alpha, (bx, by))
+            for wi in 0..2 {
+                let ox = if (wi == 0u64) { -20.0 } else { 20.0 }
+                let beta = spawn_predator_entity(
+                    mut s, bx + ox, by + 16.0, std.f32.cos(ang) * 78.0, std.f32.sin(ang) * 78.0, false, alpha,
+                )?
+                s.last_positions.insert(beta, (bx + ox, by + 16.0))
+            }
+            push_ripple(mut s.ripples, bx, by, 52.0, 3u8)
+        },
+        Brush.Pulse => {
+            let radius: f32 = 140.0
+            let hits = s.grid.query_aabb(bx - radius, by - radius, bx + radius, by + radius)
+            let live_map: Map<u32, cells.EntityId> = Map.new()
+            s.w.query_for_each_entity(s.q_living) { eid => live_map.insert(eid.index(), eid) }?
+            let cur = hits.next_set(0u32)
+            while (cur is .Some(e_idx)) {
+                if (live_map.lookup(e_idx) is .Some(target)) {
+                    let tx = s.w.get_float_lane(target, s.c_pos, 0u64)?
+                    let ty = s.w.get_float_lane(target, s.c_pos, 1u64)?
+                    let dx = tx - bx
+                    let dy = ty - by
+                    let d = std.f32.sqrt(dx * dx + dy * dy)
+                    if (d > 0.01 && d < radius) {
+                        let push = (1.0 - d / radius) * 185.0
+                        let vx = s.w.get_float_lane(target, s.c_vel, 0u64)? + (dx / d) * push
+                        let vy = s.w.get_float_lane(target, s.c_vel, 1u64)? + (dy / d) * push
+                        let (lvx, lvy) = limit_vec(vx, vy, 220.0)
+                        s.w.set_floats(target, s.c_vel, [lvx, lvy])?
+                        if (s.w.has_component(target, s.c_prey)) {
+                            s.w.set_word(target, s.c_alert, 42u64)?
+                        }
+                    }
+                }
+                if (e_idx == std.u32.MAX) { break }
+                cur = hits.next_set(e_idx + 1u32)
+            }
+            push_ripple(mut s.ripples, bx, by, 128.0, 4u8)
+        },
+    }
+    let _ = s.w.drain_observer_triggers()
+    rebuild_grid_and_aoi(mut s)?
+    refresh_render_and_telemetry(mut s, false)?
+}
+
+/// Rewinds the world to the previous captured `RollbackRing` snapshot (including relation edges).
+pub fn Sim.rewind(mut s: Sim) -> bool fails { cells.Error } {
+    if (s.saved_ticks.len() <= 1u64) {
+        return false
+    }
+    let _ = s.saved_ticks.pop() catch { std.NotFound => 0u64 }
+    let _ = s.saved_edges.pop() catch { std.NotFound => [] }
+    let idx = s.saved_ticks.len() - 1u64
+    let target_tick = s.saved_ticks[idx]
+    if (!s.rollback.has_tick(target_tick)) {
+        return false
+    }
+    let live = s.w.all_live_entities()
+    let _ = s.w.despawn_batch(live.view_of())?
+    let _ = s.w.drain_observer_triggers()
+    s.rollback.restore(mut s.w, target_tick)?
+    for ed in s.saved_edges[idx] {
+        if (s.w.is_alive(ed.src) && s.w.is_alive(ed.dst)) {
+            let _ = s.w.link(ed.src, ed.rel, ed.dst)?
+        }
+    }
+    s.w.tick = target_tick
+    let _ = s.w.drain_observer_triggers()
+    s.ripples.clear()
+    push_ripple(mut s.ripples, ARENA_W * 0.5, ARENA_H * 0.5, 210.0, 4u8)
+    rebuild_grid_and_aoi(mut s)?
+    refresh_render_and_telemetry(mut s, true)?
+    true
+}
+
+/// Resets the ecosystem to a fresh deterministic seed.
+pub fn Sim.reset(mut s: Sim) fails { cells.Error } {
+    s = Sim.new(0x51C0_FFEE_B007_2026u64)?
+}

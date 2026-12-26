@@ -1,0 +1,461 @@
+namespace examples.ecosystem_ui
+
+pub const SIDEBAR_W: u16 = 30u16
+pub const ARENA_TAG: u32 = 1u32
+
+/// UI messages routed through `tui.Runtime<Msg>`.
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    TogglePause,
+    StepOnce,
+    Rewind,
+    Reset,
+    ToggleSpeed,
+    SetBrush(Brush),
+    ToggleAoi,
+    ToggleLinks,
+    ToggleGrid,
+    Quit,
+}
+
+/// Complete live simulation + terminal UI state.
+pub struct AppState {
+    pub sim: Sim
+    pub paused: bool = false
+    pub fast: bool = false
+    pub brush: Brush = Brush.Pulse
+    pub show_aoi: bool = true
+    pub show_links: bool = true
+    pub show_grid: bool = true
+    pub last_canvas: ui.tokens.Area = ui.tokens.Area { x: 0u16, y: 0u16, w: 0u16, h: 0u16 }
+}
+
+pub fn AppState.new() -> AppState fails { cells.Error } {
+    let sim = Sim.new(0x51C0_FFEE_B007_2026u64)?
+    AppState { sim }
+}
+
+priv fn bg_arena() -> terminal.Color { terminal.rgb(11u8, 16u8, 25u8) }
+
+priv fn hex_tail(x: u64) -> str {
+    let d: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    let i: u64 = 0u64
+    while (i < 8u64) {
+        let shift = (7u64 - i) * 4u64
+        out.push_byte(d[(x >> shift) & 15u64])
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "00000000" }
+}
+
+priv fn put_safe(mut g: terminal.Grid, area: ui.tokens.Area, col: i64, row: i64, s: str, style: terminal.Style) {
+    let x0 = area.x.to_i64()
+    let y0 = area.y.to_i64()
+    let x1 = x0 + area.w.to_i64()
+    let y1 = y0 + area.h.to_i64()
+    if (col >= x0 && col < x1 && row >= y0 && row < y1) {
+        let c = col.to_u64()
+        let r = row.to_u64()
+        if (c < g.cols && r < g.rows) {
+            let _ = terminal.put_str(mut g, c, r, s, style)
+        }
+    }
+}
+
+priv fn put_braille_safe(
+    mut g: terminal.Grid,
+    area: ui.tokens.Area,
+    px: i64,
+    py: i64,
+    style: terminal.Style,
+) {
+    let x0 = area.x.to_i64()
+    let y0 = area.y.to_i64()
+    let cw = area.w.to_i64()
+    let ch = area.h.to_i64()
+    if (px < 0i64 || py < 0i64 || px >= cw * 2i64 || py >= ch * 4i64) {
+        return
+    }
+    let col = (x0 + px / 2i64).to_u64()
+    let row = (y0 + py / 4i64).to_u64()
+    if (col >= g.cols || row >= g.rows) {
+        return
+    }
+    let dx = (px % 2i64).to_u8()
+    let dy = (py % 4i64).to_u8()
+    let bit: u8 = if (dx == 0u8) {
+        match dy { 0u8 => 1u8, 1u8 => 2u8, 2u8 => 4u8, _ => 64u8 }
+    } else {
+        match dy { 0u8 => 8u8, 1u8 => 16u8, 2u8 => 32u8, _ => 128u8 }
+    }
+    terminal.put_braille(mut g, col, row, bit, style)
+}
+
+priv fn heading_glyph(vx: f32, vy: f32) -> str {
+    let ax = if (vx < 0.0) { -vx } else { vx }
+    let ay = if (vy < 0.0) { -vy } else { vy }
+    if (ax >= ay * 2.0) {
+        if (vx >= 0.0) { "▸" } else { "◂" }
+    } else if (ay >= ax * 2.0) {
+        if (vy >= 0.0) { "▾" } else { "▴" }
+    } else if (vx >= 0.0) {
+        if (vy >= 0.0) { "↘" } else { "↗" }
+    } else if (vy >= 0.0) {
+        "↙"
+    } else {
+        "↖"
+    }
+}
+
+priv fn pred_glyph(vx: f32, vy: f32, is_alpha: bool) -> str {
+    if (is_alpha) {
+        let ax = if (vx < 0.0) { -vx } else { vx }
+        let ay = if (vy < 0.0) { -vy } else { vy }
+        if (ax >= ay) {
+            if (vx >= 0.0) { "▶" } else { "◀" }
+        } else if (vy >= 0.0) {
+            "▼"
+        } else {
+            "▲"
+        }
+    } else {
+        heading_glyph(vx, vy)
+    }
+}
+
+priv fn draw_braille_ring(
+    mut g: terminal.Grid,
+    area: ui.tokens.Area,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    steps: u64,
+    phase: f32,
+    skip_odd: bool,
+    style: terminal.Style,
+) {
+    let sx = (area.w.to_f32() * 2.0) / ARENA_W
+    let sy = (area.h.to_f32() * 4.0) / ARENA_H
+    let i: u64 = 0u64
+    let step_rad = 6.2831853 / steps.to_f32()
+    while (i < steps) {
+        if (!skip_odd || (i & 1u64) == 0u64) {
+            let ang = phase + i.to_f32() * step_rad
+            let px = ((cx + std.f32.cos(ang) * radius) * sx).to_i64()
+            let py = ((cy + std.f32.sin(ang) * radius) * sy).to_i64()
+            put_braille_safe(mut g, area, px, py, style)
+        }
+        i += 1u64
+    }
+}
+
+priv fn draw_braille_line(
+    mut g: terminal.Grid,
+    area: ui.tokens.Area,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    style: terminal.Style,
+) {
+    let sx = (area.w.to_f32() * 2.0) / ARENA_W
+    let sy = (area.h.to_f32() * 4.0) / ARENA_H
+    let x0 = ax * sx
+    let y0 = ay * sy
+    let x1 = bx * sx
+    let y1 = by * sy
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dist = std.f32.sqrt(dx * dx + dy * dy)
+    let steps = (dist * 0.6).to_u64()
+    if (steps < 2u64) {
+        return
+    }
+    let cap = if (steps > 48u64) { 48u64 } else { steps }
+    for i in 1..cap {
+        let t = i.to_f32() / cap.to_f32()
+        put_braille_safe(mut g, area, (x0 + dx * t).to_i64(), (y0 + dy * t).to_i64(), style)
+    }
+}
+
+/// Paints the live ecosystem arena into `area` on `g` using truecolor Braille + Unicode glyphs.
+pub fn paint_arena(s: AppState, area: ui.tokens.Area, mut g: terminal.Grid) {
+    if (area.w < 4u16 || area.h < 4u16) {
+        return
+    }
+    let bg = bg_arena()
+    let sx = area.w.to_f32() / ARENA_W
+    let sy = area.h.to_f32() / ARENA_H
+    let x0 = area.x.to_i64()
+    let y0 = area.y.to_i64()
+
+    // 1. Subtle spatial Grid2D lattice
+    if (s.show_grid) {
+        let grid_st = terminal.style_fg_bg(terminal.rgb(40u8, 52u8, 72u8), bg)
+        let gx: f32 = CELL_SIZE
+        while (gx < ARENA_W) {
+            let col = x0 + (gx * sx).to_i64()
+            let gy: f32 = CELL_SIZE
+            while (gy < ARENA_H) {
+                let row = y0 + (gy * sy).to_i64()
+                put_safe(mut g, area, col, row, "·", grid_st)
+                gy += CELL_SIZE
+            }
+            gx += CELL_SIZE
+        }
+    }
+
+    // 2. AOI scanner beacon rings (rotating Braille dots)
+    if (s.show_aoi) {
+        let aoi_st = terminal.style_fg_bg(terminal.rgb(139u8, 92u8, 246u8), bg)
+        for b in s.sim.beacon_draw {
+            draw_braille_ring(mut g, area, b.x, b.y, BEACON_AOI_R, 44u64, b.phase, true, aoi_st)
+        }
+    }
+
+    // 3. Hook & interactive pulse ripples
+    for r in s.sim.ripples {
+        let col = match r.kind {
+            0u8 => terminal.rgb(56u8, 189u8, 248u8),
+            1u8 => terminal.rgb(244u8, 63u8, 94u8),
+            2u8 => terminal.rgb(52u8, 211u8, 153u8),
+            3u8 => terminal.rgb(251u8, 191u8, 36u8),
+            _ => terminal.rgb(167u8, 139u8, 250u8),
+        }
+        draw_braille_ring(mut g, area, r.x, r.y, r.radius, 24u64, 0.0, false, terminal.style_fg_bg(col, bg))
+    }
+
+    // 4. Relation overlay lines (`r_hunting` crimson, `ChildOf` pack gold)
+    if (s.show_links) {
+        let hunt_st = terminal.style_fg_bg(terminal.rgb(225u8, 29u8, 72u8), bg)
+        let pack_st = terminal.style_fg_bg(terminal.rgb(234u8, 179u8, 8u8), bg)
+        for ln in s.sim.links_draw {
+            let st = if (ln.kind == 0u8) { hunt_st } else { pack_st }
+            draw_braille_line(mut g, area, ln.ax, ln.ay, ln.bx, ln.by, st)
+        }
+    }
+
+    // 5. Energy blooms & AOI beacons
+    let food_st = terminal.style_fg_bg(terminal.rgb(52u8, 211u8, 153u8), bg)
+    for f in s.sim.food_draw {
+        put_safe(mut g, area, x0 + (f.x * sx).to_i64(), y0 + (f.y * sy).to_i64(), "✦", food_st)
+    }
+    let beacon_st = terminal.style_fg_bg(terminal.rgb(196u8, 181u8, 253u8), bg)
+    for b in s.sim.beacon_draw {
+        put_safe(mut g, area, x0 + (b.x * sx).to_i64(), y0 + (b.y * sy).to_i64(), "◈", beacon_st)
+    }
+
+    // 6. Prey (cyan normally, lavender inside AOI, bright gold when sparse Alert > 0)
+    let prey_st = terminal.style_fg_bg(terminal.rgb(56u8, 189u8, 248u8), bg)
+    let prey_aoi_st = terminal.style_fg_bg(terminal.rgb(196u8, 181u8, 253u8), bg)
+    let prey_alert_st = terminal.style_fg_bg(terminal.rgb(253u8, 224u8, 71u8), bg)
+    for p in s.sim.prey_draw {
+        let st = if (p.alert > 0u64) {
+            prey_alert_st
+        } else if (p.in_aoi) {
+            prey_aoi_st
+        } else {
+            prey_st
+        }
+        put_safe(mut g, area, x0 + (p.x * sx).to_i64(), y0 + (p.y * sy).to_i64(), heading_glyph(p.vx, p.vy), st)
+    }
+
+    // 7. Predators (Alpha gold, Beta crimson-coral)
+    let alpha_st = terminal.style_fg_bg(terminal.rgb(250u8, 204u8, 21u8), bg)
+    let beta_st = terminal.style_fg_bg(terminal.rgb(251u8, 113u8, 133u8), bg)
+    for p in s.sim.pred_draw {
+        let st = if (p.is_alpha) { alpha_st } else { beta_st }
+        put_safe(mut g, area, x0 + (p.x * sx).to_i64(), y0 + (p.y * sy).to_i64(), pred_glyph(p.vx, p.vy, p.is_alpha), st)
+    }
+}
+
+priv fn stat_line(mut v: tui.View<Msg>, label: str, val: str, fg: tui.Color) {
+    let lbl_c = tui.Color.hex(0x8b98a9u32)
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1u16 }, justify: .SpaceBetween }) { mut v =>
+        v.text(label, tui.TextOptions { foreground: lbl_c })
+        v.text(val, tui.TextOptions { foreground: fg, bold: true })
+    }
+}
+
+priv fn toggle_btn(mut v: tui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let bg = if (active) { tui.Color.hex(0x1f6febu32) } else { tui.Color.hex(0x232e3du32) }
+    let fg = tui.Color.hex(0xeaf0f6u32)
+    v.button(key, label, move msg, tui.ButtonOptions {
+        foreground: fg,
+        background: bg,
+        padding: tui.Insets.xy(1u8, 0u8),
+        bold: active,
+        emphasis: if (active) { tui.Emphasis.Primary } else { tui.Emphasis.Secondary },
+    })
+}
+
+/// Builds the retained-frame `tui.View<Msg>` layout (arena canvas + live ECS telemetry sidebar).
+pub fn draw_ui(s: AppState, mut v: tui.View<Msg>) {
+    let root_bg = tui.Color.hex(0x0d1117u32)
+    let arena_bg = tui.Color.hex(0x0b1019u32)
+    let panel_bg = tui.Color.hex(0x131922u32)
+    let border_c = tui.Color.hex(0x2d3a4bu32)
+    let ink = tui.Color.hex(0xeaf0f6u32)
+    let muted = tui.Color.hex(0x8b98a9u32)
+    let cyan = tui.Color.hex(0x38bdf8u32)
+    let em = tui.Color.hex(0x34d399u32)
+    let amb = tui.Color.hex(0xfbbf24u32)
+    let crim = tui.Color.hex(0xf43f5eu32)
+    let vio = tui.Color.hex(0xa78bfau32)
+
+    v.row(tui.Box { width: .Fill, height: .Fill, background: root_bg }) { mut v =>
+        v.col(tui.Box {
+            width: .Fill,
+            height: .Fill,
+            border: .Rounded,
+            border_color: border_c,
+            background: arena_bg,
+        }) { mut v =>
+            v.canvas("arena", tui.CanvasOptions {
+                width: .Fill,
+                height: .Fill,
+                background: arena_bg,
+                tag: ARENA_TAG,
+            })
+        }
+
+        v.col(tui.Box {
+            width: .Fixed { cells: SIDEBAR_W },
+            height: .Fill,
+            border: .Rounded,
+            border_color: border_c,
+            background: panel_bg,
+            padding: tui.Insets.xy(1u8, 0u8),
+        }) { mut v =>
+            v.text("cells Ecosystem", tui.TextOptions { foreground: ink, bold: true })
+            v.text("Pure Blood ECS · Live TUI", tui.TextOptions { foreground: muted, dim: true })
+            v.divider()
+
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                toggle_btn(mut v, "b_pause", if (s.paused) { "Play" } else { "Pause" }, s.paused, Msg.TogglePause)
+                toggle_btn(mut v, "b_step", "Step", false, Msg.StepOnce)
+                toggle_btn(mut v, "b_spd", if (s.fast) { "2x" } else { "1x" }, s.fast, Msg.ToggleSpeed)
+            }
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                toggle_btn(mut v, "b_rew", "Rewind", false, Msg.Rewind)
+                toggle_btn(mut v, "b_rst", "Reset", false, Msg.Reset)
+            }
+            v.divider()
+
+            v.text("Brush (click arena)", tui.TextOptions { foreground: muted })
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                toggle_btn(mut v, "br_1", "1 Food", s.brush is Brush.Food, Msg.SetBrush(Brush.Food))
+                toggle_btn(mut v, "br_2", "2 Prey", s.brush is Brush.Prey, Msg.SetBrush(Brush.Prey))
+            }
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                toggle_btn(mut v, "br_3", "3 Hunt", s.brush is Brush.Predator, Msg.SetBrush(Brush.Predator))
+                toggle_btn(mut v, "br_4", "4 Pulse", s.brush is Brush.Pulse, Msg.SetBrush(Brush.Pulse))
+            }
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                toggle_btn(mut v, "ov_a", "AOI", s.show_aoi, Msg.ToggleAoi)
+                toggle_btn(mut v, "ov_l", "Links", s.show_links, Msg.ToggleLinks)
+                toggle_btn(mut v, "ov_g", "Grid", s.show_grid, Msg.ToggleGrid)
+            }
+            v.divider()
+
+            stat_line(mut v, "Tick", "${s.sim.tel.tick}", ink)
+            stat_line(mut v, "Entities", "${s.sim.tel.entities}", ink)
+            stat_line(mut v, "Archetypes", "${s.sim.tel.archetypes}", ink)
+            stat_line(mut v, "Rel Edges", "${s.sim.tel.edges}", amb)
+            stat_line(mut v, "Prey (SoA)", "${s.sim.tel.prey}", cyan)
+            stat_line(mut v, "Predators", "${s.sim.tel.predators}", crim)
+            stat_line(mut v, "Hunting (Rel)", "${s.sim.tel.hunting}", crim)
+            stat_line(mut v, "Blooms", "${s.sim.tel.food}", em)
+            stat_line(mut v, "AOI Visible", "${s.sim.tel.aoi_visible}", vio)
+            stat_line(mut v, "Alert (Sparse)", "${s.sim.tel.alerted}", amb)
+            stat_line(mut v, "Hooks Fired", "${s.sim.tel.hook_events}", ink)
+            stat_line(mut v, "Birth / Eat", "${s.sim.tel.births}/${s.sim.tel.predations}", cyan)
+            stat_line(mut v, "Snapshots", "${s.sim.tel.snapshots}", vio)
+            stat_line(mut v, "Checksum", hex_tail(s.sim.tel.checksum), em)
+            v.divider()
+
+            v.text("Space/S/R/X · 1-4 · Q", tui.TextOptions { foreground: muted, dim: true })
+        }
+    }
+}
+
+/// Applies a widget `Msg` to `AppState`.
+pub fn apply_msg(mut s: AppState, msg: Msg) -> tui.Action {
+    match msg {
+        Msg.TogglePause => s.paused = !s.paused,
+        Msg.StepOnce => s.sim.step() catch { err => { let _ = err } },
+        Msg.Rewind => { let _ = s.sim.rewind() catch { err => { let _ = err; false } } },
+        Msg.Reset => {
+            s.sim.reset() catch { err => { let _ = err } }
+            s.paused = false
+        },
+        Msg.ToggleSpeed => s.fast = !s.fast,
+        Msg.SetBrush(b) => s.brush = b,
+        Msg.ToggleAoi => s.show_aoi = !s.show_aoi,
+        Msg.ToggleLinks => s.show_links = !s.show_links,
+        Msg.ToggleGrid => s.show_grid = !s.show_grid,
+        Msg.Quit => return tui.Action.Quit,
+    }
+    tui.Action.Redraw
+}
+
+/// Handles unhandled keyboard shortcuts and arena mouse clicks.
+pub fn handle_event(mut s: AppState, ev: terminal.Event) -> tui.Action {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => {
+            if (kind == terminal.KEY_RELEASE) {
+                return tui.Action.None
+            }
+            if ((mods & terminal.MOD_CTRL) != 0u8 && (code == 99u32 || code == 67u32)) {
+                return tui.Action.Quit
+            }
+            match code {
+                32u32 => { s.paused = !s.paused; return tui.Action.Redraw },
+                115u32 | 83u32 => {
+                    s.sim.step() catch { err => { let _ = err } }
+                    return tui.Action.Redraw
+                },
+                114u32 | 82u32 => {
+                    let _ = s.sim.rewind() catch { err => { let _ = err; false } }
+                    return tui.Action.Redraw
+                },
+                120u32 | 88u32 => {
+                    s.sim.reset() catch { err => { let _ = err } }
+                    s.paused = false
+                    return tui.Action.Redraw
+                },
+                49u32 => { s.brush = Brush.Food; return tui.Action.Redraw },
+                50u32 => { s.brush = Brush.Prey; return tui.Action.Redraw },
+                51u32 => { s.brush = Brush.Predator; return tui.Action.Redraw },
+                52u32 => { s.brush = Brush.Pulse; return tui.Action.Redraw },
+                97u32 | 65u32 => { s.show_aoi = !s.show_aoi; return tui.Action.Redraw },
+                108u32 | 76u32 => { s.show_links = !s.show_links; return tui.Action.Redraw },
+                103u32 | 71u32 => { s.show_grid = !s.show_grid; return tui.Action.Redraw },
+                102u32 | 70u32 => { s.fast = !s.fast; return tui.Action.Redraw },
+                113u32 | 81u32 | 27u32 => return tui.Action.Quit,
+                _ => tui.Action.None,
+            }
+        },
+        terminal.Event.Mouse { kind, col, row, .. } => {
+            if (kind == terminal.MOUSE_PRESS || kind == terminal.MOUSE_DRAG) {
+                let area = s.last_canvas
+                if (!area.is_empty()
+                    && col >= area.x.to_u32()
+                    && col < (area.x.to_u32() + area.w.to_u32())
+                    && row >= area.y.to_u32()
+                    && row < (area.y.to_u32() + area.h.to_u32())) {
+                    let rx = (col - area.x.to_u32()).to_f32() / area.w.to_f32()
+                    let ry = (row - area.y.to_u32()).to_f32() / area.h.to_f32()
+                    s.sim.apply_brush(s.brush, rx * ARENA_W, ry * ARENA_H) catch { err => { let _ = err } }
+                    return tui.Action.Redraw
+                }
+            }
+            tui.Action.None
+        },
+        _ => tui.Action.None,
+    }
+}

@@ -1,0 +1,509 @@
+namespace examples.rts_gpu
+
+@derive(Copy)
+priv struct HudRect {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+priv fn rect_hit(r: HudRect, px: f32, py: f32) -> bool {
+    px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
+}
+
+priv struct BotLayout {
+    rew_btn: HudRect
+    track: HudRect
+    play: HudRect
+    speed: HudRect
+    day: HudRect
+    t1: HudRect
+    t2: HudRect
+    t3: HudRect
+    t4: HudRect
+    t5: HudRect
+    ranges: HudRect
+    reset: HudRect
+}
+
+priv fn bot_layout(win_w: i32, win_h: i32) -> BotLayout {
+    let wf = win_w.to_f32()
+    let bot_y = win_h.to_f32() - HUD_BOT_BAR
+    let row1_y = bot_y + 4.0
+    let row2_y = bot_y + 34.0
+    let row2_h: f32 = 32.0
+
+    let rew_btn = HudRect { x: 12.0, y: row1_y, w: 72.0, h: 24.0 }
+    let track_x: f32 = 166.0
+    let raw_tw = wf - track_x - 196.0
+    let track_w = if (raw_tw < 80.0) { 80.0 } else { raw_tw }
+    let track = HudRect { x: track_x, y: row1_y + 2.0, w: track_w, h: 20.0 }
+
+    let x0: f32 = 12.0
+    let play = HudRect { x: x0, y: row2_y, w: 78.0, h: row2_h }
+    let x1 = x0 + 78.0 + 6.0
+    let speed = HudRect { x: x1, y: row2_y, w: 48.0, h: row2_h }
+    let x2 = x1 + 48.0 + 6.0
+    let day = HudRect { x: x2, y: row2_y, w: 88.0, h: row2_h }
+
+    let x3 = x2 + 88.0 + 14.0
+    let t1 = HudRect { x: x3, y: row2_y, w: 86.0, h: row2_h }
+    let x4 = x3 + 86.0 + 6.0
+    let t2 = HudRect { x: x4, y: row2_y, w: 80.0, h: row2_h }
+    let x5 = x4 + 80.0 + 6.0
+    let t3 = HudRect { x: x5, y: row2_y, w: 82.0, h: row2_h }
+    let x6 = x5 + 82.0 + 6.0
+    let t4 = HudRect { x: x6, y: row2_y, w: 76.0, h: row2_h }
+    let x7 = x6 + 76.0 + 6.0
+    let t5 = HudRect { x: x7, y: row2_y, w: 64.0, h: row2_h }
+
+    let x8 = x7 + 64.0 + 14.0
+    let ranges = HudRect { x: x8, y: row2_y, w: 74.0, h: row2_h }
+    let x9 = x8 + 74.0 + 6.0
+    let reset = HudRect { x: x9, y: row2_y, w: 66.0, h: row2_h }
+
+    BotLayout { rew_btn, track, play, speed, day, t1, t2, t3, t4, t5, ranges, reset }
+}
+
+priv fn scrubber_index_for_x(mx: f32, track: HudRect, snaps: u64) -> u64 {
+    if (snaps <= 1u64 || track.w <= 1.0) {
+        return 0u64
+    }
+    let raw = (mx - track.x) / track.w
+    let t = if (raw < 0.0) { 0.0 } else if (raw > 1.0) { 1.0 } else { raw }
+    let max_idx = snaps - 1u64
+    let scaled = t * max_idx.to_f32() + 0.5
+    let idx = scaled.to_u64()
+    if (idx > max_idx) { max_idx } else { idx }
+}
+
+priv fn pad2(n: u64) -> str {
+    if (n < 10u64) { "0$n" } else { "$n" }
+}
+
+priv fn draw_button(
+    mut out_hud: std.bytes.Bytes,
+    r: HudRect,
+    label: str,
+    active: bool,
+    accent_r: f32,
+    accent_g: f32,
+    accent_b: f32,
+) {
+    let bg_r = if (active) { accent_r * 0.30 } else { 0.11 }
+    let bg_g = if (active) { accent_g * 0.30 } else { 0.14 }
+    let bg_b = if (active) { accent_b * 0.30 } else { 0.20 }
+    let bd_r = if (active) { accent_r } else { 0.26 }
+    let bd_g = if (active) { accent_g } else { 0.34 }
+    let bd_b = if (active) { accent_b } else { 0.44 }
+    let bd_a = if (active) { 0.95 } else { 0.75 }
+
+    // Fill
+    push_hud_rect(mut out_hud, r.x, r.y, r.w, r.h, bg_r, bg_g, bg_b, 0.94)
+    // 1px border
+    push_hud_rect(mut out_hud, r.x, r.y, r.w, 1.0, bd_r, bd_g, bd_b, bd_a)
+    push_hud_rect(mut out_hud, r.x, r.y + r.h - 1.0, r.w, 1.0, bd_r, bd_g, bd_b, bd_a)
+    push_hud_rect(mut out_hud, r.x, r.y, 1.0, r.h, bd_r, bd_g, bd_b, bd_a)
+    push_hud_rect(mut out_hud, r.x + r.w - 1.0, r.y, 1.0, r.h, bd_r, bd_g, bd_b, bd_a)
+
+    // Centered label at 8px/char (scale 1.0)
+    let text_w = label.len().to_f32() * 8.0
+    let tx = r.x + (r.w - text_w) * 0.5
+    let ty = r.y + (r.h - 8.0) * 0.5
+    let tr = if (active) { 0.96 } else { 0.84 }
+    let tg = if (active) { 0.99 } else { 0.89 }
+    let tb = if (active) { 1.00 } else { 0.94 }
+    push_hud_text(mut out_hud, tx, ty, 1.0, tr, tg, tb, 1.0, label)
+}
+
+priv fn draw_legend_item(
+    mut out_hud: std.bytes.Bytes,
+    x: f32,
+    y: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    label: str,
+) -> f32 {
+    push_hud_rect(mut out_hud, x, y + 1.0, 10.0, 10.0, r, g, b, 0.95)
+    push_hud_rect(mut out_hud, x, y + 1.0, 10.0, 1.0, 0.90, 0.94, 1.0, 0.45)
+    push_hud_text(mut out_hud, x + 14.0, y + 2.0, 1.0, 0.72, 0.80, 0.88, 0.95, label)
+    x + 14.0 + label.len().to_f32() * 8.0 + 12.0
+}
+
+pub struct AppState {
+    pub sim: RtsSim
+    pub paused: bool
+    pub speed: u32
+    pub rewinding: bool
+    pub tool: u8
+    pub show_ranges: bool
+    pub win_w: i32
+    pub win_h: i32
+    pub mouse_x: i32
+    pub mouse_y: i32
+    pub mouse_down: bool
+    pub scrubbing: bool
+    pub fps: f32
+    pub quit: bool
+}
+
+pub fn AppState.new(seed: u64) -> AppState fails { cells.Error } {
+    let sim = RtsSim.new(seed)?
+    AppState {
+        sim,
+        paused: false,
+        speed: 1u32,
+        rewinding: false,
+        tool: TOOL_BLUE_SQUAD,
+        show_ranges: false,
+        win_w: 1280i32,
+        win_h: 800i32,
+        mouse_x: 0i32,
+        mouse_y: 0i32,
+        mouse_down: false,
+        scrubbing: false,
+        fps: 60.0,
+        quit: false,
+    }
+}
+
+pub fn AppState.screen_to_world(app: AppState, sx: i32, sy: i32) -> Option<(f32, f32)> {
+        let (ox, oy, scale) = world_to_arena_transform(app.win_w, app.win_h, WORLD_W, WORLD_H)
+        if (scale <= 0.0001) {
+            return .None
+        }
+        let fx = sx.to_f32()
+        let fy = sy.to_f32()
+        let wx = (fx - ox) / scale
+        let wy = (fy - oy) / scale
+        if (wx < 0.0 || wx >= WORLD_W || wy < 0.0 || wy >= WORLD_H) {
+            return .None
+        }
+        .Some((wx, wy))
+    }
+
+pub fn AppState.handle_event(mut app: AppState, kind: i32, a: i32, b: i32, c: i32) fails { cells.Error } {
+        if (kind == EV_QUIT) {
+            app.quit = true
+            return
+        }
+        if (kind == EV_RESIZE) {
+            app.win_w = if (a < 320i32) { 320i32 } else { a }
+            app.win_h = if (b < 240i32) { 240i32 } else { b }
+            return
+        }
+        if (kind == EV_KEY_DOWN) {
+            if (a == 113i32 || a == KEY_ESC) {
+                app.quit = true
+            } else if (a == KEY_SPACE) {
+                app.paused = !app.paused
+            } else if (a == 114i32 || a == KEY_LEFT) {
+                app.rewinding = true
+                let _ = app.sim.rewind_one()?
+                app.rewinding = false
+            } else if (a == 116i32) {
+                app.sim.advance_day_quarter()
+            } else if (a == 103i32) {
+                app.show_ranges = !app.show_ranges
+            } else if (a == 120i32) {
+                app.sim.reset()?
+                app.paused = false
+            } else if (a == 102i32) {
+                app.speed = if (app.speed == 1u32) {
+                    2u32
+                } else if (app.speed == 2u32) {
+                    4u32
+                } else {
+                    1u32
+                }
+            } else if (a == 49i32) {
+                app.tool = TOOL_BLUE_SQUAD
+            } else if (a == 50i32) {
+                app.tool = TOOL_RED_SQUAD
+            } else if (a == 51i32) {
+                app.tool = TOOL_TURRET
+            } else if (a == 52i32) {
+                app.tool = TOOL_CRYSTALS
+            } else if (a == 53i32) {
+                app.tool = TOOL_EMP
+            }
+            return
+        }
+        if (kind == EV_MOUSE_MOVE) {
+            app.mouse_x = a
+            app.mouse_y = b
+            if (app.scrubbing) {
+                let lay = bot_layout(app.win_w, app.win_h)
+                let snaps = app.sim.snapshot_count()
+                if (snaps > 0u64) {
+                    let idx = scrubber_index_for_x(a.to_f32(), lay.track, snaps)
+                    app.rewinding = true
+                    let _ = app.sim.rewind_to_index(idx)?
+                    app.rewinding = false
+                }
+            }
+            return
+        }
+        if (kind == EV_MOUSE_UP) {
+            app.mouse_down = false
+            app.scrubbing = false
+            return
+        }
+        if (kind == EV_MOUSE_DOWN) {
+            app.mouse_x = a
+            app.mouse_y = b
+            if (c != 1i32) {
+                return
+            }
+            app.mouse_down = true
+            let mx = a.to_f32()
+            let my = b.to_f32()
+            let bot_y = app.win_h.to_f32() - HUD_BOT_BAR
+            let lay = bot_layout(app.win_w, app.win_h)
+
+            // Row 1: Time-travel scrubber (win_h - 68 .. win_h - 44)
+            if (my >= bot_y + 4.0 && my <= bot_y + 28.0) {
+                if (rect_hit(lay.rew_btn, mx, my)) {
+                    app.rewinding = true
+                    let _ = app.sim.rewind_one()?
+                    app.rewinding = false
+                    return
+                }
+                if (mx >= lay.track.x && mx <= lay.track.x + lay.track.w) {
+                    app.scrubbing = true
+                    let snaps = app.sim.snapshot_count()
+                    if (snaps > 0u64) {
+                        let idx = scrubber_index_for_x(mx, lay.track, snaps)
+                        app.rewinding = true
+                        let _ = app.sim.rewind_to_index(idx)?
+                        app.rewinding = false
+                    }
+                    return
+                }
+                return
+            }
+
+            // Row 2: Control and tool buttons (win_h - 38 .. win_h - 6)
+            if (my >= bot_y + 34.0 && my <= bot_y + 66.0) {
+                if (rect_hit(lay.play, mx, my)) {
+                    app.paused = !app.paused
+                } else if (rect_hit(lay.speed, mx, my)) {
+                    app.speed = if (app.speed == 1u32) {
+                        2u32
+                    } else if (app.speed == 2u32) {
+                        4u32
+                    } else {
+                        1u32
+                    }
+                } else if (rect_hit(lay.day, mx, my)) {
+                    app.sim.advance_day_quarter()
+                } else if (rect_hit(lay.t1, mx, my)) {
+                    app.tool = TOOL_BLUE_SQUAD
+                } else if (rect_hit(lay.t2, mx, my)) {
+                    app.tool = TOOL_RED_SQUAD
+                } else if (rect_hit(lay.t3, mx, my)) {
+                    app.tool = TOOL_TURRET
+                } else if (rect_hit(lay.t4, mx, my)) {
+                    app.tool = TOOL_CRYSTALS
+                } else if (rect_hit(lay.t5, mx, my)) {
+                    app.tool = TOOL_EMP
+                } else if (rect_hit(lay.ranges, mx, my)) {
+                    app.show_ranges = !app.show_ranges
+                } else if (rect_hit(lay.reset, mx, my)) {
+                    app.sim.reset()?
+                    app.paused = false
+                }
+                return
+            }
+
+            // Ignore clicks inside top or bottom chrome bars
+            if (my < HUD_TOP_BAR || my >= bot_y) {
+                return
+            }
+
+            // Arena click: apply active tool
+            if (app.screen_to_world(a, b) is .Some((wx, wy))) {
+                app.sim.apply_tool(app.tool, wx, wy)?
+            }
+        }
+    }
+
+pub fn AppState.pack_hud(app: AppState, tel: RtsTelemetry, mut out_hud: std.bytes.Bytes) {
+        out_hud.clear()
+        let wf = app.win_w.to_f32()
+        let bot_y = app.win_h.to_f32() - HUD_BOT_BAR
+
+        // --- TOP BAR (0..44px) ---
+        push_hud_rect(mut out_hud, 0.0, 0.0, wf, HUD_TOP_BAR, 0.06, 0.08, 0.12, 0.92)
+        push_hud_rect(mut out_hud, 0.0, HUD_TOP_BAR - 1.0, wf, 1.0, 0.24, 0.36, 0.48, 0.85)
+
+        // Left: title + day/night badge + sun phase bar
+        push_hud_text(mut out_hud, 14.0, 16.0, 1.5, 0.42, 0.88, 1.0, 1.0, "CELLS RTS")
+
+        let hh = pad2(tel.hour)
+        let mm = pad2(tel.minute)
+        let badge_text = if (tel.is_night) {
+            "NIGHT ${tel.day_num} $hh:$mm"
+        } else {
+            "DAY ${tel.day_num} $hh:$mm"
+        }
+        if (tel.is_night) {
+            push_hud_rect(mut out_hud, 136.0, 8.0, 136.0, 28.0, 0.12, 0.14, 0.28, 0.94)
+            push_hud_rect(mut out_hud, 136.0, 8.0, 136.0, 1.0, 0.48, 0.58, 0.96, 0.85)
+            push_hud_rect(mut out_hud, 136.0, 35.0, 136.0, 1.0, 0.48, 0.58, 0.96, 0.85)
+            push_hud_text(mut out_hud, 146.0, 18.0, 1.0, 0.78, 0.84, 1.0, 1.0, badge_text)
+        } else {
+            push_hud_rect(mut out_hud, 136.0, 8.0, 136.0, 28.0, 0.24, 0.19, 0.09, 0.94)
+            push_hud_rect(mut out_hud, 136.0, 8.0, 136.0, 1.0, 0.96, 0.78, 0.32, 0.90)
+            push_hud_rect(mut out_hud, 136.0, 35.0, 136.0, 1.0, 0.96, 0.78, 0.32, 0.90)
+            push_hud_text(mut out_hud, 146.0, 18.0, 1.0, 1.0, 0.90, 0.62, 1.0, badge_text)
+        }
+
+        // Sun/moon phase bar (286..396)
+        let pb_x: f32 = 286.0
+        let pb_y: f32 = 16.0
+        let pb_w: f32 = 110.0
+        let pb_h: f32 = 12.0
+        let phase_clamped = if (tel.sun_phase < 0.0) {
+            0.0
+        } else if (tel.sun_phase > 1.0) {
+            1.0
+        } else {
+            tel.sun_phase
+        }
+        push_hud_rect(mut out_hud, pb_x, pb_y, pb_w, pb_h, 0.10, 0.12, 0.20, 0.95)
+        // Subtle day window across middle half
+        push_hud_rect(mut out_hud, pb_x + pb_w * 0.25, pb_y + 2.0, pb_w * 0.5, pb_h - 4.0, 0.65, 0.50, 0.18, 0.45)
+        // Quarter ticks
+        push_hud_rect(mut out_hud, pb_x + pb_w * 0.25, pb_y, 1.0, pb_h, 0.45, 0.52, 0.64, 0.55)
+        push_hud_rect(mut out_hud, pb_x + pb_w * 0.50, pb_y, 1.0, pb_h, 0.75, 0.70, 0.45, 0.70)
+        push_hud_rect(mut out_hud, pb_x + pb_w * 0.75, pb_y, 1.0, pb_h, 0.45, 0.52, 0.64, 0.55)
+        // Moving sun/moon marker
+        let marker_x = pb_x + phase_clamped * (pb_w - 6.0)
+        if (tel.is_night) {
+            push_hud_rect(mut out_hud, marker_x, pb_y - 2.0, 6.0, pb_h + 4.0, 0.74, 0.84, 1.0, 1.0)
+        } else {
+            push_hud_rect(mut out_hud, marker_x, pb_y - 2.0, 6.0, pb_h + 4.0, 1.0, 0.88, 0.36, 1.0)
+        }
+
+        // Center: Blue vs Red score strip
+        let raw_sx = wf * 0.5 - 221.0
+        let score_x = if (raw_sx < 408.0) { 408.0 } else { raw_sx }
+        let pill_w: f32 = 216.0
+
+        // Blue pill
+        push_hud_rect(mut out_hud, score_x, 8.0, pill_w, 28.0, 0.08, 0.16, 0.26, 0.94)
+        push_hud_rect(mut out_hud, score_x, 8.0, 12.0, 28.0, 0.24, 0.64, 1.0, 0.95)
+        let blu_text = "BLU ${tel.blue_units}U ${tel.blue_crystals}C ${tel.blue_kills}K"
+        push_hud_text(mut out_hud, score_x + 20.0, 18.0, 1.0, 0.82, 0.93, 1.0, 1.0, blu_text)
+
+        // Red pill
+        let red_x = score_x + pill_w + 10.0
+        push_hud_rect(mut out_hud, red_x, 8.0, pill_w, 28.0, 0.26, 0.10, 0.12, 0.94)
+        push_hud_rect(mut out_hud, red_x, 8.0, 12.0, 28.0, 1.0, 0.34, 0.34, 0.95)
+        let red_text = "RED ${tel.red_units}U ${tel.red_crystals}C ${tel.red_kills}K"
+        push_hud_text(mut out_hud, red_x + 20.0, 18.0, 1.0, 1.0, 0.84, 0.84, 1.0, red_text)
+
+        // Right: ECS telemetry + FPS
+        let fps_i = if (app.fps < 0.0) { 0u64 } else { (app.fps + 0.5).to_u64() }
+        if (app.win_w >= 1120i32) {
+            let stats = "ENT ${tel.total_entities} ARC ${tel.archetypes} REL ${tel.rel_edges} FPS $fps_i"
+            let sw = stats.len().to_f32() * 8.0
+            let sx = wf - sw - 14.0
+            if (sx > red_x + pill_w + 12.0) {
+                push_hud_text(mut out_hud, sx, 18.0, 1.0, 0.72, 0.82, 0.90, 0.95, stats)
+            }
+        } else {
+            let stats = "E${tel.total_entities} F$fps_i"
+            let sw = stats.len().to_f32() * 8.0
+            let sx = wf - sw - 12.0
+            if (sx > red_x + pill_w + 8.0) {
+                push_hud_text(mut out_hud, sx, 18.0, 1.0, 0.72, 0.82, 0.90, 0.95, stats)
+            }
+        }
+
+        // --- BOTTOM BAR (win_h - 72 .. win_h) ---
+        push_hud_rect(mut out_hud, 0.0, bot_y, wf, HUD_BOT_BAR, 0.06, 0.08, 0.12, 0.94)
+        push_hud_rect(mut out_hud, 0.0, bot_y, wf, 1.0, 0.24, 0.36, 0.48, 0.85)
+
+        let lay = bot_layout(app.win_w, app.win_h)
+
+        // Row 1: << REW button, HISTORY label, scrubber track, snapshot/tick readout
+        draw_button(mut out_hud, lay.rew_btn, "<< REW", app.rewinding, 0.95, 0.72, 0.25)
+        push_hud_text(mut out_hud, 96.0, lay.rew_btn.y + 8.0, 1.0, 0.66, 0.76, 0.86, 0.95, "HISTORY")
+
+        let tr = lay.track
+        push_hud_rect(mut out_hud, tr.x, tr.y, tr.w, tr.h, 0.10, 0.13, 0.19, 0.96)
+        push_hud_rect(mut out_hud, tr.x, tr.y, tr.w, 1.0, 0.28, 0.38, 0.48, 0.80)
+        push_hud_rect(mut out_hud, tr.x, tr.y + tr.h - 1.0, tr.w, 1.0, 0.28, 0.38, 0.48, 0.80)
+        // Inner groove
+        push_hud_rect(mut out_hud, tr.x + 2.0, tr.y + 7.0, tr.w - 4.0, 6.0, 0.16, 0.20, 0.28, 0.90)
+
+        let fill_frac = if (tel.max_snapshots == 0u64) {
+            0.0
+        } else {
+            let f = tel.snapshots.to_f32() / tel.max_snapshots.to_f32()
+            if (f < 0.0) { 0.0 } else if (f > 1.0) { 1.0 } else { f }
+        }
+        let fill_w = (tr.w - 4.0) * fill_frac
+        if (fill_w > 0.5) {
+            push_hud_rect(mut out_hud, tr.x + 2.0, tr.y + 7.0, fill_w, 6.0, 0.22, 0.72, 0.94, 0.92)
+        }
+        // Subtle tick marks every 10%
+        for i in 1..10 {
+            let tx = tr.x + (i.to_f32() * 0.1) * tr.w
+            push_hud_rect(mut out_hud, tx, tr.y + 2.0, 1.0, tr.h - 4.0, 0.40, 0.52, 0.64, 0.35)
+        }
+        // Bright knob at current snapshot head
+        let knob_raw = tr.x + 2.0 + fill_w - 4.0
+        let knob_min = tr.x + 1.0
+        let knob_max = tr.x + tr.w - 9.0
+        let knob_x = if (knob_raw < knob_min) {
+            knob_min
+        } else if (knob_raw > knob_max) {
+            knob_max
+        } else {
+            knob_raw
+        }
+        push_hud_rect(mut out_hud, knob_x, tr.y + 1.0, 8.0, tr.h - 2.0, 0.88, 0.96, 1.0, 1.0)
+
+        if (app.win_w >= 540i32) {
+            let hist_text = "${tel.snapshots}/${tel.max_snapshots}  T${tel.tick}"
+            push_hud_text(mut out_hud, tr.x + tr.w + 14.0, lay.rew_btn.y + 8.0, 1.0, 0.80, 0.88, 0.95, 0.95, hist_text)
+        }
+
+        // Row 2: Control and tool buttons
+        let play_label = if (app.paused) { "Play" } else { "Pause" }
+        draw_button(mut out_hud, lay.play, play_label, app.paused, 0.96, 0.74, 0.24)
+
+        let spd_label = "${app.speed}x"
+        draw_button(mut out_hud, lay.speed, spd_label, app.speed > 1u32, 0.36, 0.82, 0.98)
+
+        draw_button(mut out_hud, lay.day, "Day/Ngt", tel.is_night, 0.64, 0.70, 1.0)
+
+        draw_button(mut out_hud, lay.t1, "1:BlueSq", app.tool == TOOL_BLUE_SQUAD, 0.28, 0.68, 1.0)
+        draw_button(mut out_hud, lay.t2, "2:RedSq", app.tool == TOOL_RED_SQUAD, 1.0, 0.38, 0.36)
+        draw_button(mut out_hud, lay.t3, "3:Turret", app.tool == TOOL_TURRET, 0.95, 0.78, 0.28)
+        draw_button(mut out_hud, lay.t4, "4:Cryst", app.tool == TOOL_CRYSTALS, 0.24, 0.94, 0.80)
+        draw_button(mut out_hud, lay.t5, "5:EMP", app.tool == TOOL_EMP, 0.82, 0.44, 1.0)
+
+        draw_button(mut out_hud, lay.ranges, "Ranges", app.show_ranges, 0.42, 0.90, 0.56)
+        draw_button(mut out_hud, lay.reset, "Reset", false, 0.94, 0.42, 0.36)
+
+        // Compact color-coded entity legend (only when window width >= 1100)
+        if (app.win_w >= 1100i32) {
+            let lx = wf - 388.0
+            let ly = lay.reset.y + 10.0
+            if (lx > lay.reset.x + lay.reset.w + 18.0) {
+                lx = draw_legend_item(mut out_hud, lx, ly, 0.98, 0.84, 0.28, "BASE")
+                lx = draw_legend_item(mut out_hud, lx, ly, 0.58, 0.72, 0.96, "BRK")
+                lx = draw_legend_item(mut out_hud, lx, ly, 0.96, 0.64, 0.22, "TUR")
+                lx = draw_legend_item(mut out_hud, lx, ly, 0.48, 0.92, 0.64, "WRK")
+                lx = draw_legend_item(mut out_hud, lx, ly, 0.32, 0.72, 1.0, "TRP")
+                lx = draw_legend_item(mut out_hud, lx, ly, 1.0, 0.38, 0.38, "TNK")
+                let _ = draw_legend_item(mut out_hud, lx, ly, 0.24, 0.96, 0.86, "CRY")
+            }
+        }
+    }

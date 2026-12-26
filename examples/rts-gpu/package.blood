@@ -1,0 +1,18 @@
+Package {
+    name: "example-rts-gpu"
+    entry: "examples.rts_gpu.main"
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+        Dep { name: "cells.spatial", source: .Path { path: "../../pkg/cells-spatial" } }
+        Dep { name: "cells.net", source: .Path { path: "../../pkg/cells-net" } }
+        Dep { name: "bitmap", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["blood_rts_gpu_*"]
+        linux: Link {
+            c_sources: ["host_gl.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["X11", "EGL", "GLESv2", "m"]
+        }
+    }
+}

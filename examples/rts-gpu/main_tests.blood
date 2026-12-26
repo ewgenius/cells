@@ -1,0 +1,109 @@
+namespace examples.rts_gpu
+
+test "rts sim runs, tools spawn, day/night advances, and rewind restores state" {
+    let sim = RtsSim.new(0x1234_5678u64)?
+    for _ in 0..60 {
+        sim.step()?
+    }
+    let tel60 = sim.telemetry()?
+    assert tel60.tick == 61u64
+    assert tel60.blue_units > 0u64
+    assert tel60.red_units > 0u64
+    assert tel60.blue_crystals > 0u64
+    assert tel60.red_crystals > 0u64
+    assert tel60.hooks_fired > 0u64
+
+    let ent_before_tools = tel60.total_entities
+    sim.apply_tool(TOOL_BLUE_SQUAD, 320.0, 260.0)?
+    sim.apply_tool(TOOL_RED_SQUAD, 960.0, 460.0)?
+    sim.apply_tool(TOOL_TURRET, 520.0, 360.0)?
+    sim.apply_tool(TOOL_CRYSTALS, 640.0, 240.0)?
+    sim.apply_tool(TOOL_EMP, 800.0, 360.0)?
+    let tel_after_tools = sim.telemetry()?
+    assert tel_after_tools.total_entities > ent_before_tools
+
+    let day_before = sim.day_tick
+    for _ in 0..120 {
+        sim.step()?
+    }
+    let tel180 = sim.telemetry()?
+    assert tel180.tick == 181u64
+    assert tel180.blue_units > 0u64
+    assert tel180.red_units > 0u64
+    assert tel180.snapshots >= 10u64
+    assert sim.day_tick != day_before
+
+    let dt_q = sim.day_tick
+    sim.advance_day_quarter()
+    let expected_dt = (dt_q + DAY_CYCLE_TICKS / 4u64) % DAY_CYCLE_TICKS
+    assert sim.day_tick == expected_dt
+
+    assert sim.rewind_one()?
+    let tel_rew = sim.telemetry()?
+    assert tel_rew.tick < 181u64
+
+    assert sim.rewind_to_index(5u64)?
+    let tel5 = sim.telemetry()?
+    assert tel5.tick == 5u64 * SNAPSHOT_STRIDE
+}
+
+test "hud packing, mouse hit-testing, and gpu ffi link smoke" {
+    provide { RtsGpuSys } {
+        assert RtsGpuSys.version() == 1i32
+    }
+
+    let app = AppState.new(0x1234_5678u64)?
+    for _ in 0..20 {
+        app.sim.step()?
+    }
+    let tel = app.sim.telemetry()?
+
+    let inst = std.bytes.Bytes.new()
+    let lines = std.bytes.Bytes.new()
+    let hud = std.bytes.Bytes.new()
+    app.sim.pack_render(app.show_ranges, mut inst, mut lines)?
+    app.pack_hud(tel, mut hud)
+
+    assert inst.len() > 0u64
+    assert inst.len() % 64u64 == 0u64
+    assert lines.len() % 36u64 == 0u64
+    assert hud.len() > 0u64
+
+    // Click Play/Pause button (12..90, row2 y=762..794)
+    assert !app.paused
+    app.handle_event(EV_MOUSE_DOWN, 50i32, 778i32, 1i32)?
+    app.handle_event(EV_MOUSE_UP, 50i32, 778i32, 1i32)?
+    assert app.paused
+    app.handle_event(EV_MOUSE_DOWN, 50i32, 778i32, 1i32)?
+    app.handle_event(EV_MOUSE_UP, 50i32, 778i32, 1i32)?
+    assert !app.paused
+
+    // Click tool buttons 1..5
+    app.handle_event(EV_MOUSE_DOWN, 295i32, 778i32, 1i32)?
+    assert app.tool == TOOL_BLUE_SQUAD
+    app.handle_event(EV_MOUSE_DOWN, 384i32, 778i32, 1i32)?
+    assert app.tool == TOOL_RED_SQUAD
+    app.handle_event(EV_MOUSE_DOWN, 471i32, 778i32, 1i32)?
+    assert app.tool == TOOL_TURRET
+    app.handle_event(EV_MOUSE_DOWN, 556i32, 778i32, 1i32)?
+    assert app.tool == TOOL_CRYSTALS
+    app.handle_event(EV_MOUSE_DOWN, 632i32, 778i32, 1i32)?
+    assert app.tool == TOOL_EMP
+
+    // Select BlueSq and click inside arena to spawn entities
+    app.handle_event(EV_MOUSE_DOWN, 295i32, 778i32, 1i32)?
+    let world_pt = app.screen_to_world(640i32, 380i32)
+    assert world_pt.is_some()
+    let before_spawn = app.sim.telemetry()?.total_entities
+    app.handle_event(EV_MOUSE_DOWN, 640i32, 380i32, 1i32)?
+    app.handle_event(EV_MOUSE_UP, 640i32, 380i32, 1i32)?
+    let after_spawn = app.sim.telemetry()?.total_entities
+    assert after_spawn > before_spawn
+
+    // Click left side of timeline scrubber track (x=166..1084, y=734..754) to rewind
+    let tick_before = app.sim.telemetry()?.tick
+    app.handle_event(EV_MOUSE_DOWN, 180i32, 744i32, 1i32)?
+    app.handle_event(EV_MOUSE_UP, 180i32, 744i32, 1i32)?
+    let tick_after = app.sim.telemetry()?.tick
+    assert tick_after < tick_before
+}
