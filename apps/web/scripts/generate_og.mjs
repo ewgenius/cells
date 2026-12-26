@@ -25,7 +25,16 @@ const DEFAULT_SEED = 0x4152544552593031n;
 const TARGET_CELLS = 5000;
 const FLOW_ANGLE_DEG = 180;
 const ZOOM = 1.85;
-const VERSION = 'v0.0.1';
+const PKG_MANIFEST_PATH = path.resolve(WEB_DIR, '..', '..', 'pkg', 'cells', 'package.blood');
+
+function readPackageVersion() {
+  const text = fs.readFileSync(PKG_MANIFEST_PATH, 'utf8');
+  const m = text.match(/version\s*:\s*"([^"]+)"/);
+  if (!m) throw new Error(`Could not find version in ${PKG_MANIFEST_PATH}`);
+  return m[1].startsWith('v') ? m[1] : `v${m[1]}`;
+}
+
+const VERSION = readPackageVersion();
 
 function computeDomainScale(totalCells) {
   const n = Number(totalCells) || 5000;
