@@ -1,0 +1,1313 @@
+namespace cells.physics
+
+const MAX_LIN_SPEED: f32 = 100.0f32
+const MAX_ANG_SPEED: f32 = 50.0f32
+const RESTITUTION_VEL_THRESHOLD: f32 = 0.5f32
+
+/// Simulation parameters for `step_physics`.
+@derive(Copy, Show)
+pub struct Config {
+    pub gravity_y: f32
+    pub floor_y: f32
+    pub substeps: u32
+    pub pos_compliance: f32
+    pub ang_compliance: f32
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        gravity_y: -9.81f32,
+        floor_y: 0.0f32,
+        substeps: 8u32,
+        pos_compliance: 0.0f32,
+        ang_compliance: 0.0f32,
+    }
+}
+
+/// Summary metrics reported by `step_physics`.
+@derive(Copy, Show)
+pub struct StepStats {
+    pub active_contacts: u32
+    pub max_impulse: f32
+    pub body_count: u32
+    pub joint_count: u32
+}
+
+priv struct BodyState {
+    pub entity: cells.EntityId
+    pub pos: Vec3
+    pub prev_pos: Vec3
+    pub rot: Quat
+    pub prev_rot: Quat
+    pub scale: f32
+    pub vel: Vec3
+    pub pre_vel: Vec3
+    pub omega: Vec3
+    pub pre_omega: Vec3
+    pub inv_mass: f32
+    pub inv_inertia: Vec3
+    pub lin_damp: f32
+    pub ang_damp: f32
+    pub gravity_scale: f32
+    pub body_kind: f32
+    pub shape_kind: f32
+    pub half_extents: Vec3
+    pub friction: f32
+    pub restitution: f32
+    pub layer_bits: u32
+    pub mask_bits: u32
+    pub force: Vec3
+    pub torque: Vec3
+    pub contact_flag: f32
+    pub normal_impulse: f32
+    pub ground_y: f32
+    pub slip_speed: f32
+    pub had_contact: bool
+    pub contact_normal: Vec3
+    pub contact_r: Vec3
+    pub contact_friction: f32
+    pub contact_dlambda: f32
+    pub contact_restitution: f32
+}
+
+priv struct PairContact {
+    pub ia: u64
+    pub ib: u64
+    pub normal: Vec3 // points from ia toward ib
+    pub r_a: Vec3
+    pub r_b: Vec3
+    pub restitution: f32
+    pub friction: f32
+    pub dlambda: f32
+    pub vn_pre: f32
+}
+
+priv struct JointState {
+    pub entity: cells.EntityId
+    pub idx_a: u64
+    pub idx_b: u64
+    pub anchor_a: Vec3
+    pub anchor_b: Vec3
+    pub axis: Vec3
+    pub target_angle: f32
+    pub min_angle: f32
+    pub max_angle: f32
+    pub stiffness_kp: f32
+    pub damping_kd: f32
+    pub max_torque: f32
+    pub current_angle: f32
+    pub current_torque: f32
+}
+
+priv fn find_body_index(bodies: [BodyState], target: cells.EntityId) -> Option<u64> {
+    let n = bodies.len()
+    for i in 0..n {
+        if (bodies[i].entity == target) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn layers_collide(layer_a: u32, mask_a: u32, layer_b: u32, mask_b: u32) -> bool {
+    (layer_a & mask_b) != 0u32 || (layer_b & mask_a) != 0u32
+}
+
+priv fn are_joint_connected(joints: [JointState], ia: u64, ib: u64) -> bool {
+    let n = joints.len()
+    for i in 0..n {
+        let ja = joints[i].idx_a
+        let jb = joints[i].idx_b
+        if ((ja == ia && jb == ib) || (ja == ib && jb == ia)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bounding_radius(shape_kind: f32, half_extents: Vec3, scale: f32) -> f32 {
+    let s = max_f32(abs_f32(scale), 1.0e-4f32)
+    if (shape_kind == SHAPE_SPHERE) {
+        max_f32(abs_f32(half_extents.y) * s, 1.0e-4f32)
+    } else if (shape_kind == SHAPE_CAPSULE) {
+        max_f32((abs_f32(half_extents.y) + abs_f32(half_extents.x)) * s, 1.0e-4f32)
+    } else {
+        max_f32(Vec3.len(Vec3.scale(half_extents, s)), 1.0e-4f32)
+    }
+}
+
+priv fn record_body_contact(
+    mut bodies: Vec<BodyState>,
+    idx: u64,
+    normal: Vec3,
+    r_arm: Vec3,
+    friction: f32,
+    restitution: f32,
+    dlambda: f32,
+    h: f32,
+    ground_y: f32,
+    is_support: bool,
+) {
+    let imp = if (h > 1.0e-9f32) { dlambda / h } else { 0.0f32 }
+    bodies[idx].contact_flag = 1.0f32
+    bodies[idx].normal_impulse += imp
+    if (is_support) {
+        bodies[idx].ground_y = ground_y
+    }
+    if (!bodies[idx].had_contact || dlambda >= bodies[idx].contact_dlambda) {
+        bodies[idx].had_contact = true
+        bodies[idx].contact_normal = normal
+        bodies[idx].contact_r = r_arm
+        bodies[idx].contact_friction = friction
+        bodies[idx].contact_restitution = restitution
+        bodies[idx].contact_dlambda = dlambda
+    } else {
+        bodies[idx].contact_dlambda += dlambda
+    }
+}
+
+priv fn apply_single_body_contact(
+    mut bodies: Vec<BodyState>,
+    idx: u64,
+    r_arm: Vec3,
+    normal: Vec3,
+    pen: f32,
+    friction: f32,
+    restitution: f32,
+    ground_y: f32,
+    is_support: bool,
+    alpha: f32,
+    h: f32,
+) -> f32 {
+    if (pen <= 0.0f32 || !std.f32.is_finite(pen)) {
+        return 0.0f32
+    }
+    let inv_m = bodies[idx].inv_mass
+    if (inv_m <= 0.0f32) {
+        return 0.0f32
+    }
+    let q = bodies[idx].rot
+    let inv_i = bodies[idx].inv_inertia
+    let rn = Vec3.cross(r_arm, normal)
+    let w_ang = Vec3.dot(rn, apply_inv_inertia_world(q, inv_i, rn))
+    let w_eff = inv_m + w_ang
+    if (w_eff <= 1.0e-12f32) {
+        return 0.0f32
+    }
+    let dlambda = pen / (w_eff + alpha)
+    let p_vec = Vec3.scale(normal, dlambda)
+    bodies[idx].pos = Vec3.add(bodies[idx].pos, Vec3.scale(p_vec, inv_m))
+    let dtheta = apply_inv_inertia_world(q, inv_i, Vec3.cross(r_arm, p_vec))
+    bodies[idx].rot = apply_quat_delta(q, dtheta)
+    record_body_contact(
+        mut bodies,
+        idx,
+        normal,
+        r_arm,
+        friction,
+        restitution,
+        dlambda,
+        h,
+        ground_y,
+        is_support,
+    )
+    if (h > 1.0e-9f32) { dlambda / h } else { 0.0f32 }
+}
+
+priv fn solve_ball_socket(
+    mut bodies: Vec<BodyState>,
+    ia: u64,
+    ib: u64,
+    anchor_a: Vec3,
+    anchor_b: Vec3,
+    alpha: f32,
+) {
+    let qa = bodies[ia].rot
+    let qb = bodies[ib].rot
+    let ra = Quat.rotate(qa, anchor_a)
+    let rb = Quat.rotate(qb, anchor_b)
+    let pa = Vec3.add(bodies[ia].pos, ra)
+    let pb = Vec3.add(bodies[ib].pos, rb)
+    let delta = Vec3.sub(pb, pa)
+    let dist = Vec3.len(delta)
+    if (dist <= 1.0e-7f32 || !std.f32.is_finite(dist)) {
+        return
+    }
+    let n = Vec3.scale(delta, 1.0f32 / dist)
+    let inv_ma = bodies[ia].inv_mass
+    let inv_mb = bodies[ib].inv_mass
+    let inv_ia = bodies[ia].inv_inertia
+    let inv_ib = bodies[ib].inv_inertia
+    let rn_a = Vec3.cross(ra, n)
+    let rn_b = Vec3.cross(rb, n)
+    let wa = inv_ma + Vec3.dot(rn_a, apply_inv_inertia_world(qa, inv_ia, rn_a))
+    let wb = inv_mb + Vec3.dot(rn_b, apply_inv_inertia_world(qb, inv_ib, rn_b))
+    let denom = wa + wb + alpha
+    if (denom <= 1.0e-12f32) {
+        return
+    }
+    let dlambda = dist / denom
+    let p_vec = Vec3.scale(n, dlambda)
+    if (inv_ma > 0.0f32) {
+        bodies[ia].pos = Vec3.add(bodies[ia].pos, Vec3.scale(p_vec, inv_ma))
+        let dta = apply_inv_inertia_world(qa, inv_ia, Vec3.cross(ra, p_vec))
+        bodies[ia].rot = apply_quat_delta(qa, dta)
+    }
+    if (inv_mb > 0.0f32) {
+        bodies[ib].pos = Vec3.sub(bodies[ib].pos, Vec3.scale(p_vec, inv_mb))
+        let dtb = apply_inv_inertia_world(qb, inv_ib, Vec3.cross(rb, p_vec))
+        bodies[ib].rot = apply_quat_delta(qb, Vec3.neg(dtb))
+    }
+}
+
+priv fn apply_angular_correction(
+    mut bodies: Vec<BodyState>,
+    ia: u64,
+    ib: u64,
+    corr_vec: Vec3,
+    alpha: f32,
+) {
+    let theta = Vec3.len(corr_vec)
+    if (theta <= 1.0e-7f32 || !std.f32.is_finite(theta)) {
+        return
+    }
+    let axis = Vec3.scale(corr_vec, 1.0f32 / theta)
+    let qa = bodies[ia].rot
+    let qb = bodies[ib].rot
+    let inv_ia = bodies[ia].inv_inertia
+    let inv_ib = bodies[ib].inv_inertia
+    let wa = Vec3.dot(axis, apply_inv_inertia_world(qa, inv_ia, axis))
+    let wb = Vec3.dot(axis, apply_inv_inertia_world(qb, inv_ib, axis))
+    let denom = wa + wb + alpha
+    if (denom <= 1.0e-12f32) {
+        return
+    }
+    let dlambda = theta / denom
+    let imp = Vec3.scale(axis, dlambda)
+    if (bodies[ia].inv_mass > 0.0f32) {
+        let dta = apply_inv_inertia_world(qa, inv_ia, imp)
+        bodies[ia].rot = apply_quat_delta(qa, dta)
+    }
+    if (bodies[ib].inv_mass > 0.0f32) {
+        let dtb = apply_inv_inertia_world(qb, inv_ib, imp)
+        bodies[ib].rot = apply_quat_delta(qb, Vec3.neg(dtb))
+    }
+}
+
+priv fn box_corner_local(hx: f32, hy: f32, hz: f32, corner_idx: u32) -> Vec3 {
+    let sx = if ((corner_idx & 1u32) == 0u32) { -hx } else { hx }
+    let sy = if ((corner_idx & 2u32) == 0u32) { -hy } else { hy }
+    let sz = if ((corner_idx & 4u32) == 0u32) { -hz } else { hz }
+    Vec3.new(sx, sy, sz)
+}
+
+priv fn solve_point_vs_static_box(
+    mut bodies: Vec<BodyState>,
+    dyn_idx: u64,
+    stat_idx: u64,
+    p_world: Vec3,
+    r_arm: Vec3,
+    point_radius: f32,
+    alpha: f32,
+    h: f32,
+) -> (bool, f32) {
+    let s_pos = bodies[stat_idx].pos
+    let s_rot = bodies[stat_idx].rot
+    let s_scale = max_f32(abs_f32(bodies[stat_idx].scale), 1.0e-4f32)
+    let ox = max_f32(abs_f32(bodies[stat_idx].half_extents.x) * s_scale, 1.0e-4f32)
+    let oy = max_f32(abs_f32(bodies[stat_idx].half_extents.y) * s_scale, 1.0e-4f32)
+    let oz = max_f32(abs_f32(bodies[stat_idx].half_extents.z) * s_scale, 1.0e-4f32)
+
+    let p_local = Quat.rotate(Quat.conj(s_rot), Vec3.sub(p_world, s_pos))
+    let cx = clamp_f32(p_local.x, -ox, ox)
+    let cy = clamp_f32(p_local.y, -oy, oy)
+    let cz = clamp_f32(p_local.z, -oz, oz)
+    let diff = Vec3.new(p_local.x - cx, p_local.y - cy, p_local.z - cz)
+    let d_sq = Vec3.len_sq(diff)
+
+    if (point_radius > 0.0f32 && d_sq >= point_radius * point_radius) {
+        return (false, 0.0f32)
+    }
+
+    let n_local = Vec3.zero()
+    let pen = 0.0f32
+    if (d_sq > 1.0e-10f32) {
+        let d = std.f32.sqrt(d_sq)
+        n_local = Vec3.scale(diff, 1.0f32 / d)
+        pen = point_radius - d
+    } else {
+        let dx = ox - abs_f32(p_local.x)
+        let dy = oy - abs_f32(p_local.y)
+        let dz = oz - abs_f32(p_local.z)
+        if (dx < 0.0f32 || dy < 0.0f32 || dz < 0.0f32) {
+            return (false, 0.0f32)
+        }
+        if (dy <= dx && dy <= dz) {
+            n_local = Vec3.new(0.0f32, if (p_local.y >= 0.0f32) { 1.0f32 } else { -1.0f32 }, 0.0f32)
+            pen = dy + point_radius
+        } else if (dx <= dz) {
+            n_local = Vec3.new(if (p_local.x >= 0.0f32) { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32)
+            pen = dx + point_radius
+        } else {
+            n_local = Vec3.new(0.0f32, 0.0f32, if (p_local.z >= 0.0f32) { 1.0f32 } else { -1.0f32 })
+            pen = dz + point_radius
+        }
+    }
+
+    if (pen <= 0.0f32) {
+        return (false, 0.0f32)
+    }
+    let n_world = Quat.rotate(s_rot, n_local)
+    let fric = 0.5f32 * (bodies[dyn_idx].friction + bodies[stat_idx].friction)
+    let rest = max_f32(bodies[dyn_idx].restitution, bodies[stat_idx].restitution)
+    let is_sup = n_world.y > 0.5f32
+    let contact_y = p_world.y - n_world.y * point_radius + n_world.y * pen
+    let imp = apply_single_body_contact(
+        mut bodies,
+        dyn_idx,
+        r_arm,
+        n_world,
+        pen,
+        fric,
+        rest,
+        contact_y,
+        is_sup,
+        alpha,
+        h,
+    )
+    (true, imp)
+}
+
+priv fn solve_dynamic_box_sphere(
+    mut bodies: Vec<BodyState>,
+    mut pair_contacts: Vec<PairContact>,
+    box_idx: u64,
+    sph_idx: u64,
+    alpha: f32,
+    h: f32,
+) -> (bool, f32) {
+    let b_pos = bodies[box_idx].pos
+    let b_rot = bodies[box_idx].rot
+    let b_scale = max_f32(abs_f32(bodies[box_idx].scale), 1.0e-4f32)
+    let ox = max_f32(abs_f32(bodies[box_idx].half_extents.x) * b_scale, 1.0e-4f32)
+    let oy = max_f32(abs_f32(bodies[box_idx].half_extents.y) * b_scale, 1.0e-4f32)
+    let oz = max_f32(abs_f32(bodies[box_idx].half_extents.z) * b_scale, 1.0e-4f32)
+    let s_pos = bodies[sph_idx].pos
+    let s_scale = max_f32(abs_f32(bodies[sph_idx].scale), 1.0e-4f32)
+    let sr = max_f32(abs_f32(bodies[sph_idx].half_extents.y) * s_scale, 1.0e-4f32)
+
+    let p_local = Quat.rotate(Quat.conj(b_rot), Vec3.sub(s_pos, b_pos))
+    let cx = clamp_f32(p_local.x, -ox, ox)
+    let cy = clamp_f32(p_local.y, -oy, oy)
+    let cz = clamp_f32(p_local.z, -oz, oz)
+    let c_local = Vec3.new(cx, cy, cz)
+    let diff = Vec3.sub(p_local, c_local)
+    let d_sq = Vec3.len_sq(diff)
+    if (d_sq >= sr * sr) {
+        return (false, 0.0f32)
+    }
+
+    let n_local = Vec3.zero()
+    let pen = 0.0f32
+    if (d_sq > 1.0e-10f32) {
+        let d = std.f32.sqrt(d_sq)
+        n_local = Vec3.scale(diff, 1.0f32 / d)
+        pen = sr - d
+    } else {
+        let dx = ox - abs_f32(p_local.x)
+        let dy = oy - abs_f32(p_local.y)
+        let dz = oz - abs_f32(p_local.z)
+        if (dy <= dx && dy <= dz) {
+            n_local = Vec3.new(0.0f32, if (p_local.y >= 0.0f32) { 1.0f32 } else { -1.0f32 }, 0.0f32)
+            pen = dy + sr
+        } else if (dx <= dz) {
+            n_local = Vec3.new(if (p_local.x >= 0.0f32) { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32)
+            pen = dx + sr
+        } else {
+            n_local = Vec3.new(0.0f32, 0.0f32, if (p_local.z >= 0.0f32) { 1.0f32 } else { -1.0f32 })
+            pen = dz + sr
+        }
+    }
+
+    let n_world = Quat.rotate(b_rot, n_local)
+    let inv_mb = bodies[box_idx].inv_mass
+    let inv_ms = bodies[sph_idx].inv_mass
+    let w_sum = inv_mb + inv_ms + alpha
+    if (w_sum <= 1.0e-12f32) {
+        return (false, 0.0f32)
+    }
+    let dlambda = pen / w_sum
+    let p_vec = Vec3.scale(n_world, dlambda)
+    // Normal points from box toward sphere.
+    bodies[box_idx].pos = Vec3.sub(bodies[box_idx].pos, Vec3.scale(p_vec, inv_mb))
+    bodies[sph_idx].pos = Vec3.add(bodies[sph_idx].pos, Vec3.scale(p_vec, inv_ms))
+
+    let fric = 0.5f32 * (bodies[box_idx].friction + bodies[sph_idx].friction)
+    let rest = max_f32(bodies[box_idx].restitution, bodies[sph_idx].restitution)
+    let c_world = Vec3.add(b_pos, Quat.rotate(b_rot, c_local))
+    let r_box = Vec3.sub(c_world, bodies[box_idx].pos)
+    let r_sph = Vec3.scale(n_world, -sr)
+    let v_box_pre = Vec3.add(bodies[box_idx].pre_vel, Vec3.cross(bodies[box_idx].pre_omega, r_box))
+    let v_sph_pre = Vec3.add(bodies[sph_idx].pre_vel, Vec3.cross(bodies[sph_idx].pre_omega, r_sph))
+    let vn_pre = Vec3.dot(Vec3.sub(v_sph_pre, v_box_pre), n_world)
+    let imp = if (h > 1.0e-9f32) { dlambda / h } else { 0.0f32 }
+    bodies[box_idx].contact_flag = 1.0f32
+    bodies[box_idx].normal_impulse += imp
+    bodies[sph_idx].contact_flag = 1.0f32
+    bodies[sph_idx].normal_impulse += imp
+    pair_contacts.push(PairContact {
+        ia: box_idx,
+        ib: sph_idx,
+        normal: n_world,
+        r_a: r_box,
+        r_b: r_sph,
+        restitution: rest,
+        friction: fric,
+        dlambda,
+        vn_pre,
+    })
+    (true, imp)
+}
+
+priv fn solve_dynamic_pair(
+    mut bodies: Vec<BodyState>,
+    mut pair_contacts: Vec<PairContact>,
+    ia: u64,
+    ib: u64,
+    alpha: f32,
+    h: f32,
+) -> (bool, f32) {
+    let sa = bodies[ia].shape_kind
+    let sb = bodies[ib].shape_kind
+    if (sa == SHAPE_BOX && sb == SHAPE_SPHERE) {
+        return solve_dynamic_box_sphere(mut bodies, mut pair_contacts, ia, ib, alpha, h)
+    }
+    if (sa == SHAPE_SPHERE && sb == SHAPE_BOX) {
+        return solve_dynamic_box_sphere(mut bodies, mut pair_contacts, ib, ia, alpha, h)
+    }
+
+    let ra = bounding_radius(sa, bodies[ia].half_extents, bodies[ia].scale)
+    let rb = bounding_radius(sb, bodies[ib].half_extents, bodies[ib].scale)
+    let delta = Vec3.sub(bodies[ib].pos, bodies[ia].pos)
+    let d_sq = Vec3.len_sq(delta)
+    let min_d = ra + rb
+    if (d_sq >= min_d * min_d) {
+        return (false, 0.0f32)
+    }
+    let n = Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let pen = min_d
+    if (d_sq > 1.0e-10f32) {
+        let d = std.f32.sqrt(d_sq)
+        n = Vec3.scale(delta, 1.0f32 / d)
+        pen = min_d - d
+    }
+    let inv_ma = bodies[ia].inv_mass
+    let inv_mb = bodies[ib].inv_mass
+    let w_sum = inv_ma + inv_mb + alpha
+    if (w_sum <= 1.0e-12f32) {
+        return (false, 0.0f32)
+    }
+    let dlambda = pen / w_sum
+    let p_vec = Vec3.scale(n, dlambda)
+    bodies[ia].pos = Vec3.sub(bodies[ia].pos, Vec3.scale(p_vec, inv_ma))
+    bodies[ib].pos = Vec3.add(bodies[ib].pos, Vec3.scale(p_vec, inv_mb))
+
+    let fric = 0.5f32 * (bodies[ia].friction + bodies[ib].friction)
+    let rest = max_f32(bodies[ia].restitution, bodies[ib].restitution)
+    let r_a = Vec3.scale(n, ra)
+    let r_b = Vec3.scale(n, -rb)
+    let va_pre = Vec3.add(bodies[ia].pre_vel, Vec3.cross(bodies[ia].pre_omega, r_a))
+    let vb_pre = Vec3.add(bodies[ib].pre_vel, Vec3.cross(bodies[ib].pre_omega, r_b))
+    let vn_pre = Vec3.dot(Vec3.sub(vb_pre, va_pre), n)
+    let imp = if (h > 1.0e-9f32) { dlambda / h } else { 0.0f32 }
+    bodies[ia].contact_flag = 1.0f32
+    bodies[ia].normal_impulse += imp
+    bodies[ib].contact_flag = 1.0f32
+    bodies[ib].normal_impulse += imp
+    pair_contacts.push(PairContact {
+        ia,
+        ib,
+        normal: n,
+        r_a,
+        r_b,
+        restitution: rest,
+        friction: fric,
+        dlambda,
+        vn_pre,
+    })
+    (true, imp)
+}
+
+/// Steps all rigid bodies and hinge joints in `w` forward by `dt` seconds using XPBD substepping.
+pub fn step_physics(
+    mut w: cells.World,
+    pc: Components,
+    config: Config,
+    dt: f32,
+) -> StepStats fails { cells.Error } {
+    if (dt <= 0.0f32 || !std.f32.is_finite(dt)) {
+        return StepStats {
+            active_contacts: 0u32,
+            max_impulse: 0.0f32,
+            body_count: 0u32,
+            joint_count: 0u32,
+        }
+    }
+
+    let entities = w.all_live_entities()
+    let bodies: Vec<BodyState> = []
+    let joint_entities: Vec<cells.EntityId> = []
+
+    for e in entities {
+        if (w.has_component(e, pc.c_transform)
+            && w.has_component(e, pc.c_velocity)
+            && w.has_component(e, pc.c_rigid_body)
+            && w.has_component(e, pc.c_collider)
+            && w.has_component(e, pc.c_force)
+            && w.has_component(e, pc.c_contact)) {
+            let tr = w.get_floats(e, pc.c_transform)?
+            let vl = w.get_floats(e, pc.c_velocity)?
+            let rb = w.get_floats(e, pc.c_rigid_body)?
+            let cl = w.get_floats(e, pc.c_collider)?
+            let fc = w.get_floats(e, pc.c_force)?
+            let pos = Vec3.finite_or(Vec3.new(tr[0], tr[1], tr[2]), Vec3.zero())
+            let rot = Quat.norm(Quat.new(tr[3], tr[4], tr[5], tr[6]))
+            let layer_u = max_f32(finite_or(cl[6], 0.0f32), 0.0f32).to_u32()
+            let mask_u = max_f32(finite_or(cl[7], 0.0f32), 0.0f32).to_u32()
+            let body_kind = rb[7]
+            let inv_m = if (body_kind == BODY_DYNAMIC) { max_f32(finite_or(rb[0], 0.0f32), 0.0f32) } else { 0.0f32 }
+            let inv_i = if (body_kind == BODY_DYNAMIC) {
+                Vec3.new(
+                    max_f32(finite_or(rb[1], 0.0f32), 0.0f32),
+                    max_f32(finite_or(rb[2], 0.0f32), 0.0f32),
+                    max_f32(finite_or(rb[3], 0.0f32), 0.0f32),
+                )
+            } else {
+                Vec3.zero()
+            }
+            bodies.push(BodyState {
+                entity: e,
+                pos,
+                prev_pos: pos,
+                rot,
+                prev_rot: rot,
+                scale: finite_or(tr[7], 1.0f32),
+                vel: Vec3.finite_or(Vec3.new(vl[0], vl[1], vl[2]), Vec3.zero()),
+                pre_vel: Vec3.zero(),
+                omega: Vec3.finite_or(Vec3.new(vl[3], vl[4], vl[5]), Vec3.zero()),
+                pre_omega: Vec3.zero(),
+                inv_mass: inv_m,
+                inv_inertia: inv_i,
+                lin_damp: max_f32(finite_or(rb[4], 0.0f32), 0.0f32),
+                ang_damp: max_f32(finite_or(rb[5], 0.0f32), 0.0f32),
+                gravity_scale: finite_or(rb[6], 1.0f32),
+                body_kind,
+                shape_kind: finite_or(cl[0], SHAPE_BOX),
+                half_extents: Vec3.new(
+                    max_f32(abs_f32(finite_or(cl[1], 0.5f32)), 1.0e-4f32),
+                    max_f32(abs_f32(finite_or(cl[2], 0.5f32)), 1.0e-4f32),
+                    max_f32(abs_f32(finite_or(cl[3], 0.5f32)), 1.0e-4f32),
+                ),
+                friction: max_f32(finite_or(cl[4], 0.0f32), 0.0f32),
+                restitution: clamp_f32(finite_or(cl[5], 0.0f32), 0.0f32, 1.0f32),
+                layer_bits: layer_u,
+                mask_bits: mask_u,
+                force: Vec3.finite_or(Vec3.new(fc[0], fc[1], fc[2]), Vec3.zero()),
+                torque: Vec3.finite_or(Vec3.new(fc[3], fc[4], fc[5]), Vec3.zero()),
+                contact_flag: 0.0f32,
+                normal_impulse: 0.0f32,
+                ground_y: config.floor_y,
+                slip_speed: 0.0f32,
+                had_contact: false,
+                contact_normal: Vec3.new(0.0f32, 1.0f32, 0.0f32),
+                contact_r: Vec3.zero(),
+                contact_friction: 0.0f32,
+                contact_dlambda: 0.0f32,
+                contact_restitution: 0.0f32,
+            })
+        }
+        if (w.has_component(e, pc.c_joint_tag)
+            && w.has_component(e, pc.c_joint_anchor)
+            && w.has_component(e, pc.c_joint_motor)
+            && w.has_component(e, pc.c_joint_links)) {
+            joint_entities.push(e)
+        }
+    }
+
+    let joints: Vec<JointState> = []
+    for je in joint_entities {
+        let (parent_e, child_e) = read_joint_links(w, pc, je)?
+        let ia_opt = find_body_index(bodies.view_of(), parent_e)
+        let ib_opt = find_body_index(bodies.view_of(), child_e)
+        if (ia_opt is .Some(ia) && ib_opt is .Some(ib) && ia != ib) {
+            let ja = w.get_floats(je, pc.c_joint_anchor)?
+            let jm = w.get_floats(je, pc.c_joint_motor)?
+            let axis = Vec3.norm(Vec3.new(ja[6], ja[7], ja[8]))
+            let joint_axis = if (Vec3.len_sq(axis) <= 1.0e-12f32) {
+                Vec3.new(0.0f32, 0.0f32, 1.0f32)
+            } else {
+                axis
+            }
+            joints.push(JointState {
+                entity: je,
+                idx_a: ia,
+                idx_b: ib,
+                anchor_a: Vec3.new(ja[0], ja[1], ja[2]),
+                anchor_b: Vec3.new(ja[3], ja[4], ja[5]),
+                axis: joint_axis,
+                target_angle: finite_or(jm[0], 0.0f32),
+                min_angle: finite_or(jm[1], -PI),
+                max_angle: finite_or(jm[2], PI),
+                stiffness_kp: max_f32(finite_or(jm[3], 0.0f32), 0.0f32),
+                damping_kd: max_f32(finite_or(jm[4], 0.0f32), 0.0f32),
+                max_torque: max_f32(finite_or(jm[5], 0.0f32), 0.0f32),
+                current_angle: 0.0f32,
+                current_torque: 0.0f32,
+            })
+        }
+    }
+
+    let raw_sub = if (config.substeps < 1u32) {
+        1u32
+    } else if (config.substeps > 16u32) {
+        16u32
+    } else {
+        config.substeps
+    }
+    let h = dt / raw_sub.to_f32()
+    let inv_h2 = 1.0f32 / max_f32(h * h, 1.0e-12f32)
+    let pos_alpha = max_f32(finite_or(config.pos_compliance, 0.0f32), 0.0f32) * inv_h2
+    let ang_alpha = max_f32(finite_or(config.ang_compliance, 0.0f32), 0.0f32) * inv_h2
+
+    let body_len = bodies.len()
+    let joint_len = joints.len()
+    let active_contacts: u32 = 0u32
+    let max_impulse: f32 = 0.0f32
+    let pair_contacts: Vec<PairContact> = []
+
+    for _ in 0..raw_sub {
+        pair_contacts.clear()
+        // 1. Semi-implicit integration of forces and gravity.
+        for i in 0..body_len {
+            bodies[i].had_contact = false
+            bodies[i].contact_dlambda = 0.0f32
+            bodies[i].prev_pos = bodies[i].pos
+            bodies[i].prev_rot = bodies[i].rot
+            let bk = bodies[i].body_kind
+            if (bk == BODY_DYNAMIC) {
+                let inv_m = bodies[i].inv_mass
+                let f = bodies[i].force
+                let tq = bodies[i].torque
+                let old_v = bodies[i].vel
+                let v = Vec3.new(
+                    old_v.x + f.x * inv_m * h,
+                    old_v.y + (config.gravity_y * bodies[i].gravity_scale + f.y * inv_m) * h,
+                    old_v.z + f.z * inv_m * h,
+                )
+                let dw = apply_inv_inertia_world(bodies[i].rot, bodies[i].inv_inertia, Vec3.scale(tq, h))
+                let wv = Vec3.add(bodies[i].omega, dw)
+                bodies[i].pre_vel = v
+                bodies[i].pre_omega = wv
+                bodies[i].vel = v
+                bodies[i].omega = wv
+                bodies[i].pos = Vec3.add(bodies[i].pos, Vec3.scale(v, h))
+                bodies[i].rot = Quat.integrate_ang_vel(bodies[i].rot, wv, h)
+            } else if (bk == BODY_KINEMATIC) {
+                let v = bodies[i].vel
+                let wv = bodies[i].omega
+                bodies[i].pre_vel = v
+                bodies[i].pre_omega = wv
+                bodies[i].pos = Vec3.add(bodies[i].pos, Vec3.scale(v, h))
+                bodies[i].rot = Quat.integrate_ang_vel(bodies[i].rot, wv, h)
+            } else {
+                bodies[i].pre_vel = Vec3.zero()
+                bodies[i].pre_omega = Vec3.zero()
+            }
+        }
+
+        // 2. Ball-socket positional joint constraints.
+        for j in 0..joint_len {
+            solve_ball_socket(
+                mut bodies,
+                joints[j].idx_a,
+                joints[j].idx_b,
+                joints[j].anchor_a,
+                joints[j].anchor_b,
+                pos_alpha,
+            )
+        }
+
+        // 3. Hinge axis alignment, angle limits, and PD servo motor drive.
+        for j in 0..joint_len {
+            let ia = joints[j].idx_a
+            let ib = joints[j].idx_b
+            let local_axis = joints[j].axis
+
+            // Align world hinge axes.
+            let aw = Quat.rotate(bodies[ia].rot, local_axis)
+            let bw = Quat.rotate(bodies[ib].rot, local_axis)
+            let align_err = Vec3.cross(aw, bw)
+            apply_angular_correction(mut bodies, ia, ib, align_err, ang_alpha)
+
+            // Recompute hinge axis & signed angle.
+            let aw2 = Quat.rotate(bodies[ia].rot, local_axis)
+            let cur_angle = signed_hinge_angle(bodies[ia].rot, bodies[ib].rot, local_axis)
+
+            // Enforce [min_angle, max_angle] limits.
+            let min_a = joints[j].min_angle
+            let max_a = joints[j].max_angle
+            if (min_a <= max_a) {
+                if (cur_angle < min_a) {
+                    let viol = min_a - cur_angle
+                    // Move B by +viol and A by -viol about aw2.
+                    apply_angular_correction(mut bodies, ia, ib, Vec3.scale(aw2, -viol), ang_alpha)
+                    cur_angle = signed_hinge_angle(bodies[ia].rot, bodies[ib].rot, local_axis)
+                } else if (cur_angle > max_a) {
+                    let viol = cur_angle - max_a
+                    // Move B by -viol and A by +viol about aw2.
+                    apply_angular_correction(mut bodies, ia, ib, Vec3.scale(aw2, viol), ang_alpha)
+                    cur_angle = signed_hinge_angle(bodies[ia].rot, bodies[ib].rot, local_axis)
+                }
+            }
+
+            // PD servo motor torque applied directly as dtheta = I^-1 * tau * h^2.
+            let kp = joints[j].stiffness_kp
+            let kd = joints[j].damping_kd
+            let max_tau = joints[j].max_torque
+            let applied_tau = 0.0f32
+            if (max_tau > 0.0f32 && (kp > 0.0f32 || kd > 0.0f32)) {
+                let target = joints[j].target_angle
+                if (min_a <= max_a) {
+                    target = clamp_f32(target, min_a, max_a)
+                }
+                let err = wrap_angle(target - cur_angle)
+                let wa_cur = quat_to_omega(bodies[ia].rot, bodies[ia].prev_rot, h)
+                let wb_cur = quat_to_omega(bodies[ib].rot, bodies[ib].prev_rot, h)
+                let rel_w = Vec3.dot(Vec3.sub(wb_cur, wa_cur), aw2)
+                let raw_tau = kp * err - kd * rel_w
+                applied_tau = clamp_f32(raw_tau, -max_tau, max_tau)
+                let tau_vec = Vec3.scale(aw2, applied_tau * h * h)
+                if (bodies[ia].inv_mass > 0.0f32) {
+                    let dta = apply_inv_inertia_world(bodies[ia].rot, bodies[ia].inv_inertia, tau_vec)
+                    bodies[ia].rot = apply_quat_delta(bodies[ia].rot, Vec3.neg(dta))
+                }
+                if (bodies[ib].inv_mass > 0.0f32) {
+                    let dtb = apply_inv_inertia_world(bodies[ib].rot, bodies[ib].inv_inertia, tau_vec)
+                    bodies[ib].rot = apply_quat_delta(bodies[ib].rot, dtb)
+                }
+                cur_angle = signed_hinge_angle(bodies[ia].rot, bodies[ib].rot, local_axis)
+            }
+            joints[j].current_angle = cur_angle
+            joints[j].current_torque = applied_tau
+        }
+
+        // 4. Floor contacts against y = config.floor_y.
+        let floor_n = Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        for i in 0..body_len {
+            if (bodies[i].body_kind != BODY_DYNAMIC) {
+                continue
+            }
+            let s = max_f32(abs_f32(bodies[i].scale), 1.0e-4f32)
+            let shape = bodies[i].shape_kind
+            let hx = bodies[i].half_extents.x * s
+            let hy = bodies[i].half_extents.y * s
+            let hz = bodies[i].half_extents.z * s
+            let fric = bodies[i].friction
+            let rest = bodies[i].restitution
+
+            if (shape == SHAPE_SPHERE) {
+                let rad = max_f32(hy, 1.0e-4f32)
+                let pen = config.floor_y - (bodies[i].pos.y - rad)
+                if (pen > 0.0f32) {
+                    let imp = apply_single_body_contact(
+                        mut bodies,
+                        i,
+                        Vec3.new(0.0f32, -rad, 0.0f32),
+                        floor_n,
+                        pen,
+                        fric,
+                        rest,
+                        config.floor_y,
+                        true,
+                        pos_alpha,
+                        h,
+                    )
+                    if (imp > max_impulse) { max_impulse = imp }
+                }
+            } else if (shape == SHAPE_CAPSULE) {
+                let rad = max_f32(hx, 1.0e-4f32)
+                for end_i in 0..2u32 {
+                    let sign_y = if (end_i == 0u32) { -hy } else { hy }
+                    let r_end = Quat.rotate(bodies[i].rot, Vec3.new(0.0f32, sign_y, 0.0f32))
+                    let p_end_y = bodies[i].pos.y + r_end.y
+                    let pen = config.floor_y - (p_end_y - rad)
+                    if (pen > 0.0f32) {
+                        let r_arm = Vec3.new(r_end.x, r_end.y - rad, r_end.z)
+                        let imp = apply_single_body_contact(
+                            mut bodies,
+                            i,
+                            r_arm,
+                            floor_n,
+                            pen,
+                            fric,
+                            rest,
+                            config.floor_y,
+                            true,
+                            pos_alpha,
+                            h,
+                        )
+                        if (imp > max_impulse) { max_impulse = imp }
+                    }
+                }
+            } else {
+                for ci in 0..8u32 {
+                    let local_c = box_corner_local(hx, hy, hz, ci)
+                    let r_c = Quat.rotate(bodies[i].rot, local_c)
+                    let p_y = bodies[i].pos.y + r_c.y
+                    let pen = config.floor_y - p_y
+                    if (pen > 0.0f32) {
+                        let imp = apply_single_body_contact(
+                            mut bodies,
+                            i,
+                            r_c,
+                            floor_n,
+                            pen,
+                            fric,
+                            rest,
+                            config.floor_y,
+                            true,
+                            pos_alpha,
+                            h,
+                        )
+                        if (imp > max_impulse) { max_impulse = imp }
+                    }
+                }
+            }
+        }
+
+        // 5. Static/kinematic obstacle collisions vs dynamic bodies.
+        for i in 0..body_len {
+            if (bodies[i].body_kind != BODY_DYNAMIC) {
+                continue
+            }
+            for k in 0..body_len {
+                if (i == k || bodies[k].body_kind == BODY_DYNAMIC) {
+                    continue
+                }
+                if (are_joint_connected(joints.view_of(), i, k)) {
+                    continue
+                }
+                if (!layers_collide(
+                    bodies[i].layer_bits,
+                    bodies[i].mask_bits,
+                    bodies[k].layer_bits,
+                    bodies[k].mask_bits,
+                )) {
+                    continue
+                }
+                let s = max_f32(abs_f32(bodies[i].scale), 1.0e-4f32)
+                let shape_i = bodies[i].shape_kind
+                let shape_k = bodies[k].shape_kind
+                if (shape_k == SHAPE_BOX) {
+                    let hx = bodies[i].half_extents.x * s
+                    let hy = bodies[i].half_extents.y * s
+                    let hz = bodies[i].half_extents.z * s
+                    if (shape_i == SHAPE_SPHERE) {
+                        let (hit, imp) = solve_point_vs_static_box(
+                            mut bodies,
+                            i,
+                            k,
+                            bodies[i].pos,
+                            Vec3.zero(),
+                            max_f32(hy, 1.0e-4f32),
+                            pos_alpha,
+                            h,
+                        )
+                        if (hit && imp > max_impulse) { max_impulse = imp }
+                    } else if (shape_i == SHAPE_CAPSULE) {
+                        let rad = max_f32(hx, 1.0e-4f32)
+                        for end_i in 0..2u32 {
+                            let sign_y = if (end_i == 0u32) { -hy } else { hy }
+                            let r_end = Quat.rotate(bodies[i].rot, Vec3.new(0.0f32, sign_y, 0.0f32))
+                            let p_end = Vec3.add(bodies[i].pos, r_end)
+                            let (hit, imp) = solve_point_vs_static_box(
+                                mut bodies,
+                                i,
+                                k,
+                                p_end,
+                                r_end,
+                                rad,
+                                pos_alpha,
+                                h,
+                            )
+                            if (hit && imp > max_impulse) { max_impulse = imp }
+                        }
+                    } else {
+                        for ci in 0..8u32 {
+                            let local_c = box_corner_local(hx, hy, hz, ci)
+                            let r_c = Quat.rotate(bodies[i].rot, local_c)
+                            let p_c = Vec3.add(bodies[i].pos, r_c)
+                            let (hit, imp) = solve_point_vs_static_box(
+                                mut bodies,
+                                i,
+                                k,
+                                p_c,
+                                r_c,
+                                0.0f32,
+                                pos_alpha,
+                                h,
+                            )
+                            if (hit && imp > max_impulse) { max_impulse = imp }
+                        }
+                    }
+                } else {
+                    // Static sphere/capsule fallback via bounding sphere separation.
+                    let ri = bounding_radius(shape_i, bodies[i].half_extents, bodies[i].scale)
+                    let rk = bounding_radius(shape_k, bodies[k].half_extents, bodies[k].scale)
+                    let delta = Vec3.sub(bodies[i].pos, bodies[k].pos)
+                    let d_sq = Vec3.len_sq(delta)
+                    let min_d = ri + rk
+                    if (d_sq < min_d * min_d) {
+                        let n = if (d_sq > 1.0e-10f32) {
+                            Vec3.scale(delta, 1.0f32 / std.f32.sqrt(d_sq))
+                        } else {
+                            Vec3.new(0.0f32, 1.0f32, 0.0f32)
+                        }
+                        let pen = if (d_sq > 1.0e-10f32) { min_d - std.f32.sqrt(d_sq) } else { min_d }
+                        let fric = 0.5f32 * (bodies[i].friction + bodies[k].friction)
+                        let rest = max_f32(bodies[i].restitution, bodies[k].restitution)
+                        let imp = apply_single_body_contact(
+                            mut bodies,
+                            i,
+                            Vec3.scale(n, -ri),
+                            n,
+                            pen,
+                            fric,
+                            rest,
+                            bodies[k].pos.y + n.y * rk,
+                            n.y > 0.5f32,
+                            pos_alpha,
+                            h,
+                        )
+                        if (imp > max_impulse) { max_impulse = imp }
+                    }
+                }
+            }
+        }
+
+        // 6. Dynamic-vs-dynamic collisions.
+        for i in 0..body_len {
+            if (bodies[i].body_kind != BODY_DYNAMIC) {
+                continue
+            }
+            for k in (i + 1u64)..body_len {
+                if (bodies[k].body_kind != BODY_DYNAMIC) {
+                    continue
+                }
+                if (are_joint_connected(joints.view_of(), i, k)) {
+                    continue
+                }
+                if (!layers_collide(
+                    bodies[i].layer_bits,
+                    bodies[i].mask_bits,
+                    bodies[k].layer_bits,
+                    bodies[k].mask_bits,
+                )) {
+                    continue
+                }
+                let (hit, imp) = solve_dynamic_pair(mut bodies, mut pair_contacts, i, k, pos_alpha, h)
+                if (hit && imp > max_impulse) { max_impulse = imp }
+            }
+        }
+
+        // 7. Re-project ball-socket anchors after contacts so articulated chains stay tight.
+        for j in 0..joint_len {
+            solve_ball_socket(
+                mut bodies,
+                joints[j].idx_a,
+                joints[j].idx_b,
+                joints[j].anchor_a,
+                joints[j].anchor_b,
+                pos_alpha,
+            )
+        }
+
+        // 8. Derive velocities, apply restitution & Coulomb friction, damping, and safety clamps.
+        let inv_h = 1.0f32 / max_f32(h, 1.0e-9f32)
+        for i in 0..body_len {
+            if (bodies[i].body_kind != BODY_DYNAMIC) {
+                continue
+            }
+            let pos = Vec3.finite_or(bodies[i].pos, bodies[i].prev_pos)
+            let rot = Quat.norm(bodies[i].rot)
+            let v = Vec3.scale(Vec3.sub(pos, bodies[i].prev_pos), inv_h)
+            let wv = quat_to_omega(rot, bodies[i].prev_rot, h)
+
+            if (bodies[i].had_contact) {
+                let n = bodies[i].contact_normal
+                let r = bodies[i].contact_r
+                let inv_m = bodies[i].inv_mass
+                let v_c = Vec3.add(v, Vec3.cross(wv, r))
+                let vn = Vec3.dot(v_c, n)
+                let v_t = Vec3.sub(v_c, Vec3.scale(n, vn))
+                let slip = Vec3.len(v_t)
+                bodies[i].slip_speed = slip
+
+                // Restitution bounce on approaching impact.
+                let v_pre_c = Vec3.add(bodies[i].pre_vel, Vec3.cross(bodies[i].pre_omega, r))
+                let vn_pre = Vec3.dot(v_pre_c, n)
+                let rest = bodies[i].contact_restitution
+                if (rest > 0.0f32 && vn_pre < -RESTITUTION_VEL_THRESHOLD) {
+                    let vn_target = -rest * vn_pre
+                    if (vn < vn_target) {
+                        v = Vec3.add(v, Vec3.scale(n, vn_target - vn))
+                    }
+                }
+
+                // Coulomb friction damping on tangential slip.
+                if (slip > 1.0e-6f32 && bodies[i].contact_friction > 0.0f32) {
+                    let t_dir = Vec3.scale(v_t, 1.0f32 / slip)
+                    let max_dv_t = bodies[i].contact_friction * (bodies[i].contact_dlambda * inv_h) * inv_m
+                    let dv_t = min_f32(slip, max_dv_t)
+                    v = Vec3.sub(v, Vec3.scale(t_dir, dv_t))
+                    let ang_damp_t = if (slip > 0.0f32) { max_f32(0.0f32, 1.0f32 - dv_t / slip) } else { 1.0f32 }
+                    wv = Vec3.scale(wv, ang_damp_t)
+                }
+            } else {
+                bodies[i].slip_speed = 0.0f32
+            }
+
+            let lin_f = std.f32.exp(-bodies[i].lin_damp * h)
+            let ang_f = std.f32.exp(-bodies[i].ang_damp * h)
+            v = Vec3.clamp_len(Vec3.scale(Vec3.finite_or(v, Vec3.zero()), lin_f), MAX_LIN_SPEED)
+            wv = Vec3.clamp_len(Vec3.scale(Vec3.finite_or(wv, Vec3.zero()), ang_f), MAX_ANG_SPEED)
+
+            bodies[i].pos = pos
+            bodies[i].rot = rot
+            bodies[i].vel = v
+            bodies[i].omega = wv
+        }
+
+        // 9. Symmetric 2-body dynamic restitution & friction velocity impulses.
+        let p_len = pair_contacts.len()
+        for pi in 0..p_len {
+            let pc_item = pair_contacts[pi]
+            let ia = pc_item.ia
+            let ib = pc_item.ib
+            let n = pc_item.normal
+            let inv_ma = bodies[ia].inv_mass
+            let inv_mb = bodies[ib].inv_mass
+            let inv_sum = inv_ma + inv_mb
+            if (inv_sum <= 1.0e-12f32) {
+                continue
+            }
+            let va_c = Vec3.add(bodies[ia].vel, Vec3.cross(bodies[ia].omega, pc_item.r_a))
+            let vb_c = Vec3.add(bodies[ib].vel, Vec3.cross(bodies[ib].omega, pc_item.r_b))
+            let rel_v = Vec3.sub(vb_c, va_c)
+            let vn = Vec3.dot(rel_v, n)
+            if (pc_item.restitution > 0.0f32 && pc_item.vn_pre < -RESTITUTION_VEL_THRESHOLD) {
+                let vn_target = -pc_item.restitution * pc_item.vn_pre
+                if (vn < vn_target) {
+                    let j_n = (vn_target - vn) / inv_sum
+                    let imp_v = Vec3.scale(n, j_n)
+                    bodies[ia].vel = Vec3.sub(bodies[ia].vel, Vec3.scale(imp_v, inv_ma))
+                    bodies[ib].vel = Vec3.add(bodies[ib].vel, Vec3.scale(imp_v, inv_mb))
+                }
+            }
+            if (pc_item.friction > 0.0f32) {
+                let v_t = Vec3.sub(rel_v, Vec3.scale(n, vn))
+                let slip = Vec3.len(v_t)
+                if (slip > 1.0e-6f32) {
+                    let t_dir = Vec3.scale(v_t, 1.0f32 / slip)
+                    let max_jt = pc_item.friction * (pc_item.dlambda * inv_h)
+                    let j_t = min_f32(slip / inv_sum, max_jt)
+                    let fric_v = Vec3.scale(t_dir, j_t)
+                    bodies[ia].vel = Vec3.add(bodies[ia].vel, Vec3.scale(fric_v, inv_ma))
+                    bodies[ib].vel = Vec3.sub(bodies[ib].vel, Vec3.scale(fric_v, inv_mb))
+                }
+            }
+        }
+    }
+
+    // Write final state back to ECS world and clear accumulated forces/torques.
+    for i in 0..body_len {
+        let e = bodies[i].entity
+        let p = bodies[i].pos
+        let q = bodies[i].rot
+        let v = bodies[i].vel
+        let wv = bodies[i].omega
+        if (bodies[i].contact_flag > 0.0f32) {
+            active_contacts += 1u32
+        }
+        w.set_floats(e, pc.c_transform, [p.x, p.y, p.z, q.x, q.y, q.z, q.w, bodies[i].scale])?
+        w.set_floats(e, pc.c_velocity, [v.x, v.y, v.z, wv.x, wv.y, wv.z])?
+        w.set_floats(e, pc.c_force, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+        w.set_floats(e, pc.c_contact, [
+            bodies[i].contact_flag,
+            bodies[i].normal_impulse,
+            bodies[i].ground_y,
+            bodies[i].slip_speed,
+        ])?
+    }
+
+    for j in 0..joint_len {
+        let je = joints[j].entity
+        w.set_floats(je, pc.c_joint_motor, [
+            joints[j].target_angle,
+            joints[j].min_angle,
+            joints[j].max_angle,
+            joints[j].stiffness_kp,
+            joints[j].damping_kd,
+            joints[j].max_torque,
+            joints[j].current_angle,
+            joints[j].current_torque,
+        ])?
+    }
+
+    StepStats {
+        active_contacts,
+        max_impulse,
+        body_count: body_len.to_u32(),
+        joint_count: joint_len.to_u32(),
+    }
+}
+
+priv fn ray_aabb_local(ro: Vec3, rd: Vec3, hx: f32, hy: f32, hz: f32, max_dist: f32) -> f32 {
+    let t_min = 0.0f32
+    let t_max = max_dist
+
+    // X slab
+    if (abs_f32(rd.x) < 1.0e-8f32) {
+        if (ro.x < -hx || ro.x > hx) { return max_dist }
+    } else {
+        let inv = 1.0f32 / rd.x
+        let t1 = (-hx - ro.x) * inv
+        let t2 = (hx - ro.x) * inv
+        let tlo = min_f32(t1, t2)
+        let thi = max_f32(t1, t2)
+        t_min = max_f32(t_min, tlo)
+        t_max = min_f32(t_max, thi)
+        if (t_min > t_max) { return max_dist }
+    }
+
+    // Y slab
+    if (abs_f32(rd.y) < 1.0e-8f32) {
+        if (ro.y < -hy || ro.y > hy) { return max_dist }
+    } else {
+        let inv = 1.0f32 / rd.y
+        let t1 = (-hy - ro.y) * inv
+        let t2 = (hy - ro.y) * inv
+        let tlo = min_f32(t1, t2)
+        let thi = max_f32(t1, t2)
+        t_min = max_f32(t_min, tlo)
+        t_max = min_f32(t_max, thi)
+        if (t_min > t_max) { return max_dist }
+    }
+
+    // Z slab
+    if (abs_f32(rd.z) < 1.0e-8f32) {
+        if (ro.z < -hz || ro.z > hz) { return max_dist }
+    } else {
+        let inv = 1.0f32 / rd.z
+        let t1 = (-hz - ro.z) * inv
+        let t2 = (hz - ro.z) * inv
+        let tlo = min_f32(t1, t2)
+        let thi = max_f32(t1, t2)
+        t_min = max_f32(t_min, tlo)
+        t_max = min_f32(t_max, thi)
+        if (t_min > t_max) { return max_dist }
+    }
+
+    if (t_min >= 0.0f32 && t_min <= max_dist) { t_min } else { max_dist }
+}
+
+priv fn ray_sphere_local(ro: Vec3, rd: Vec3, radius: f32, max_dist: f32) -> f32 {
+    let b = Vec3.dot(ro, rd)
+    let c = Vec3.len_sq(ro) - radius * radius
+    let disc = b * b - c
+    if (disc < 0.0f32) {
+        return max_dist
+    }
+    let root = std.f32.sqrt(disc)
+    let t0 = -b - root
+    if (t0 >= 0.0f32 && t0 <= max_dist) {
+        return t0
+    }
+    let t1 = -b + root
+    if (t1 >= 0.0f32 && t1 <= max_dist) {
+        return t1
+    }
+    max_dist
+}
+
+/// Intersects a ray against the `y = 0.0` floor plane and all live non-ignored colliders.
+/// Returns the nearest hit distance in `[0.0, max_dist]`, or `max_dist` when nothing is hit.
+pub fn raycast_bodies(
+    w: cells.World,
+    pc: Components,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+    ignore_entity: cells.EntityId,
+) -> f32 {
+    if (max_dist <= 0.0f32 || !std.f32.is_finite(max_dist)) {
+        return 0.0f32
+    }
+    let d_norm = Vec3.norm(dir)
+    if (Vec3.len_sq(d_norm) <= 1.0e-12f32) {
+        return max_dist
+    }
+    let best = max_dist
+
+    // Floor plane y = 0.0
+    if (abs_f32(d_norm.y) > 1.0e-6f32) {
+        let tf = -origin.y / d_norm.y
+        if (tf >= 0.0f32 && tf < best) {
+            best = tf
+        }
+    }
+
+    let entities = w.all_live_entities()
+    for e in entities {
+        if (e == ignore_entity) {
+            continue
+        }
+        if (!w.has_component(e, pc.c_transform) || !w.has_component(e, pc.c_collider)) {
+            continue
+        }
+        let tr = w.get_floats(e, pc.c_transform) catch {
+            err => {
+                let _ = err
+                continue
+            },
+        }
+        let cl = w.get_floats(e, pc.c_collider) catch {
+            err => {
+                let _ = err
+                continue
+            },
+        }
+        let pos = Vec3.new(tr[0], tr[1], tr[2])
+        let rot = Quat.norm(Quat.new(tr[3], tr[4], tr[5], tr[6]))
+        let s = max_f32(abs_f32(tr[7]), 1.0e-4f32)
+        let inv_rot = Quat.conj(rot)
+        let ro = Quat.rotate(inv_rot, Vec3.sub(origin, pos))
+        let rd = Quat.rotate(inv_rot, d_norm)
+        let shape = cl[0]
+        let hx = max_f32(abs_f32(cl[1]) * s, 1.0e-4f32)
+        let hy = max_f32(abs_f32(cl[2]) * s, 1.0e-4f32)
+        let hz = max_f32(abs_f32(cl[3]) * s, 1.0e-4f32)
+
+        let t = if (shape == SHAPE_SPHERE) {
+            ray_sphere_local(ro, rd, hy, best)
+        } else if (shape == SHAPE_CAPSULE) {
+            ray_aabb_local(ro, rd, hx, hy + hx, hx, best)
+        } else {
+            ray_aabb_local(ro, rd, hx, hy, hz, best)
+        }
+        if (t >= 0.0f32 && t < best) {
+            best = t
+        }
+    }
+    best
+}

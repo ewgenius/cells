@@ -1,0 +1,841 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Robot 3D — Cells ECS Physics Lab</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <style>
+    :root {
+      --bg: #0c121b;
+      --glass: rgba(11, 16, 25, 0.78);
+      --glass-hi: rgba(18, 25, 38, 0.90);
+      --border: rgba(148, 178, 214, 0.20);
+      --border-hi: rgba(255, 184, 77, 0.56);
+      --ink: #eef4fa;
+      --ink-dim: rgba(238, 244, 250, 0.64);
+      --cyan: #38d6f5;
+      --amber: #ffb84d;
+      --emerald: #5be09d;
+      --coral: #ff5d73;
+      --debug-h: 268px;
+      --panel-w: 296px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    #robot-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: default;
+      touch-action: none;
+    }
+    body.hover-grabbable #robot-canvas { cursor: grab; }
+    body.grabbing-obj #robot-canvas { cursor: grabbing; }
+    body.debug-open #robot-canvas { cursor: crosshair; }
+    body.debug-open.hover-grabbable #robot-canvas { cursor: grab; }
+    body.debug-open.grabbing-obj #robot-canvas { cursor: grabbing; }
+
+    #grab-overlay {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 8;
+    }
+    #grab-overlay.hidden { display: none; }
+    #cp-upright-badge.is-fallen {
+      color: var(--coral);
+      font-weight: 700;
+    }
+
+    #inspect-reticle {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: 0;
+      height: 0;
+      pointer-events: none;
+      z-index: 9;
+      transform: translate3d(0, 0, 0);
+    }
+    #inspect-reticle.hidden { display: none; }
+    #inspect-reticle .ret-box {
+      position: absolute;
+      left: -15px;
+      top: -15px;
+      width: 30px;
+      height: 30px;
+      border: 1.5px solid rgba(56, 214, 245, 0.92);
+      box-shadow: 0 0 0 1px rgba(8, 12, 18, 0.65), 0 0 10px rgba(56, 214, 245, 0.3), inset 0 0 6px rgba(56, 214, 245, 0.14);
+    }
+    #inspect-reticle .ret-lbl {
+      position: absolute;
+      left: 20px;
+      top: -11px;
+      padding: 2px 6px;
+      background: rgba(9, 13, 21, 0.92);
+      border: 1px solid rgba(56, 214, 245, 0.56);
+      color: #c8f5ff;
+      font-family: var(--mono);
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      white-space: nowrap;
+      text-transform: uppercase;
+    }
+
+    #top-bar {
+      position: fixed;
+      top: 14px;
+      left: 16px;
+      right: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      pointer-events: none;
+      z-index: 14;
+    }
+
+    .brand-block {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      line-height: 1;
+      text-shadow: 0 1px 10px rgba(6, 9, 14, 0.78);
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 700;
+      font-size: 16px;
+      line-height: 1;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .brand:hover { color: #ffffff; }
+
+    .brand-logo {
+      width: 22px;
+      height: 22px;
+      display: block;
+      flex: 0 0 auto;
+    }
+
+    .brand-sub {
+      display: inline-flex;
+      align-items: center;
+      padding-left: 10px;
+      border-left: 1px solid rgba(148, 178, 214, 0.34);
+      font-size: 12px;
+      font-weight: 400;
+      line-height: 1;
+      letter-spacing: 0.01em;
+      color: rgba(238, 244, 250, 0.80);
+    }
+
+    #top-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    .top-pill {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 6px 12px;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-dim);
+      font-variant-numeric: tabular-nums;
+    }
+    .top-pill strong { color: var(--ink); font-weight: 600; }
+    #stat-mode { color: var(--amber); }
+    #stat-batt { color: var(--emerald); }
+    #stat-contacts { color: var(--cyan); }
+
+    #btn-audio {
+      pointer-events: auto;
+      appearance: none;
+      width: 32px;
+      height: 32px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--glass);
+      color: var(--ink);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+    }
+    #btn-audio:hover { border-color: var(--border-hi); background: var(--glass-hi); }
+    #btn-audio .ico-off { display: none; }
+    #btn-audio.muted { color: var(--ink-dim); }
+    #btn-audio.muted .ico-on { display: none; }
+    #btn-audio.muted .ico-off { display: block; }
+
+    #hint-pill {
+      position: fixed;
+      top: 52px;
+      left: 16px;
+      padding: 4px 10px;
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--ink-dim);
+      background: rgba(11, 16, 25, 0.56);
+      border: 1px solid rgba(148, 178, 214, 0.14);
+      border-radius: 999px;
+      pointer-events: none;
+      z-index: 8;
+    }
+
+    #status-banner {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      padding: 14px 22px;
+      background: rgba(9, 13, 21, 0.94);
+      border: 1px solid var(--border-hi);
+      border-radius: 10px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--ink);
+      text-align: center;
+      max-width: 90vw;
+      z-index: 50;
+    }
+    #status-banner.error { border-color: var(--coral); color: #ffd4dc; }
+    #status-banner.hidden { display: none; }
+
+    /* Right-side collapsible Control Panel */
+    #control-panel {
+      position: fixed;
+      top: 56px;
+      right: 16px;
+      bottom: 66px;
+      width: var(--panel-w);
+      display: flex;
+      flex-direction: column;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-radius: 10px;
+      z-index: 13;
+      overflow: hidden;
+      transition: transform 0.18s ease, opacity 0.18s ease, bottom 0.16s ease;
+    }
+    body.debug-open #control-panel {
+      bottom: calc(var(--debug-h, 268px) + 56px);
+    }
+    body.panel-collapsed #control-panel {
+      transform: translateX(calc(100% + 24px));
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .cp-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 11px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.025);
+      flex: 0 0 auto;
+    }
+    .cp-head-title {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--amber);
+    }
+    .cp-close {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--ink-dim);
+      font-size: 15px;
+      line-height: 1;
+      width: 22px;
+      height: 22px;
+      cursor: pointer;
+      padding: 0;
+    }
+    .cp-close:hover { color: var(--ink); }
+
+    .cp-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .cp-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid rgba(148, 178, 214, 0.12);
+    }
+    .cp-section:last-child {
+      border-bottom: none;
+      padding-bottom: 2px;
+    }
+    .cp-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-dim);
+    }
+
+    .mode-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 4px;
+    }
+
+    .action-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px;
+    }
+    .action-grid .span-2 {
+      grid-column: span 2;
+    }
+
+    .cp-select {
+      width: 100%;
+      background: rgba(6, 10, 16, 0.72);
+      border: 1px solid var(--border);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      outline: none;
+    }
+    .cp-select:focus { border-color: var(--amber); }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: rgba(148, 178, 214, 0.06);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 11px;
+      font-weight: 500;
+      padding: 5px 9px;
+      border-radius: 7px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.13s, border-color 0.13s, color 0.13s;
+    }
+    .btn:hover { background: rgba(148, 178, 214, 0.14); border-color: rgba(148, 178, 214, 0.42); }
+    .btn.active {
+      background: rgba(255, 184, 77, 0.20);
+      border-color: var(--amber);
+      color: #fff2d6;
+    }
+    .btn.cyan.active {
+      background: rgba(56, 214, 245, 0.18);
+      border-color: var(--cyan);
+      color: #dffaff;
+    }
+    .btn.danger {
+      border-color: rgba(255, 93, 115, 0.45);
+      color: #ffc5cf;
+    }
+    .btn.danger:hover {
+      background: rgba(255, 93, 115, 0.18);
+      border-color: var(--coral);
+    }
+    .btn.danger.active {
+      background: rgba(255, 93, 115, 0.28);
+      border-color: var(--coral);
+      color: #fff;
+    }
+    .btn.compact {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      padding: 4px 6px;
+      border-radius: 6px;
+    }
+    .btn.chip {
+      font-family: var(--mono);
+      font-size: 10px;
+      padding: 4px 7px;
+      border-radius: 6px;
+    }
+
+    /* Live Sensor Mini-Grid */
+    .sensor-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px;
+    }
+    .sensor-cell {
+      padding: 4px 6px;
+      background: rgba(6, 10, 16, 0.54);
+      border: 1px solid rgba(148, 178, 214, 0.12);
+      border-radius: 5px;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .sensor-k {
+      font-size: 8px;
+      letter-spacing: 0.06em;
+      color: var(--ink-dim);
+      text-transform: uppercase;
+    }
+    .sensor-v {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .sensor-v.cyan { color: var(--cyan); }
+    .sensor-v.emerald { color: var(--emerald); }
+    .sensor-v.amber { color: var(--amber); }
+
+    /* Joint controls grouped by 5 collapsible limb groups */
+    #joints-container {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .joint-group,
+    .limb-group {
+      border: 1px solid rgba(148, 178, 214, 0.14);
+      background: rgba(6, 10, 16, 0.42);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .limb-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 7px;
+      background: rgba(148, 178, 214, 0.05);
+      border-bottom: 1px solid rgba(148, 178, 214, 0.10);
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+    .limb-hdr:hover {
+      background: rgba(148, 178, 214, 0.10);
+    }
+    .joint-group.collapsed .limb-hdr {
+      border-bottom: none;
+    }
+    .limb-hdr-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+    }
+    .limb-chev {
+      display: inline-block;
+      width: 10px;
+      font-family: var(--mono);
+      font-size: 9px;
+      color: var(--cyan);
+      text-align: center;
+      line-height: 1;
+      flex: 0 0 auto;
+    }
+    .limb-title {
+      font-family: var(--mono);
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .limb-count {
+      font-family: var(--mono);
+      font-size: 8px;
+      color: var(--ink-dim);
+      font-variant-numeric: tabular-nums;
+    }
+    .limb-pwr-btn {
+      appearance: none;
+      border: 1px solid rgba(91, 224, 157, 0.45);
+      background: rgba(91, 224, 157, 0.14);
+      color: #c8ffe4;
+      font-family: var(--mono);
+      font-size: 7.5px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+      cursor: pointer;
+      flex: 0 0 auto;
+    }
+    .limb-pwr-btn.is-off {
+      border-color: rgba(148, 178, 214, 0.24);
+      background: rgba(148, 178, 214, 0.06);
+      color: var(--ink-dim);
+    }
+
+    .joint-list,
+    .limb-joints {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 5px 6px;
+    }
+    .joint-group.collapsed .joint-list {
+      display: none;
+    }
+    .joint-row {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .joint-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 9px;
+    }
+    .joint-name-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .joint-name-wrap input[type="checkbox"] {
+      accent-color: var(--amber);
+      margin: 0;
+      width: 11px;
+      height: 11px;
+      cursor: pointer;
+    }
+    .joint-deg {
+      color: var(--cyan);
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+    }
+    .joint-slider {
+      width: 100%;
+      height: 12px;
+      margin: 0;
+      accent-color: var(--amber);
+      cursor: pointer;
+    }
+    .joint-torque-track {
+      width: 100%;
+      height: 2.5px;
+      background: rgba(148, 178, 214, 0.14);
+      overflow: hidden;
+      border-radius: 2px;
+    }
+    .joint-torque-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #f26110, var(--amber), var(--cyan));
+      transition: width 60ms linear;
+    }
+
+    /* Bottom HUD bar */
+    #hud-bar {
+      position: fixed;
+      left: 50%;
+      bottom: max(14px, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 7px 10px;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-radius: 12px;
+      z-index: 12;
+      max-width: calc(100vw - 24px);
+      transition: bottom 0.16s ease;
+    }
+    body.debug-open #hud-bar {
+      bottom: calc(var(--debug-h, 268px) + 10px);
+    }
+
+    .sep {
+      width: 1px;
+      height: 20px;
+      background: var(--border);
+    }
+    .speed-grp {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+    .speed-lbl {
+      font-family: var(--mono);
+      font-size: 9px;
+      letter-spacing: 0.06em;
+      color: var(--ink-dim);
+      padding: 0 3px;
+    }
+
+    /* Resizable Bottom Debug Shell (flat monospace stripe) */
+    #debug-shell {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: var(--debug-h, 268px);
+      min-height: 150px;
+      max-height: 76vh;
+      display: none;
+      flex-direction: column;
+      z-index: 20;
+      background: rgba(6, 9, 14, 0.97);
+      border-top: 1px solid rgba(255, 184, 77, 0.34);
+      font-family: var(--mono);
+    }
+    body.debug-open #debug-shell {
+      display: flex;
+    }
+    #debug-resizer {
+      height: 5px;
+      cursor: ns-resize;
+      background: transparent;
+      flex: 0 0 5px;
+    }
+    #debug-resizer:hover {
+      background: rgba(255, 184, 77, 0.42);
+    }
+    #debug-panel {
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    @media (max-width: 780px) {
+      #hint-pill { display: none; }
+      .brand-sub { display: none; }
+      .top-pill { display: none; }
+      #control-panel {
+        left: 10px;
+        right: 10px;
+        top: auto;
+        bottom: 62px;
+        width: auto;
+        max-height: 52dvh;
+      }
+      body.panel-collapsed #control-panel {
+        transform: translateY(calc(100% + 76px));
+      }
+      body.debug-open #control-panel {
+        bottom: calc(var(--debug-h, 268px) + 52px);
+        max-height: 40dvh;
+      }
+      #hud-bar { padding: 6px 8px; gap: 4px; }
+      .btn { padding: 5px 8px; font-size: 10.5px; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="robot-canvas"></canvas>
+
+  <header id="top-bar">
+    <div class="brand-block">
+      <a class="brand" href="/">
+        <img class="brand-logo" src="/logo.svg" alt="" width="22" height="22">
+        <span>cells</span>
+      </a>
+      <span class="brand-sub">3D Physics Robot</span>
+    </div>
+    <div id="top-right">
+      <div class="top-pill" aria-live="off">
+        <span>FPS <strong id="stat-fps">—</strong></span>
+        <span>MODE <strong id="stat-mode">Balance</strong></span>
+        <span>PWR <strong id="stat-power">0 W</strong></span>
+        <span>BATT <strong id="stat-batt">100%</strong></span>
+        <span>CONT <strong id="stat-contacts">0</strong></span>
+        <span>ENT <strong id="stat-entities">0</strong></span>
+      </div>
+      <button id="btn-audio" type="button" aria-pressed="true" title="Toggle robot audio (M)">
+        <svg class="ico-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+        <svg class="ico-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="hint-pill">Drag object to move/drop · Scroll while dragging adjusts depth · Alt+drag horizontal · Drag empty space to orbit · Right-drag pan · Shift+click poke · P pause · R reset cam · M audio · G debug</div>
+  <svg id="grab-overlay" class="hidden" aria-hidden="true">
+    <line id="grab-line" x1="0" y1="0" x2="0" y2="0" stroke="rgba(255, 184, 77, 0.92)" stroke-width="2" stroke-dasharray="6 4" stroke-linecap="round"/>
+    <circle id="grab-anchor-dot" cx="0" cy="0" r="4.5" fill="#38d6f5" stroke="#0c121b" stroke-width="1.5"/>
+    <circle id="grab-target-dot" cx="0" cy="0" r="5.5" fill="rgba(255, 184, 77, 0.25)" stroke="#ffb84d" stroke-width="1.8"/>
+  </svg>
+  <div id="inspect-reticle" class="hidden"><span class="ret-box"></span><span class="ret-lbl"></span></div>
+  <div id="status-banner" class="hidden"></div>
+
+  <aside id="control-panel" aria-label="Robot controls">
+    <div class="cp-head">
+      <span class="cp-head-title">Robot Controls</span>
+      <button id="btn-close-panel" class="cp-close" type="button" title="Collapse panel">×</button>
+    </div>
+    <div class="cp-scroll">
+      <section class="cp-section">
+        <div class="cp-label"><span>Mode</span><span id="cp-sim-time">0.0s</span></div>
+        <div class="mode-grid" id="mode-grid">
+          <button class="btn compact active" type="button" data-mode="0">Balance</button>
+          <button class="btn compact" type="button" data-mode="1">Walk</button>
+          <button class="btn compact" type="button" data-mode="2">Squat</button>
+          <button class="btn compact" type="button" data-mode="3">Wave</button>
+          <button class="btn compact" type="button" data-mode="4">Manual</button>
+          <button class="btn compact danger" type="button" data-mode="5">Ragdoll</button>
+        </div>
+      </section>
+
+      <section class="cp-section">
+        <label class="cp-label" for="gravity-select"><span>Gravity</span><span id="cp-gravity-val">-9.81 m/s²</span></label>
+        <select id="gravity-select" class="cp-select">
+          <option value="-9.81" selected>Earth (-9.81 m/s²)</option>
+          <option value="-1.62">Moon (-1.62 m/s²)</option>
+          <option value="-3.72">Mars (-3.72 m/s²)</option>
+          <option value="0.0">Zero-G (0.0 m/s²)</option>
+          <option value="-19.6">Heavy (-19.6 m/s²)</option>
+        </select>
+      </section>
+
+      <section class="cp-section">
+        <div class="cp-label"><span>Actions</span></div>
+        <div class="action-grid">
+          <button id="btn-gyro" class="btn compact cyan active" type="button">Gyro: ON</button>
+          <button id="btn-push" class="btn compact" type="button">Push</button>
+          <button id="btn-drop-crate" class="btn compact" type="button">Drop Crate</button>
+          <button id="btn-drop-ball" class="btn compact" type="button">Drop Ball</button>
+          <button id="btn-reset-sim" class="btn compact danger span-2" type="button">Reset Robot</button>
+        </div>
+      </section>
+
+      <section class="cp-section">
+        <div class="cp-label"><span>Sensors</span><span id="cp-upright-badge">100%</span></div>
+        <div class="sensor-grid">
+          <div class="sensor-cell">
+            <span class="sensor-k">IMU Pitch</span>
+            <span id="sens-pitch" class="sensor-v">0.0°</span>
+          </div>
+          <div class="sensor-cell">
+            <span class="sensor-k">IMU Roll</span>
+            <span id="sens-roll" class="sensor-v">0.0°</span>
+          </div>
+          <div class="sensor-cell">
+            <span class="sensor-k">LiDAR F</span>
+            <span id="sens-lidar-f" class="sensor-v cyan">—</span>
+          </div>
+          <div class="sensor-cell">
+            <span class="sensor-k">LiDAR L / R</span>
+            <span id="sens-lidar-lr" class="sensor-v cyan">— / —</span>
+          </div>
+          <div class="sensor-cell">
+            <span class="sensor-k">Foot L Imp</span>
+            <span id="sens-foot-l" class="sensor-v amber">0.0 N·s</span>
+          </div>
+          <div class="sensor-cell">
+            <span class="sensor-k">Foot R Imp</span>
+            <span id="sens-foot-r" class="sensor-v amber">0.0 N·s</span>
+          </div>
+          <div class="sensor-cell">
+            <span class="sensor-k">Upright</span>
+            <span id="sens-upright" class="sensor-v emerald">100%</span>
+          </div>
+          <div class="sensor-cell">
+            <span class="sensor-k">Peak Torque</span>
+            <span id="sens-torque" class="sensor-v amber">0%</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="cp-section">
+        <div class="cp-label"><span>Joints (22)</span><span>Drag to override</span></div>
+        <div id="joints-container"></div>
+      </section>
+    </div>
+  </aside>
+
+  <div id="hud-bar">
+    <button id="btn-reset-cam" class="btn" type="button" title="Reset camera view (R)">Reset Cam</button>
+    <button id="btn-pause" class="btn" type="button" title="Pause / Resume simulation (P)">Pause</button>
+    <span class="sep"></span>
+    <div class="speed-grp" role="group" aria-label="Simulation speed">
+      <span class="speed-lbl">SPD</span>
+      <button class="btn chip" type="button" data-speed="0.25">0.25x</button>
+      <button class="btn chip" type="button" data-speed="0.5">0.5x</button>
+      <button class="btn chip active" type="button" data-speed="1">1x</button>
+      <button class="btn chip" type="button" data-speed="2">2x</button>
+    </div>
+    <span class="sep"></span>
+    <button id="btn-panel" class="btn active" type="button" title="Toggle control panel">Panel</button>
+    <button id="btn-debug" class="btn" type="button" title="Toggle ECS & PlasmaScript debug panel (G)">Debug</button>
+  </div>
+
+  <div id="debug-shell">
+    <div id="debug-resizer" title="Drag to resize"></div>
+    <div id="debug-panel"></div>
+  </div>
+
+  <script type="module" src="/robot_app.js"></script>
+</body>
+</html>

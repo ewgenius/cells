@@ -1,0 +1,302 @@
+namespace cells.physics
+
+priv fn assert_near(actual: f32, expected: f32, tol: f32) {
+    assert std.f32.is_finite(actual)
+    assert abs_f32(actual - expected) <= tol
+}
+
+priv fn world_anchor(w: cells.World, pc: Components, e: cells.EntityId, local_anchor: Vec3) -> Vec3 fails { cells.Error } {
+    let tr = w.get_floats(e, pc.c_transform)?
+    let pos = Vec3.new(tr[0], tr[1], tr[2])
+    let rot = Quat.norm(Quat.new(tr[3], tr[4], tr[5], tr[6]))
+    Vec3.add(pos, Quat.rotate(rot, local_anchor))
+}
+
+test "physics: free-fall matches analytical trajectory" {
+    let w = cells.World.new()
+    let pc = Components.register(mut w)?
+    let y0 = 10.0f32
+    let e = spawn_rigid_body(mut w, pc, RigidBodySpec {
+        pos: Vec3.new(0.0f32, y0, 0.0f32),
+        mass: 1.0f32,
+        shape_kind: SHAPE_SPHERE,
+        half_extents: Vec3.new(0.25f32, 0.25f32, 0.25f32),
+        lin_damp: 0.0f32,
+        ang_damp: 0.0f32,
+    })?
+    let cfg = Config.default()
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..60u32 {
+        let _ = step_physics(mut w, pc, cfg, dt)?
+    }
+    let t = 1.0f32
+    let expected_y = y0 - 0.5f32 * 9.81f32 * t * t
+    let actual_y = w.get_float_lane(e, pc.c_transform, 1u64)?
+    assert_near(actual_y, expected_y, 0.05f32)
+}
+
+test "physics: box rests cleanly on floor with contact flag" {
+    let w = cells.World.new()
+    let pc = Components.register(mut w)?
+    let e = spawn_rigid_body(mut w, pc, RigidBodySpec {
+        pos: Vec3.new(0.0f32, 1.5f32, 0.0f32),
+        mass: 2.0f32,
+        shape_kind: SHAPE_BOX,
+        half_extents: Vec3.new(0.5f32, 0.5f32, 0.5f32),
+        friction: 0.8f32,
+        restitution: 0.0f32,
+    })?
+    let cfg = Config.default()
+    let dt = 1.0f32 / 60.0f32
+    let last_stats = StepStats {
+        active_contacts: 0u32,
+        max_impulse: 0.0f32,
+        body_count: 0u32,
+        joint_count: 0u32,
+    }
+    for _ in 0..120u32 {
+        last_stats = step_physics(mut w, pc, cfg, dt)?
+    }
+    let tr = w.get_floats(e, pc.c_transform)?
+    let ct = w.get_floats(e, pc.c_contact)?
+    assert last_stats.active_contacts >= 1u32
+    assert ct[0] == 1.0f32
+    assert_near(tr[1], 0.5f32, 0.05f32)
+    assert std.f32.is_finite(tr[0]) && std.f32.is_finite(tr[2]) && std.f32.is_finite(tr[6])
+}
+
+test "physics: hinge joint locks anchors and enforces angle limits" {
+    let w = cells.World.new()
+    let pc = Components.register(mut w)?
+    let anchor = spawn_rigid_body(mut w, pc, RigidBodySpec {
+        pos: Vec3.new(0.0f32, 3.0f32, 0.0f32),
+        body_kind: BODY_STATIC,
+        mass: 0.0f32,
+        half_extents: Vec3.new(0.2f32, 0.2f32, 0.2f32),
+    })?
+    let arm = spawn_rigid_body(mut w, pc, RigidBodySpec {
+        pos: Vec3.new(0.5f32, 3.0f32, 0.0f32),
+        body_kind: BODY_DYNAMIC,
+        mass: 1.0f32,
+        half_extents: Vec3.new(0.5f32, 0.1f32, 0.1f32),
+        lin_damp: 0.05f32,
+        ang_damp: 0.05f32,
+    })?
+    let anchor_a = Vec3.zero()
+    let anchor_b = Vec3.new(-0.5f32, 0.0f32, 0.0f32)
+    let je = spawn_hinge_joint(
+        mut w,
+        pc,
+        anchor,
+        arm,
+        anchor_a,
+        anchor_b,
+        Vec3.new(0.0f32, 0.0f32, 1.0f32),
+        HingeMotorSpec {
+            target_angle: 0.0f32,
+            min_angle: -0.5f32,
+            max_angle: 0.5f32,
+            stiffness_kp: 0.0f32,
+            damping_kd: 0.0f32,
+            max_torque: 0.0f32,
+        },
+    )?
+    let (linked_a, linked_b) = read_joint_links(w, pc, je)?
+    assert linked_a == anchor
+    assert linked_b == arm
+
+    let cfg = Config.default()
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..90u32 {
+        let _ = step_physics(mut w, pc, cfg, dt)?
+    }
+    let pa = world_anchor(w, pc, anchor, anchor_a)?
+    let pb = world_anchor(w, pc, arm, anchor_b)?
+    let drift = Vec3.len(Vec3.sub(pb, pa))
+    assert drift < 0.02f32
+    let jm = w.get_floats(je, pc.c_joint_motor)?
+    let cur_angle = jm[6]
+    assert std.f32.is_finite(cur_angle)
+    assert cur_angle >= -0.55f32 && cur_angle <= 0.55f32
+}
+
+test "physics: motorized hinge tracks target angle with nonzero torque" {
+    let w = cells.World.new()
+    let pc = Components.register(mut w)?
+    let base = spawn_rigid_body(mut w, pc, RigidBodySpec {
+        pos: Vec3.new(0.0f32, 3.0f32, 0.0f32),
+        body_kind: BODY_STATIC,
+        mass: 0.0f32,
+        half_extents: Vec3.new(0.2f32, 0.2f32, 0.2f32),
+    })?
+    let link = spawn_rigid_body(mut w, pc, RigidBodySpec {
+        pos: Vec3.new(0.5f32, 3.0f32, 0.0f32),
+        body_kind: BODY_DYNAMIC,
+        mass: 1.0f32,
+        half_extents: Vec3.new(0.5f32, 0.1f32, 0.1f32),
+        gravity_scale: 0.0f32,
+        lin_damp: 0.05f32,
+        ang_damp: 0.1f32,
+    })?
+    let target = 0.8f32
+    let je = spawn_hinge_joint(
+        mut w,
+        pc,
+        base,
+        link,
+        Vec3.zero(),
+        Vec3.new(-0.5f32, 0.0f32, 0.0f32),
+        Vec3.new(0.0f32, 0.0f32, 1.0f32),
+        HingeMotorSpec {
+            target_angle: target,
+            min_angle: -2.0f32,
+            max_angle: 2.0f32,
+            stiffness_kp: 25.0f32,
+            damping_kd: 5.0f32,
+            max_torque: 50.0f32,
+        },
+    )?
+    let cfg = Config.default()
+    let dt = 1.0f32 / 60.0f32
+    let _ = step_physics(mut w, pc, cfg, dt)?
+    let jm_early = w.get_floats(je, pc.c_joint_motor)?
+    assert abs_f32(jm_early[7]) > 0.01f32
+
+    for _ in 0..120u32 {
+        let _ = step_physics(mut w, pc, cfg, dt)?
+    }
+    let jm_final = w.get_floats(je, pc.c_joint_motor)?
+    assert_near(jm_final[6], target, 0.12f32)
+}
+
+test "physics: dynamic collision transfers momentum and static platform supports body" {
+    let w = cells.World.new()
+    let pc = Components.register(mut w)?
+    let sph = spawn_rigid_body(mut w, pc, RigidBodySpec {
+        pos: Vec3.new(-1.5f32, 2.0f32, 0.0f32),
+        mass: 1.0f32,
+        shape_kind: SHAPE_SPHERE,
+        half_extents: Vec3.new(0.4f32, 0.4f32, 0.4f32),
+        gravity_scale: 0.0f32,
+        friction: 0.0f32,
+        restitution: 0.8f32,
+        lin_damp: 0.0f32,
+        ang_damp: 0.0f32,
+    })?
+    let crate_b = spawn_rigid_body(mut w, pc, RigidBodySpec {
+        pos: Vec3.new(0.0f32, 2.0f32, 0.0f32),
+        mass: 1.0f32,
+        shape_kind: SHAPE_BOX,
+        half_extents: Vec3.new(0.5f32, 0.5f32, 0.5f32),
+        gravity_scale: 0.0f32,
+        friction: 0.0f32,
+        restitution: 0.8f32,
+        lin_damp: 0.0f32,
+        ang_damp: 0.0f32,
+    })?
+    apply_impulse(mut w, pc, sph, Vec3.new(6.0f32, 0.0f32, 0.0f32))?
+
+    let platform = spawn_rigid_body(mut w, pc, RigidBodySpec {
+        pos: Vec3.new(10.0f32, 1.0f32, 0.0f32),
+        body_kind: BODY_STATIC,
+        mass: 0.0f32,
+        shape_kind: SHAPE_BOX,
+        half_extents: Vec3.new(2.0f32, 0.5f32, 2.0f32),
+    })?
+    let walker = spawn_rigid_body(mut w, pc, RigidBodySpec {
+        pos: Vec3.new(10.0f32, 2.5f32, 0.0f32),
+        mass: 1.0f32,
+        shape_kind: SHAPE_BOX,
+        half_extents: Vec3.new(0.5f32, 0.5f32, 0.5f32),
+        restitution: 0.0f32,
+    })?
+
+    let cfg = Config.default()
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..90u32 {
+        let _ = step_physics(mut w, pc, cfg, dt)?
+    }
+    let _ = platform
+    let crate_vx = w.get_float_lane(crate_b, pc.c_velocity, 0u64)?
+    let crate_x = w.get_float_lane(crate_b, pc.c_transform, 0u64)?
+    assert crate_vx > 0.5f32
+    assert crate_x > 0.2f32
+
+    let walker_y = w.get_float_lane(walker, pc.c_transform, 1u64)?
+    let walker_ct = w.get_floats(walker, pc.c_contact)?
+    assert walker_ct[0] == 1.0f32
+    assert_near(walker_y, 2.0f32, 0.08f32)
+}
+
+test "physics: raycast hits box obstacle and floor" {
+    let w = cells.World.new()
+    let pc = Components.register(mut w)?
+    let box_e = spawn_rigid_body(mut w, pc, RigidBodySpec {
+        pos: Vec3.new(5.0f32, 1.0f32, 0.0f32),
+        body_kind: BODY_STATIC,
+        mass: 0.0f32,
+        shape_kind: SHAPE_BOX,
+        half_extents: Vec3.new(1.0f32, 1.0f32, 1.0f32),
+    })?
+    let d_box = raycast_bodies(
+        w,
+        pc,
+        Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        20.0f32,
+        cells.EntityId.null(),
+    )
+    assert_near(d_box, 4.0f32, 0.001f32)
+
+    let d_ignored = raycast_bodies(
+        w,
+        pc,
+        Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        20.0f32,
+        box_e,
+    )
+    assert_near(d_ignored, 20.0f32, 0.001f32)
+
+    let d_floor = raycast_bodies(
+        w,
+        pc,
+        Vec3.new(0.0f32, 3.0f32, 0.0f32),
+        Vec3.new(0.0f32, -1.0f32, 0.0f32),
+        20.0f32,
+        cells.EntityId.null(),
+    )
+    assert_near(d_floor, 3.0f32, 0.001f32)
+}
+
+test "physics: identical steps yield bit-identical transforms" {
+    let w1 = cells.World.new()
+    let pc1 = Components.register(mut w1)?
+    let b1 = spawn_rigid_body(mut w1, pc1, RigidBodySpec {
+        pos: Vec3.new(0.2f32, 4.0f32, -0.3f32),
+        rot: Quat.from_axis_angle(Vec3.new(0.0f32, 1.0f32, 0.2f32), 0.4f32),
+        mass: 1.5f32,
+    })?
+    add_force(mut w1, pc1, b1, Vec3.new(3.0f32, 0.0f32, -1.5f32))?
+
+    let w2 = cells.World.new()
+    let pc2 = Components.register(mut w2)?
+    let b2 = spawn_rigid_body(mut w2, pc2, RigidBodySpec {
+        pos: Vec3.new(0.2f32, 4.0f32, -0.3f32),
+        rot: Quat.from_axis_angle(Vec3.new(0.0f32, 1.0f32, 0.2f32), 0.4f32),
+        mass: 1.5f32,
+    })?
+    add_force(mut w2, pc2, b2, Vec3.new(3.0f32, 0.0f32, -1.5f32))?
+
+    let cfg = Config.default()
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..45u32 {
+        let _ = step_physics(mut w1, pc1, cfg, dt)?
+        let _ = step_physics(mut w2, pc2, cfg, dt)?
+    }
+    let t1 = w1.get_floats(b1, pc1.c_transform)?
+    let t2 = w2.get_floats(b2, pc2.c_transform)?
+    for i in 0..8u64 {
+        assert std.f32.to_bits(t1[i]) == std.f32.to_bits(t2[i])
+    }
+}

@@ -1,0 +1,209 @@
+namespace examples.robot
+
+priv fn assert_all_finite(vals: [f32]) {
+    for v in vals {
+        assert std.f32.is_finite(v)
+    }
+}
+
+test "robot: stands stably upright for 300 ticks in balance mode with finite state" {
+    let sim = RobotSim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..300u32 {
+        sim.step(dt)?
+    }
+    let planes = RobotPlanes.new()
+    sim.pack_planes(mut planes)?
+    assert sim.body_count() == 28u32
+    assert sim.joint_count() == 22u32
+    assert sim.sensor_count() == 5u32
+    assert sim.module_count() == 6u32
+    assert planes.bodies.len() == 28u64 * BODY_STRIDE
+    assert planes.joints.len() == 22u64 * JOINT_STRIDE
+    assert planes.sensors.len() == 5u64 * SENSOR_STRIDE
+    assert planes.modules.len() == 6u64 * MODULE_STRIDE
+    assert planes.telemetry.len() == TELEMETRY_LEN
+    assert_all_finite(planes.bodies.view_of())
+    assert_all_finite(planes.joints.view_of())
+    assert_all_finite(planes.sensors.view_of())
+    assert_all_finite(planes.modules.view_of())
+    assert_all_finite(planes.telemetry.view_of())
+    assert sim.pelvis_height() > 0.65f32
+    assert sim.upright() > 0.85f32
+}
+
+test "robot: manual mode motorized joint tracks target angle" {
+    let sim = RobotSim.new(DEFAULT_SEED)?
+    sim.set_mode(MODE_MANUAL)
+    let target_roll = -0.95f32
+    let target_grip = 1.25f32
+    // Joint 10 is r_shoulder_roll [-135..15 deg]; joint 13 is r_hand_grip [-10..85 deg].
+    sim.set_joint(10u32, target_roll, true, 48.0f32, 42.0f32)
+    sim.set_joint(13u32, target_grip, true, 2.4f32, 4.0f32)
+    let planes = RobotPlanes.new()
+    sim.pack_planes(mut planes)?
+    let start_roll = planes.joints[10u64 * JOINT_STRIDE + 6u64]
+    let start_grip = planes.joints[13u64 * JOINT_STRIDE + 6u64]
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..90u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    let end_roll = planes.joints[10u64 * JOINT_STRIDE + 6u64]
+    let end_grip = planes.joints[13u64 * JOINT_STRIDE + 6u64]
+    assert std.f32.is_finite(end_roll)
+    assert std.f32.is_finite(end_grip)
+    assert abs_f32(end_roll - target_roll) < abs_f32(start_roll - target_roll)
+    assert end_roll < -0.5f32
+    assert abs_f32(end_grip - target_grip) < abs_f32(start_grip - target_grip)
+    assert end_grip > 0.9f32
+}
+
+test "robot: ragdoll mode collapses pelvis under gravity" {
+    let sim = RobotSim.new(DEFAULT_SEED)?
+    let start_y = sim.pelvis_height()
+    sim.set_mode(MODE_RAGDOLL)
+    sim.set_gyro(false)
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..180u32 {
+        sim.step(dt)?
+    }
+    let end_y = sim.pelvis_height()
+    assert std.f32.is_finite(end_y)
+    assert end_y < start_y - 0.3f32
+}
+
+test "robot: drop_crate and drop_ball spawn dynamic props and settle cleanly" {
+    let sim = RobotSim.new(DEFAULT_SEED)?
+    let planes = RobotPlanes.new()
+    sim.pack_planes(mut planes)?
+    let initial_bodies = sim.body_count()
+    let initial_props = planes.telemetry[11]
+    sim.drop_crate()?
+    sim.drop_ball()?
+    sim.pack_planes(mut planes)?
+    assert sim.body_count() == initial_bodies + 2u32
+    assert planes.telemetry[11] == initial_props + 2.0f32
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..120u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    assert_all_finite(planes.bodies.view_of())
+    assert_all_finite(planes.telemetry.view_of())
+}
+
+test "robot: head lidar raycasts return valid finite distances" {
+    let sim = RobotSim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..30u32 {
+        sim.step(dt)?
+    }
+    let planes = RobotPlanes.new()
+    sim.pack_planes(mut planes)?
+    let front = planes.telemetry[16]
+    let left = planes.telemetry[17]
+    let right = planes.telemetry[18]
+    assert std.f32.is_finite(front) && front > 0.0f32 && front <= 12.0f32
+    assert std.f32.is_finite(left) && left > 0.0f32 && left <= 12.0f32
+    assert std.f32.is_finite(right) && right > 0.0f32 && right <= 12.0f32
+}
+
+test "robot: plasmascript slots run cleanly without errors" {
+    let sim = RobotSim.new(DEFAULT_SEED)?
+    assert sim.script_count() == 3u32
+    assert sim.script_set_enabled(2u32, true)
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..200u32 {
+        sim.step(dt)?
+    }
+    for i in 0..sim.script_count() {
+        assert sim.script_read_error(i).is_empty()
+    }
+    assert sim.script_runs(0u32) >= 1u64
+    assert sim.script_runs(1u32) >= 1u64
+    assert sim.script_runs(2u32) >= 1u64
+}
+
+test "robot: ecs inspect ABI round-trip and despawn protection" {
+    let h = robot_init(DEFAULT_SEED)
+    assert h != 0u64
+    assert robot_body_count(h) == 28u32
+    assert robot_joint_count(h) == 22u32
+    assert robot_sensor_count(h) == 5u32
+    assert robot_module_count(h) == 6u32
+    assert robot_step(h, 1.0f32 / 60.0f32) >= 1u32
+
+    let empty_u8: [u8; 0] = []
+    assert robot_ecs_summary(h, mut empty_u8) > 0u32
+    assert robot_ecs_archetype(h, 1u32, 0u32, 16u32, mut empty_u8) > 0u32
+    assert robot_ecs_entity(h, 0u64, mut empty_u8) > 0u32
+    assert robot_script_count(h) == 3u32
+    assert robot_script_get_name(h, 0u32, mut empty_u8) > 0u32
+    assert robot_script_get_source(h, 0u32, mut empty_u8) > 0u32
+    assert robot_script_read_status(h, mut empty_u8) > 0u32
+
+    // Protect robot core links/joints/modules/sensors/platform; allow dynamic prop despawn.
+    let sim = RobotSim.new(DEFAULT_SEED)?
+    let planes = RobotPlanes.new()
+    sim.pack_planes(mut planes)?
+    let pelvis_raw = planes.bodies[15].to_u64()
+    // Body 24 is the first dynamic crate (0..22 robot links, 23 platform, 24..27 props).
+    let prop_raw = planes.bodies[24u64 * BODY_STRIDE + 15u64].to_u64()
+    assert !sim.can_inspect_despawn(pelvis_raw)
+    assert sim.can_inspect_despawn(prop_raw)
+    assert robot_ecs_despawn(h, pelvis_raw) == 0u32
+    assert robot_ecs_despawn(h, prop_raw) == 1u32
+    assert robot_body_count(h) == 27u32
+
+    // Verify float read buffer contract.
+    let tel: [f32; 24] = [0.0f32; 24]
+    assert robot_read_telemetry(h, mut tel) == 24u32
+    assert_all_finite(tel)
+
+    robot_destroy(h)
+}
+
+test "robot: loses balance and falls to floor when pushed hard" {
+    let sim = RobotSim.new(DEFAULT_SEED)?
+    sim.push(0.0f32, 0.0f32, -160.0f32)?
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..180u32 {
+        sim.step(dt)?
+    }
+    let planes = RobotPlanes.new()
+    sim.pack_planes(mut planes)?
+    assert_all_finite(planes.bodies.view_of())
+    assert_all_finite(planes.telemetry.view_of())
+    assert sim.pelvis_height() < 0.45f32
+    assert sim.upright() < 0.70f32
+}
+
+test "robot: mouse grab lifts crate and drops it back to floor" {
+    let sim = RobotSim.new(DEFAULT_SEED)?
+    let planes = RobotPlanes.new()
+    sim.pack_planes(mut planes)?
+    let crate_off = 24u64 * BODY_STRIDE
+    let crate_x = planes.bodies[crate_off]
+    let crate_y0 = planes.bodies[crate_off + 1u64]
+    let crate_z = planes.bodies[crate_off + 2u64]
+    let crate_ent = planes.bodies[crate_off + 15u64].to_u32()
+
+    sim.grab_start(crate_ent, 0.0f32, 0.0f32, 0.0f32, crate_x, crate_y0, crate_z)
+    sim.grab_move(crate_x, 2.2f32, crate_z)
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..90u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    assert_all_finite(planes.bodies.view_of())
+    assert planes.bodies[crate_off + 1u64] > 1.2f32
+
+    sim.grab_end()
+    for _ in 0..120u32 {
+        sim.step(dt)?
+    }
+    sim.pack_planes(mut planes)?
+    assert_all_finite(planes.bodies.view_of())
+    assert planes.bodies[crate_off + 1u64] < 0.45f32
+}

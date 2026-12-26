@@ -1,0 +1,32 @@
+namespace examples.robot
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$msg\n") catch {
+        err => {
+            std.sys.Stdio.eprintln("write_out failed: ${std.text.show(err)}")
+        },
+    }
+}
+
+priv fn run_headless() -> u8 needs { std.sys.Stdio } fails { cells.Error } {
+    let sim = RobotSim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..120u32 {
+        sim.step(dt)?
+    }
+    let planes = RobotPlanes.new()
+    sim.pack_planes(mut planes)?
+    write_line("cells Robot Lab ECS (abi=$ABI_VERSION, entities=${sim.w.live_count()}, bodies=${sim.body_count()}, joints=${sim.joint_count()}, sensors=${sim.sensor_count()}, modules=${sim.module_count()}, pelvis_y=${sim.pelvis_height()}, upright=${sim.upright()})")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_headless() catch {
+            err => {
+                std.sys.Stdio.eprintln("robot error: ${std.text.show(err)}")
+                1u8
+            },
+        }
+    }
+}

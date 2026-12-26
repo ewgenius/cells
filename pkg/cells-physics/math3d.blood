@@ -1,0 +1,271 @@
+namespace cells.physics
+
+pub const PI: f32 = 3.1415927f32
+pub const TWO_PI: f32 = 6.2831853f32
+
+/// Returns `v` when finite, or `fallback` for NaN/infinity.
+pub fn finite_or(v: f32, fallback: f32) -> f32 {
+    if (std.f32.is_finite(v)) { v } else { fallback }
+}
+
+/// Absolute value of an `f32`.
+pub fn abs_f32(v: f32) -> f32 {
+    std.f32.abs(v)
+}
+
+/// Minimum of two `f32` values (propagating the non-NaN branch on `a`).
+pub fn min_f32(a: f32, b: f32) -> f32 {
+    if (a < b) { a } else { b }
+}
+
+/// Maximum of two `f32` values (propagating the non-NaN branch on `a`).
+pub fn max_f32(a: f32, b: f32) -> f32 {
+    if (a > b) { a } else { b }
+}
+
+/// Clamps `v` into `[lo, hi]`, returning `lo` for non-finite values.
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if (!std.f32.is_finite(v)) {
+        return lo
+    }
+    if (v < lo) { lo } else if (v > hi) { hi } else { v }
+}
+
+/// Wraps an angle in radians into `[-PI, PI]`.
+pub fn wrap_angle(angle: f32) -> f32 {
+    let a = finite_or(angle, 0.0f32)
+    while (a > PI) {
+        a -= TWO_PI
+    }
+    while (a < -PI) {
+        a += TWO_PI
+    }
+    a
+}
+
+/// 3D float vector.
+@derive(Copy, Show)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn Vec3.zero() -> Vec3 {
+    Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.scale(v: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+pub fn Vec3.neg(v: Vec3) -> Vec3 {
+    Vec3 { x: -v.x, y: -v.y, z: -v.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3.len_sq(v: Vec3) -> f32 {
+    Vec3.dot(v, v)
+}
+
+pub fn Vec3.len(v: Vec3) -> f32 {
+    std.f32.sqrt(max_f32(0.0f32, Vec3.len_sq(v)))
+}
+
+pub fn Vec3.norm(v: Vec3) -> Vec3 {
+    let lsq = Vec3.len_sq(v)
+    if (lsq <= 1.0e-12f32 || !std.f32.is_finite(lsq)) {
+        return Vec3.zero()
+    }
+    let inv = 1.0f32 / std.f32.sqrt(lsq)
+    Vec3.scale(v, inv)
+}
+
+pub fn Vec3.clamp_len(v: Vec3, max_len: f32) -> Vec3 {
+    if (max_len <= 0.0f32) {
+        return Vec3.zero()
+    }
+    let lsq = Vec3.len_sq(v)
+    if (!std.f32.is_finite(lsq)) {
+        return Vec3.zero()
+    }
+    if (lsq > max_len * max_len) {
+        let s = max_len / std.f32.sqrt(lsq)
+        Vec3.scale(v, s)
+    } else {
+        v
+    }
+}
+
+pub fn Vec3.finite_or(v: Vec3, fallback: Vec3) -> Vec3 {
+    Vec3 {
+        x: finite_or(v.x, fallback.x),
+        y: finite_or(v.y, fallback.y),
+        z: finite_or(v.z, fallback.z),
+    }
+}
+
+/// Unit quaternion `(x, y, z, w)` representing a 3D rotation.
+@derive(Copy, Show)
+pub struct Quat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+pub fn Quat.identity() -> Quat {
+    Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+}
+
+pub fn Quat.new(x: f32, y: f32, z: f32, w: f32) -> Quat {
+    Quat { x, y, z, w }
+}
+
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+pub fn Quat.conj(q: Quat) -> Quat {
+    Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+pub fn Quat.norm(q: Quat) -> Quat {
+    let lsq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if (lsq <= 1.0e-12f32 || !std.f32.is_finite(lsq)) {
+        return Quat.identity()
+    }
+    let inv = 1.0f32 / std.f32.sqrt(lsq)
+    Quat {
+        x: q.x * inv,
+        y: q.y * inv,
+        z: q.z * inv,
+        w: q.w * inv,
+    }
+}
+
+pub fn Quat.rotate(q: Quat, v: Vec3) -> Vec3 {
+    let qv = Vec3.new(q.x, q.y, q.z)
+    let t = Vec3.scale(Vec3.cross(qv, v), 2.0f32)
+    Vec3.add(v, Vec3.add(Vec3.scale(t, q.w), Vec3.cross(qv, t)))
+}
+
+pub fn Quat.from_axis_angle(axis: Vec3, angle: f32) -> Quat {
+    let n = Vec3.norm(axis)
+    if (Vec3.len_sq(n) <= 1.0e-12f32 || !std.f32.is_finite(angle)) {
+        return Quat.identity()
+    }
+    let half = angle * 0.5f32
+    let s = std.f32.sin(half)
+    let c = std.f32.cos(half)
+    Quat.norm(Quat { x: n.x * s, y: n.y * s, z: n.z * s, w: c })
+}
+
+/// Integrates world-space angular velocity `omega` over `dt` onto orientation `q`.
+pub fn Quat.integrate_ang_vel(q: Quat, omega: Vec3, dt: f32) -> Quat {
+    let half_dt = 0.5f32 * dt
+    let dq = Quat.mul(Quat.new(omega.x, omega.y, omega.z, 0.0f32), q)
+    Quat.norm(Quat {
+        x: q.x + dq.x * half_dt,
+        y: q.y + dq.y * half_dt,
+        z: q.z + dq.z * half_dt,
+        w: q.w + dq.w * half_dt,
+    })
+}
+
+/// Applies a world-space small-or-finite rotation vector `dtheta` to `q`.
+pub fn apply_quat_delta(q: Quat, dtheta: Vec3) -> Quat {
+    let angle = Vec3.len(dtheta)
+    if (angle <= 1.0e-9f32 || !std.f32.is_finite(angle)) {
+        return q
+    }
+    let dq = Quat.from_axis_angle(Vec3.scale(dtheta, 1.0f32 / angle), angle)
+    Quat.norm(Quat.mul(dq, q))
+}
+
+/// Extracts world-space angular velocity rotating `prev_q` into `cur_q` over `dt`.
+pub fn quat_to_omega(cur_q: Quat, prev_q: Quat, dt: f32) -> Vec3 {
+    if (dt <= 1.0e-9f32) {
+        return Vec3.zero()
+    }
+    let dq = Quat.mul(cur_q, Quat.conj(prev_q))
+    let sign = if (dq.w < 0.0f32) { -1.0f32 } else { 1.0f32 }
+    let s = 2.0f32 * sign / dt
+    Vec3.finite_or(Vec3.new(dq.x * s, dq.y * s, dq.z * s), Vec3.zero())
+}
+
+/// Computes the signed hinge angle in radians from parent frame `qa` to child frame `qb`
+/// about `local_axis`, using `atan2` on the projected relative quaternion so it stays
+/// smooth and double-cover invariant across `±PI`.
+pub fn signed_hinge_angle(qa: Quat, qb: Quat, local_axis: Vec3) -> f32 {
+    let axis = Vec3.norm(local_axis)
+    if (Vec3.len_sq(axis) <= 1.0e-12f32) {
+        return 0.0f32
+    }
+    let q_rel = Quat.norm(Quat.mul(Quat.conj(qa), qb))
+    let sin_half = Vec3.dot(Vec3.new(q_rel.x, q_rel.y, q_rel.z), axis)
+    let cos_half = q_rel.w
+    if (cos_half < 0.0f32) {
+        sin_half = -sin_half
+        cos_half = -cos_half
+    }
+    finite_or(2.0f32 * std.f32.atan2(sin_half, cos_half), 0.0f32)
+}
+
+/// Diagonal inverse inertia `(1/Ixx, 1/Iyy, 1/Izz)` for a solid box with half-extents `(hx, hy, hz)`.
+/// Full extents are `(2*hx, 2*hy, 2*hz)`, so `Ixx = m * (hy^2 + hz^2) / 3.0`.
+pub fn box_inv_inertia(mass: f32, hx: f32, hy: f32, hz: f32) -> Vec3 {
+    if (mass <= 0.0f32 || !std.f32.is_finite(mass)) {
+        return Vec3.zero()
+    }
+    let ax = max_f32(abs_f32(hx), 1.0e-4f32)
+    let ay = max_f32(abs_f32(hy), 1.0e-4f32)
+    let az = max_f32(abs_f32(hz), 1.0e-4f32)
+    let ixx = mass * (ay * ay + az * az) / 3.0f32
+    let iyy = mass * (ax * ax + az * az) / 3.0f32
+    let izz = mass * (ax * ax + ay * ay) / 3.0f32
+    Vec3 {
+        x: if (ixx > 1.0e-9f32) { 1.0f32 / ixx } else { 0.0f32 },
+        y: if (iyy > 1.0e-9f32) { 1.0f32 / iyy } else { 0.0f32 },
+        z: if (izz > 1.0e-9f32) { 1.0f32 / izz } else { 0.0f32 },
+    }
+}
+
+/// Applies the world-space inverse inertia tensor `R * diag(inv_i_local) * R^T * v`.
+pub fn apply_inv_inertia_world(q: Quat, inv_i_local: Vec3, v: Vec3) -> Vec3 {
+    let local = Quat.rotate(Quat.conj(q), v)
+    let scaled = Vec3 {
+        x: local.x * inv_i_local.x,
+        y: local.y * inv_i_local.y,
+        z: local.z * inv_i_local.z,
+    }
+    Quat.rotate(q, scaled)
+}

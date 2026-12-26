@@ -1,0 +1,2375 @@
+namespace examples.robot
+
+pub const ABI_VERSION: u32 = 1u32
+pub const BODY_STRIDE: u64 = 16u64
+pub const JOINT_STRIDE: u64 = 12u64
+pub const SENSOR_STRIDE: u64 = 12u64
+pub const MODULE_STRIDE: u64 = 8u64
+pub const TELEMETRY_LEN: u64 = 24u64
+pub const AUDIO_CUE_STRIDE: u64 = 12u64
+
+pub const AUDIO_CUE_IMPACT: f32 = 1.0f32
+pub const AUDIO_CUE_STEP: f32 = 2.0f32
+pub const AUDIO_CUE_SERVO: f32 = 3.0f32
+pub const AUDIO_CUE_PING: f32 = 4.0f32
+pub const AUDIO_CUE_DROP: f32 = 5.0f32
+
+pub const ROLE_PELVIS: f32 = 0.0f32
+pub const ROLE_TORSO: f32 = 1.0f32
+pub const ROLE_HEAD: f32 = 2.0f32
+pub const ROLE_UPPER_ARM: f32 = 3.0f32
+pub const ROLE_FOREARM: f32 = 4.0f32
+pub const ROLE_THIGH: f32 = 5.0f32
+pub const ROLE_SHIN: f32 = 6.0f32
+pub const ROLE_FOOT: f32 = 7.0f32
+pub const ROLE_PLATFORM: f32 = 8.0f32
+pub const ROLE_CRATE: f32 = 9.0f32
+pub const ROLE_BALL: f32 = 10.0f32
+pub const ROLE_HAND: f32 = 11.0f32
+pub const ROLE_ACTUATOR: f32 = 12.0f32
+pub const ROLE_FINGERS: f32 = 13.0f32
+
+pub const GROUP_TORSO_HEAD: u32 = 0u32
+pub const GROUP_LEFT_ARM: u32 = 1u32
+pub const GROUP_RIGHT_ARM: u32 = 2u32
+pub const GROUP_LEFT_LEG: u32 = 3u32
+pub const GROUP_RIGHT_LEG: u32 = 4u32
+
+pub const MODE_BALANCE: u32 = 0u32
+pub const MODE_WALK: u32 = 1u32
+pub const MODE_SQUAT: u32 = 2u32
+pub const MODE_WAVE: u32 = 3u32
+pub const MODE_MANUAL: u32 = 4u32
+pub const MODE_RAGDOLL: u32 = 5u32
+
+pub const SENSOR_IMU: f32 = 0.0f32
+pub const SENSOR_LIDAR: f32 = 1.0f32
+pub const SENSOR_FOOT_L: f32 = 2.0f32
+pub const SENSOR_FOOT_R: f32 = 3.0f32
+pub const SENSOR_POWER: f32 = 4.0f32
+
+pub const MODULE_POWER_CORE: f32 = 0.0f32
+pub const MODULE_GYRO: f32 = 1.0f32
+pub const MODULE_LEFT_ARM: f32 = 2.0f32
+pub const MODULE_RIGHT_ARM: f32 = 3.0f32
+pub const MODULE_LEG_DRIVE: f32 = 4.0f32
+pub const MODULE_OPTICS: f32 = 5.0f32
+
+pub const ROBOT_LINK_COUNT: u64 = 23u64
+pub const ROBOT_JOINT_COUNT: u64 = 22u64
+pub const ROBOT_MODULE_COUNT: u64 = 6u64
+pub const ROBOT_SENSOR_COUNT: u64 = 5u64
+pub const DEFAULT_SEED: u64 = 0xB070_2026_0001u64
+
+priv const DT_DEFAULT: f32 = 1.0f32 / 60.0f32
+priv const MAX_DT: f32 = 1.0f32 / 20.0f32
+priv const DEG_TO_RAD: f32 = 0.017453292f32
+priv const RAD_TO_DEG: f32 = 57.29578f32
+priv const TWO_PI: f32 = 6.2831853f32
+priv const LIDAR_MAX_RANGE: f32 = 12.0f32
+priv const LIDAR_CONE_DEG: f32 = 28.0f32
+priv const MAX_AUDIO_CUES: u64 = 32u64
+priv const MAX_PROPS: u64 = 48u64
+
+// Collision layers: robot links (bit 1) collide with platform/props (bit 2) and floor,
+// avoiding coarse bounding-sphere self-collision between non-adjacent robot links.
+priv const LAYER_ROBOT: f32 = 2.0f32
+priv const MASK_ROBOT: f32 = 4.0f32
+priv const LAYER_WORLD: f32 = 4.0f32
+priv const MASK_WORLD: f32 = 6.0f32
+
+priv const LINK_PELVIS: u64 = 0u64
+priv const LINK_LUMBAR: u64 = 1u64
+priv const LINK_TORSO: u64 = 2u64
+priv const LINK_NECK: u64 = 3u64
+priv const LINK_HEAD: u64 = 4u64
+priv const LINK_L_SHOULDER: u64 = 5u64
+priv const LINK_L_UPPER: u64 = 6u64
+priv const LINK_L_FORE: u64 = 7u64
+priv const LINK_L_HAND: u64 = 8u64
+priv const LINK_L_FINGERS: u64 = 9u64
+priv const LINK_R_SHOULDER: u64 = 10u64
+priv const LINK_R_UPPER: u64 = 11u64
+priv const LINK_R_FORE: u64 = 12u64
+priv const LINK_R_HAND: u64 = 13u64
+priv const LINK_R_FINGERS: u64 = 14u64
+priv const LINK_L_HIP_GIMBAL: u64 = 15u64
+priv const LINK_L_THIGH: u64 = 16u64
+priv const LINK_L_SHIN: u64 = 17u64
+priv const LINK_L_FOOT: u64 = 18u64
+priv const LINK_R_HIP_GIMBAL: u64 = 19u64
+priv const LINK_R_THIGH: u64 = 20u64
+priv const LINK_R_SHIN: u64 = 21u64
+priv const LINK_R_FOOT: u64 = 22u64
+
+priv const SCRIPT_BALANCE_REFLEX_SRC: str = """
+export const interval = 12
+
+export function onEvery(ctx) {
+  let mode = ctx.get("robot.mode")
+  if (mode >= 4.5) {
+    return
+  }
+  let upright = ctx.get("robot.upright")
+  let gyro = ctx.get("robot.gyro")
+  let cd = ctx.varGet("reflex_cd", 0)
+  if (upright > 0.88 && upright < 0.95 && gyro < 0.5 && ctx.tick >= cd) {
+    ctx.varSet("reflex_cd", ctx.tick + 90)
+    ctx.set("robot.gyro", 1.0)
+    ctx.call("stabilize", ctx.self, 1.0)
+    ctx.log("Balance Reflex: re-engaged gyro stabilizer")
+  }
+}
+"""
+
+priv const SCRIPT_LIDAR_REACT_SRC: str = """
+export const interval = 20
+
+export function onEvery(ctx) {
+  let dist = ctx.get("robot.lidar_front")
+  let cd = ctx.varGet("ping_cd", 0)
+  if (dist > 0.05 && dist < 2.4 && ctx.tick >= cd) {
+    ctx.varSet("ping_cd", ctx.tick + 90)
+    ctx.call("ping", ctx.self, dist)
+    ctx.log("Lidar React: obstacle detected ahead")
+  }
+}
+"""
+
+priv const SCRIPT_DEMO_SEQUENCE_SRC: str = """
+export const interval = 180
+
+export function onEvery(ctx) {
+  let step = ctx.varGet("demo_step", 0)
+  ctx.varSet("demo_step", step + 1)
+  let phase = step % 4
+  if (phase == 0) {
+    ctx.set("robot.mode", 0.0)
+    ctx.log("Demo: Balance")
+  }
+  if (phase == 1) {
+    ctx.set("robot.mode", 3.0)
+    ctx.call("ping", ctx.self, 3.0)
+    ctx.log("Demo: Wave")
+  }
+  if (phase == 2) {
+    ctx.set("robot.mode", 2.0)
+    ctx.log("Demo: Squat")
+  }
+  if (phase == 3) {
+    ctx.set("robot.mode", 1.0)
+    ctx.log("Demo: Walk")
+  }
+}
+"""
+
+priv struct JointConfig {
+    parent_idx: u64
+    child_idx: u64
+    limb_group: u32
+    axis_x: f32
+    axis_y: f32
+    axis_z: f32
+    min_deg: f32
+    max_deg: f32
+    default_deg: f32
+    kp: f32
+    kd: f32
+    max_torque: f32
+    anchor_ax: f32
+    anchor_ay: f32
+    anchor_az: f32
+    anchor_bx: f32
+    anchor_by: f32
+    anchor_bz: f32
+}
+
+priv fn joint_config(idx: u64) -> JointConfig {
+    if (idx == 0u64) {
+        // 0: waist_yaw [-45..45 deg, def 0]
+        JointConfig {
+            parent_idx: LINK_PELVIS, child_idx: LINK_LUMBAR, limb_group: GROUP_TORSO_HEAD,
+            axis_x: 0.0f32, axis_y: 1.0f32, axis_z: 0.0f32,
+            min_deg: -45.0f32, max_deg: 45.0f32, default_deg: 0.0f32,
+            kp: 180.0f32, kd: 4.0f32, max_torque: 180.0f32,
+            anchor_ax: 0.0f32, anchor_ay: 0.085f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: -0.055f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 1u64) {
+        // 1: waist_pitch [-35..45 deg, def 0]
+        JointConfig {
+            parent_idx: LINK_LUMBAR, child_idx: LINK_TORSO, limb_group: GROUP_TORSO_HEAD,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -35.0f32, max_deg: 45.0f32, default_deg: 0.0f32,
+            kp: 240.0f32, kd: 4.5f32, max_torque: 240.0f32,
+            anchor_ax: 0.0f32, anchor_ay: 0.055f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: -0.215f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 2u64) {
+        // 2: neck_yaw [-65..65 deg, def 0]
+        JointConfig {
+            parent_idx: LINK_TORSO, child_idx: LINK_NECK, limb_group: GROUP_TORSO_HEAD,
+            axis_x: 0.0f32, axis_y: 1.0f32, axis_z: 0.0f32,
+            min_deg: -65.0f32, max_deg: 65.0f32, default_deg: 0.0f32,
+            kp: 14.0f32, kd: 0.5f32, max_torque: 18.0f32,
+            anchor_ax: 0.0f32, anchor_ay: 0.215f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: -0.045f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 3u64) {
+        // 3: neck_pitch [-30..35 deg, def 0]
+        JointConfig {
+            parent_idx: LINK_NECK, child_idx: LINK_HEAD, limb_group: GROUP_TORSO_HEAD,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -30.0f32, max_deg: 35.0f32, default_deg: 0.0f32,
+            kp: 14.0f32, kd: 0.5f32, max_torque: 18.0f32,
+            anchor_ax: 0.0f32, anchor_ay: 0.045f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: -0.105f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 4u64) {
+        // 4: l_shoulder_pitch [-135..110 deg, def 8]
+        JointConfig {
+            parent_idx: LINK_TORSO, child_idx: LINK_L_SHOULDER, limb_group: GROUP_LEFT_ARM,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -135.0f32, max_deg: 110.0f32, default_deg: 8.0f32,
+            kp: 30.0f32, kd: 1.0f32, max_torque: 38.0f32,
+            anchor_ax: 0.215f32, anchor_ay: 0.165f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.0f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 5u64) {
+        // 5: l_shoulder_roll [-15..135 deg, def 8]
+        JointConfig {
+            parent_idx: LINK_L_SHOULDER, child_idx: LINK_L_UPPER, limb_group: GROUP_LEFT_ARM,
+            axis_x: 0.0f32, axis_y: 0.0f32, axis_z: 1.0f32,
+            min_deg: -15.0f32, max_deg: 135.0f32, default_deg: 8.0f32,
+            kp: 30.0f32, kd: 1.0f32, max_torque: 38.0f32,
+            anchor_ax: 0.030f32, anchor_ay: -0.020f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.145f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 6u64) {
+        // 6: l_elbow [-130..0 deg, def -18]
+        JointConfig {
+            parent_idx: LINK_L_UPPER, child_idx: LINK_L_FORE, limb_group: GROUP_LEFT_ARM,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -130.0f32, max_deg: 0.0f32, default_deg: -18.0f32,
+            kp: 18.0f32, kd: 0.8f32, max_torque: 24.0f32,
+            anchor_ax: 0.0f32, anchor_ay: -0.145f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.135f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 7u64) {
+        // 7: l_wrist_pitch [-65..65 deg, def 0]
+        JointConfig {
+            parent_idx: LINK_L_FORE, child_idx: LINK_L_HAND, limb_group: GROUP_LEFT_ARM,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -65.0f32, max_deg: 65.0f32, default_deg: 0.0f32,
+            kp: 5.5f32, kd: 0.18f32, max_torque: 8.0f32,
+            anchor_ax: 0.0f32, anchor_ay: -0.135f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.050f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 8u64) {
+        // 8: l_hand_grip [-10..85 deg, def 28]
+        JointConfig {
+            parent_idx: LINK_L_HAND, child_idx: LINK_L_FINGERS, limb_group: GROUP_LEFT_ARM,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -10.0f32, max_deg: 85.0f32, default_deg: 28.0f32,
+            kp: 2.4f32, kd: 0.075f32, max_torque: 4.0f32,
+            anchor_ax: 0.0f32, anchor_ay: -0.050f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.048f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 9u64) {
+        // 9: r_shoulder_pitch [-135..110 deg, def 8]
+        JointConfig {
+            parent_idx: LINK_TORSO, child_idx: LINK_R_SHOULDER, limb_group: GROUP_RIGHT_ARM,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -135.0f32, max_deg: 110.0f32, default_deg: 8.0f32,
+            kp: 30.0f32, kd: 1.0f32, max_torque: 38.0f32,
+            anchor_ax: -0.215f32, anchor_ay: 0.165f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.0f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 10u64) {
+        // 10: r_shoulder_roll [-135..15 deg, def -8]
+        JointConfig {
+            parent_idx: LINK_R_SHOULDER, child_idx: LINK_R_UPPER, limb_group: GROUP_RIGHT_ARM,
+            axis_x: 0.0f32, axis_y: 0.0f32, axis_z: 1.0f32,
+            min_deg: -135.0f32, max_deg: 15.0f32, default_deg: -8.0f32,
+            kp: 30.0f32, kd: 1.0f32, max_torque: 38.0f32,
+            anchor_ax: -0.030f32, anchor_ay: -0.020f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.145f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 11u64) {
+        // 11: r_elbow [-130..0 deg, def -18]
+        JointConfig {
+            parent_idx: LINK_R_UPPER, child_idx: LINK_R_FORE, limb_group: GROUP_RIGHT_ARM,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -130.0f32, max_deg: 0.0f32, default_deg: -18.0f32,
+            kp: 18.0f32, kd: 0.8f32, max_torque: 24.0f32,
+            anchor_ax: 0.0f32, anchor_ay: -0.145f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.135f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 12u64) {
+        // 12: r_wrist_pitch [-65..65 deg, def 0]
+        JointConfig {
+            parent_idx: LINK_R_FORE, child_idx: LINK_R_HAND, limb_group: GROUP_RIGHT_ARM,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -65.0f32, max_deg: 65.0f32, default_deg: 0.0f32,
+            kp: 5.5f32, kd: 0.18f32, max_torque: 8.0f32,
+            anchor_ax: 0.0f32, anchor_ay: -0.135f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.050f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 13u64) {
+        // 13: r_hand_grip [-10..85 deg, def 28]
+        JointConfig {
+            parent_idx: LINK_R_HAND, child_idx: LINK_R_FINGERS, limb_group: GROUP_RIGHT_ARM,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -10.0f32, max_deg: 85.0f32, default_deg: 28.0f32,
+            kp: 2.4f32, kd: 0.075f32, max_torque: 4.0f32,
+            anchor_ax: 0.0f32, anchor_ay: -0.050f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.048f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 14u64) {
+        // 14: l_hip_roll [-30..40 deg, def 0]
+        JointConfig {
+            parent_idx: LINK_PELVIS, child_idx: LINK_L_HIP_GIMBAL, limb_group: GROUP_LEFT_LEG,
+            axis_x: 0.0f32, axis_y: 0.0f32, axis_z: 1.0f32,
+            min_deg: -30.0f32, max_deg: 40.0f32, default_deg: 0.0f32,
+            kp: 320.0f32, kd: 4.8f32, max_torque: 280.0f32,
+            anchor_ax: 0.115f32, anchor_ay: -0.080f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.0f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 15u64) {
+        // 15: l_hip_pitch [-75..55 deg, def -8]
+        JointConfig {
+            parent_idx: LINK_L_HIP_GIMBAL, child_idx: LINK_L_THIGH, limb_group: GROUP_LEFT_LEG,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -75.0f32, max_deg: 55.0f32, default_deg: -8.0f32,
+            kp: 360.0f32, kd: 4.8f32, max_torque: 320.0f32,
+            anchor_ax: 0.0f32, anchor_ay: -0.020f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.205f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 16u64) {
+        // 16: l_knee [0..125 deg, def 16]
+        JointConfig {
+            parent_idx: LINK_L_THIGH, child_idx: LINK_L_SHIN, limb_group: GROUP_LEFT_LEG,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: 0.0f32, max_deg: 125.0f32, default_deg: 16.0f32,
+            kp: 360.0f32, kd: 7.5f32, max_torque: 320.0f32,
+            anchor_ax: 0.0f32, anchor_ay: -0.205f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.200f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 17u64) {
+        // 17: l_ankle [-45..45 deg, def -8]
+        JointConfig {
+            parent_idx: LINK_L_SHIN, child_idx: LINK_L_FOOT, limb_group: GROUP_LEFT_LEG,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -45.0f32, max_deg: 45.0f32, default_deg: -8.0f32,
+            kp: 220.0f32, kd: 4.0f32, max_torque: 200.0f32,
+            anchor_ax: 0.0f32, anchor_ay: -0.200f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.040f32, anchor_bz: -0.045f32,
+        }
+    } else if (idx == 18u64) {
+        // 18: r_hip_roll [-40..30 deg, def 0]
+        JointConfig {
+            parent_idx: LINK_PELVIS, child_idx: LINK_R_HIP_GIMBAL, limb_group: GROUP_RIGHT_LEG,
+            axis_x: 0.0f32, axis_y: 0.0f32, axis_z: 1.0f32,
+            min_deg: -40.0f32, max_deg: 30.0f32, default_deg: 0.0f32,
+            kp: 320.0f32, kd: 4.8f32, max_torque: 280.0f32,
+            anchor_ax: -0.115f32, anchor_ay: -0.080f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.0f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 19u64) {
+        // 19: r_hip_pitch [-75..55 deg, def -8]
+        JointConfig {
+            parent_idx: LINK_R_HIP_GIMBAL, child_idx: LINK_R_THIGH, limb_group: GROUP_RIGHT_LEG,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -75.0f32, max_deg: 55.0f32, default_deg: -8.0f32,
+            kp: 360.0f32, kd: 4.8f32, max_torque: 320.0f32,
+            anchor_ax: 0.0f32, anchor_ay: -0.020f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.205f32, anchor_bz: 0.0f32,
+        }
+    } else if (idx == 20u64) {
+        // 20: r_knee [0..125 deg, def 16]
+        JointConfig {
+            parent_idx: LINK_R_THIGH, child_idx: LINK_R_SHIN, limb_group: GROUP_RIGHT_LEG,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: 0.0f32, max_deg: 125.0f32, default_deg: 16.0f32,
+            kp: 360.0f32, kd: 7.5f32, max_torque: 320.0f32,
+            anchor_ax: 0.0f32, anchor_ay: -0.205f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.200f32, anchor_bz: 0.0f32,
+        }
+    } else {
+        // 21: r_ankle [-45..45 deg, def -8]
+        JointConfig {
+            parent_idx: LINK_R_SHIN, child_idx: LINK_R_FOOT, limb_group: GROUP_RIGHT_LEG,
+            axis_x: 1.0f32, axis_y: 0.0f32, axis_z: 0.0f32,
+            min_deg: -45.0f32, max_deg: 45.0f32, default_deg: -8.0f32,
+            kp: 220.0f32, kd: 4.0f32, max_torque: 200.0f32,
+            anchor_ax: 0.0f32, anchor_ay: -0.200f32, anchor_az: 0.0f32,
+            anchor_bx: 0.0f32, anchor_by: 0.040f32, anchor_bz: -0.045f32,
+        }
+    }
+}
+
+priv fn deg_to_rad(deg: f32) -> f32 {
+    deg * DEG_TO_RAD
+}
+
+priv fn rad_to_deg(rad: f32) -> f32 {
+    rad * RAD_TO_DEG
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    cells.physics.clamp_f32(v, lo, hi)
+}
+
+priv fn abs_f32(v: f32) -> f32 {
+    cells.physics.abs_f32(v)
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    cells.physics.max_f32(a, b)
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    cells.physics.min_f32(a, b)
+}
+
+@overflow(wrap)
+priv fn rng_next_u64(mut s: RobotSim) -> u64 {
+    let x = s.rng
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s.rng = x
+    x
+}
+
+priv fn rng_range(mut s: RobotSim, lo: f32, hi: f32) -> f32 {
+    let v = rng_next_u64(mut s) & 0x00FF_FFFFu64
+    let u = v.to_f32() / 16777216.0f32
+    lo + (hi - lo) * u
+}
+
+/// Flat packed render and telemetry buffers transferred across WASM.
+pub struct RobotPlanes {
+    pub bodies: Vec<f32>
+    pub joints: Vec<f32>
+    pub sensors: Vec<f32>
+    pub modules: Vec<f32>
+    pub telemetry: Vec<f32>
+}
+
+pub fn RobotPlanes.new() -> RobotPlanes {
+    RobotPlanes {
+        bodies: [],
+        joints: [],
+        sensors: [],
+        modules: [],
+        telemetry: [],
+    }
+}
+
+/// Complete deterministic pure-Blood ECS humanoid robot lab simulation.
+pub struct RobotSim {
+    pub w: cells.World
+    pub pc: cells.physics.Components
+    pub c_robot_meta: cells.ComponentId
+    pub c_joint_meta: cells.ComponentId
+    pub c_module: cells.ComponentId
+    pub c_sensor: cells.ComponentId
+    pub c_robot_ctrl: cells.ComponentId
+    pub c_robot_tag: cells.ComponentId
+    pub c_module_tag: cells.ComponentId
+    pub c_sensor_tag: cells.ComponentId
+    pub c_prop_tag: cells.ComponentId
+    pub c_platform_tag: cells.ComponentId
+    pub r_module_of: cells.RelationId
+    pub r_sensor_of: cells.RelationId
+    pub robot_entity: cells.EntityId
+    pub platform_entity: cells.EntityId
+    priv link_entities: Vec<cells.EntityId>
+    priv joint_entities: Vec<cells.EntityId>
+    priv module_entities: Vec<cells.EntityId>
+    priv sensor_entities: Vec<cells.EntityId>
+    priv prop_entities: Vec<cells.EntityId>
+    priv joint_target: Vec<f32>
+    priv joint_manual_target: Vec<f32>
+    priv joint_enabled: Vec<bool>
+    priv joint_kp: Vec<f32>
+    priv joint_kd: Vec<f32>
+    priv joint_max_torque: Vec<f32>
+    priv limb_enabled: Vec<bool>
+    priv module_enabled: Vec<bool>
+    priv scripts: plasmascript.ScriptEngine
+    priv script_actions: Vec<plasmascript.PendingHostCall>
+    priv audio_cues: Vec<f32>
+    priv seed: u64
+    priv rng: u64
+    priv sim_time: f32
+    priv mode: u32
+    priv gravity_y: f32
+    priv gyro_on: bool
+    priv speed_mul: f32
+    priv paused: bool
+    priv gait_phase: f32
+    priv upright_score: f32
+    priv total_power_w: f32
+    priv battery_pct: f32
+    priv active_contacts: u32
+    priv imu_pitch_deg: f32
+    priv imu_roll_deg: f32
+    priv foot_l_impulse: f32
+    priv foot_r_impulse: f32
+    priv prev_foot_l_contact: bool
+    priv prev_foot_r_contact: bool
+    priv lidar_front: f32
+    priv lidar_left: f32
+    priv lidar_right: f32
+    priv max_torque_norm: f32
+    priv highlight_idx: u32
+    priv has_highlight: bool
+    priv servo_cue_cooldown: u32
+    priv balance_lost: bool
+    priv ankle_balance_trim: f32
+    priv grab_active: bool
+    priv grab_entity_idx: u32
+    priv grab_local: cells.physics.Vec3
+    priv grab_target: cells.physics.Vec3
+}
+
+priv fn push_audio_cue(
+    mut s: RobotSim,
+    kind: f32,
+    x: f32,
+    y: f32,
+    z: f32,
+    intensity: f32,
+    pitch: f32,
+    duration: f32,
+    entity_idx: f32,
+) {
+    if (s.audio_cues.len() >= MAX_AUDIO_CUES * AUDIO_CUE_STRIDE) {
+        return
+    }
+    s.audio_cues.push(kind)
+    s.audio_cues.push(x)
+    s.audio_cues.push(y)
+    s.audio_cues.push(z)
+    s.audio_cues.push(clamp_f32(intensity, 0.0f32, 1.5f32))
+    s.audio_cues.push(clamp_f32(pitch, 0.2f32, 3.0f32))
+    s.audio_cues.push(max_f32(duration, 0.02f32))
+    s.audio_cues.push(entity_idx)
+    s.audio_cues.push(0.0f32)
+    s.audio_cues.push(0.0f32)
+    s.audio_cues.push(0.0f32)
+    s.audio_cues.push(0.0f32)
+}
+
+priv fn spawn_robot_link(
+    mut w: cells.World,
+    pc: cells.physics.Components,
+    c_robot_meta: cells.ComponentId,
+    c_robot_tag: cells.ComponentId,
+    pos: cells.physics.Vec3,
+    rot: cells.physics.Quat,
+    half_extents: cells.physics.Vec3,
+    mass: f32,
+    friction: f32,
+    role: f32,
+    limb_group: u32,
+) -> cells.EntityId fails { cells.Error } {
+    let e = cells.physics.spawn_rigid_body(mut w, pc, cells.physics.RigidBodySpec {
+        pos,
+        rot,
+        scale: 1.0f32,
+        mass,
+        body_kind: cells.physics.BODY_DYNAMIC,
+        shape_kind: cells.physics.SHAPE_BOX,
+        half_extents,
+        friction,
+        restitution: 0.0f32,
+        lin_damp: 0.04f32,
+        ang_damp: 0.08f32,
+        gravity_scale: 1.0f32,
+        layer_bits: LAYER_ROBOT,
+        mask_bits: MASK_ROBOT,
+    })?
+    w.add_tag(e, c_robot_tag)?
+    w.set_floats(e, c_robot_meta, [role, limb_group.to_f32(), 0.0f32, mass])?
+    e
+}
+
+priv fn compute_child_pose(
+    parent_pos: cells.physics.Vec3,
+    parent_rot: cells.physics.Quat,
+    anchor_a: cells.physics.Vec3,
+    anchor_b: cells.physics.Vec3,
+    axis: cells.physics.Vec3,
+    angle: f32,
+) -> (cells.physics.Vec3, cells.physics.Quat) {
+    let q_rel = cells.physics.Quat.from_axis_angle(axis, angle)
+    let child_rot = cells.physics.Quat.norm(cells.physics.Quat.mul(parent_rot, q_rel))
+    let joint_world = cells.physics.Vec3.add(parent_pos, cells.physics.Quat.rotate(parent_rot, anchor_a))
+    let child_pos = cells.physics.Vec3.sub(joint_world, cells.physics.Quat.rotate(child_rot, anchor_b))
+    (child_pos, child_rot)
+}
+
+priv fn box_lowest_y(pos: cells.physics.Vec3, rot: cells.physics.Quat, hx: f32, hy: f32, hz: f32) -> f32 {
+    let best = pos.y
+    for ci in 0..8u32 {
+        let sx = if ((ci & 1u32) == 0u32) { -hx } else { hx }
+        let sy = if ((ci & 2u32) == 0u32) { -hy } else { hy }
+        let sz = if ((ci & 4u32) == 0u32) { -hz } else { hz }
+        let r = cells.physics.Quat.rotate(rot, cells.physics.Vec3.new(sx, sy, sz))
+        let py = pos.y + r.y
+        if (ci == 0u32 || py < best) {
+            best = py
+        }
+    }
+    best
+}
+
+priv fn spawn_world_crate(
+    mut w: cells.World,
+    pc: cells.physics.Components,
+    c_robot_meta: cells.ComponentId,
+    c_prop_tag: cells.ComponentId,
+    pos: cells.physics.Vec3,
+    half: f32,
+    mass: f32,
+) -> cells.EntityId fails { cells.Error } {
+    let e = cells.physics.spawn_rigid_body(mut w, pc, cells.physics.RigidBodySpec {
+        pos,
+        rot: cells.physics.Quat.identity(),
+        scale: 1.0f32,
+        mass,
+        body_kind: cells.physics.BODY_DYNAMIC,
+        shape_kind: cells.physics.SHAPE_BOX,
+        half_extents: cells.physics.Vec3.new(half, half, half),
+        friction: 0.75f32,
+        restitution: 0.08f32,
+        lin_damp: 0.03f32,
+        ang_damp: 0.06f32,
+        gravity_scale: 1.0f32,
+        layer_bits: LAYER_WORLD,
+        mask_bits: MASK_WORLD,
+    })?
+    w.add_tag(e, c_prop_tag)?
+    w.set_floats(e, c_robot_meta, [ROLE_CRATE, 0.0f32, 0.0f32, mass])?
+    e
+}
+
+priv fn spawn_world_ball(
+    mut w: cells.World,
+    pc: cells.physics.Components,
+    c_robot_meta: cells.ComponentId,
+    c_prop_tag: cells.ComponentId,
+    pos: cells.physics.Vec3,
+    radius: f32,
+    mass: f32,
+) -> cells.EntityId fails { cells.Error } {
+    let e = cells.physics.spawn_rigid_body(mut w, pc, cells.physics.RigidBodySpec {
+        pos,
+        rot: cells.physics.Quat.identity(),
+        scale: 1.0f32,
+        mass,
+        body_kind: cells.physics.BODY_DYNAMIC,
+        shape_kind: cells.physics.SHAPE_SPHERE,
+        half_extents: cells.physics.Vec3.new(radius, radius, radius),
+        friction: 0.45f32,
+        restitution: 0.55f32,
+        lin_damp: 0.02f32,
+        ang_damp: 0.03f32,
+        gravity_scale: 1.0f32,
+        layer_bits: LAYER_WORLD,
+        mask_bits: MASK_WORLD,
+    })?
+    w.add_tag(e, c_prop_tag)?
+    w.set_floats(e, c_robot_meta, [ROLE_BALL, 0.0f32, 0.0f32, mass])?
+    e
+}
+
+priv fn any_script_enabled(s: RobotSim) -> bool {
+    let sc = s.scripts.script_count()
+    for i in 0..sc {
+        if (s.scripts.is_script_enabled(i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sync_ctrl_entity_from_sim(mut s: RobotSim) fails { cells.Error } {
+    if (!s.w.is_alive(s.robot_entity)) {
+        return
+    }
+    s.w.set_floats(s.robot_entity, s.c_robot_ctrl, [
+        s.mode.to_f32(),
+        s.gravity_y,
+        if (s.gyro_on) { 1.0f32 } else { 0.0f32 },
+        s.speed_mul,
+        if (s.paused) { 1.0f32 } else { 0.0f32 },
+        s.upright_score,
+        s.lidar_front,
+        s.battery_pct,
+    ])?
+}
+
+priv fn sync_sim_from_ctrl_entity(mut s: RobotSim) fails { cells.Error } {
+    if (!s.w.is_alive(s.robot_entity)) {
+        return
+    }
+    let ctrl = s.w.get_floats(s.robot_entity, s.c_robot_ctrl)?
+    if (ctrl.len() < 5u64) {
+        return
+    }
+    let m_f = clamp_f32(ctrl[0], 0.0f32, 5.0f32)
+    s.mode = (m_f + 0.5f32).to_u32()
+    s.gravity_y = clamp_f32(ctrl[1], -25.0f32, 5.0f32)
+    s.gyro_on = ctrl[2] > 0.5f32
+    s.speed_mul = clamp_f32(ctrl[3], 0.1f32, 3.0f32)
+    s.paused = ctrl[4] > 0.5f32
+}
+
+priv fn run_scripts_step(mut s: RobotSim, dt: f32) fails { cells.Error } {
+    if (!any_script_enabled(s) && s.scripts.stats().active_fibers == 0u64) {
+        return
+    }
+    sync_ctrl_entity_from_sim(mut s)?
+    s.script_actions.clear()
+    let _ = s.scripts.step(mut s.w, dt.to_f64(), mut s.script_actions)
+    sync_sim_from_ctrl_entity(mut s)?
+    if (s.script_actions.is_empty()) {
+        return
+    }
+    let actions = std.mem.replace(mut s.script_actions, [])
+    for action in actions {
+        match action.action {
+            "stabilize" => {
+                s.gyro_on = true
+                if (s.link_entities.len() > LINK_PELVIS && s.w.is_alive(s.link_entities[LINK_PELVIS])) {
+                    let tr = s.w.get_floats(s.link_entities[LINK_PELVIS], s.pc.c_transform)?
+                    push_audio_cue(mut s, AUDIO_CUE_PING, tr[0], tr[1], tr[2], 0.65f32, 1.35f32, 0.16f32, s.link_entities[LINK_PELVIS].index().to_f32())
+                }
+            },
+            "ping" => {
+                if (s.link_entities.len() > LINK_HEAD && s.w.is_alive(s.link_entities[LINK_HEAD])) {
+                    let tr = s.w.get_floats(s.link_entities[LINK_HEAD], s.pc.c_transform)?
+                    let d = action.arg0.to_f32()
+                    let pitch = clamp_f32(1.6f32 - d * 0.08f32, 0.6f32, 1.8f32)
+                    push_audio_cue(mut s, AUDIO_CUE_PING, tr[0], tr[1], tr[2], 0.45f32, pitch, 0.14f32, s.link_entities[LINK_HEAD].index().to_f32())
+                }
+            },
+            "mode" => {
+                let m = (clamp_f32(action.arg0.to_f32(), 0.0f32, 5.0f32) + 0.5f32).to_u32()
+                s.mode = m
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34u8)
+    let bytes = std.bytes.of_str(s)
+    for ch in bytes {
+        if (ch == 34u8) {
+            b.push_str("\\\"")
+        } else if (ch == 92u8) {
+            b.push_str("\\\\")
+        } else if (ch == 10u8) {
+            b.push_str("\\n")
+        } else if (ch == 13u8) {
+            b.push_str("\\r")
+        } else if (ch == 9u8) {
+            b.push_str("\\t")
+        } else if (ch < 32u8) {
+            b.push_byte(32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(34u8)
+}
+
+priv fn push_json_f32(mut b: std.bytes.Bytes, v: f32) {
+    let fv = cells.physics.finite_or(v, 0.0f32)
+    let neg = fv < 0.0f32
+    let av = if (neg) { -fv } else { fv }
+    let scaled = (av.to_f64() * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    if (neg && scaled > 0u64) {
+        b.push_byte(45u8)
+    }
+    b.push_u64(whole)
+    b.push_byte(46u8)
+    if (frac < 100u64) { b.push_byte(48u8) }
+    if (frac < 10u64) { b.push_byte(48u8) }
+    b.push_u64(frac)
+}
+
+/// Builds a fresh pure-Blood ECS humanoid robot lab simulation.
+pub fn RobotSim.new(seed: u64) -> RobotSim fails { cells.Error } {
+    let w = cells.World.new()
+    let pc = cells.physics.Components.register(mut w)?
+    let c_robot_meta = w.register_component(cells.ComponentSpec {
+        key: "robot.meta",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 4u32 },
+    })?
+    let c_joint_meta = w.register_component(cells.ComponentSpec {
+        key: "robot.joint_meta",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 8u32 },
+    })?
+    let c_module = w.register_component(cells.ComponentSpec {
+        key: "robot.module",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 8u32 },
+    })?
+    let c_sensor = w.register_component(cells.ComponentSpec {
+        key: "robot.sensor",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 12u32 },
+    })?
+    let c_robot_ctrl = w.register_component(cells.ComponentSpec {
+        key: "robot.ctrl",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 8u32 },
+    })?
+    let c_robot_tag = w.register_component(cells.ComponentSpec {
+        key: "robot.link",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+    let c_module_tag = w.register_component(cells.ComponentSpec {
+        key: "robot.module_tag",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+    let c_sensor_tag = w.register_component(cells.ComponentSpec {
+        key: "robot.sensor_tag",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+    let c_prop_tag = w.register_component(cells.ComponentSpec {
+        key: "robot.prop",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+    let c_platform_tag = w.register_component(cells.ComponentSpec {
+        key: "robot.platform",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+    let r_module_of = w.register_relation(cells.RelationSpec {
+        key: "robot.module_of",
+        exclusive: true,
+    })?
+    let r_sensor_of = w.register_relation(cells.RelationSpec {
+        key: "robot.sensor_of",
+        exclusive: true,
+    })?
+
+    // Singleton controller entity for PlasmaScript and World Tree live tuning.
+    let robot_entity = w.spawn_with([c_robot_ctrl])?
+    w.set_floats(robot_entity, c_robot_ctrl, [
+        MODE_BALANCE.to_f32(), -9.81f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, LIDAR_MAX_RANGE, 100.0f32,
+    ])?
+
+    // Compute exact forward-kinematics spawn poses at default joint angles so there is
+    // zero initial joint stretch and both feet rest flat on y = 0.0.
+    let pelvis_pos0 = cells.physics.Vec3.new(0.0f32, 0.98f32, 0.0f32)
+    let pelvis_rot0 = cells.physics.Quat.identity()
+    let link_pos: Vec<cells.physics.Vec3> = Vec.filled(ROBOT_LINK_COUNT, cells.physics.Vec3.zero())
+    let link_rot: Vec<cells.physics.Quat> = Vec.filled(ROBOT_LINK_COUNT, cells.physics.Quat.identity())
+    link_pos[LINK_PELVIS] = pelvis_pos0
+    link_rot[LINK_PELVIS] = pelvis_rot0
+
+    for ji in 0..ROBOT_JOINT_COUNT {
+        let jc = joint_config(ji)
+        let (cp, cr) = compute_child_pose(
+            link_pos[jc.parent_idx],
+            link_rot[jc.parent_idx],
+            cells.physics.Vec3.new(jc.anchor_ax, jc.anchor_ay, jc.anchor_az),
+            cells.physics.Vec3.new(jc.anchor_bx, jc.anchor_by, jc.anchor_bz),
+            cells.physics.Vec3.new(jc.axis_x, jc.axis_y, jc.axis_z),
+            deg_to_rad(jc.default_deg),
+        )
+        link_pos[jc.child_idx] = cp
+        link_rot[jc.child_idx] = cr
+    }
+
+    // Shift robot vertically so the lowest foot corner touches y = 0.0 exactly.
+    let foot_low_l = box_lowest_y(link_pos[LINK_L_FOOT], link_rot[LINK_L_FOOT], 0.085f32, 0.040f32, 0.145f32)
+    let foot_low_r = box_lowest_y(link_pos[LINK_R_FOOT], link_rot[LINK_R_FOOT], 0.085f32, 0.040f32, 0.145f32)
+    let min_foot_y = min_f32(foot_low_l, foot_low_r)
+    for li in 0..ROBOT_LINK_COUNT {
+        link_pos[li] = cells.physics.Vec3.new(link_pos[li].x, link_pos[li].y - min_foot_y, link_pos[li].z)
+    }
+
+    // Spawn all 23 articulated multi-DOF cybernetic humanoid links.
+    let link_entities: Vec<cells.EntityId> = []
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_PELVIS], link_rot[LINK_PELVIS], cells.physics.Vec3.new(0.155f32, 0.085f32, 0.100f32), 9.0f32, 0.7f32, ROLE_PELVIS, GROUP_TORSO_HEAD)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_LUMBAR], link_rot[LINK_LUMBAR], cells.physics.Vec3.new(0.085f32, 0.080f32, 0.075f32), 5.2f32, 0.65f32, ROLE_ACTUATOR, GROUP_TORSO_HEAD)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_TORSO], link_rot[LINK_TORSO], cells.physics.Vec3.new(0.175f32, 0.215f32, 0.110f32), 13.5f32, 0.7f32, ROLE_TORSO, GROUP_TORSO_HEAD)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_NECK], link_rot[LINK_NECK], cells.physics.Vec3.new(0.055f32, 0.055f32, 0.055f32), 1.6f32, 0.6f32, ROLE_ACTUATOR, GROUP_TORSO_HEAD)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_HEAD], link_rot[LINK_HEAD], cells.physics.Vec3.new(0.095f32, 0.115f32, 0.105f32), 3.4f32, 0.6f32, ROLE_HEAD, GROUP_TORSO_HEAD)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_L_SHOULDER], link_rot[LINK_L_SHOULDER], cells.physics.Vec3.new(0.068f32, 0.068f32, 0.068f32), 2.2f32, 0.6f32, ROLE_ACTUATOR, GROUP_LEFT_ARM)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_L_UPPER], link_rot[LINK_L_UPPER], cells.physics.Vec3.new(0.050f32, 0.145f32, 0.050f32), 2.2f32, 0.6f32, ROLE_UPPER_ARM, GROUP_LEFT_ARM)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_L_FORE], link_rot[LINK_L_FORE], cells.physics.Vec3.new(0.042f32, 0.135f32, 0.042f32), 1.5f32, 0.6f32, ROLE_FOREARM, GROUP_LEFT_ARM)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_L_HAND], link_rot[LINK_L_HAND], cells.physics.Vec3.new(0.042f32, 0.055f32, 0.030f32), 0.95f32, 0.8f32, ROLE_HAND, GROUP_LEFT_ARM)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_L_FINGERS], link_rot[LINK_L_FINGERS], cells.physics.Vec3.new(0.038f32, 0.050f32, 0.025f32), 0.45f32, 0.85f32, ROLE_FINGERS, GROUP_LEFT_ARM)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_R_SHOULDER], link_rot[LINK_R_SHOULDER], cells.physics.Vec3.new(0.068f32, 0.068f32, 0.068f32), 2.2f32, 0.6f32, ROLE_ACTUATOR, GROUP_RIGHT_ARM)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_R_UPPER], link_rot[LINK_R_UPPER], cells.physics.Vec3.new(0.050f32, 0.145f32, 0.050f32), 2.2f32, 0.6f32, ROLE_UPPER_ARM, GROUP_RIGHT_ARM)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_R_FORE], link_rot[LINK_R_FORE], cells.physics.Vec3.new(0.042f32, 0.135f32, 0.042f32), 1.5f32, 0.6f32, ROLE_FOREARM, GROUP_RIGHT_ARM)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_R_HAND], link_rot[LINK_R_HAND], cells.physics.Vec3.new(0.042f32, 0.055f32, 0.030f32), 0.95f32, 0.8f32, ROLE_HAND, GROUP_RIGHT_ARM)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_R_FINGERS], link_rot[LINK_R_FINGERS], cells.physics.Vec3.new(0.038f32, 0.050f32, 0.025f32), 0.45f32, 0.85f32, ROLE_FINGERS, GROUP_RIGHT_ARM)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_L_HIP_GIMBAL], link_rot[LINK_L_HIP_GIMBAL], cells.physics.Vec3.new(0.085f32, 0.085f32, 0.085f32), 4.5f32, 0.65f32, ROLE_ACTUATOR, GROUP_LEFT_LEG)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_L_THIGH], link_rot[LINK_L_THIGH], cells.physics.Vec3.new(0.068f32, 0.205f32, 0.068f32), 6.2f32, 0.7f32, ROLE_THIGH, GROUP_LEFT_LEG)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_L_SHIN], link_rot[LINK_L_SHIN], cells.physics.Vec3.new(0.054f32, 0.200f32, 0.056f32), 3.4f32, 0.7f32, ROLE_SHIN, GROUP_LEFT_LEG)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_L_FOOT], link_rot[LINK_L_FOOT], cells.physics.Vec3.new(0.085f32, 0.040f32, 0.145f32), 2.4f32, 1.4f32, ROLE_FOOT, GROUP_LEFT_LEG)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_R_HIP_GIMBAL], link_rot[LINK_R_HIP_GIMBAL], cells.physics.Vec3.new(0.085f32, 0.085f32, 0.085f32), 4.5f32, 0.65f32, ROLE_ACTUATOR, GROUP_RIGHT_LEG)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_R_THIGH], link_rot[LINK_R_THIGH], cells.physics.Vec3.new(0.068f32, 0.205f32, 0.068f32), 6.2f32, 0.7f32, ROLE_THIGH, GROUP_RIGHT_LEG)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_R_SHIN], link_rot[LINK_R_SHIN], cells.physics.Vec3.new(0.054f32, 0.200f32, 0.056f32), 3.4f32, 0.7f32, ROLE_SHIN, GROUP_RIGHT_LEG)?)
+    link_entities.push(spawn_robot_link(mut w, pc, c_robot_meta, c_robot_tag, link_pos[LINK_R_FOOT], link_rot[LINK_R_FOOT], cells.physics.Vec3.new(0.085f32, 0.040f32, 0.145f32), 2.4f32, 1.4f32, ROLE_FOOT, GROUP_RIGHT_LEG)?)
+
+    // Spawn 22 motorized hinge joints matching JOINT_DEFS indices 0..21.
+    let joint_entities: Vec<cells.EntityId> = []
+    let joint_target: Vec<f32> = []
+    let joint_manual_target: Vec<f32> = []
+    let joint_enabled: Vec<bool> = []
+    let joint_kp: Vec<f32> = []
+    let joint_kd: Vec<f32> = []
+    let joint_max_torque: Vec<f32> = []
+    for ji in 0..ROBOT_JOINT_COUNT {
+        let jc = joint_config(ji)
+        let def_rad = deg_to_rad(jc.default_deg)
+        let je = cells.physics.spawn_hinge_joint(
+            mut w,
+            pc,
+            link_entities[jc.parent_idx],
+            link_entities[jc.child_idx],
+            cells.physics.Vec3.new(jc.anchor_ax, jc.anchor_ay, jc.anchor_az),
+            cells.physics.Vec3.new(jc.anchor_bx, jc.anchor_by, jc.anchor_bz),
+            cells.physics.Vec3.new(jc.axis_x, jc.axis_y, jc.axis_z),
+            cells.physics.HingeMotorSpec {
+                target_angle: def_rad,
+                min_angle: deg_to_rad(jc.min_deg),
+                max_angle: deg_to_rad(jc.max_deg),
+                stiffness_kp: jc.kp,
+                damping_kd: jc.kd,
+                max_torque: jc.max_torque,
+            },
+        )?
+        w.set_floats(je, c_joint_meta, [
+            ji.to_f32(),
+            jc.limb_group.to_f32(),
+            1.0f32,
+            jc.kp,
+            jc.kd,
+            jc.max_torque,
+            def_rad,
+            0.0f32,
+        ])?
+        joint_entities.push(je)
+        joint_target.push(def_rad)
+        joint_manual_target.push(def_rad)
+        joint_enabled.push(true)
+        joint_kp.push(jc.kp)
+        joint_kd.push(jc.kd)
+        joint_max_torque.push(jc.max_torque)
+    }
+
+    // Spawn 6 hardware module entities linked via r_module_of.
+    let module_entities: Vec<cells.EntityId> = []
+    let module_hosts: [u64; 6] = [LINK_TORSO, LINK_PELVIS, LINK_L_UPPER, LINK_R_UPPER, LINK_PELVIS, LINK_HEAD]
+    let module_groups: [u32; 6] = [GROUP_TORSO_HEAD, GROUP_TORSO_HEAD, GROUP_LEFT_ARM, GROUP_RIGHT_ARM, GROUP_LEFT_LEG, GROUP_TORSO_HEAD]
+    let module_base_w: [f32; 6] = [48.0f32, 18.0f32, 12.0f32, 12.0f32, 65.0f32, 14.0f32]
+    for mi in 0..ROBOT_MODULE_COUNT {
+        let me = w.spawn_with([c_module, c_module_tag])?
+        w.set_floats(me, c_module, [
+            mi.to_f32(),
+            1.0f32,
+            module_base_w[mi],
+            34.0f32,
+            1.0f32,
+            0.2f32,
+            module_groups[mi].to_f32(),
+            0.0f32,
+        ])?
+        let _ = w.link(me, r_module_of, link_entities[module_hosts[mi]])?
+        module_entities.push(me)
+    }
+
+    // Spawn 5 sensor entities linked via r_sensor_of.
+    let sensor_entities: Vec<cells.EntityId> = []
+    let sensor_hosts: [u64; 5] = [LINK_TORSO, LINK_HEAD, LINK_L_FOOT, LINK_R_FOOT, LINK_PELVIS]
+    for si in 0..ROBOT_SENSOR_COUNT {
+        let se = w.spawn_with([c_sensor, c_sensor_tag])?
+        w.set_floats(se, c_sensor, [
+            si.to_f32(),
+            0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32,
+        ])?
+        let _ = w.link(se, r_sensor_of, link_entities[sensor_hosts[si]])?
+        sensor_entities.push(se)
+    }
+
+    // Static test step platform in front of robot.
+    let platform_entity = cells.physics.spawn_rigid_body(mut w, pc, cells.physics.RigidBodySpec {
+        pos: cells.physics.Vec3.new(0.0f32, 0.14f32, 1.85f32),
+        rot: cells.physics.Quat.identity(),
+        scale: 1.0f32,
+        mass: 0.0f32,
+        body_kind: cells.physics.BODY_STATIC,
+        shape_kind: cells.physics.SHAPE_BOX,
+        half_extents: cells.physics.Vec3.new(0.95f32, 0.14f32, 0.55f32),
+        friction: 0.85f32,
+        restitution: 0.05f32,
+        lin_damp: 0.0f32,
+        ang_damp: 0.0f32,
+        gravity_scale: 0.0f32,
+        layer_bits: LAYER_WORLD,
+        mask_bits: MASK_WORLD,
+    })?
+    w.add_tag(platform_entity, c_platform_tag)?
+    w.set_floats(platform_entity, c_robot_meta, [ROLE_PLATFORM, 0.0f32, 0.0f32, 0.0f32])?
+
+    // 4 initial dynamic props (2 crates + 2 balls) placed cleanly away from robot.
+    let prop_entities: Vec<cells.EntityId> = []
+    prop_entities.push(spawn_world_crate(mut w, pc, c_robot_meta, c_prop_tag, cells.physics.Vec3.new(1.35f32, 0.24f32, 0.70f32), 0.24f32, 4.5f32)?)
+    prop_entities.push(spawn_world_crate(mut w, pc, c_robot_meta, c_prop_tag, cells.physics.Vec3.new(-1.35f32, 0.22f32, 0.90f32), 0.22f32, 3.8f32)?)
+    prop_entities.push(spawn_world_ball(mut w, pc, c_robot_meta, c_prop_tag, cells.physics.Vec3.new(1.15f32, 0.20f32, -0.75f32), 0.20f32, 1.8f32)?)
+    prop_entities.push(spawn_world_ball(mut w, pc, c_robot_meta, c_prop_tag, cells.physics.Vec3.new(-1.20f32, 0.22f32, -0.65f32), 0.22f32, 2.1f32)?)
+
+    // Register 3 PlasmaScript slots.
+    let scripts = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
+    scripts.register_comp_name("robot_link", c_robot_tag)
+    scripts.register_comp_name("prop", c_prop_tag)
+    scripts.bind_float_lane("robot.mode", c_robot_ctrl, 0u64)
+    scripts.bind_float_lane("robot.gravity", c_robot_ctrl, 1u64)
+    scripts.bind_float_lane("robot.gyro", c_robot_ctrl, 2u64)
+    scripts.bind_float_lane("robot.speed", c_robot_ctrl, 3u64)
+    scripts.bind_float_lane("robot.paused", c_robot_ctrl, 4u64)
+    scripts.bind_float_lane("robot.upright", c_robot_ctrl, 5u64)
+    scripts.bind_float_lane("robot.lidar_front", c_robot_ctrl, 6u64)
+    scripts.bind_float_lane("robot.battery", c_robot_ctrl, 7u64)
+
+    let sid0 = scripts.register_script("Balance Reflex", SCRIPT_BALANCE_REFLEX_SRC) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+    let _ = scripts.set_script_enabled(sid0, true)
+    let _ = scripts.attach(mut w, robot_entity, sid0) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+
+    let sid1 = scripts.register_script("Lidar React", SCRIPT_LIDAR_REACT_SRC) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+    let _ = scripts.set_script_enabled(sid1, true)
+    let _ = scripts.attach(mut w, robot_entity, sid1) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+
+    let sid2 = scripts.register_script("Demo Sequence", SCRIPT_DEMO_SEQUENCE_SRC) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+    let _ = scripts.set_script_enabled(sid2, false)
+    let _ = scripts.attach(mut w, robot_entity, sid2) catch {
+        err => fail cells.Error.InvalidCommand { reason: err.describe() },
+    }
+
+    let init_seed = if (seed == 0u64) { DEFAULT_SEED } else { seed }
+    let sim = RobotSim {
+        w,
+        pc,
+        c_robot_meta,
+        c_joint_meta,
+        c_module,
+        c_sensor,
+        c_robot_ctrl,
+        c_robot_tag,
+        c_module_tag,
+        c_sensor_tag,
+        c_prop_tag,
+        c_platform_tag,
+        r_module_of,
+        r_sensor_of,
+        robot_entity,
+        platform_entity,
+        link_entities,
+        joint_entities,
+        module_entities,
+        sensor_entities,
+        prop_entities,
+        joint_target,
+        joint_manual_target,
+        joint_enabled,
+        joint_kp,
+        joint_kd,
+        joint_max_torque,
+        limb_enabled: [true, true, true, true, true],
+        module_enabled: [true, true, true, true, true, true],
+        scripts,
+        script_actions: [],
+        audio_cues: [],
+        seed: init_seed,
+        rng: init_seed ^ 0x9E37_79B9_7F4A_7C15u64,
+        sim_time: 0.0f32,
+        mode: MODE_BALANCE,
+        gravity_y: -9.81f32,
+        gyro_on: true,
+        speed_mul: 1.0f32,
+        paused: false,
+        gait_phase: 0.0f32,
+        upright_score: 1.0f32,
+        total_power_w: 171.0f32,
+        battery_pct: 100.0f32,
+        active_contacts: 2u32,
+        imu_pitch_deg: 0.0f32,
+        imu_roll_deg: 0.0f32,
+        foot_l_impulse: 0.0f32,
+        foot_r_impulse: 0.0f32,
+        prev_foot_l_contact: false,
+        prev_foot_r_contact: false,
+        lidar_front: LIDAR_MAX_RANGE,
+        lidar_left: LIDAR_MAX_RANGE,
+        lidar_right: LIDAR_MAX_RANGE,
+        max_torque_norm: 0.0f32,
+        highlight_idx: 0u32,
+        has_highlight: false,
+        servo_cue_cooldown: 0u32,
+        balance_lost: false,
+        ankle_balance_trim: 0.0f32,
+        grab_active: false,
+        grab_entity_idx: 0u32,
+        grab_local: cells.physics.Vec3.zero(),
+        grab_target: cells.physics.Vec3.zero(),
+    }
+    update_sensors_and_modules(mut sim, 0.0f32)?
+    sim
+}
+
+/// Resets simulation state while preserving user PlasmaScript source and enabled toggles.
+pub fn RobotSim.reset(mut s: RobotSim, seed: u64) fails { cells.Error } {
+    let saved_sources: Vec<str> = []
+    let saved_enabled: Vec<bool> = []
+    let sc = s.scripts.script_count()
+    for i in 0..sc {
+        saved_sources.push(s.scripts.script_source(i))
+        saved_enabled.push(s.scripts.is_script_enabled(i))
+    }
+    let next = RobotSim.new(if (seed == 0u64) { s.seed } else { seed })?
+    let nsc = next.scripts.script_count()
+    for i in 0..nsc {
+        if (i.to_u64() < saved_sources.len()) {
+            let name = next.scripts.script_name(i)
+            let _ = next.scripts.upsert_script(i, name, saved_sources[i.to_u64()])
+            let _ = next.scripts.set_script_enabled(i, saved_enabled[i.to_u64()])
+        }
+    }
+    s = move next
+}
+
+priv fn apply_mode_targets(mut s: RobotSim, dt: f32) fails { cells.Error } {
+    if (s.mode == MODE_WALK) {
+        s.gait_phase += dt * 4.2f32
+    } else if (s.mode == MODE_SQUAT) {
+        s.gait_phase += dt * 2.4f32
+    } else if (s.mode == MODE_WAVE) {
+        s.gait_phase += dt * 3.8f32
+    }
+    while (s.gait_phase >= TWO_PI) {
+        s.gait_phase -= TWO_PI
+    }
+    let ph = s.gait_phase
+
+    for ji in 0..ROBOT_JOINT_COUNT {
+        let jc = joint_config(ji)
+        let target_deg = jc.default_deg
+        if (s.mode == MODE_BALANCE) {
+            target_deg = jc.default_deg
+        } else if (s.mode == MODE_WALK) {
+            let sin_p = std.f32.sin(ph)
+            let cos_p = std.f32.cos(ph)
+            let lift_l = max_f32(0.0f32, sin_p)
+            let lift_r = max_f32(0.0f32, -sin_p)
+            if (ji == 0u64) {
+                target_deg = 10.0f32 * sin_p
+            } else if (ji == 1u64) {
+                target_deg = 4.0f32 + 2.0f32 * abs_f32(sin_p)
+            } else if (ji == 2u64) {
+                target_deg = -6.0f32 * sin_p
+            } else if (ji == 3u64) {
+                target_deg = 2.0f32 * cos_p
+            } else if (ji == 4u64) {
+                target_deg = 10.0f32 - 22.0f32 * sin_p
+            } else if (ji == 5u64) {
+                target_deg = 9.0f32 + 3.0f32 * abs_f32(sin_p)
+            } else if (ji == 6u64) {
+                target_deg = -24.0f32 - 14.0f32 * max_f32(0.0f32, -sin_p)
+            } else if (ji == 7u64) {
+                target_deg = -6.0f32 * sin_p
+            } else if (ji == 8u64) {
+                target_deg = 32.0f32 + 8.0f32 * abs_f32(sin_p)
+            } else if (ji == 9u64) {
+                target_deg = 10.0f32 + 22.0f32 * sin_p
+            } else if (ji == 10u64) {
+                target_deg = -9.0f32 - 3.0f32 * abs_f32(sin_p)
+            } else if (ji == 11u64) {
+                target_deg = -24.0f32 - 14.0f32 * max_f32(0.0f32, sin_p)
+            } else if (ji == 12u64) {
+                target_deg = 6.0f32 * sin_p
+            } else if (ji == 13u64) {
+                target_deg = 32.0f32 + 8.0f32 * abs_f32(sin_p)
+            } else if (ji == 14u64) {
+                target_deg = 2.0f32 + 2.0f32 * cos_p
+            } else if (ji == 15u64) {
+                target_deg = -10.0f32 - 18.0f32 * sin_p
+            } else if (ji == 16u64) {
+                target_deg = 14.0f32 + 28.0f32 * lift_l
+            } else if (ji == 17u64) {
+                target_deg = -6.0f32 - 10.0f32 * lift_l + 6.0f32 * cos_p
+            } else if (ji == 18u64) {
+                target_deg = -2.0f32 + 2.0f32 * cos_p
+            } else if (ji == 19u64) {
+                target_deg = -10.0f32 + 18.0f32 * sin_p
+            } else if (ji == 20u64) {
+                target_deg = 14.0f32 + 28.0f32 * lift_r
+            } else {
+                target_deg = -6.0f32 - 10.0f32 * lift_r - 6.0f32 * cos_p
+            }
+        } else if (s.mode == MODE_SQUAT) {
+            let depth = 0.5f32 - 0.5f32 * std.f32.cos(ph)
+            if (ji == 1u64) {
+                target_deg = 14.0f32 * depth
+            } else if (ji == 3u64) {
+                target_deg = -10.0f32 * depth
+            } else if (ji == 4u64 || ji == 9u64) {
+                target_deg = 8.0f32 - 44.0f32 * depth
+            } else if (ji == 5u64) {
+                target_deg = 8.0f32 + 8.0f32 * depth
+            } else if (ji == 10u64) {
+                target_deg = -8.0f32 - 8.0f32 * depth
+            } else if (ji == 6u64 || ji == 11u64) {
+                target_deg = -18.0f32 - 22.0f32 * depth
+            } else if (ji == 7u64 || ji == 12u64) {
+                target_deg = 12.0f32 * depth
+            } else if (ji == 8u64 || ji == 13u64) {
+                target_deg = 28.0f32 + 30.0f32 * depth
+            } else if (ji == 14u64) {
+                target_deg = 2.0f32 + 5.0f32 * depth
+            } else if (ji == 18u64) {
+                target_deg = -2.0f32 - 5.0f32 * depth
+            } else if (ji == 15u64 || ji == 19u64) {
+                target_deg = -8.0f32 - 36.0f32 * depth
+            } else if (ji == 16u64 || ji == 20u64) {
+                target_deg = 16.0f32 + 72.0f32 * depth
+            } else if (ji == 17u64 || ji == 21u64) {
+                target_deg = -8.0f32 - 36.0f32 * depth
+            }
+        } else if (s.mode == MODE_WAVE) {
+            let wv = std.f32.sin(ph)
+            if (ji == 0u64) {
+                target_deg = -8.0f32 + 4.0f32 * wv
+            } else if (ji == 2u64) {
+                target_deg = -16.0f32 + 6.0f32 * wv
+            } else if (ji == 3u64) {
+                target_deg = -6.0f32
+            } else if (ji == 5u64) {
+                target_deg = 12.0f32
+            } else if (ji == 9u64) {
+                target_deg = -92.0f32 + 8.0f32 * std.f32.cos(ph)
+            } else if (ji == 10u64) {
+                target_deg = -58.0f32 + 14.0f32 * wv
+            } else if (ji == 11u64) {
+                target_deg = -54.0f32 + 28.0f32 * wv
+            } else if (ji == 12u64) {
+                target_deg = 18.0f32 * wv
+            } else if (ji == 13u64) {
+                target_deg = 8.0f32 + 18.0f32 * (0.5f32 + 0.5f32 * std.f32.sin(ph * 2.0f32))
+            }
+        } else if (s.mode == MODE_MANUAL) {
+            target_deg = rad_to_deg(s.joint_manual_target[ji])
+        }
+
+        let target_rad = clamp_f32(deg_to_rad(target_deg), deg_to_rad(jc.min_deg), deg_to_rad(jc.max_deg))
+        if (!s.balance_lost && s.mode != MODE_MANUAL && s.mode != MODE_RAGDOLL && (ji == 17u64 || ji == 21u64)) {
+            target_rad = clamp_f32(target_rad + s.ankle_balance_trim, deg_to_rad(jc.min_deg), deg_to_rad(jc.max_deg))
+        }
+        s.joint_target[ji] = target_rad
+
+        let je = s.joint_entities[ji]
+        if (!s.w.is_alive(je)) {
+            continue
+        }
+        let group_on = s.limb_enabled[jc.limb_group.to_u64()]
+        let active = s.mode != MODE_RAGDOLL && s.joint_enabled[ji] && group_on
+        let fallen_soft = active && s.balance_lost
+        let kp = if (fallen_soft) {
+            s.joint_kp[ji] * 0.10f32
+        } else if (active) {
+            s.joint_kp[ji]
+        } else {
+            0.0f32
+        }
+        let kd = if (fallen_soft) {
+            s.joint_kd[ji] * 0.65f32
+        } else if (active) {
+            s.joint_kd[ji]
+        } else {
+            0.0f32
+        }
+        let max_tau = if (fallen_soft) {
+            s.joint_max_torque[ji] * 0.14f32
+        } else if (active) {
+            s.joint_max_torque[ji]
+        } else {
+            0.0f32
+        }
+
+        let jm = s.w.get_floats(je, s.pc.c_joint_motor)?
+        s.w.set_floats(je, s.pc.c_joint_motor, [
+            target_rad,
+            jm[1],
+            jm[2],
+            kp,
+            kd,
+            max_tau,
+            jm[6],
+            jm[7],
+        ])?
+    }
+}
+
+priv fn compute_balance_metrics(s: RobotSim) -> (cells.physics.Vec3, u32, f32, f32, f32, f32, f32, cells.physics.Vec3, cells.physics.Vec3, cells.physics.Quat) fails { cells.Error } {
+    let com_sum = cells.physics.Vec3.zero()
+    let total_mass = 0.0f32
+    for e in s.link_entities.view_of() {
+        if (!s.w.is_alive(e)) {
+            continue
+        }
+        let tr = s.w.get_floats(e, s.pc.c_transform)?
+        let rb = s.w.get_floats(e, s.pc.c_rigid_body)?
+        let m = if (rb[0] > 1.0e-6f32) { 1.0f32 / rb[0] } else { 0.0f32 }
+        com_sum = cells.physics.Vec3.add(com_sum, cells.physics.Vec3.scale(cells.physics.Vec3.new(tr[0], tr[1], tr[2]), m))
+        total_mass += m
+    }
+    let com = if (total_mass > 1.0e-6f32) {
+        cells.physics.Vec3.scale(com_sum, 1.0f32 / total_mass)
+    } else {
+        cells.physics.Vec3.zero()
+    }
+
+    let pelvis = s.link_entities[LINK_PELVIS]
+    let p_tr = s.w.get_floats(pelvis, s.pc.c_transform)?
+    let p_vl = s.w.get_floats(pelvis, s.pc.c_velocity)?
+    let pos = cells.physics.Vec3.new(p_tr[0], p_tr[1], p_tr[2])
+    let q = cells.physics.Quat.norm(cells.physics.Quat.new(p_tr[3], p_tr[4], p_tr[5], p_tr[6]))
+    let vel = cells.physics.Vec3.new(p_vl[0], p_vl[1], p_vl[2])
+    let omega = cells.physics.Vec3.new(p_vl[3], p_vl[4], p_vl[5])
+    let pelvis_up = cells.physics.Quat.rotate(q, cells.physics.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+
+    let torso = s.link_entities[LINK_TORSO]
+    let torso_up_y = if (s.w.is_alive(torso)) {
+        let t_tr = s.w.get_floats(torso, s.pc.c_transform)?
+        let tq = cells.physics.Quat.norm(cells.physics.Quat.new(t_tr[3], t_tr[4], t_tr[5], t_tr[6]))
+        cells.physics.Quat.rotate(tq, cells.physics.Vec3.new(0.0f32, 1.0f32, 0.0f32)).y
+    } else {
+        pelvis_up.y
+    }
+
+    let grounded_feet = 0u32
+    let sup_x = 0.0f32
+    let sup_z = 0.0f32
+    let lf = s.link_entities[LINK_L_FOOT]
+    if (s.w.is_alive(lf)) {
+        let l_ct = s.w.get_floats(lf, s.pc.c_contact)?
+        if (l_ct[0] > 0.5f32) {
+            let l_tr = s.w.get_floats(lf, s.pc.c_transform)?
+            sup_x += l_tr[0]
+            sup_z += l_tr[2]
+            grounded_feet += 1u32
+        }
+    }
+    let rf = s.link_entities[LINK_R_FOOT]
+    if (s.w.is_alive(rf)) {
+        let r_ct = s.w.get_floats(rf, s.pc.c_contact)?
+        if (r_ct[0] > 0.5f32) {
+            let r_tr = s.w.get_floats(rf, s.pc.c_transform)?
+            sup_x += r_tr[0]
+            sup_z += r_tr[2]
+            grounded_feet += 1u32
+        }
+    }
+    let cx = if (grounded_feet > 0u32) { sup_x / grounded_feet.to_f32() } else { pos.x }
+    let cz = if (grounded_feet > 0u32) { sup_z / grounded_feet.to_f32() } else { pos.z }
+    (com, grounded_feet, cx, cz, pelvis_up.y, torso_up_y, pos.y, vel, omega, q)
+}
+
+priv fn update_balance_state(mut s: RobotSim) fails { cells.Error } {
+    let pelvis = s.link_entities[LINK_PELVIS]
+    if (!s.w.is_alive(pelvis)) {
+        return
+    }
+    let (com, grounded_feet, cx, cz, pelvis_up_y, torso_up_y, pos_y, vel, _, _) = compute_balance_metrics(s)?
+    let off_support = grounded_feet > 0u32 && (abs_f32(com.x - cx) > 0.22f32 || abs_f32(com.z - cz) > 0.24f32)
+    let lost = pelvis_up_y < 0.89f32 || torso_up_y < 0.84f32 || pos_y < 0.48f32 || off_support
+    if (!s.grab_active && lost) {
+        if (!s.balance_lost) {
+            s.balance_lost = true
+            let tr = s.w.get_floats(pelvis, s.pc.c_transform)?
+            push_audio_cue(mut s, AUDIO_CUE_IMPACT, tr[0], tr[1], tr[2], 0.55f32, 0.58f32, 0.14f32, pelvis.index().to_f32())
+        }
+    } else if (s.balance_lost && grounded_feet >= 1u32 && pelvis_up_y > 0.96f32 && torso_up_y > 0.94f32 && pos_y > 0.80f32 && cells.physics.Vec3.len(vel) < 0.8f32) {
+        s.balance_lost = false
+    }
+
+    if (s.balance_lost || !s.gyro_on || s.mode == MODE_RAGDOLL || s.mode == MODE_MANUAL || !s.module_enabled[1] || grounded_feet == 0u32) {
+        s.ankle_balance_trim = 0.0f32
+    } else {
+        // Positive ankle angle around +X presses toes down, pushing the body backward (-Z).
+        s.ankle_balance_trim = clamp_f32(1.60f32 * (com.z - cz) + 0.38f32 * vel.z, -0.22f32, 0.22f32)
+    }
+}
+
+priv fn apply_gyro_stabilization(mut s: RobotSim) fails { cells.Error } {
+    if (s.balance_lost || !s.gyro_on || s.mode == MODE_RAGDOLL || !s.module_enabled[1]) {
+        return
+    }
+    let pelvis = s.link_entities[LINK_PELVIS]
+    if (!s.w.is_alive(pelvis)) {
+        return
+    }
+    let (_, grounded_feet, _, _, pelvis_up_y, _, _, _, omega, q) = compute_balance_metrics(s)?
+    if (grounded_feet == 0u32) {
+        return
+    }
+
+    let up = cells.physics.Quat.rotate(q, cells.physics.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let tilt_err = cells.physics.Vec3.cross(up, cells.physics.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let auth = clamp_f32((pelvis_up_y - 0.89f32) / 0.08f32, 0.0f32, 1.0f32)
+
+    // Sagittal pitch torque is disabled in Manual mode so off-balance posing tips naturally.
+    let tx = if (s.mode == MODE_MANUAL) {
+        0.0f32
+    } else {
+        clamp_f32((135.0f32 * tilt_err.x - 8.5f32 * omega.x) * auth, -75.0f32, 75.0f32)
+    }
+    // Modest lateral roll torque assists upright balance with 1-DOF sagittal ankles.
+    let tz = clamp_f32((155.0f32 * tilt_err.z - 8.0f32 * omega.z) * auth, -85.0f32, 85.0f32)
+
+    // Gentle yaw restoring torque while balanced and grounded.
+    let fwd = cells.physics.Quat.rotate(q, cells.physics.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+    let yaw_err = std.f32.atan2(fwd.x, fwd.z)
+    let ty = clamp_f32((-38.0f32 * yaw_err - 4.5f32 * omega.y) * auth, -40.0f32, 40.0f32)
+    cells.physics.add_torque(mut s.w, s.pc, pelvis, cells.physics.Vec3.new(tx, ty, tz))?
+}
+
+priv fn apply_mouse_grab(mut s: RobotSim) fails { cells.Error } {
+    if (!s.grab_active) {
+        return
+    }
+    let idx = s.grab_entity_idx
+    let (target, is_robot) = for e in s.link_entities.view_of() {
+        if (e.index() == idx && s.w.is_alive(e)) {
+            break (e, true)
+        }
+    } else {
+        for e in s.prop_entities.view_of() {
+            if (e.index() == idx && s.w.is_alive(e)) {
+                break (e, false)
+            }
+        } else {
+            (cells.EntityId.null(), false)
+        }
+    }
+    if (target.is_null()) {
+        s.grab_active = false
+        return
+    }
+    let tr = s.w.get_floats(target, s.pc.c_transform)?
+    let vl = s.w.get_floats(target, s.pc.c_velocity)?
+    let rb = s.w.get_floats(target, s.pc.c_rigid_body)?
+    let pos = cells.physics.Vec3.new(tr[0], tr[1], tr[2])
+    let rot = cells.physics.Quat.norm(cells.physics.Quat.new(tr[3], tr[4], tr[5], tr[6]))
+    let vel = cells.physics.Vec3.new(vl[0], vl[1], vl[2])
+    let omega = cells.physics.Vec3.new(vl[3], vl[4], vl[5])
+
+    let r_w = cells.physics.Quat.rotate(rot, s.grab_local)
+    let p_grab = cells.physics.Vec3.add(pos, r_w)
+    let v_grab = cells.physics.Vec3.add(vel, cells.physics.Vec3.cross(omega, r_w))
+    let err = cells.physics.Vec3.sub(s.grab_target, p_grab)
+
+    let mass = if (rb[0] > 1.0e-6f32) { 1.0f32 / rb[0] } else { 1.0f32 }
+    if (is_robot) {
+        let eff_m = max_f32(mass, 22.0f32)
+        let f_raw = cells.physics.Vec3.add(
+            cells.physics.Vec3.scale(err, eff_m * 95.0f32),
+            cells.physics.Vec3.add(
+                cells.physics.Vec3.scale(v_grab, -eff_m * 15.0f32),
+                cells.physics.Vec3.new(0.0f32, -eff_m * s.gravity_y * 0.85f32, 0.0f32),
+            ),
+        )
+        let f_clamped = cells.physics.Vec3.clamp_len(f_raw, 2400.0f32)
+        let t_raw = cells.physics.Vec3.sub(
+            cells.physics.Vec3.scale(cells.physics.Vec3.cross(r_w, f_clamped), 0.30f32),
+            cells.physics.Vec3.scale(omega, 4.0f32),
+        )
+        let t_clamped = cells.physics.Vec3.clamp_len(t_raw, 180.0f32)
+        cells.physics.add_force(mut s.w, s.pc, target, f_clamped)?
+        cells.physics.add_torque(mut s.w, s.pc, target, t_clamped)?
+    } else {
+        let f_raw = cells.physics.Vec3.add(
+            cells.physics.Vec3.scale(err, mass * 110.0f32),
+            cells.physics.Vec3.add(
+                cells.physics.Vec3.scale(v_grab, -mass * 18.0f32),
+                cells.physics.Vec3.new(0.0f32, -mass * s.gravity_y, 0.0f32),
+            ),
+        )
+        let f_clamped = cells.physics.Vec3.clamp_len(f_raw, mass * 220.0f32)
+        let t_raw = cells.physics.Vec3.sub(
+            cells.physics.Vec3.scale(cells.physics.Vec3.cross(r_w, f_clamped), 0.35f32),
+            cells.physics.Vec3.scale(omega, mass * 0.55f32),
+        )
+        let t_clamped = cells.physics.Vec3.clamp_len(t_raw, mass * 45.0f32)
+        cells.physics.add_force(mut s.w, s.pc, target, f_clamped)?
+        cells.physics.add_torque(mut s.w, s.pc, target, t_clamped)?
+    }
+}
+
+/// Begins a damped spring mouse-grab constraint on a dynamic entity at `local` anchor.
+pub fn RobotSim.grab_start(
+    mut s: RobotSim,
+    entity_idx: u32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    tx: f32,
+    ty: f32,
+    tz: f32,
+) {
+    s.grab_active = true
+    s.grab_entity_idx = entity_idx
+    s.grab_local = cells.physics.Vec3.finite_or(cells.physics.Vec3.new(lx, ly, lz), cells.physics.Vec3.zero())
+    s.grab_target = cells.physics.Vec3.new(
+        clamp_f32(cells.physics.finite_or(tx, 0.0f32), -12.0f32, 12.0f32),
+        clamp_f32(cells.physics.finite_or(ty, 0.5f32), 0.06f32, 8.0f32),
+        clamp_f32(cells.physics.finite_or(tz, 0.0f32), -12.0f32, 12.0f32),
+    )
+}
+
+/// Moves the active mouse-grab target point in world space.
+pub fn RobotSim.grab_move(mut s: RobotSim, tx: f32, ty: f32, tz: f32) {
+    if (!s.grab_active) {
+        return
+    }
+    s.grab_target = cells.physics.Vec3.new(
+        clamp_f32(cells.physics.finite_or(tx, s.grab_target.x), -12.0f32, 12.0f32),
+        clamp_f32(cells.physics.finite_or(ty, s.grab_target.y), 0.06f32, 8.0f32),
+        clamp_f32(cells.physics.finite_or(tz, s.grab_target.z), -12.0f32, 12.0f32),
+    )
+}
+
+/// Releases the active mouse-grab constraint so the object moves freely under physics.
+pub fn RobotSim.grab_end(mut s: RobotSim) {
+    s.grab_active = false
+}
+
+priv fn update_sensors_and_modules(mut s: RobotSim, dt: f32) fails { cells.Error } {
+    // 0: IMU on torso.
+    let torso = s.link_entities[LINK_TORSO]
+    if (s.w.is_alive(torso)) {
+        let tr = s.w.get_floats(torso, s.pc.c_transform)?
+        let vl = s.w.get_floats(torso, s.pc.c_velocity)?
+        let q = cells.physics.Quat.norm(cells.physics.Quat.new(tr[3], tr[4], tr[5], tr[6]))
+        let up = cells.physics.Quat.rotate(q, cells.physics.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        let fwd = cells.physics.Quat.rotate(q, cells.physics.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+        let pitch_rad = std.f32.atan2(up.z, up.y)
+        let roll_rad = std.f32.atan2(-up.x, up.y)
+        let yaw_rad = std.f32.atan2(fwd.x, fwd.z)
+        let gyro_mag = cells.physics.Vec3.len(cells.physics.Vec3.new(vl[3], vl[4], vl[5]))
+        s.imu_pitch_deg = rad_to_deg(pitch_rad)
+        s.imu_roll_deg = rad_to_deg(roll_rad)
+        s.upright_score = clamp_f32(up.y, 0.0f32, 1.0f32)
+
+        let se = s.sensor_entities[0]
+        if (s.w.is_alive(se)) {
+            s.w.set_floats(se, s.c_sensor, [
+                SENSOR_IMU,
+                tr[0], tr[1], tr[2],
+                up.x, up.y, up.z,
+                s.imu_pitch_deg,
+                s.imu_roll_deg,
+                rad_to_deg(yaw_rad),
+                gyro_mag,
+                0.0f32,
+            ])?
+        }
+    }
+
+    // 1: Head LiDAR with 3 real raycast_bodies sweeps (0 deg, -28 deg, +28 deg).
+    let head = s.link_entities[LINK_HEAD]
+    if (s.w.is_alive(head) && s.module_enabled[5]) {
+        let tr = s.w.get_floats(head, s.pc.c_transform)?
+        let q = cells.physics.Quat.norm(cells.physics.Quat.new(tr[3], tr[4], tr[5], tr[6]))
+        let fwd = cells.physics.Vec3.norm(cells.physics.Quat.rotate(q, cells.physics.Vec3.new(0.0f32, 0.0f32, 1.0f32)))
+        let origin = cells.physics.Vec3.add(
+            cells.physics.Vec3.new(tr[0], tr[1], tr[2]),
+            cells.physics.Vec3.scale(fwd, 0.14f32),
+        )
+        let left_dir = cells.physics.Quat.rotate(
+            cells.physics.Quat.from_axis_angle(cells.physics.Vec3.new(0.0f32, 1.0f32, 0.0f32), deg_to_rad(LIDAR_CONE_DEG)),
+            fwd,
+        )
+        let right_dir = cells.physics.Quat.rotate(
+            cells.physics.Quat.from_axis_angle(cells.physics.Vec3.new(0.0f32, 1.0f32, 0.0f32), deg_to_rad(-LIDAR_CONE_DEG)),
+            fwd,
+        )
+        let d_front = cells.physics.raycast_bodies(s.w, s.pc, origin, fwd, LIDAR_MAX_RANGE, head)
+        let d_left = cells.physics.raycast_bodies(s.w, s.pc, origin, left_dir, LIDAR_MAX_RANGE, head)
+        let d_right = cells.physics.raycast_bodies(s.w, s.pc, origin, right_dir, LIDAR_MAX_RANGE, head)
+        s.lidar_front = clamp_f32(d_front, 0.05f32, LIDAR_MAX_RANGE)
+        s.lidar_left = clamp_f32(d_left, 0.05f32, LIDAR_MAX_RANGE)
+        s.lidar_right = clamp_f32(d_right, 0.05f32, LIDAR_MAX_RANGE)
+
+        let se = s.sensor_entities[1]
+        if (s.w.is_alive(se)) {
+            s.w.set_floats(se, s.c_sensor, [
+                SENSOR_LIDAR,
+                origin.x, origin.y, origin.z,
+                fwd.x, fwd.y, fwd.z,
+                s.lidar_front,
+                s.lidar_left,
+                s.lidar_right,
+                LIDAR_MAX_RANGE,
+                0.0f32,
+            ])?
+        }
+    }
+
+    // 2 & 3: Foot pressure sensors (left & right).
+    let lf = s.link_entities[LINK_L_FOOT]
+    if (s.w.is_alive(lf)) {
+        let tr = s.w.get_floats(lf, s.pc.c_transform)?
+        let ct = s.w.get_floats(lf, s.pc.c_contact)?
+        let contacting = ct[0] > 0.5f32
+        s.foot_l_impulse = ct[1]
+        if (contacting && !s.prev_foot_l_contact && s.foot_l_impulse > 15.0f32) {
+            let inten = clamp_f32(s.foot_l_impulse / 350.0f32, 0.15f32, 1.0f32)
+            push_audio_cue(mut s, AUDIO_CUE_STEP, tr[0], tr[1], tr[2], inten, 0.92f32, 0.09f32, lf.index().to_f32())
+        }
+        s.prev_foot_l_contact = contacting
+        let se = s.sensor_entities[2]
+        if (s.w.is_alive(se)) {
+            s.w.set_floats(se, s.c_sensor, [
+                SENSOR_FOOT_L,
+                tr[0], tr[1], tr[2],
+                0.0f32, 1.0f32, 0.0f32,
+                ct[0], ct[1], ct[2], ct[3],
+                0.0f32,
+            ])?
+        }
+    }
+
+    let rf = s.link_entities[LINK_R_FOOT]
+    if (s.w.is_alive(rf)) {
+        let tr = s.w.get_floats(rf, s.pc.c_transform)?
+        let ct = s.w.get_floats(rf, s.pc.c_contact)?
+        let contacting = ct[0] > 0.5f32
+        s.foot_r_impulse = ct[1]
+        if (contacting && !s.prev_foot_r_contact && s.foot_r_impulse > 15.0f32) {
+            let inten = clamp_f32(s.foot_r_impulse / 350.0f32, 0.15f32, 1.0f32)
+            push_audio_cue(mut s, AUDIO_CUE_STEP, tr[0], tr[1], tr[2], inten, 1.04f32, 0.09f32, rf.index().to_f32())
+        }
+        s.prev_foot_r_contact = contacting
+        let se = s.sensor_entities[3]
+        if (s.w.is_alive(se)) {
+            s.w.set_floats(se, s.c_sensor, [
+                SENSOR_FOOT_R,
+                tr[0], tr[1], tr[2],
+                0.0f32, 1.0f32, 0.0f32,
+                ct[0], ct[1], ct[2], ct[3],
+                0.0f32,
+            ])?
+        }
+    }
+
+    // Aggregate per-limb-group torque load for power & thermal modules.
+    let load_l_arm: f32 = 0.0f32
+    let load_r_arm: f32 = 0.0f32
+    let load_legs: f32 = 0.0f32
+    let load_core: f32 = 0.0f32
+    let peak_tnorm: f32 = 0.0f32
+    for ji in 0..ROBOT_JOINT_COUNT {
+        let je = s.joint_entities[ji]
+        if (!s.w.is_alive(je)) {
+            continue
+        }
+        let jm = s.w.get_floats(je, s.pc.c_joint_motor)?
+        let jc = joint_config(ji)
+        let denom = max_f32(jc.max_torque, 1.0f32)
+        let tnorm = clamp_f32(abs_f32(jm[7]) / denom, 0.0f32, 1.0f32)
+        if (tnorm > peak_tnorm) {
+            peak_tnorm = tnorm
+        }
+        if (jc.limb_group == GROUP_TORSO_HEAD) {
+            load_core += tnorm / 4.0f32
+        } else if (jc.limb_group == GROUP_LEFT_ARM) {
+            load_l_arm += tnorm / 5.0f32
+        } else if (jc.limb_group == GROUP_RIGHT_ARM) {
+            load_r_arm += tnorm / 5.0f32
+        } else {
+            load_legs += tnorm / 8.0f32
+        }
+    }
+    s.max_torque_norm = peak_tnorm
+
+    if (s.servo_cue_cooldown > 0u32) {
+        s.servo_cue_cooldown -= 1u32
+    } else if (peak_tnorm > 0.72f32 && s.mode != MODE_RAGDOLL && dt > 0.0f32) {
+        s.servo_cue_cooldown = 18u32
+        let p_tr = s.w.get_floats(s.link_entities[LINK_PELVIS], s.pc.c_transform)?
+        push_audio_cue(mut s, AUDIO_CUE_SERVO, p_tr[0], p_tr[1], p_tr[2], clamp_f32(peak_tnorm * 0.45f32, 0.1f32, 0.6f32), 0.85f32 + peak_tnorm * 0.5f32, 0.12f32, s.link_entities[LINK_PELVIS].index().to_f32())
+    }
+
+    let mod_loads: [f32; 6] = [
+        clamp_f32(0.2f32 + 0.35f32 * peak_tnorm + 0.25f32 * load_core, 0.0f32, 1.0f32),
+        clamp_f32(if (s.gyro_on && s.mode != MODE_RAGDOLL) { 0.3f32 + (1.0f32 - s.upright_score) * 2.0f32 } else { 0.05f32 }, 0.0f32, 1.0f32),
+        clamp_f32(load_l_arm, 0.0f32, 1.0f32),
+        clamp_f32(load_r_arm, 0.0f32, 1.0f32),
+        clamp_f32(load_legs, 0.0f32, 1.0f32),
+        if (s.module_enabled[5]) { 0.38f32 } else { 0.0f32 },
+    ]
+    let mod_base_w: [f32; 6] = [32.0f32, 14.0f32, 10.0f32, 10.0f32, 48.0f32, 14.0f32]
+    let mod_dyn_w: [f32; 6] = [65.0f32, 34.0f32, 40.0f32, 40.0f32, 185.0f32, 12.0f32]
+    let total_w: f32 = 0.0f32
+    let temp_sum: f32 = 0.0f32
+
+    for mi in 0..ROBOT_MODULE_COUNT {
+        let me = s.module_entities[mi]
+        if (!s.w.is_alive(me)) {
+            continue
+        }
+        let cur = s.w.get_floats(me, s.c_module)?
+        let en = s.module_enabled[mi] && (s.mode != MODE_RAGDOLL || mi == 0u64 || mi == 5u64)
+        let load = if (en) { mod_loads[mi] } else { 0.0f32 }
+        let p_w = if (en) { mod_base_w[mi] + mod_dyn_w[mi] * load } else { 1.5f32 }
+        let target_t = 26.0f32 + p_w * 0.24f32
+        let next_t = if (dt > 0.0f32) { cur[3] + (target_t - cur[3]) * min_f32(dt * 0.8f32, 1.0f32) } else { target_t }
+        total_w += p_w
+        temp_sum += next_t
+        s.w.set_floats(me, s.c_module, [
+            cur[0],
+            if (s.module_enabled[mi]) { 1.0f32 } else { 0.0f32 },
+            p_w,
+            next_t,
+            cur[4],
+            load,
+            cur[6],
+            0.0f32,
+        ])?
+    }
+    s.total_power_w = total_w
+    if (dt > 0.0f32) {
+        s.battery_pct = clamp_f32(s.battery_pct - total_w * dt * 0.00018f32, 12.0f32, 100.0f32)
+    }
+
+    // 4: Power monitor sensor.
+    let pelvis = s.link_entities[LINK_PELVIS]
+    if (s.w.is_alive(pelvis)) {
+        let p_tr = s.w.get_floats(pelvis, s.pc.c_transform)?
+        let se = s.sensor_entities[4]
+        if (s.w.is_alive(se)) {
+            s.w.set_floats(se, s.c_sensor, [
+                SENSOR_POWER,
+                p_tr[0], p_tr[1], p_tr[2],
+                0.0f32, 1.0f32, 0.0f32,
+                s.total_power_w,
+                s.battery_pct,
+                s.max_torque_norm,
+                temp_sum / ROBOT_MODULE_COUNT.to_f32(),
+                0.0f32,
+            ])?
+        }
+    }
+}
+
+/// Advances the robot physics, controllers, sensors, and PlasmaScript fibers by `raw_dt` seconds.
+pub fn RobotSim.step(mut s: RobotSim, raw_dt: f32) fails { cells.Error } {
+    if (s.paused) {
+        return
+    }
+    let base_dt = if (raw_dt <= 0.0f32 || !std.f32.is_finite(raw_dt)) {
+        DT_DEFAULT
+    } else {
+        clamp_f32(raw_dt, 0.001f32, MAX_DT)
+    }
+    let dt = clamp_f32(base_dt * s.speed_mul, 0.001f32, MAX_DT * 2.0f32)
+
+    update_balance_state(mut s)?
+    apply_mode_targets(mut s, dt)?
+    apply_gyro_stabilization(mut s)?
+    apply_mouse_grab(mut s)?
+
+    let config = cells.physics.Config {
+        gravity_y: s.gravity_y,
+        floor_y: 0.0f32,
+        substeps: 12u32,
+        pos_compliance: 0.0f32,
+        ang_compliance: 0.0f32,
+    }
+    let stats = cells.physics.step_physics(mut s.w, s.pc, config, dt)?
+    s.active_contacts = stats.active_contacts
+    if (stats.max_impulse > 180.0f32 && s.link_entities.len() > LINK_PELVIS && s.w.is_alive(s.link_entities[LINK_PELVIS])) {
+        let p_tr = s.w.get_floats(s.link_entities[LINK_PELVIS], s.pc.c_transform)?
+        let inten = clamp_f32(stats.max_impulse / 900.0f32, 0.2f32, 1.0f32)
+        push_audio_cue(mut s, AUDIO_CUE_IMPACT, p_tr[0], p_tr[1], p_tr[2], inten, 0.78f32, 0.12f32, s.link_entities[LINK_PELVIS].index().to_f32())
+    }
+
+    s.sim_time += dt
+    let _ = s.w.advance_tick()
+    update_sensors_and_modules(mut s, dt)?
+    run_scripts_step(mut s, dt)?
+}
+
+/// Switches robot behavior mode (`0=Balance, 1=Walk, 2=Squat, 3=Wave, 4=Manual, 5=Ragdoll`).
+pub fn RobotSim.set_mode(mut s: RobotSim, mode: u32) {
+    let clamped = if (mode > MODE_RAGDOLL) { MODE_BALANCE } else { mode }
+    s.mode = clamped
+    try { sync_ctrl_entity_from_sim(mut s)? } catch { err => { let _ = err } }
+}
+
+/// Sets world vertical gravity in m/s^2 (default `-9.81`).
+pub fn RobotSim.set_gravity(mut s: RobotSim, gy: f32) {
+    if (std.f32.is_finite(gy)) {
+        s.gravity_y = clamp_f32(gy, -25.0f32, 5.0f32)
+        try { sync_ctrl_entity_from_sim(mut s)? } catch { err => { let _ = err } }
+    }
+}
+
+/// Enables or disables the upright gyro stabilizer.
+pub fn RobotSim.set_gyro(mut s: RobotSim, on: bool) {
+    s.gyro_on = on
+    s.module_enabled[1] = on
+    try { sync_ctrl_entity_from_sim(mut s)? } catch { err => { let _ = err } }
+}
+
+/// Sets simulation speed multiplier in `[0.1, 3.0]`.
+pub fn RobotSim.set_speed(mut s: RobotSim, mul: f32) {
+    if (std.f32.is_finite(mul)) {
+        s.speed_mul = clamp_f32(mul, 0.1f32, 3.0f32)
+        try { sync_ctrl_entity_from_sim(mut s)? } catch { err => { let _ = err } }
+    }
+}
+
+/// Pauses or resumes simulation stepping.
+pub fn RobotSim.set_paused(mut s: RobotSim, paused: bool) {
+    s.paused = paused
+    try { sync_ctrl_entity_from_sim(mut s)? } catch { err => { let _ = err } }
+}
+
+/// Updates target angle, enable flag, stiffness, and max torque for hinge joint `idx`.
+pub fn RobotSim.set_joint(
+    mut s: RobotSim,
+    idx: u32,
+    target_rad: f32,
+    enabled: bool,
+    kp: f32,
+    max_torque: f32,
+) {
+    let ji = idx.to_u64()
+    if (ji >= ROBOT_JOINT_COUNT) {
+        return
+    }
+    let jc = joint_config(ji)
+    let t = clamp_f32(target_rad, deg_to_rad(jc.min_deg), deg_to_rad(jc.max_deg))
+    s.joint_manual_target[ji] = t
+    s.joint_target[ji] = t
+    s.joint_enabled[ji] = enabled
+    if (kp >= 0.0f32 && std.f32.is_finite(kp)) {
+        s.joint_kp[ji] = clamp_f32(kp, 0.0f32, 600.0f32)
+    }
+    if (max_torque >= 0.0f32 && std.f32.is_finite(max_torque)) {
+        s.joint_max_torque[ji] = clamp_f32(max_torque, 0.0f32, 420.0f32)
+    }
+    let je = s.joint_entities[ji]
+    if (s.w.is_alive(je)) {
+        try {
+            s.w.set_floats(je, s.c_joint_meta, [
+                ji.to_f32(),
+                jc.limb_group.to_f32(),
+                if (enabled) { 1.0f32 } else { 0.0f32 },
+                s.joint_kp[ji],
+                s.joint_kd[ji],
+                s.joint_max_torque[ji],
+                t,
+                0.0f32,
+            ])?
+        } catch { err => { let _ = err } }
+    }
+}
+
+/// Enables or disables all motorized joints belonging to `limb_group` (`0..4`).
+pub fn RobotSim.set_limb_enabled(mut s: RobotSim, limb_group: u32, enabled: bool) {
+    let gi = limb_group.to_u64()
+    if (gi >= s.limb_enabled.len()) {
+        return
+    }
+    s.limb_enabled[gi] = enabled
+    if (limb_group == GROUP_LEFT_ARM) {
+        s.module_enabled[2] = enabled
+    } else if (limb_group == GROUP_RIGHT_ARM) {
+        s.module_enabled[3] = enabled
+    } else if (limb_group == GROUP_LEFT_LEG || limb_group == GROUP_RIGHT_LEG) {
+        s.module_enabled[4] = s.limb_enabled[3] || s.limb_enabled[4]
+    }
+}
+
+/// Applies an instantaneous world-space impulse to the robot torso/pelvis.
+pub fn RobotSim.push(mut s: RobotSim, ix: f32, iy: f32, iz: f32) fails { cells.Error } {
+    let torso = s.link_entities[LINK_TORSO]
+    let imp = cells.physics.Vec3.new(
+        clamp_f32(ix, -400.0f32, 400.0f32),
+        clamp_f32(iy, -400.0f32, 400.0f32),
+        clamp_f32(iz, -400.0f32, 400.0f32),
+    )
+    if (s.w.is_alive(torso)) {
+        cells.physics.apply_impulse(mut s.w, s.pc, torso, imp)?
+        let tr = s.w.get_floats(torso, s.pc.c_transform)?
+        let inten = clamp_f32(cells.physics.Vec3.len(imp) / 140.0f32, 0.25f32, 1.0f32)
+        push_audio_cue(mut s, AUDIO_CUE_IMPACT, tr[0], tr[1], tr[2], inten, 0.72f32, 0.14f32, torso.index().to_f32())
+    }
+}
+
+/// Applies an instantaneous world-space impulse to the entity matching `entity_idx`.
+pub fn RobotSim.poke_entity(mut s: RobotSim, entity_idx: u32, ix: f32, iy: f32, iz: f32) fails { cells.Error } {
+    let target = for e in s.link_entities {
+        if (e.index() == entity_idx && s.w.is_alive(e)) {
+            break e
+        }
+    } else {
+        for e in s.prop_entities {
+            if (e.index() == entity_idx && s.w.is_alive(e)) {
+                break e
+            }
+        } else {
+            cells.EntityId.null()
+        }
+    }
+    if (target.is_null()) {
+        return
+    }
+    let imp = cells.physics.Vec3.new(
+        clamp_f32(ix, -400.0f32, 400.0f32),
+        clamp_f32(iy, -400.0f32, 400.0f32),
+        clamp_f32(iz, -400.0f32, 400.0f32),
+    )
+    cells.physics.apply_impulse(mut s.w, s.pc, target, imp)?
+    let tr = s.w.get_floats(target, s.pc.c_transform)?
+    let inten = clamp_f32(cells.physics.Vec3.len(imp) / 120.0f32, 0.25f32, 1.0f32)
+    push_audio_cue(mut s, AUDIO_CUE_IMPACT, tr[0], tr[1], tr[2], inten, 1.05f32, 0.12f32, entity_idx.to_f32())
+}
+
+priv fn evict_oldest_prop_if_full(mut s: RobotSim) fails { cells.Error } {
+    if (s.prop_entities.len() < MAX_PROPS) {
+        return
+    }
+    let old = s.prop_entities[0]
+    let next: Vec<cells.EntityId> = []
+    for i in 1..s.prop_entities.len() {
+        next.push(s.prop_entities[i])
+    }
+    s.prop_entities = move next
+    if (s.w.is_alive(old)) {
+        s.w.despawn(old)?
+    }
+}
+
+/// Drops a new dynamic crate from above the lab near the robot.
+pub fn RobotSim.drop_crate(mut s: RobotSim) fails { cells.Error } {
+    evict_oldest_prop_if_full(mut s)?
+    let px = rng_range(mut s, -0.95f32, 0.95f32)
+    let pz = rng_range(mut s, 0.85f32, 2.05f32)
+    let half = rng_range(mut s, 0.18f32, 0.28f32)
+    let mass = half * half * half * 320.0f32
+    let e = spawn_world_crate(mut s.w, s.pc, s.c_robot_meta, s.c_prop_tag, cells.physics.Vec3.new(px, 3.2f32, pz), half, max_f32(mass, 1.5f32))?
+    s.prop_entities.push(e)
+    push_audio_cue(mut s, AUDIO_CUE_DROP, px, 3.2f32, pz, 0.5f32, 0.88f32, 0.11f32, e.index().to_f32())
+}
+
+/// Drops a new dynamic bouncy sphere toward the lab floor/robot.
+pub fn RobotSim.drop_ball(mut s: RobotSim) fails { cells.Error } {
+    evict_oldest_prop_if_full(mut s)?
+    let px = rng_range(mut s, -0.75f32, 0.75f32)
+    let pz = rng_range(mut s, 0.95f32, 1.85f32)
+    let radius = rng_range(mut s, 0.14f32, 0.24f32)
+    let e = spawn_world_ball(mut s.w, s.pc, s.c_robot_meta, s.c_prop_tag, cells.physics.Vec3.new(px, 3.4f32, pz), radius, 1.8f32)?
+    cells.physics.apply_impulse(mut s.w, s.pc, e, cells.physics.Vec3.new(0.0f32, -1.2f32, -2.6f32))?
+    s.prop_entities.push(e)
+    push_audio_cue(mut s, AUDIO_CUE_DROP, px, 3.4f32, pz, 0.45f32, 1.25f32, 0.09f32, e.index().to_f32())
+}
+
+/// Sets the highlighted entity index used in `BODY_STRIDE` lane 14.
+pub fn RobotSim.highlight_entity(mut s: RobotSim, entity_idx: u32) {
+    s.highlight_idx = entity_idx
+    s.has_highlight = entity_idx != 0xFFFF_FFFFu32
+}
+
+priv fn pack_body(s: RobotSim, mut out: Vec<f32>, e: cells.EntityId) fails { cells.Error } {
+    if (!s.w.is_alive(e)) {
+        return
+    }
+    let tr = s.w.get_floats(e, s.pc.c_transform)?
+    let cl = s.w.get_floats(e, s.pc.c_collider)?
+    let ct = s.w.get_floats(e, s.pc.c_contact)?
+    let meta = s.w.get_floats(e, s.c_robot_meta)?
+    let hl = if (meta[2] > 0.5f32 || (s.has_highlight && e.index() == s.highlight_idx)) { 1.0f32 } else { 0.0f32 }
+    out.push(tr[0])
+    out.push(tr[1])
+    out.push(tr[2])
+    out.push(tr[3])
+    out.push(tr[4])
+    out.push(tr[5])
+    out.push(tr[6])
+    out.push(cl[1])
+    out.push(cl[2])
+    out.push(cl[3])
+    out.push(cl[0])
+    out.push(meta[0])
+    out.push(meta[1])
+    out.push(ct[0])
+    out.push(hl)
+    out.push(e.index().to_f32())
+}
+
+/// Packs all ECS bodies, joints, sensors, modules, and 24-float telemetry into `planes`.
+pub fn RobotSim.pack_planes(s: RobotSim, mut planes: RobotPlanes) fails { cells.Error } {
+    planes.bodies.clear()
+    for e in s.link_entities.view_of() {
+        pack_body(s, mut planes.bodies, e)?
+    }
+    pack_body(s, mut planes.bodies, s.platform_entity)?
+    let live_props: u32 = 0u32
+    for e in s.prop_entities.view_of() {
+        if (s.w.is_alive(e)) {
+            pack_body(s, mut planes.bodies, e)?
+            live_props += 1u32
+        }
+    }
+
+    planes.joints.clear()
+    for ji in 0..ROBOT_JOINT_COUNT {
+        let je = s.joint_entities[ji]
+        if (!s.w.is_alive(je)) {
+            continue
+        }
+        let jc = joint_config(ji)
+        let ja = s.w.get_floats(je, s.pc.c_joint_anchor)?
+        let jm = s.w.get_floats(je, s.pc.c_joint_motor)?
+        let (parent_e, _) = cells.physics.read_joint_links(s.w, s.pc, je)?
+        let wx = 0.0f32
+        let wy = 0.0f32
+        let wz = 0.0f32
+        let ax = ja[6]
+        let ay = ja[7]
+        let az = ja[8]
+        if (s.w.is_alive(parent_e)) {
+            let ptr = s.w.get_floats(parent_e, s.pc.c_transform)?
+            let ppos = cells.physics.Vec3.new(ptr[0], ptr[1], ptr[2])
+            let prot = cells.physics.Quat.norm(cells.physics.Quat.new(ptr[3], ptr[4], ptr[5], ptr[6]))
+            let wpos = cells.physics.Vec3.add(ppos, cells.physics.Quat.rotate(prot, cells.physics.Vec3.new(ja[0], ja[1], ja[2])))
+            let waxis = cells.physics.Quat.rotate(prot, cells.physics.Vec3.new(ja[6], ja[7], ja[8]))
+            wx = wpos.x
+            wy = wpos.y
+            wz = wpos.z
+            ax = waxis.x
+            ay = waxis.y
+            az = waxis.z
+        }
+        let tnorm = clamp_f32(abs_f32(jm[7]) / max_f32(jc.max_torque, 1.0f32), 0.0f32, 1.0f32)
+        let enabled_f = if (s.mode != MODE_RAGDOLL && s.joint_enabled[ji] && s.limb_enabled[jc.limb_group.to_u64()]) { 1.0f32 } else { 0.0f32 }
+        planes.joints.push(wx)
+        planes.joints.push(wy)
+        planes.joints.push(wz)
+        planes.joints.push(ax)
+        planes.joints.push(ay)
+        planes.joints.push(az)
+        planes.joints.push(jm[6])
+        planes.joints.push(jm[0])
+        planes.joints.push(tnorm)
+        planes.joints.push(enabled_f)
+        planes.joints.push(jc.limb_group.to_f32())
+        planes.joints.push(je.index().to_f32())
+    }
+
+    planes.sensors.clear()
+    for se in s.sensor_entities {
+        if (!s.w.is_alive(se)) {
+            continue
+        }
+        let sd = s.w.get_floats(se, s.c_sensor)?
+        for k in 0..11u64 {
+            planes.sensors.push(sd[k])
+        }
+        planes.sensors.push(se.index().to_f32())
+    }
+
+    planes.modules.clear()
+    for me in s.module_entities {
+        if (!s.w.is_alive(me)) {
+            continue
+        }
+        let md = s.w.get_floats(me, s.c_module)?
+        for k in 0..7u64 {
+            planes.modules.push(md[k])
+        }
+        planes.modules.push(me.index().to_f32())
+    }
+
+    planes.telemetry.clear()
+    let body_count = (planes.bodies.len() / BODY_STRIDE).to_f32()
+    let joint_count = (planes.joints.len() / JOINT_STRIDE).to_f32()
+    planes.telemetry.push(s.w.tick.to_f32())
+    planes.telemetry.push(s.sim_time)
+    planes.telemetry.push(s.mode.to_f32())
+    planes.telemetry.push(s.gravity_y)
+    planes.telemetry.push(if (s.gyro_on) { 1.0f32 } else { 0.0f32 })
+    planes.telemetry.push(s.upright_score)
+    planes.telemetry.push(s.total_power_w)
+    planes.telemetry.push(s.battery_pct)
+    planes.telemetry.push(s.active_contacts.to_f32())
+    planes.telemetry.push(body_count)
+    planes.telemetry.push(joint_count)
+    planes.telemetry.push(live_props.to_f32())
+    planes.telemetry.push(s.imu_pitch_deg)
+    planes.telemetry.push(s.imu_roll_deg)
+    planes.telemetry.push(s.foot_l_impulse)
+    planes.telemetry.push(s.foot_r_impulse)
+    planes.telemetry.push(s.lidar_front)
+    planes.telemetry.push(s.lidar_left)
+    planes.telemetry.push(s.lidar_right)
+    planes.telemetry.push(s.max_torque_norm)
+    planes.telemetry.push(s.speed_mul)
+    planes.telemetry.push(s.w.live_count().to_f32())
+    planes.telemetry.push(s.w.archetype_count().to_f32())
+    planes.telemetry.push(s.w.edge_count().to_f32())
+}
+
+/// Synchronizes cached sim state immediately after a live World Tree edit or despawn.
+pub fn RobotSim.sync_after_world_edit(mut s: RobotSim, entity_raw: u64, comp_raw: u32) fails { cells.Error } {
+    let _ = entity_raw
+    let _ = comp_raw
+    sync_sim_from_ctrl_entity(mut s)?
+    for ji in 0..ROBOT_JOINT_COUNT {
+        let je = s.joint_entities[ji]
+        if (s.w.is_alive(je) && s.w.has_component(je, s.c_joint_meta)) {
+            let jm = s.w.get_floats(je, s.c_joint_meta)?
+            s.joint_enabled[ji] = jm[2] > 0.5f32
+            s.joint_kp[ji] = max_f32(jm[3], 0.0f32)
+            s.joint_kd[ji] = max_f32(jm[4], 0.0f32)
+            s.joint_max_torque[ji] = max_f32(jm[5], 0.0f32)
+            s.joint_manual_target[ji] = jm[6]
+        }
+    }
+    for mi in 0..ROBOT_MODULE_COUNT {
+        let me = s.module_entities[mi]
+        if (s.w.is_alive(me) && s.w.has_component(me, s.c_module)) {
+            let md = s.w.get_floats(me, s.c_module)?
+            s.module_enabled[mi] = md[1] > 0.5f32
+        }
+    }
+    let kept_props: Vec<cells.EntityId> = []
+    for e in s.prop_entities {
+        if (s.w.is_alive(e)) {
+            kept_props.push(e)
+        }
+    }
+    s.prop_entities = move kept_props
+}
+
+/// Protects robot links, joints, modules, sensors, controller, and platform from inspector despawn,
+/// while allowing spawned dynamic props (crates and balls) to be despawned freely.
+pub fn RobotSim.can_inspect_despawn(s: RobotSim, entity_raw: u64) -> bool {
+    let target_idx = (entity_raw & cells.INDEX_MASK).to_u32()
+    let is_gen_zero = (entity_raw >> cells.GEN_SHIFT) == 0u64
+    for e in s.prop_entities {
+        if (!s.w.is_alive(e)) {
+            continue
+        }
+        if ((is_gen_zero && e.index() == target_idx) || (!is_gen_zero && e.raw == entity_raw)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn RobotSim.body_count(s: RobotSim) -> u32 {
+    let n: u32 = 0u32
+    for e in s.link_entities {
+        if (s.w.is_alive(e)) { n += 1u32 }
+    }
+    if (s.w.is_alive(s.platform_entity)) { n += 1u32 }
+    for e in s.prop_entities {
+        if (s.w.is_alive(e)) { n += 1u32 }
+    }
+    n
+}
+
+pub fn RobotSim.joint_count(s: RobotSim) -> u32 {
+    let n: u32 = 0u32
+    for e in s.joint_entities {
+        if (s.w.is_alive(e)) { n += 1u32 }
+    }
+    n
+}
+
+pub fn RobotSim.sensor_count(s: RobotSim) -> u32 {
+    let n: u32 = 0u32
+    for e in s.sensor_entities {
+        if (s.w.is_alive(e)) { n += 1u32 }
+    }
+    n
+}
+
+pub fn RobotSim.module_count(s: RobotSim) -> u32 {
+    let n: u32 = 0u32
+    for e in s.module_entities {
+        if (s.w.is_alive(e)) { n += 1u32 }
+    }
+    n
+}
+
+pub fn RobotSim.tick_count(s: RobotSim) -> u32 {
+    s.w.tick.to_u32()
+}
+
+pub fn RobotSim.upright(s: RobotSim) -> f32 {
+    s.upright_score
+}
+
+pub fn RobotSim.pelvis_height(s: RobotSim) -> f32 {
+    let p = s.link_entities[LINK_PELVIS]
+    if (!s.w.is_alive(p)) {
+        return 0.0f32
+    }
+    s.w.get_float_lane(p, s.pc.c_transform, 1u64) catch {
+        err => {
+            let _ = err
+            0.0f32
+        },
+    }
+}
+
+pub fn RobotSim.peek_audio_cue_count(s: RobotSim) -> u32 {
+    (s.audio_cues.len() / AUDIO_CUE_STRIDE).to_u32()
+}
+
+pub fn RobotSim.peek_audio_cue_len(s: RobotSim) -> u32 {
+    s.audio_cues.len().to_u32()
+}
+
+pub fn RobotSim.drain_audio_cues(mut s: RobotSim) -> Vec<f32> {
+    std.mem.replace(mut s.audio_cues, [])
+}
+
+pub fn RobotSim.script_count(s: RobotSim) -> u32 {
+    s.scripts.script_count()
+}
+
+pub fn RobotSim.script_get_enabled(s: RobotSim, slot_id: u32) -> bool {
+    s.scripts.is_script_enabled(slot_id)
+}
+
+pub fn RobotSim.script_set_enabled(mut s: RobotSim, slot_id: u32, enabled: bool) -> bool {
+    s.scripts.set_script_enabled(slot_id, enabled)
+}
+
+pub fn RobotSim.script_upsert(mut s: RobotSim, slot_id: u32, enabled: bool, src: str) -> bool {
+    if (slot_id >= s.scripts.script_count()) {
+        return false
+    }
+    let name = s.scripts.script_name(slot_id)
+    let ok = s.scripts.upsert_script(slot_id, name, src)
+    if (ok) {
+        let _ = s.scripts.set_script_enabled(slot_id, enabled)
+    }
+    ok
+}
+
+pub fn RobotSim.script_read_name(s: RobotSim, slot_id: u32) -> str {
+    s.scripts.script_name(slot_id)
+}
+
+pub fn RobotSim.script_read_source(s: RobotSim, slot_id: u32) -> str {
+    s.scripts.script_source(slot_id)
+}
+
+pub fn RobotSim.script_read_error(s: RobotSim, slot_id: u32) -> str {
+    s.scripts.script_last_error(slot_id)
+}
+
+pub fn RobotSim.script_runs(s: RobotSim, slot_id: u32) -> u64 {
+    if (s.scripts.script_info(slot_id) is .Some(info)) {
+        info.invocations
+    } else {
+        0u64
+    }
+}
+
+pub fn RobotSim.script_status_json(s: RobotSim) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"slots\":[")
+    let sc = s.scripts.script_count()
+    for i in 0..sc {
+        if (i > 0u32) {
+            b.push_byte(44u8)
+        }
+        if (s.scripts.script_info(i) is .Some(info)) {
+            b.push_str("{\"id\":")
+            b.push_u64(info.id.to_u64())
+            b.push_str(",\"name\":")
+            push_json_str(mut b, info.name)
+            b.push_str(",\"enabled\":")
+            b.push_str(if (info.enabled) { "true" } else { "false" })
+            b.push_str(",\"error\":")
+            push_json_str(mut b, info.last_error)
+            b.push_str(",\"invocations\":")
+            b.push_u64(info.invocations)
+            b.push_str(",\"activeFibers\":")
+            b.push_u64(info.active_fibers)
+            b.push_byte(125u8)
+        }
+    }
+    let stats = s.scripts.stats()
+    b.push_str("],\"steps\":")
+    b.push_u64(stats.steps_total)
+    b.push_str(",\"activeFibers\":")
+    b.push_u64(stats.active_fibers)
+    b.push_str(",\"logs\":[")
+    let logs = s.scripts.recent_logs()
+    for li in 0..logs.len() {
+        if (li > 0u64) {
+            b.push_byte(44u8)
+        }
+        push_json_str(mut b, logs[li])
+    }
+    b.push_str("],\"ecs\":{\"tick\":")
+    b.push_u64(s.w.tick)
+    b.push_str(",\"entities\":")
+    b.push_u64(s.w.live_count())
+    b.push_str(",\"archetypes\":")
+    b.push_u64(s.w.archetype_count())
+    b.push_str(",\"edges\":")
+    b.push_u64(s.w.edge_count())
+    b.push_str(",\"upright\":")
+    push_json_f32(mut b, s.upright_score)
+    b.push_str(",\"mode\":")
+    b.push_u64(s.mode.to_u64())
+    b.push_str("}}")
+    b.to_str() catch {
+        std.Malformed { .. } => "{}",
+    }
+}

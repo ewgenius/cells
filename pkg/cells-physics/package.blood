@@ -1,0 +1,7 @@
+Package {
+    name: "cells.physics"
+    caps: []
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../cells" } }
+    ]
+}

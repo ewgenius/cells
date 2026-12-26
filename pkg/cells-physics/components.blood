@@ -1,0 +1,341 @@
+namespace cells.physics
+
+pub const BODY_DYNAMIC: f32 = 0.0f32
+pub const BODY_KINEMATIC: f32 = 1.0f32
+pub const BODY_STATIC: f32 = 2.0f32
+
+pub const SHAPE_BOX: f32 = 0.0f32
+pub const SHAPE_SPHERE: f32 = 1.0f32
+pub const SHAPE_CAPSULE: f32 = 2.0f32
+
+/// Registered component and relation handles for `cells.physics` (48 bytes).
+@derive(Copy, Show)
+pub struct Components {
+    pub c_transform: cells.ComponentId
+    pub c_velocity: cells.ComponentId
+    pub c_rigid_body: cells.ComponentId
+    pub c_collider: cells.ComponentId
+    pub c_force: cells.ComponentId
+    pub c_contact: cells.ComponentId
+    pub c_joint_anchor: cells.ComponentId
+    pub c_joint_motor: cells.ComponentId
+    pub c_joint_links: cells.ComponentId
+    pub c_joint_tag: cells.ComponentId
+    pub r_joint_parent: cells.RelationId
+    pub r_joint_child: cells.RelationId
+}
+
+/// Registers all physics components and joint relations on `w`.
+pub fn Components.register(mut w: cells.World) -> Components fails { cells.Error } {
+    let c_transform = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.transform",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 8u32 },
+    })?
+    let c_velocity = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.velocity",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 6u32 },
+    })?
+    let c_rigid_body = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.rigid_body",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 8u32 },
+    })?
+    let c_collider = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.collider",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 8u32 },
+    })?
+    let c_force = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.force",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 6u32 },
+    })?
+    let c_contact = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.contact",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 4u32 },
+    })?
+    let c_joint_anchor = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.joint_anchor",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 9u32 },
+    })?
+    let c_joint_motor = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.joint_motor",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 8u32 },
+    })?
+    let c_joint_links = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.joint_links",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Bytes { stride: 16u32, align: 8u32 },
+    })?
+    let c_joint_tag = w.register_component(cells.ComponentSpec {
+        key: "cells.physics.joint_tag",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+    let r_joint_parent = w.register_relation(cells.RelationSpec {
+        key: "cells.physics.joint_parent",
+        exclusive: true,
+    })?
+    let r_joint_child = w.register_relation(cells.RelationSpec {
+        key: "cells.physics.joint_child",
+        exclusive: true,
+    })?
+    Components {
+        c_transform,
+        c_velocity,
+        c_rigid_body,
+        c_collider,
+        c_force,
+        c_contact,
+        c_joint_anchor,
+        c_joint_motor,
+        c_joint_links,
+        c_joint_tag,
+        r_joint_parent,
+        r_joint_child,
+    }
+}
+
+/// Spawn specification for a rigid body entity (84 bytes; intentionally non-`Copy`).
+pub struct RigidBodySpec {
+    pub pos: Vec3 = Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub rot: Quat = Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    pub scale: f32 = 1.0f32
+    pub mass: f32 = 1.0f32
+    pub body_kind: f32 = BODY_DYNAMIC
+    pub shape_kind: f32 = SHAPE_BOX
+    pub half_extents: Vec3 = Vec3 { x: 0.5f32, y: 0.5f32, z: 0.5f32 }
+    pub friction: f32 = 0.6f32
+    pub restitution: f32 = 0.1f32
+    pub lin_damp: f32 = 0.02f32
+    pub ang_damp: f32 = 0.05f32
+    pub gravity_scale: f32 = 1.0f32
+    pub layer_bits: f32 = 1.0f32
+    pub mask_bits: f32 = 1.0f32
+}
+
+/// Limit and PD servo motor configuration for a 1-DOF hinge joint.
+@derive(Copy, Show)
+pub struct HingeMotorSpec {
+    pub target_angle: f32 = 0.0f32
+    pub min_angle: f32 = -3.1415927f32
+    pub max_angle: f32 = 3.1415927f32
+    pub stiffness_kp: f32 = 0.0f32
+    pub damping_kd: f32 = 0.0f32
+    pub max_torque: f32 = 0.0f32
+}
+
+priv fn compute_inv_inertia(spec: RigidBodySpec) -> Vec3 {
+    if (spec.body_kind != BODY_DYNAMIC || spec.mass <= 0.0f32 || !std.f32.is_finite(spec.mass)) {
+        return Vec3.zero()
+    }
+    let s = max_f32(abs_f32(spec.scale), 1.0e-4f32)
+    let hx = max_f32(abs_f32(spec.half_extents.x) * s, 1.0e-4f32)
+    let hy = max_f32(abs_f32(spec.half_extents.y) * s, 1.0e-4f32)
+    let hz = max_f32(abs_f32(spec.half_extents.z) * s, 1.0e-4f32)
+    if (spec.shape_kind == SHAPE_SPHERE) {
+        let i_sph = 0.4f32 * spec.mass * hy * hy
+        let inv = if (i_sph > 1.0e-9f32) { 1.0f32 / i_sph } else { 0.0f32 }
+        Vec3.new(inv, inv, inv)
+    } else if (spec.shape_kind == SHAPE_CAPSULE) {
+        // Approximate solid capsule inertia using bounding cylinder/box extents.
+        box_inv_inertia(spec.mass, hx, hy + hx, hx)
+    } else {
+        box_inv_inertia(spec.mass, hx, hy, hz)
+    }
+}
+
+/// Spawns an entity with transform, velocity, rigid body, collider, force, and contact components.
+pub fn spawn_rigid_body(
+    mut w: cells.World,
+    pc: Components,
+    spec: RigidBodySpec,
+) -> cells.EntityId fails { cells.Error } {
+    let e = w.spawn()
+    let q = Quat.norm(spec.rot)
+    let inv_mass = if (spec.body_kind == BODY_DYNAMIC && spec.mass > 0.0f32 && std.f32.is_finite(spec.mass)) {
+        1.0f32 / spec.mass
+    } else {
+        0.0f32
+    }
+    let inv_i = compute_inv_inertia(spec)
+    w.set_floats(e, pc.c_transform, [spec.pos.x, spec.pos.y, spec.pos.z, q.x, q.y, q.z, q.w, spec.scale])?
+    w.set_floats(e, pc.c_velocity, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+    w.set_floats(e, pc.c_rigid_body, [
+        inv_mass,
+        inv_i.x,
+        inv_i.y,
+        inv_i.z,
+        spec.lin_damp,
+        spec.ang_damp,
+        spec.gravity_scale,
+        spec.body_kind,
+    ])?
+    w.set_floats(e, pc.c_collider, [
+        spec.shape_kind,
+        spec.half_extents.x,
+        spec.half_extents.y,
+        spec.half_extents.z,
+        spec.friction,
+        spec.restitution,
+        spec.layer_bits,
+        spec.mask_bits,
+    ])?
+    w.set_floats(e, pc.c_force, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+    w.set_floats(e, pc.c_contact, [0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+    e
+}
+
+/// Spawns a hinge joint entity connecting `parent` and `child` and records both ECS relations.
+pub fn spawn_hinge_joint(
+    mut w: cells.World,
+    pc: Components,
+    parent: cells.EntityId,
+    child: cells.EntityId,
+    anchor_a: Vec3,
+    anchor_b: Vec3,
+    axis: Vec3,
+    motor: HingeMotorSpec,
+) -> cells.EntityId fails { cells.Error } {
+    let ax = Vec3.norm(axis)
+    let joint_axis = if (Vec3.len_sq(ax) <= 1.0e-12f32) {
+        Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    } else {
+        ax
+    }
+    let je = w.spawn()
+    w.add_tag(je, pc.c_joint_tag)?
+    w.set_floats(je, pc.c_joint_anchor, [
+        anchor_a.x,
+        anchor_a.y,
+        anchor_a.z,
+        anchor_b.x,
+        anchor_b.y,
+        anchor_b.z,
+        joint_axis.x,
+        joint_axis.y,
+        joint_axis.z,
+    ])?
+    w.set_floats(je, pc.c_joint_motor, [
+        motor.target_angle,
+        motor.min_angle,
+        motor.max_angle,
+        motor.stiffness_kp,
+        motor.damping_kd,
+        motor.max_torque,
+        0.0f32,
+        0.0f32,
+    ])?
+    let raw = std.buf.filled(16u64, 0u8)
+    std.bytes.store_u64_le(mut raw, 0u64, parent.raw)
+    std.bytes.store_u64_le(mut raw, 8u64, child.raw)
+    w.set_bytes(je, pc.c_joint_links, std.buf.view_of(raw))?
+    let _ = w.link(je, pc.r_joint_parent, parent)?
+    let _ = w.link(je, pc.r_joint_child, child)?
+    je
+}
+
+/// Reads `(parent, child)` entity handles stored little-endian inside `c_joint_links`.
+pub fn read_joint_links(
+    w: cells.World,
+    pc: Components,
+    je: cells.EntityId,
+) -> (cells.EntityId, cells.EntityId) fails { cells.Error } {
+    let raw = w.get_bytes(je, pc.c_joint_links)?
+    if (raw.len() < 16u64) {
+        fail cells.Error.InvalidPayloadSize { expected: 16u32, actual: raw.len() }
+    }
+    let parent_raw = std.bytes.load_u64_le(raw, 0u64)
+    let child_raw = std.bytes.load_u64_le(raw, 8u64)
+    (cells.EntityId.from_raw(parent_raw), cells.EntityId.from_raw(child_raw))
+}
+
+/// Applies an instantaneous world-space linear impulse to a dynamic body.
+pub fn apply_impulse(
+    mut w: cells.World,
+    pc: Components,
+    entity: cells.EntityId,
+    impulse: Vec3,
+) fails { cells.Error } {
+    let rb = w.get_floats(entity, pc.c_rigid_body)?
+    let inv_mass = rb[0]
+    if (inv_mass <= 0.0f32 || rb[7] != BODY_DYNAMIC) {
+        return
+    }
+    let vel = w.get_floats(entity, pc.c_velocity)?
+    w.set_floats(entity, pc.c_velocity, [
+        vel[0] + impulse.x * inv_mass,
+        vel[1] + impulse.y * inv_mass,
+        vel[2] + impulse.z * inv_mass,
+        vel[3],
+        vel[4],
+        vel[5],
+    ])?
+}
+
+/// Applies an instantaneous world-space angular impulse to a dynamic body.
+pub fn apply_torque_impulse(
+    mut w: cells.World,
+    pc: Components,
+    entity: cells.EntityId,
+    torque_impulse: Vec3,
+) fails { cells.Error } {
+    let rb = w.get_floats(entity, pc.c_rigid_body)?
+    if (rb[0] <= 0.0f32 || rb[7] != BODY_DYNAMIC) {
+        return
+    }
+    let tr = w.get_floats(entity, pc.c_transform)?
+    let q = Quat.norm(Quat.new(tr[3], tr[4], tr[5], tr[6]))
+    let inv_i = Vec3.new(rb[1], rb[2], rb[3])
+    let dw = apply_inv_inertia_world(q, inv_i, torque_impulse)
+    let vel = w.get_floats(entity, pc.c_velocity)?
+    w.set_floats(entity, pc.c_velocity, [
+        vel[0],
+        vel[1],
+        vel[2],
+        vel[3] + dw.x,
+        vel[4] + dw.y,
+        vel[5] + dw.z,
+    ])?
+}
+
+/// Accumulates a world-space force to be integrated during the next `step_physics` call.
+pub fn add_force(
+    mut w: cells.World,
+    pc: Components,
+    entity: cells.EntityId,
+    force: Vec3,
+) fails { cells.Error } {
+    let f = w.get_floats(entity, pc.c_force)?
+    w.set_floats(entity, pc.c_force, [
+        f[0] + force.x,
+        f[1] + force.y,
+        f[2] + force.z,
+        f[3],
+        f[4],
+        f[5],
+    ])?
+}
+
+/// Accumulates a world-space torque to be integrated during the next `step_physics` call.
+pub fn add_torque(
+    mut w: cells.World,
+    pc: Components,
+    entity: cells.EntityId,
+    torque: Vec3,
+) fails { cells.Error } {
+    let f = w.get_floats(entity, pc.c_force)?
+    w.set_floats(entity, pc.c_force, [
+        f[0],
+        f[1],
+        f[2],
+        f[3] + torque.x,
+        f[4] + torque.y,
+        f[5] + torque.z,
+    ])?
+}
