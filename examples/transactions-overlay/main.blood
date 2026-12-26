@@ -1,0 +1,65 @@
+namespace examples.transactions_overlay
+
+priv fn run_example() -> str fails { cells.Error, cells.tx.Error } {
+    let base_w = cells.World.new()
+    let active_w = cells.World.new()
+    let c_val = base_w.register_component(cells.ComponentSpec {
+        key: "val",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    })?
+    let c_val_a = active_w.register_component(cells.ComponentSpec {
+        key: "val",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    })?
+    let base_only = base_w.spawn()
+    base_w.set_word(base_only, c_val, 50u64)?
+    let fallback_read = cells.tx.overlay_get_word(active_w, base_w, base_only, c_val)?
+
+    let journal = cells.tx.Journal.new()
+    let actor = cells.tx.ActorId.new(1u64)
+    let turn = cells.tx.TurnId.new(1u64)
+    let r1 = journal.apply(mut active_w, cells.tx.Request {
+        op_id: cells.tx.OpId.new(1u64),
+        actor,
+        turn: .Some(turn),
+        ops: [cells.tx.Op.Spawn],
+    })?
+    let e = r1.spawned[0]
+    let _ = journal.apply(mut active_w, cells.tx.Request {
+        op_id: cells.tx.OpId.new(2u64),
+        actor,
+        turn: .Some(turn),
+        ops: [cells.tx.Op.SetWord { entity: e, comp: c_val_a, value: 42u64 }],
+    })?
+    // Replaying OpId(2) is a no-op.
+    let dup = journal.apply(mut active_w, cells.tx.Request {
+        op_id: cells.tx.OpId.new(2u64),
+        actor,
+        turn: .Some(turn),
+        ops: [cells.tx.Op.SetWord { entity: e, comp: c_val_a, value: 999u64 }],
+    })?
+    assert !dup.applied
+
+    journal.undo(mut active_w, actor)?
+    let after_undo = active_w.is_alive(e)
+    let encoded = cells.tx.encode_journal(journal)
+    let decoded = cells.tx.decode_journal(encoded.view_of())?
+    decoded.redo(mut active_w, actor)?
+    let after_redo = active_w.get_word(e, c_val_a)?
+    "transactions-overlay: fallback=$fallback_read after_undo=$after_undo after_redo=$after_redo encoded_bytes=${encoded.len()}"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = try {
+        run_example()?
+    } catch {
+        err => {
+            let _ = err
+            std.sys.Stdio.eprintln("transactions-overlay failed\n")
+            return
+        },
+    }
+    std.sys.Stdio.write_out("$msg\n")?
+}

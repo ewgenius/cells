@@ -1,0 +1,9 @@
+Package {
+    name: "example-rollback-deltas"
+    entry: "examples.rollback_deltas.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+        Dep { name: "cells.net", source: .Path { path: "../../pkg/cells-net" } }
+    ]
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "example-hierarchy-prefabs"
+    entry: "examples.hierarchy_prefabs.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+    ]
+}

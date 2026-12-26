@@ -1,0 +1,22 @@
+namespace cells.benches
+
+test "benches: pos_vel and frag setup helpers match expected counts" {
+    let (w1, c_pos, c_vel, q1) = build_pos_vel_world(128u64)?
+    assert w1.live_count() == 128u64
+    assert step_pos_vel_blocks(mut w1, c_pos, c_vel, q1)? == 128u64
+
+    let (w2, c_data, q2) = build_frag_world(5u64)?
+    assert w2.live_count() == 130u64
+    assert run_frag_iter(mut w2, c_data, q2)? == 130u64
+}
+
+test "benches: PoolTasks parallel chunk compute and command merge" {
+    let data: Vec<f32> = Vec.filled(100_000u64, 1.0f32)
+    let spawned_len = provide { std.tasks.PoolTasks } {
+        cells.sched.par_mutate_chunks(mut data.view_of_mut(), 4096u64, heavy_f32_chunk)
+        let w = cells.World.new()
+        cells.sched.par_record_and_flush(mut w, 4u64, worker_spawn_batch)?.len()
+    }
+    assert spawned_len == 256u64
+    assert data[0] > 1.4f32
+}

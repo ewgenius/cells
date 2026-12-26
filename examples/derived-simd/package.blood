@@ -1,0 +1,9 @@
+Package {
+    name: "example-derived-simd"
+    entry: "examples.derived_simd.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+        Dep { name: "cells.derive", source: .Path { path: "../../pkg/cells-derive" } }
+    ]
+}

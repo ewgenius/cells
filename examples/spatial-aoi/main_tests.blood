@@ -1,0 +1,6 @@
+namespace examples.spatial_aoi
+
+test "spatial-aoi example runs cleanly" {
+    let out = run_example()?
+    assert out == "spatial-aoi: entered=2 dirty_visible=1 slept=1 woke=0 active=2"
+}

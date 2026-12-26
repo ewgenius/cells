@@ -1,0 +1,6 @@
+namespace examples.derived_simd
+
+test "derived-simd example runs cleanly" {
+    let out = run_example()?
+    assert out == "derived-simd: count=8 e0_x=2.5 e0_y=1.5 diff_mask=3 delta_bytes=8"
+}

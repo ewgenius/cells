@@ -1,0 +1,6 @@
+namespace examples.commands_events
+
+test "commands-events example runs cleanly" {
+    let out = provide { std.tasks.PoolTasks } { run_example()? }
+    assert out == "commands-events: ev_sum=30 spawned=4 live=5 last_worker=3"
+}

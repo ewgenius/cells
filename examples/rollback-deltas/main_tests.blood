@@ -1,0 +1,6 @@
+namespace examples.rollback_deltas
+
+test "rollback-deltas example runs cleanly" {
+    let out = run_example()?
+    assert out == "rollback-deltas: baseline=2 delta=1 synced=true rolled_back=true rewound_x=5"
+}

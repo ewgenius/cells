@@ -1,0 +1,9 @@
+Package {
+    name: "example-transactions-overlay"
+    entry: "examples.transactions_overlay.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+        Dep { name: "cells.tx", source: .Path { path: "../../pkg/cells-tx" } }
+    ]
+}

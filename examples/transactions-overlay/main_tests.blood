@@ -1,0 +1,6 @@
+namespace examples.transactions_overlay
+
+test "transactions-overlay example runs cleanly" {
+    let out = run_example()?
+    assert out.starts_with("transactions-overlay: fallback=50 after_undo=false after_redo=42 encoded_bytes=")
+}

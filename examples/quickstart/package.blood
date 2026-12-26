@@ -1,0 +1,8 @@
+Package {
+    name: "example-quickstart"
+    entry: "examples.quickstart.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+    ]
+}

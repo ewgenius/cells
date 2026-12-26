@@ -1,0 +1,119 @@
+namespace cells.benches
+
+/// 128-tick zero-alloc `ColumnRing` capture + restore of a 64 KB POD state block.
+pub fn bench_rollback_column_ring(mut b: std.perf.Bencher) -> u64 {
+    let size: u64 = 65_536u64
+    let ring = cells.net.ColumnRing.new(128u64, size) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let src: buf<u8> = std.buf.filled(size, 7u8)
+    let dst: buf<u8> = std.buf.filled(size, 0u8)
+    let tick: u64 = 1u64
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let n = try {
+            ring.capture_bytes(tick, std.buf.view_of(src))?
+            ring.restore_bytes(tick, mut std.buf.view_of_mut(mut dst))?
+        } catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        tick += 1u64
+        acc = acc.wrapping_add(n)
+    }
+    acc.black_box()
+}
+
+/// 10,000 entities in `Grid2D` + `AoiTracker` updates for 32 observers + active query (90% dormant).
+pub fn bench_spatial_aoi_10k(mut b: std.perf.Bencher) -> u64 {
+    let w = cells.World.new()
+    let c_dormant = w.register_component(cells.ComponentSpec {
+        key: "dormant",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    }) catch { err => { let _ = err; return 0u64 } }
+    let q_active = w.register_query(cells.QueryFilter { without_comps: [c_dormant] }) catch { err => { let _ = err; return 0u64 } }
+    let grid = cells.spatial.Grid2D.new(16.0f32) catch { err => { let _ = err; return 0u64 } }
+    let es = w.spawn_batch(10_000u64)
+    for i in 0..10_000 {
+        let x = (i % 100u64).to_f32() * 4.0f32
+        let y = (i / 100u64).to_f32() * 4.0f32
+        let _ = grid.upsert(es[i].index(), x, y)
+        if (i >= 1000u64) {
+            w.add_tag(es[i], c_dormant) catch { err => { let _ = err; return 0u64 } }
+        }
+    }
+    let dirty = bitmap.Roaring.from_range(0u64, 500u64) catch { err => { let _ = err; return 0u64 } }
+    let aoi = cells.spatial.AoiTracker.new()
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let sum: u64 = 0u64
+        for oi in 0..32 {
+            let ox = (oi * 8u64).to_f32()
+            let vis = grid.query_aabb(ox, ox, ox + 48.0f32, ox + 48.0f32)
+            let diff = aoi.update_observer(oi, vis, dirty)
+            sum += diff.dirty_visible.len()
+        }
+        let active = w.query_count(q_active) catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(sum + active)
+    }
+    acc.black_box()
+}
+
+/// Multi-op turn apply + undo + redo cycle with `Acyclic` relation checks.
+pub fn bench_tx_turn_undo_redo(mut b: std.perf.Bencher) -> u64 {
+    let w = cells.World.new()
+    let c_val = w.register_component(cells.ComponentSpec {
+        key: "v",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    }) catch { err => { let _ = err; return 0u64 } }
+    let child_of = cells.RelationId.new(cells.REL_CHILD_OF)
+    let root = w.spawn()
+    let j = cells.tx.Journal.new()
+    let actor = cells.tx.ActorId.new(1u64)
+    let next_op: u64 = 1u64
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let ok = try {
+            let r = j.apply(mut w, cells.tx.Request {
+                op_id: cells.tx.OpId.new(next_op),
+                actor,
+                turn: .Some(cells.tx.TurnId.new(next_op)),
+                ops: [cells.tx.Op.Spawn],
+            })?
+            next_op += 1u64
+            let e = r.spawned[0]
+            let _ = j.apply(mut w, cells.tx.Request {
+                op_id: cells.tx.OpId.new(next_op),
+                actor,
+                turn: .Some(cells.tx.TurnId.new(next_op - 1u64)),
+                ops: [
+                    cells.tx.Op.SetWord { entity: e, comp: c_val, value: next_op },
+                    cells.tx.Op.Link { src: e, rel: child_of, dst: root },
+                ],
+            })?
+            next_op += 1u64
+            j.undo(mut w, actor)?
+            j.redo(mut w, actor)?
+            w.live_count()
+        } catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(ok)
+    }
+    acc.black_box()
+}

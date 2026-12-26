@@ -1,0 +1,6 @@
+namespace examples.hierarchy_prefabs
+
+test "hierarchy-prefabs example runs cleanly" {
+    let out = run_example()?
+    assert out == "hierarchy-prefabs: levels=3 depth_before=2 depth_after=1 inherited=77 copied=10 live_after_cascade=2"
+}

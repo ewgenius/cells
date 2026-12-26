@@ -4,6 +4,11 @@
 
 `cells` is a general-purpose, high-performance, flexible pure-Blood ECS core with opt-in modular layers (`cells.derive`, `cells.spatial`, `cells.net`, `cells.tx`, `cells.sched`) built on one cohesive, zero-`unsafe` architecture.
 
+## Documentation
+
+- [examples/README.md](examples/README.md) — 7 runnable examples covering core & opt-in layers
+- [benches/](benches/) — adopted conventional ECS benchmarks (`blood bench benches`)
+
 ## Workspace Layout
 
 | Package | Path | Caps | Role |

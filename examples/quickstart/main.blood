@@ -1,0 +1,60 @@
+namespace examples.quickstart
+
+priv fn run_example() -> str fails { cells.Error } {
+    let w = cells.World.new()
+    let c_id = w.register_component(cells.ComponentSpec {
+        key: "entity_code",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    })?
+    let c_tag = w.register_component(cells.ComponentSpec {
+        key: "active",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+    let c_label = w.register_component(cells.ComponentSpec {
+        key: "label",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 },
+    })?
+
+    let q_active = w.register_query(cells.QueryFilter {
+        with_comps: [c_id, c_tag],
+    })?
+
+    let e0 = w.spawn()
+    let e1 = w.spawn()
+    let e2 = w.spawn()
+    w.set_word(e0, c_id, 100u64)?
+    w.add_tag(e0, c_tag)?
+    let tag0: [u8; 4] = b"node"
+    w.set_bytes(e0, c_label, tag0)?
+
+    w.set_word(e1, c_id, 200u64)?
+    w.add_tag(e1, c_tag)?
+    w.set_word(e2, c_id, 300u64)?
+
+    let matched: u64 = 0u64
+    w.query_for_each_entity(q_active) { _ => matched += 1u64 }?
+    let sum: u64 = 0u64
+    let active = w.query_adhoc_entities(cells.QueryFilter { with_comps: [c_id, c_tag] })?
+    for eid in active {
+        sum += w.get_word(eid, c_id)?
+    }
+
+    w.despawn(e1)?
+    let remaining = w.query_count(q_active)?
+    "quickstart: live=${w.live_count()} matched=$matched sum=$sum remaining_active=$remaining"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = try {
+        run_example()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("error: ${std.text.show(err)}\n")
+            return
+        },
+    }
+    std.sys.Stdio.write_out("$msg\n")?
+}

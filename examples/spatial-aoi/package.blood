@@ -1,0 +1,10 @@
+Package {
+    name: "example-spatial-aoi"
+    entry: "examples.spatial_aoi.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+        Dep { name: "cells.spatial", source: .Path { path: "../../pkg/cells-spatial" } }
+        Dep { name: "bitmap", source: .Blood }
+    ]
+}

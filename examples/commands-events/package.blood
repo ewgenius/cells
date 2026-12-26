@@ -1,0 +1,9 @@
+Package {
+    name: "example-commands-events"
+    entry: "examples.commands_events.main"
+    caps: [.Stdio, .Scheduler]
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+        Dep { name: "cells.sched", source: .Path { path: "../../pkg/cells-sched" }, caps: [.Scheduler] }
+    ]
+}

@@ -1,0 +1,78 @@
+namespace examples.commands_events
+
+priv fn block_despawn(w: cells.World, h: cells.CmdHeader, payload: [u8]) -> Option<cells.Error> {
+    let _ = w
+    let _ = payload
+    if (h.kind is cells.CmdKind.Despawn) {
+        .Some(cells.Error.ValidationRejected { reason: "despawn disabled" })
+    } else {
+        .None
+    }
+}
+
+priv fn worker_commands(wid: u64) -> cells.CommandBuffer {
+    let cb = cells.CommandBuffer.new(wid.to_u32())
+    cb.push_spawn()
+    let tag: [u8; 1] = [wid.to_u8()]
+    cb.push_set_resource("last_worker", tag)
+    cb
+}
+
+priv fn scale_chunk(chunk_idx: u64, mut chunk: [u64]) {
+    let _ = chunk_idx
+    let n = chunk.len()
+    for i in 0..n {
+        chunk[i] = chunk[i] * 2u64
+    }
+}
+
+priv fn run_example() -> str needs { std.tasks.Tasks } fails { cells.Error } {
+    let w = cells.World.new()
+    let e = w.spawn()
+    let tick0 = w.tick
+
+    let guarded_cb = cells.CommandBuffer.new(0u32)
+    guarded_cb.push_despawn(e)
+    let rejected = try {
+        let _ = w.flush_commands_guarded(guarded_cb, block_despawn)?
+        false
+    } catch {
+        cells.Error.ValidationRejected { .. } => true,
+        other => fail other,
+    }
+    assert rejected
+    assert w.tick == tick0
+
+    let events: cells.EventQueue<u64> = cells.EventQueue.with_capacity(4u64)
+    events.push(10u64)
+    events.push(20u64)
+    events.swap()
+    let ev_sum: u64 = 0u64
+    for v in events.read() {
+        ev_sum += v
+    }
+
+    let nums: Vec<u64> = [1u64, 2u64, 3u64, 4u64]
+    cells.sched.par_mutate_chunks(mut nums.view_of_mut(), 2u64, scale_chunk)
+    assert nums[3] == 8u64
+    let spawned = cells.sched.par_record_and_flush(mut w, 4u64, worker_commands)?
+    let last_w = match w.get_resource("last_worker") {
+        .Some(v) => v[0],
+        .None => 255u8,
+    }
+    "commands-events: ev_sum=$ev_sum spawned=${spawned.len()} live=${w.live_count()} last_worker=$last_w"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = provide { std.tasks.PoolTasks } {
+        try {
+            run_example()?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(err)}\n")
+                return
+            },
+        }
+    }
+    std.sys.Stdio.write_out("$msg\n")?
+}

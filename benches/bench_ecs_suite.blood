@@ -1,0 +1,452 @@
+namespace cells.benches
+
+@derive(Copy, std.SoA)
+priv struct Pos3SoA {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@derive(Copy, std.SoA)
+priv struct Vel3SoA {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+priv fn build_pos_vel_world(count: u64) -> (cells.World, cells.ComponentId, cells.ComponentId, cells.QueryHandle) fails { cells.Error } {
+    let w = cells.World.new()
+    let c_pos = w.register_component(cells.ComponentSpec {
+        key: "pos",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 },
+    })?
+    let c_vel = w.register_component(cells.ComponentSpec {
+        key: "vel",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 },
+    })?
+    let q = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel] })?
+    let p_zero: [u8; 12] = [0u8; 12]
+    let v_init: [u8; 12] = [0u8; 12]
+    let v_buf: buf<u8> = std.buf.filled(12u64, 0u8)
+    std.bytes.store_u32_le(mut v_buf, 0u64, std.f32.to_bits(1.0f32))
+    std.bytes.store_u32_le(mut v_buf, 4u64, std.f32.to_bits(2.0f32))
+    std.bytes.store_u32_le(mut v_buf, 8u64, std.f32.to_bits(3.0f32))
+    let _ = v_init
+    let entities = w.spawn_batch(count)
+    for e in entities {
+        w.set_bytes(e, c_pos, p_zero)?
+        w.set_bytes(e, c_vel, std.buf.view_of(v_buf))?
+    }
+    (w, c_pos, c_vel, q)
+}
+
+@overflow(wrap)
+priv fn step_pos_vel_blocks(
+    mut w: cells.World,
+    c_pos: cells.ComponentId,
+    c_vel: cells.ComponentId,
+    q: cells.QueryHandle,
+) -> u64 fails { cells.Error } {
+    let archs_buf: Vec<cells.ArchetypeId> = []
+    let arch_slice = w.query_matched_archetypes(q)?
+    for a in arch_slice {
+        archs_buf.push(a)
+    }
+    let checksum: u64 = 0u64
+    for aid in archs_buf {
+        let nb = w.archetype_block_count(aid)?
+        for bi in 0..nb {
+            let count = w.block_len(aid, bi)?.to_u64()
+            let vel_bytes = w.block_bytes_view(aid, bi, c_vel)?
+            let local_vel: buf<u8> = std.buf.filled(count * 12u64, 0u8)
+            std.buf.copy_from_slice(mut local_vel, 0u64, vel_bytes, 0u64, count * 12u64)
+            let lv = std.buf.view_of(local_vel)
+            w.with_block_bytes_mut(aid, bi, c_pos) { mut pos =>
+                for i in 0..count {
+                    let off = i * 12u64
+                    let px = std.f32.from_bits(std.bytes.load_u32_le(pos, off))
+                    let py = std.f32.from_bits(std.bytes.load_u32_le(pos, off + 4u64))
+                    let pz = std.f32.from_bits(std.bytes.load_u32_le(pos, off + 8u64))
+                    let vx = std.f32.from_bits(std.bytes.load_u32_le(lv, off))
+                    let vy = std.f32.from_bits(std.bytes.load_u32_le(lv, off + 4u64))
+                    let vz = std.f32.from_bits(std.bytes.load_u32_le(lv, off + 8u64))
+                    std.bytes.store_u32_le_slice(mut pos, off, std.f32.to_bits(px + vx))
+                    std.bytes.store_u32_le_slice(mut pos, off + 4u64, std.f32.to_bits(py + vy))
+                    std.bytes.store_u32_le_slice(mut pos, off + 8u64, std.f32.to_bits(pz + vz))
+                }
+            }?
+            checksum = checksum + count
+        }
+    }
+    checksum
+}
+
+priv fn step_pos_vel_soa_simd(mut pos: Pos3SoA.SoA, vel: Vel3SoA.SoA) -> u64 {
+    let n = pos.len()
+    let pv = pos.view_of_mut()
+    let vv = vel.view_of()
+    let i: u64 = 0u64
+    while (i + 8u64 <= n) {
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.add(std.simd.f32x8.load_slice(pv.x, i), std.simd.f32x8.load_slice(vv.x, i)),
+            mut pv.x,
+            i,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.add(std.simd.f32x8.load_slice(pv.y, i), std.simd.f32x8.load_slice(vv.y, i)),
+            mut pv.y,
+            i,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.add(std.simd.f32x8.load_slice(pv.z, i), std.simd.f32x8.load_slice(vv.z, i)),
+            mut pv.z,
+            i,
+        )
+        i += 8u64
+    }
+    n
+}
+
+priv fn build_frag_world(per_arch: u64) -> (cells.World, cells.ComponentId, cells.QueryHandle) fails { cells.Error } {
+    let w = cells.World.new()
+    let c_data = w.register_component(cells.ComponentSpec {
+        key: "data",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    })?
+    let tags: Vec<cells.ComponentId> = []
+    for i in 0..26 {
+        tags.push(w.register_component(cells.ComponentSpec {
+            storage: cells.StorageMode.Tag,
+            layout: cells.ColumnKind.Tag,
+        })?)
+    }
+    let q = w.register_query(cells.QueryFilter { with_comps: [c_data] })?
+    for ti in 0..26 {
+        let es = w.spawn_batch(per_arch)
+        for e in es {
+            w.set_word(e, c_data, (ti + 1u64))?
+            w.add_tag(e, tags[ti])?
+        }
+    }
+    (w, c_data, q)
+}
+
+@overflow(wrap)
+priv fn run_frag_iter(mut w: cells.World, c_data: cells.ComponentId, q: cells.QueryHandle) -> u64 fails { cells.Error } {
+    let archs: Vec<cells.ArchetypeId> = []
+    for aid in w.query_matched_archetypes(q)? {
+        archs.push(aid)
+    }
+    let total: u64 = 0u64
+    for aid in archs {
+        let nb = w.archetype_block_count(aid)?
+        for bi in 0..nb {
+            w.with_block_words_mut(aid, bi, c_data) { mut ws =>
+                let n = ws.len()
+                for i in 0..n {
+                    ws[i] = ws[i] + 1u64
+                }
+                total += n
+            }?
+        }
+    }
+    total
+}
+
+/// Conventional `ecs_bench_suite`: spawn 10,000 entities with 4 POD components (64B + 12B + 12B + 12B).
+pub fn bench_simple_insert_10k(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let t64: [u8; 64] = [0u8; 64]
+    let v12: [u8; 12] = [0u8; 12]
+    while (b.step()) {
+        let res = try {
+            let w = cells.World.new()
+            let c_tf = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 64u32, align: 4u32 } })?
+            let c_p = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 } })?
+            let c_r = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 } })?
+            let c_v = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 } })?
+            let es = w.spawn_batch(10_000u64)
+            for e in es {
+                w.set_bytes(e, c_tf, t64)?
+                w.set_bytes(e, c_p, v12)?
+                w.set_bytes(e, c_r, v12)?
+                w.set_bytes(e, c_v, v12)?
+            }
+            w.live_count()
+        } catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(res)
+    }
+    acc.black_box()
+}
+
+/// Conventional `ecs_bench_suite`: iterate 10,000 `(Position, Velocity)` entities via block bytes.
+pub fn bench_simple_iter_10k(mut b: std.perf.Bencher) -> u64 {
+    let (w, c_pos, c_vel, q) = build_pos_vel_world(10_000u64) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let n = step_pos_vel_blocks(mut w, c_pos, c_vel, q) catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(n)
+    }
+    acc.black_box()
+}
+
+/// Conventional `ecs_bench_suite`: iterate 100,000 `(Position, Velocity)` entities via block bytes.
+pub fn bench_simple_iter_100k(mut b: std.perf.Bencher) -> u64 {
+    let (w, c_pos, c_vel, q) = build_pos_vel_world(100_000u64) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let n = step_pos_vel_blocks(mut w, c_pos, c_vel, q) catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(n)
+    }
+    acc.black_box()
+}
+
+/// Typed `@derive(std.SoA)` + `std.simd.f32x8` baseline for 100,000 `(Position, Velocity)` entities.
+pub fn bench_simple_iter_simd_100k(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 100_000u64
+    let pos = Pos3SoA.SoA.with_capacity(n)
+    let vel = Vel3SoA.SoA.with_capacity(n)
+    for _ in 0..n {
+        pos.push(Pos3SoA { x: 0.0f32, y: 0.0f32, z: 0.0f32 })
+        vel.push(Vel3SoA { x: 1.0f32, y: 2.0f32, z: 3.0f32 })
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        acc = acc.wrapping_add(step_pos_vel_soa_simd(mut pos, vel))
+    }
+    acc.black_box()
+}
+
+/// Exact `ecs_bench_suite` `frag_iter`: 26 archetypes × 20 entities = 520.
+pub fn bench_frag_iter_520(mut b: std.perf.Bencher) -> u64 {
+    let (w, c_data, q) = build_frag_world(20u64) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let n = run_frag_iter(mut w, c_data, q) catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(n)
+    }
+    acc.black_box()
+}
+
+/// Scaled `frag_iter`: 26 archetypes × 400 entities = 10,400.
+pub fn bench_frag_iter_10k(mut b: std.perf.Bencher) -> u64 {
+    let (w, c_data, q) = build_frag_world(400u64) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let n = run_frag_iter(mut w, c_data, q) catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(n)
+    }
+    acc.black_box()
+}
+
+/// Structural add/remove of a `.Table` component across 10,000 entities (archetype move).
+pub fn bench_add_remove_table_10k(mut b: std.perf.Bencher) -> u64 {
+    let w = cells.World.new()
+    let c_base = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Words }) catch { err => { let _ = err; return 0u64 } }
+    let c_tog = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Words }) catch { err => { let _ = err; return 0u64 } }
+    let es = w.spawn_batch(10_000u64)
+    for e in es {
+        w.set_word(e, c_base, 1u64) catch { err => { let _ = err; return 0u64 } }
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let ok = try {
+            for e in es {
+                w.set_word(e, c_tog, 7u64)?
+            }
+            for e in es {
+                let _ = w.remove_component(e, c_tog)?
+            }
+            es.len()
+        } catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(ok)
+    }
+    acc.black_box()
+}
+
+/// Structural add/remove of a `.Sparse` (`DontFragment`) component across 10,000 entities.
+pub fn bench_add_remove_sparse_10k(mut b: std.perf.Bencher) -> u64 {
+    let w = cells.World.new()
+    let c_base = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Words }) catch { err => { let _ = err; return 0u64 } }
+    let c_tog = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Sparse, layout: cells.ColumnKind.Words }) catch { err => { let _ = err; return 0u64 } }
+    let es = w.spawn_batch(10_000u64)
+    for e in es {
+        w.set_word(e, c_base, 1u64) catch { err => { let _ = err; return 0u64 } }
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let ok = try {
+            for e in es {
+                w.set_word(e, c_tog, 7u64)?
+            }
+            for e in es {
+                let _ = w.remove_component(e, c_tog)?
+            }
+            es.len()
+        } catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(ok)
+    }
+    acc.black_box()
+}
+
+/// Bitmask enable/disable toggle on 10,000 entities (`COMP_FLAG_ENABLEABLE`, zero archetype move).
+pub fn bench_toggle_enableable_10k(mut b: std.perf.Bencher) -> u64 {
+    let w = cells.World.new()
+    let c_tog = w.register_component(cells.ComponentSpec {
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_ENABLEABLE),
+    }) catch { err => { let _ = err; return 0u64 } }
+    let es = w.spawn_batch(10_000u64)
+    for e in es {
+        w.set_word(e, c_tog, 1u64) catch { err => { let _ = err; return 0u64 } }
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let ok = try {
+            for e in es {
+                w.set_enabled(e, c_tog, false)?
+            }
+            for e in es {
+                w.set_enabled(e, c_tog, true)?
+            }
+            es.len()
+        } catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(ok)
+    }
+    acc.black_box()
+}
+
+priv fn heavy_f32_chunk(chunk_idx: u64, mut chunk: [f32]) {
+    let _ = chunk_idx
+    let n = chunk.len()
+    for i in 0..n {
+        let x = chunk[i]
+        chunk[i] = x * 1.0001f32 + 0.5f32
+    }
+}
+
+priv fn worker_spawn_batch(wid: u64) -> cells.CommandBuffer {
+    let cb = cells.CommandBuffer.new(wid.to_u32())
+    for _ in 0..64 {
+        cb.push_spawn()
+    }
+    cb
+}
+
+/// 4-worker deterministic `CommandBuffer` record + merge + flush (`cells.sched.merge_and_flush`).
+/// Note: `blood bench` entry functions forbid `needs`, so `PoolTasks` dispatch is verified in `bench_tests.blood`.
+pub fn bench_schedule_merge_4w(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let bufs: Vec<cells.CommandBuffer> = [
+            worker_spawn_batch(3u64),
+            worker_spawn_batch(1u64),
+            worker_spawn_batch(0u64),
+            worker_spawn_batch(2u64),
+        ]
+        let w = cells.World.new()
+        let spawned = cells.sched.merge_and_flush(mut w, bufs.view_of()) catch {
+            err => {
+                let _ = err
+                []
+            },
+        }
+        acc = acc.wrapping_add(spawned.len())
+    }
+    acc.black_box()
+}
+
+/// Snapshot capture + `full_checksum` + `World.from_snapshot` hydration of 1,000 entities.
+pub fn bench_serialize_snapshot_1k(mut b: std.perf.Bencher) -> u64 {
+    let w = cells.World.new()
+    let c_w = w.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Words }) catch { err => { let _ = err; return 0u64 } }
+    let es = w.spawn_batch(1000u64)
+    for i in 0..1000 {
+        w.set_word(es[i], c_w, i) catch { err => { let _ = err; return 0u64 } }
+    }
+    let acc: u64 = 0u64
+    while (b.step()) {
+        let h = try {
+            let ck = cells.net.full_checksum(w)?
+            let snaps: Vec<cells.SnapshotEntity> = Vec.with_capacity(1000u64)
+            for eid in w.all_live_entities() {
+                snaps.push(cells.SnapshotEntity { id: eid, components: w.entity_components(eid)? })
+            }
+            let reg2 = cells.Registry.new()
+            let _ = reg2.register_component(cells.ComponentSpec { storage: cells.StorageMode.Table, layout: cells.ColumnKind.Words })?
+            let restored = cells.World.from_snapshot(move reg2, w.tick, snaps)?
+            ck ^ restored.live_count()
+        } catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        acc = acc.wrapping_add(h)
+    }
+    acc.black_box()
+}

@@ -1,0 +1,68 @@
+namespace examples.rollback_deltas
+
+priv fn run_example() -> str fails { cells.Error } {
+    let reg_a = cells.Registry.new()
+    let c_state = reg_a.register_component(cells.ComponentSpec {
+        key: "state",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_ROLLBACK).with(cells.COMP_FLAG_REPLICATED),
+    })?
+    let reg_b = cells.Registry.new()
+    let _ = reg_b.register_component(cells.ComponentSpec {
+        key: "state",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_ROLLBACK).with(cells.COMP_FLAG_REPLICATED),
+    })?
+
+    let primary = cells.World.with_registry(move reg_a)
+    let replica = cells.World.with_registry(move reg_b)
+    let e0 = primary.spawn()
+    let e1 = primary.spawn()
+    primary.set_word(e0, c_state, 10u64)?
+    primary.set_word(e1, c_state, 20u64)?
+
+    // Replicate baseline, then send a single dirty-bitmask delta.
+    let dt = cells.net.DeltaTracker.new()
+    let base = dt.build_delta(primary, 1u64)?
+    cells.net.apply_delta(mut replica, base)?
+    dt.ack(1u64, primary.tick)
+
+    let ring = cells.net.RollbackRing.new(8u64)?
+    ring.capture(primary)?
+    let t_saved = primary.tick
+    let h_saved = cells.net.rollback_checksum(primary)?
+
+    primary.clear_all_dirty_masks()
+    let _ = primary.advance_tick()
+    primary.set_word(e1, c_state, 99u64)?
+    let inc = dt.build_delta(primary, 1u64)?
+    cells.net.apply_delta(mut replica, inc)?
+    let synced = cells.net.full_checksum(primary)? == cells.net.full_checksum(replica)?
+
+    // Roll primary back to t_saved and verify checksum matches.
+    ring.restore(mut primary, t_saved)?
+    let rolled_back = cells.net.rollback_checksum(primary)? == h_saved
+
+    let hr = cells.net.HistoryRing.new(4u64)?
+    hr.record(e0.index(), cells.net.PoseSample { tick: 1u64, x: 5i32, y: 0i32, z: 0i32 })
+    hr.record(e0.index(), cells.net.PoseSample { tick: 3u64, x: 15i32, y: 0i32, z: 0i32 })
+    let rewound_x = match hr.sample_at(e0.index(), 2u64) {
+        .Some(s) => s.x,
+        .None => -1i32,
+    }
+    "rollback-deltas: baseline=${base.changes.len()} delta=${inc.changes.len()} synced=$synced rolled_back=$rolled_back rewound_x=$rewound_x"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = try {
+        run_example()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("error: ${std.text.show(err)}\n")
+            return
+        },
+    }
+    std.sys.Stdio.write_out("$msg\n")?
+}

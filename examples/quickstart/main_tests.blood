@@ -1,0 +1,6 @@
+namespace examples.quickstart
+
+test "quickstart example runs cleanly" {
+    let out = run_example()?
+    assert out == "quickstart: live=2 matched=2 sum=300 remaining_active=1"
+}

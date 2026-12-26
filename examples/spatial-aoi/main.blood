@@ -1,0 +1,41 @@
+namespace examples.spatial_aoi
+
+priv fn run_example() -> str fails { cells.Error } {
+    let w = cells.World.new()
+    let c_dormant = w.register_component(cells.ComponentSpec {
+        key: "dormant",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+    let q_active = w.register_query(cells.QueryFilter { without_comps: [c_dormant] })?
+
+    let e0 = w.spawn()
+    let e1 = w.spawn()
+    let e2 = w.spawn()
+
+    let grid = cells.spatial.Grid2D.new(16.0f32)?
+    let _ = grid.upsert(e0.index(), 4.0f32, 4.0f32)
+    let _ = grid.upsert(e1.index(), 8.0f32, 8.0f32)
+    let _ = grid.upsert(e2.index(), 200.0f32, 200.0f32)
+
+    let visible = grid.query_aabb(0.0f32, 0.0f32, 15.0f32, 15.0f32)
+    let dirty = bitmap.Roaring.from_slice([e1.index(), e2.index()])
+    let aoi = cells.spatial.AoiTracker.new()
+    let d1 = aoi.update_observer(1u64, visible, dirty)
+
+    let (slept, woke) = cells.spatial.update_dormancy_from_visible(mut w, c_dormant, visible)?
+    let active_count = w.query_count(q_active)?
+    "spatial-aoi: entered=${d1.entered.len()} dirty_visible=${d1.dirty_visible.len()} slept=$slept woke=$woke active=$active_count"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = try {
+        run_example()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("error: ${std.text.show(err)}\n")
+            return
+        },
+    }
+    std.sys.Stdio.write_out("$msg\n")?
+}

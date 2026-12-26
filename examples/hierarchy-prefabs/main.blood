@@ -1,0 +1,62 @@
+namespace examples.hierarchy_prefabs
+
+priv fn run_example() -> str fails { cells.Error } {
+    let w = cells.World.new()
+    let child_of = cells.RelationId.new(cells.REL_CHILD_OF)
+    let c_shared = w.register_component(cells.ComponentSpec {
+        key: "shared_config",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    })?
+    let c_local_copy = w.register_component(cells.ComponentSpec {
+        key: "auto_override_val",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_AUTO_OVERRIDE),
+    })?
+
+    let root = w.spawn()
+    let branch = w.spawn()
+    let leaf = w.spawn()
+    let _ = w.link(branch, child_of, root)?
+    let _ = w.link(leaf, child_of, branch)?
+
+    let cycle_rejected = try {
+        let _ = w.link(root, child_of, leaf)?
+        false
+    } catch {
+        cells.Error.CycleDetected { .. } => true,
+        other => fail other,
+    }
+    assert cycle_rejected
+
+    let levels: u64 = 0u64
+    w.for_each_depth_level { _, _ => levels += 1u64 }
+    let leaf_depth_before = w.hierarchy_depth(leaf)
+
+    // Prefab with shared + AutoOverride components.
+    let prefab = w.spawn()
+    w.set_word(prefab, c_shared, 77u64)?
+    w.set_word(prefab, c_local_copy, 10u64)?
+    let inst = w.instantiate_prefab(prefab)?
+    let inherited = w.get_word_resolved(inst, c_shared)?
+    let copied = w.get_word(inst, c_local_copy)?
+
+    // Reparent leaf under root, then cascade-delete root.
+    let _ = w.link(leaf, child_of, root)?
+    let leaf_depth_after = w.hierarchy_depth(leaf)
+    w.despawn(root)?
+    "hierarchy-prefabs: levels=$levels depth_before=$leaf_depth_before depth_after=$leaf_depth_after inherited=$inherited copied=$copied live_after_cascade=${w.live_count()}"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = try {
+        run_example()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("error: ${std.text.show(err)}\n")
+            return
+        },
+    }
+    std.sys.Stdio.write_out("$msg\n")?
+}

@@ -1,0 +1,61 @@
+namespace examples.derived_simd
+
+@derive(Copy, Eq, Show, std.SoA, cells.derive.Component)
+priv struct Vec2 {
+    pub x: f32
+    pub y: f32
+}
+
+priv fn run_example() -> str fails { cells.Error, std.Malformed } {
+    let w = cells.World.new()
+    let c_pos: cells.Comp<Vec2> = cells.derive.register_pod(mut w, "pos", cells.ComponentFlags.none())?
+    let scratch: buf<u8> = std.buf.new()
+    std.buf.reserve(mut scratch, 16u64)
+
+    let entities = w.spawn_batch(8u64)
+    for i in 0..8 {
+        cells.derive.set_pod(mut w, entities[i], c_pos, Vec2 { x: i.to_f32(), y: 1.0f32 }, mut scratch)?
+    }
+
+    // Export archetype block into a derived SoA slab, integrate with f32x8 SIMD, sync back.
+    let arch = w.entity_archetype(entities[0])?
+    let soa = Vec2.SoA.with_capacity(8u64)
+    cells.derive.sync_block_to_soa(w, arch, 0u64, c_pos) { _, v => soa.push(v) }?
+
+    let dx = std.simd.f32x8.splat(2.5f32)
+    let dy = std.simd.f32x8.splat(0.5f32)
+    let cols = soa.view_of_mut()
+    std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(cols.x, 0u64), dx), mut cols.x, 0u64)
+    std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(cols.y, 0u64), dy), mut cols.y, 0u64)
+
+    cells.derive.sync_soa_to_block(mut w, arch, 0u64, c_pos, { row =>
+        let ro = soa.view_of()
+        Vec2 { x: ro.x[row], y: ro.y[row] }
+    }, mut scratch)?
+
+    let base = Vec2 { x: 0.0f32, y: 1.0f32 }
+    let updated = cells.derive.get_pod(w, entities[0], c_pos)?
+    let mask = Vec2.diff_mask(base, updated)
+    std.buf.clear(mut scratch)
+    Vec2.pack_masked(updated, mask, mut scratch)
+    let (patched, used) = Vec2.unpack_masked(base, mask, std.buf.view_of(scratch), 0u64)?
+    assert patched == updated
+    "derived-simd: count=${soa.len()} e0_x=${updated.x} e0_y=${updated.y} diff_mask=$mask delta_bytes=$used"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = try {
+        run_example()?
+    } catch {
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("malformed at $at\n")
+            return
+        },
+        err => {
+            let _ = err
+            std.sys.Stdio.eprintln("derived-simd failed\n")
+            return
+        },
+    }
+    std.sys.Stdio.write_out("$msg\n")?
+}

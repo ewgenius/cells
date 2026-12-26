@@ -1,0 +1,13 @@
+Package {
+    name: "cells.benches"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../pkg/cells" } }
+        Dep { name: "cells.derive", source: .Path { path: "../pkg/cells-derive" } }
+        Dep { name: "cells.spatial", source: .Path { path: "../pkg/cells-spatial" } }
+        Dep { name: "cells.net", source: .Path { path: "../pkg/cells-net" } }
+        Dep { name: "cells.tx", source: .Path { path: "../pkg/cells-tx" } }
+        Dep { name: "cells.sched", source: .Path { path: "../pkg/cells-sched" }, caps: [.Scheduler] }
+        Dep { name: "bitmap", source: .Blood }
+    ]
+}
