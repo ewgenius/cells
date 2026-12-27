@@ -557,7 +557,7 @@ pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan {
                 } else {
                     call_expr
                 }
-                inits.push(std.meta.FieldInit { name: f.name, value: val_expr })
+                inits.push(std.meta.FieldInit { name: f.name.clone(), value: val_expr })
                 cur_off += spec.size.to_u64()
             }
             let record_expr = std.meta.quote_record(mut b, s.target, inits)
@@ -574,7 +574,7 @@ pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan {
                     let f = fields[i]
                     let local_name = std.meta.numbered("mf_", i)
                     let local_ref = std.meta.local(mut b, local_name)
-                    um_inits.push(std.meta.FieldInit { name: f.name, value: local_ref })
+                    um_inits.push(std.meta.FieldInit { name: f.name.clone(), value: local_ref })
                 }
                 let um_rec = std.meta.quote_record(mut b, s.target, um_inits)
                 let cur_end = std.meta.local(mut b, "cur")
