@@ -54,10 +54,10 @@ export function DocsApp() {
         <a className="nav-brand" href="/">
           <img src="/logo.svg" alt="" width="24" height="24" />
           <span className="nav-name">Cells</span>
-          <span className="nav-pill">Docs · v0.0.5</span>
+          <span className="nav-pill">Blood</span>
         </a>
         <div className="nav-links">
-          <a href="/">Home</a>
+          <a href="/docs" aria-current="page" className="is-current">Docs</a>
           <a href="/bloodstream">Bloodstream</a>
           <a href="/flock">Flock 3D</a>
           <a href="/neoncity">Neon City</a>

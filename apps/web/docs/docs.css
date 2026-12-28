@@ -135,15 +135,17 @@ code {
   position: sticky;
   top: 0;
   z-index: 40;
-  height: 54px;
-  padding: 0 24px;
+  padding: 14px 22px;
+  padding-left: max(22px, env(safe-area-inset-left));
+  padding-right: max(22px, env(safe-area-inset-right));
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
   background: rgba(7, 1, 2, 0.88);
   backdrop-filter: blur(12px);
-  border-bottom: 1px solid var(--abyss-border);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid rgba(255, 68, 84, 0.2);
 }
 
 .nav-brand {
@@ -151,34 +153,45 @@ code {
   align-items: center;
   gap: 9px;
   text-decoration: none;
-  color: var(--abyss-text);
-  flex-shrink: 0;
+  color: #fff4f5;
+  flex: 0 0 auto;
+}
+
+.nav-brand:hover {
+  color: #fff4f5;
+}
+
+.nav-brand img {
+  width: 24px;
+  height: 24px;
+  display: block;
 }
 
 .nav-name {
   font-size: 15px;
   font-weight: 700;
-  letter-spacing: 0.01em;
+  letter-spacing: -0.02em;
+  color: #fff4f5;
 }
 
 .nav-pill {
   font-family: var(--mono);
   font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-  padding: 2px 8px;
-  border-radius: 4px;
-  background: var(--abyss-phosphor-soft);
-  border: 1px solid var(--abyss-phosphor-border);
-  color: #82f3dc;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: rgba(255, 210, 214, 0.85);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(120, 8, 20, 0.36);
+  border: 1px solid rgba(255, 68, 84, 0.28);
+  white-space: nowrap;
 }
 
 .nav-links {
   display: flex;
   align-items: center;
   gap: 16px;
-  font-size: 12.5px;
+  font-size: 13px;
   white-space: nowrap;
   overflow-x: auto;
   scrollbar-width: none;
@@ -189,14 +202,15 @@ code {
 }
 
 .nav-links a {
-  color: var(--abyss-text-dim);
+  color: rgba(255, 216, 220, 0.74);
   text-decoration: none;
   font-weight: 500;
-  transition: color 130ms ease;
+  transition: color 120ms ease;
 }
 
-.nav-links a:hover {
-  color: var(--abyss-phosphor);
+.nav-links a:hover,
+.nav-links a.is-current {
+  color: #ffffff;
 }
 
 /* Page layout */
@@ -288,7 +302,7 @@ code {
   font-weight: 700;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: #82f3dc;
+  color: #ffd6da;
   background: var(--abyss-phosphor-soft);
   border: 1px solid var(--abyss-phosphor-border);
   border-radius: 4px;
@@ -431,10 +445,10 @@ th {
 }
 
 .tok-kw { color: var(--abyss-phosphor); }
-.tok-str { color: #a7ead8; }
+.tok-str { color: #ffccd2; }
 .tok-num { color: var(--abyss-amber); }
 .tok-cmt { color: var(--abyss-text-label); font-style: italic; }
-.tok-type { color: #7bc3f5; }
+.tok-type { color: #ffb2ba; }
 
 /* Lab loading placeholder */
 .lab-loading {
@@ -509,7 +523,7 @@ th {
   border-radius: 999px;
   background: rgba(42, 3, 8, 0.85);
   border: 1px solid var(--abyss-phosphor-border);
-  color: #82f3dc;
+  color: #ffd6da;
   flex-shrink: 0;
 }
 
@@ -764,7 +778,7 @@ th {
 .abyss-status-badge.is-phosphor {
   background: rgba(255, 53, 71, 0.2);
   border: 1px solid var(--abyss-phosphor-border);
-  color: #8bf5de;
+  color: #ffe4e6;
 }
 
 .abyss-status-badge.is-amber {
@@ -1033,7 +1047,7 @@ th {
 
 .abyss-btn:hover:not(:disabled) {
   transform: translateY(-1px);
-  background: #13222b;
+  background: #1e070b;
   border-color: var(--abyss-phosphor-border);
 }
 
@@ -1148,7 +1162,7 @@ th {
 .abyss-chip.is-phosphor {
   background: var(--abyss-phosphor-soft);
   border-color: var(--abyss-phosphor-border);
-  color: #82f3dc;
+  color: #ffd6da;
 }
 
 .abyss-chip.is-amber {
@@ -1204,7 +1218,7 @@ th {
 .abyss-range::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 2px;
-  background: #172731;
+  background: #26090f;
   border: 1px solid var(--abyss-border-hi);
 }
 
@@ -1223,7 +1237,7 @@ th {
 .abyss-range::-moz-range-track {
   height: 4px;
   border-radius: 2px;
-  background: #172731;
+  background: #26090f;
   border: 1px solid var(--abyss-border-hi);
 }
 
@@ -1301,7 +1315,7 @@ th {
 
 .code-snippet-line-pill.is-phosphor {
   background: var(--abyss-phosphor-soft);
-  color: #82f3dc;
+  color: #ffd6da;
   border: 1px solid var(--abyss-phosphor-border);
 }
 
