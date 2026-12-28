@@ -1,0 +1,650 @@
+/* Scoped styles for ArchetypeLab (Train Cars + Overhead Reading Lights).
+ * Every selector uses the .arch- prefix.
+ */
+
+.arch-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px 20px 22px;
+  overflow: hidden;
+  background:
+    radial-gradient(560px 200px at 50% -20%, rgba(95, 168, 255, 0.11), transparent 72%),
+    radial-gradient(420px 180px at 85% 105%, rgba(244, 185, 66, 0.06), transparent 70%),
+    linear-gradient(180deg, #0f131d 0%, #0b0e15 76%, #090b11 100%);
+}
+
+/* Top header strip inside stage */
+.arch-stage-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.arch-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hi);
+  background: rgba(27, 32, 46, 0.85);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  transition: background 180ms ease, border-color 180ms ease, color 180ms ease, box-shadow 180ms ease;
+}
+
+.arch-metric-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-faint);
+  flex-shrink: 0;
+  transition: background 180ms ease, box-shadow 180ms ease;
+}
+
+.arch-metric-value {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.arch-metric-pill.is-coral {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: #ffd9dc;
+  box-shadow: 0 0 0 1px rgba(242, 84, 91, 0.12), 0 8px 20px -10px rgba(242, 84, 91, 0.65);
+  animation: arch-pill-coral 560ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.arch-metric-pill.is-coral .arch-metric-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(242, 84, 91, 0.25);
+}
+
+.arch-metric-pill.is-coral .arch-metric-value {
+  color: #fff0f1;
+}
+
+.arch-metric-pill.is-teal {
+  border-color: var(--teal-border);
+  background: var(--teal-soft);
+  color: #c2f5e8;
+  box-shadow: 0 0 0 1px rgba(62, 201, 167, 0.12), 0 8px 20px -10px rgba(62, 201, 167, 0.55);
+  animation: arch-pill-teal 420ms ease-out;
+}
+
+.arch-metric-pill.is-teal .arch-metric-dot {
+  background: var(--teal);
+  box-shadow: 0 0 0 3px rgba(62, 201, 167, 0.24);
+}
+
+.arch-metric-pill.is-teal .arch-metric-value {
+  color: #e7fcf6;
+}
+
+/* Scrollable track scene for narrow viewports */
+.arch-rail-scroll {
+  overflow-x: auto;
+  overflow-y: visible;
+  padding: 6px 2px 4px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+.arch-rail-scene {
+  position: relative;
+  min-width: min-content;
+  display: flex;
+  flex-direction: column;
+  padding-top: 8px;
+}
+
+.arch-train-row {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 0;
+  padding: 0 14px;
+}
+
+/* Coupler bars between train cars */
+.arch-coupler {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 22px;
+  margin-bottom: 18px;
+  flex-shrink: 0;
+}
+
+.arch-coupler-bar {
+  width: 100%;
+  height: 5px;
+  border-radius: 3px;
+  background: linear-gradient(180deg, #4b556b 0%, #262c3b 100%);
+  border-top: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.55);
+}
+
+.arch-coupler-pin {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #67748e;
+  border: 1px solid #161a24;
+}
+
+/* Individual train car (one archetype table) */
+.arch-car {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  min-width: 164px;
+}
+
+.arch-car-roof {
+  height: 7px;
+  margin: 0 14px;
+  border-radius: 6px 6px 0 0;
+  background: linear-gradient(180deg, #2d3549 0%, #1d2332 100%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-bottom: none;
+  position: relative;
+  overflow: hidden;
+}
+
+.arch-car-roof-stripe {
+  display: block;
+  height: 2px;
+  width: 100%;
+  background: rgba(95, 168, 255, 0.45);
+}
+
+.arch-car.is-luggage-vip .arch-car-roof-stripe {
+  background: linear-gradient(90deg, var(--accent) 0%, var(--sky) 100%);
+}
+
+.arch-car.is-luggage .arch-car-roof-stripe {
+  background: var(--sky);
+}
+
+.arch-car.is-vip .arch-car-roof-stripe {
+  background: var(--accent);
+}
+
+.arch-car-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px 14px 8px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0.01) 36%, rgba(0, 0, 0, 0.18) 100%),
+    #161b28;
+  box-shadow:
+    0 12px 26px -16px rgba(0, 0, 0, 0.85),
+    0 1px 0 rgba(255, 255, 255, 0.08) inset;
+  overflow: hidden;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.arch-car.is-target {
+  border-color: var(--accent-border);
+  box-shadow:
+    0 0 0 1px rgba(242, 84, 91, 0.16),
+    0 14px 28px -16px rgba(242, 84, 91, 0.55);
+}
+
+.arch-car-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(9, 12, 18, 0.52);
+}
+
+.arch-car-sig {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.arch-car-count {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--ink-faint);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  white-space: nowrap;
+}
+
+.arch-car-cabin {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px 12px 12px;
+  background:
+    linear-gradient(180deg, rgba(12, 15, 23, 0.72) 0%, rgba(16, 21, 32, 0.55) 100%);
+}
+
+/* Passenger seat button */
+.arch-seat-btn {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 118px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #121622;
+  color: var(--ink);
+  font-family: var(--sans);
+  cursor: pointer;
+  overflow: visible;
+  text-align: center;
+  transition: transform 140ms ease, border-color 150ms ease, box-shadow 160ms ease, background 150ms ease;
+}
+
+.arch-seat-inner {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  padding: 7px 8px 9px;
+  border-radius: 9px;
+  overflow: hidden;
+}
+
+.arch-seat-btn:hover {
+  transform: translateY(-2px);
+  border-color: rgba(255, 255, 255, 0.28);
+  background: #171c2b;
+}
+
+.arch-seat-btn:focus-visible {
+  outline: 2px solid var(--sky);
+  outline-offset: 2px;
+}
+
+.arch-seat-btn.is-lit {
+  border-color: rgba(244, 185, 66, 0.36);
+  background:
+    radial-gradient(110px 92px at 50% 10px, rgba(244, 185, 66, 0.24) 0%, rgba(244, 185, 66, 0.06) 52%, transparent 80%),
+    #141824;
+  box-shadow: 0 0 18px -10px rgba(244, 185, 66, 0.65) inset;
+}
+
+.arch-seat-btn.is-selected {
+  border-color: var(--sky);
+  box-shadow:
+    0 0 0 2px rgba(95, 168, 255, 0.35),
+    0 10px 22px -12px rgba(95, 168, 255, 0.65);
+}
+
+.arch-seat-btn.is-selected.is-lit {
+  border-color: var(--amber);
+  box-shadow:
+    0 0 0 2px rgba(244, 185, 66, 0.42),
+    0 0 20px -8px rgba(244, 185, 66, 0.55) inset,
+    0 10px 22px -12px rgba(244, 185, 66, 0.45);
+}
+
+.arch-seat-btn.is-moved {
+  animation: arch-seat-arrive 460ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.arch-seat-btn.is-lamp-flick {
+  animation: arch-lamp-pop 340ms ease-out;
+}
+
+/* Overhead reading lamp cone and fixture */
+.arch-lamp-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  height: 20px;
+  margin-bottom: 2px;
+}
+
+.arch-lamp-cone {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 96px;
+  height: 92px;
+  clip-path: polygon(39% 0%, 61% 0%, 100% 100%, 0% 100%);
+  background: linear-gradient(
+    180deg,
+    rgba(244, 185, 66, 0.42) 0%,
+    rgba(244, 185, 66, 0.16) 44%,
+    rgba(244, 185, 66, 0) 100%
+  );
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 200ms ease;
+}
+
+.arch-seat-btn.is-lit .arch-lamp-cone {
+  opacity: 1;
+}
+
+.arch-lamp-svg {
+  position: relative;
+  z-index: 1;
+  display: block;
+}
+
+.arch-selected-tag {
+  position: absolute;
+  top: -9px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  background: var(--sky);
+  color: #0c0e14;
+  line-height: 1.35;
+  white-space: nowrap;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.arch-seat-btn.is-selected.is-lit .arch-selected-tag {
+  background: var(--amber);
+}
+
+/* Avatar badge */
+.arch-avatar {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #0c0e14;
+  margin-bottom: 5px;
+  border: 2px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 4px 10px -4px rgba(0, 0, 0, 0.65);
+}
+
+.arch-avatar.is-maya {
+  background: linear-gradient(135deg, #ff8b91 0%, #f2545b 100%);
+}
+
+.arch-avatar.is-leo {
+  background: linear-gradient(135deg, #8ac1ff 0%, #5fa8ff 100%);
+}
+
+.arch-avatar.is-sam {
+  background: linear-gradient(135deg, #74e2c7 0%, #3ec9a7 100%);
+}
+
+.arch-avatar.is-nora {
+  background: linear-gradient(135deg, #f9d17b 0%, #f4b942 100%);
+}
+
+.arch-avatar.is-guest {
+  background: linear-gradient(135deg, #b6c2dc 0%, #7d8ba8 100%);
+}
+
+.arch-seat-name {
+  position: relative;
+  z-index: 1;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--ink);
+  margin-bottom: 6px;
+}
+
+/* Trait badges inside seat card */
+.arch-traits {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 36px;
+  justify-content: center;
+}
+
+.arch-trait-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.arch-trait-luggage {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  background: var(--sky-soft);
+  border: 1px solid var(--sky-border);
+  color: #b9d9ff;
+}
+
+.arch-trait-vip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: #ffd0d3;
+}
+
+.arch-trait-light {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 600;
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-border);
+  color: #fde19b;
+}
+
+.arch-trait-bare {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--ink-faint);
+}
+
+/* Undercarriage & wheels */
+.arch-undercarriage {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 0 20px;
+  height: 20px;
+}
+
+.arch-chassis-beam {
+  position: absolute;
+  top: 0;
+  left: 6px;
+  right: 6px;
+  height: 4px;
+  border-radius: 0 0 3px 3px;
+  background: linear-gradient(180deg, #3a4356 0%, #1c222f 100%);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.55);
+}
+
+.arch-bogie {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.arch-wheel-svg {
+  display: block;
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.65));
+}
+
+/* Track / rail bed */
+.arch-track {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  margin-top: -1px;
+  display: flex;
+  flex-direction: column;
+}
+
+.arch-rail-top {
+  height: 4px;
+  width: 100%;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #9aa6be 0%, #566078 58%, #2c3342 100%);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.28) inset, 0 3px 8px rgba(0, 0, 0, 0.65);
+}
+
+.arch-sleepers {
+  height: 8px;
+  width: 100%;
+  margin-top: 1px;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      #2a3040 0px,
+      #2a3040 16px,
+      transparent 16px,
+      transparent 34px
+    );
+  opacity: 0.9;
+}
+
+.arch-ballast {
+  height: 2px;
+  width: 100%;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.06) 20%, rgba(255, 255, 255, 0.06) 80%, transparent 100%);
+}
+
+/* Animations */
+@keyframes arch-pill-coral {
+  0% {
+    transform: scale(1);
+  }
+  32% {
+    transform: scale(1.06);
+    box-shadow: 0 0 0 6px rgba(242, 84, 91, 0.22), 0 8px 20px -10px rgba(242, 84, 91, 0.75);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes arch-pill-teal {
+  0% {
+    transform: scale(1);
+  }
+  36% {
+    transform: scale(1.03);
+    box-shadow: 0 0 0 5px rgba(62, 201, 167, 0.18), 0 8px 20px -10px rgba(62, 201, 167, 0.55);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes arch-seat-arrive {
+  0% {
+    opacity: 0.55;
+    transform: translateY(-10px) scale(0.93);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(2px) scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes arch-lamp-pop {
+  0% {
+    transform: scale(0.985);
+  }
+  50% {
+    transform: scale(1.015);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .arch-metric-pill.is-coral,
+  .arch-metric-pill.is-teal,
+  .arch-seat-btn.is-moved,
+  .arch-seat-btn.is-lamp-flick {
+    animation: none;
+  }
+
+  .arch-seat-btn,
+  .arch-lamp-cone,
+  .arch-metric-pill,
+  .arch-car-body {
+    transition: none;
+  }
+}

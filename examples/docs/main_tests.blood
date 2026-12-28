@@ -2,29 +2,37 @@ namespace examples.docs
 
 test "docs entity demo recycles slot and rejects stale handle" {
     let d = EntityDemo.new()
+    assert d.step == 0u32
+    assert d.w.live_count() == 3u64
+    let alice = d.history[1]
+    assert d.w.is_alive(alice)
+    d.run_step(1u32)
     assert d.w.live_count() == 2u64
-    let stale = d.history[1]
-    assert !d.w.is_alive(stale)
+    assert !d.w.is_alive(d.history[1])
     d.run_step(3u32)
     assert d.last_fire_blocked
     assert d.w.live_count() == 3u64
     let j = d.snapshot_json()
     assert j.contains("\"alive\":false")
-    assert j.contains("\"medic\"")
+    assert j.contains("\"Alice\"")
+    assert j.contains("\"Bob\"")
 }
 
 test "docs archetype demo distinguishes table move and sparse attach" {
     let d = ArchetypeDemo.new()
     let e0 = d.entities[0]
     let arch_before = d.w.archetype_count()
-    d.toggle_comp(e0.raw, 3u32) // Sparse overheat
-    assert d.w.has_component(e0, d.c_overheat)
+    d.toggle_comp(e0.raw, 3u32) // Sparse light
+    assert d.w.has_component(e0, d.c_light)
     assert d.w.archetype_count() == arch_before
     assert d.row_moves == 0u64
-    d.toggle_comp(e0.raw, 1u32) // Table hp
+    d.toggle_comp(e0.raw, 1u32) // Table luggage
     assert d.w.has_component(e0, d.c_hp)
     assert d.row_moves == 1u64
-    assert d.snapshot_json().contains("pos + hp + active")
+    let j = d.snapshot_json()
+    assert j.contains("seat + luggage + vip")
+    assert j.contains("\"has_light\"")
+    assert j.contains("\"Maya\"")
 }
 
 test "docs query demo steps and filters entities" {
@@ -40,23 +48,29 @@ test "docs query demo steps and filters entities" {
 
 test "docs relation demo rejects cycle and inherits prefab hp" {
     let d = RelationDemo.new()
+    assert d.tree.len() == 6u64
+    assert d.instances.len() == 3u64
     d.try_cycle()
     assert d.cycle_rejected
     assert d.last_event.contains("CycleDetected")
     d.set_prefab_hp(120u64)
-    let u0_hp = d.w.get_word_resolved(d.instances[0].id, d.c_hp) ?? 0u64
-    let u1_hp = d.w.get_word_resolved(d.instances[1].id, d.c_hp) ?? 0u64
-    assert u0_hp == 120u64
-    assert u1_hp == 60u64
+    let c0_hp = d.w.get_word_resolved(d.instances[0].id, d.c_hp) ?? 0u64
+    let c1_hp = d.w.get_word_resolved(d.instances[1].id, d.c_hp) ?? 0u64
+    let c2_hp = d.w.get_word_resolved(d.instances[2].id, d.c_hp) ?? 0u64
+    assert c0_hp == 120u64
+    assert c1_hp == 60u64
+    assert c2_hp == 120u64
 }
 
 test "docs command demo defers edits and rejects guarded despawn" {
     let d = CommandDemo.new()
     assert d.w.live_count() == 4u64
+    assert d.snapshot_json().contains("\"Table 1\"")
     d.queue_despawn(d.entities[1].id.raw)
     assert d.w.live_count() == 4u64
     d.flush(true)
     assert d.last_rejected
+    assert d.last_event.contains("Manager rule")
     assert d.w.live_count() == 4u64
     d.queue_despawn(d.entities[1].id.raw)
     d.queue_spawn()
@@ -67,11 +81,14 @@ test "docs command demo defers edits and rejects guarded despawn" {
 
 test "docs observer and event queue demo unlocks door and swaps buffers" {
     let d = ObserverEventDemo.new()?
-    assert !d.w.has_component(d.door, d.c_unlocked)
+    assert !d.w.has_component(d.door, d.c_awning)
     d.give_key()
     assert d.w.pending_observer_count() > 0u64
     d.flush_observers()
-    assert d.w.has_component(d.door, d.c_unlocked)
+    assert d.w.has_component(d.door, d.c_awning)
+    let j = d.snapshot_json()
+    assert j.contains("\"patio_wet\":true")
+    assert j.contains("\"awning_open\":true")
     assert d.write_buf.len() == 1u64
     assert d.events.len() == 0u64
     d.swap_events()
@@ -81,6 +98,7 @@ test "docs observer and event queue demo unlocks door and swaps buffers" {
 
 test "docs spatial rollback demo restores checksum" {
     let d = SpatialRollbackDemo.new()?
+    assert d.history_ticks.len() == 9u64
     let t0 = d.history_ticks[0]
     let h0 = d.history_hashes[0]
     d.step(0.032f32)

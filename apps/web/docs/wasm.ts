@@ -38,7 +38,7 @@ export interface ArchetypeEntitySnap {
   has_pos: boolean;
   has_hp: boolean;
   has_active: boolean;
-  has_overheat: boolean;
+  has_light: boolean;
   x: number;
   y: number;
   hp: number;
@@ -123,8 +123,8 @@ export interface CommandDemoSnap {
 }
 
 export interface ObserverEventDemoSnap {
-  hero_has_key: boolean;
-  door_unlocked: boolean;
+  patio_wet: boolean;
+  awning_open: boolean;
   pending_observers: number;
   flush_count: number;
   swap_count: number;

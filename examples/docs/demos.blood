@@ -143,14 +143,12 @@ pub struct EntityDemo {
 }
 
 priv fn ent_role_for(idx: u32, gen: u32) -> str {
-    if (gen > 1u32) {
-        if (idx == 1u32) { "medic" } else { "scout" }
-    } else {
-        if (idx == 0u32) { "cargo" }
-        else if (idx == 1u32) { "hostile" }
-        else if (idx == 2u32) { "relay" }
-        else { "probe" }
+    if (idx == 0u32) { "Carol" }
+    else if (idx == 1u32) {
+        if (gen > 1u32) { "Bob" } else { "Alice" }
     }
+    else if (idx == 2u32) { "Dave" }
+    else { "Guest" }
 }
 
 pub fn EntityDemo.new() -> EntityDemo {
@@ -159,16 +157,15 @@ pub fn EntityDemo.new() -> EntityDemo {
     let e1 = w.spawn()
     let e2 = w.spawn()
     let history: Vec<cells.EntityId> = [e0, e1, e2]
-    let roles: Vec<str> = ["cargo", "hostile", "relay"]
-    let _ = w.despawn(e1) catch { _ => () }
+    let roles: Vec<str> = ["Carol", "Alice", "Dave"]
     EntityDemo {
         w: move w,
         history: move history,
         roles: move roles,
         locked: e1,
-        step: 1u32,
+        step: 0u32,
         last_fire_blocked: false,
-        last_probe: "Bay #1 hostile destroyed. Slot #1 returned to the free list.",
+        last_probe: "Room 102 belongs to Alice (edition 1). Room service saved her keycard.",
     }
 }
 
@@ -182,28 +179,28 @@ pub fn EntityDemo.run_step(mut d: EntityDemo, target_step: u32) {
     let e1 = w.spawn()
     let e2 = w.spawn()
     let history: Vec<cells.EntityId> = [e0, e1, e2]
-    let roles: Vec<str> = ["cargo", "hostile", "relay"]
+    let roles: Vec<str> = ["Carol", "Alice", "Dave"]
     let locked = e1
     let last_fire_blocked = false
-    let msg = "Probe locked onto bay #1 hostile (index ${e1.index()}, gen ${e1.gen()})."
+    let msg = "Room 102 belongs to Alice (edition 1). Room service saved her keycard."
 
     if (target_step >= 1u32) {
         let _ = w.despawn(e1) catch { _ => () }
-        msg = "Bay #1 hostile destroyed. Slot #1 returned to free list."
+        msg = "Alice checked out of Room 102. Slot #1 returned to the free list."
     }
     if (target_step >= 2u32) {
         let e3 = w.spawn()
         history.push(e3)
-        roles.push("medic")
-        msg = "Friendly medic docked in slot #${e3.index()} at gen ${e3.gen()}. Old lock is gen ${locked.gen()}."
+        roles.push("Bob")
+        msg = "Bob checked into Room 102 (edition 2). Alice's saved card is still edition 1."
     }
     if (target_step >= 3u32) {
         let alive = w.is_alive(locked)
         last_fire_blocked = !alive
         if (!alive) {
-            msg = "Blocked: w.is_alive(index ${locked.index()}, gen ${locked.gen()}) = false. Medic in bay #1 is safe."
+            msg = "Expired keycard blocked! Room 102 is edition 2, so Bob is safe."
         } else {
-            msg = "Hit live target (index ${locked.index()}, gen ${locked.gen()})."
+            msg = "Keycard accepted for Room ${101u32 + locked.index()} (edition ${locked.gen()})."
         }
     }
 
@@ -224,15 +221,15 @@ pub fn EntityDemo.fire_probe(mut d: EntityDemo) {
     d.last_fire_blocked = !alive
     d.step = 3u32
     if (!alive) {
-        d.last_probe = "Blocked: w.is_alive(index ${d.locked.index()}, gen ${d.locked.gen()}) = false. Probe fizzled safely."
+        d.last_probe = "Expired keycard blocked! Room ${101u32 + d.locked.index()} rejected edition ${d.locked.gen()}."
     } else {
-        d.last_probe = "Hit live target (index ${d.locked.index()}, gen ${d.locked.gen()})."
+        d.last_probe = "Keycard accepted for Room ${101u32 + d.locked.index()} (edition ${d.locked.gen()})."
     }
 }
 
 pub fn EntityDemo.spawn(mut d: EntityDemo) {
     if (d.w.live_count() >= 12u64) {
-        d.last_probe = "Limit reached (12 live entities). Despawn one to recycle its slot."
+        d.last_probe = "Hotel full (12 occupied rooms). Check a guest out to free a room."
         return
     }
     let e = d.w.spawn()
@@ -246,29 +243,29 @@ pub fn EntityDemo.spawn(mut d: EntityDemo) {
     if (e.index() == d.locked.index() && e.gen() != d.locked.gen()) {
         d.step = 2u32
     }
-    d.last_probe = "Docked $role at index ${e.index()} with generation ${e.gen()}."
+    d.last_probe = "Checked $role into Room ${101u32 + e.index()} (edition ${e.gen()})."
 }
 
 pub fn EntityDemo.despawn(mut d: EntityDemo, raw: u64) {
     let eid = cells.EntityId.from_raw(raw)
     if (!d.w.is_alive(eid)) {
-        d.last_probe = "Rejected: handle (index ${eid.index()}, gen ${eid.gen()}) is stale."
+        d.last_probe = "Rejected: keycard (slot #${eid.index()}, edition ${eid.gen()}) is expired."
         return
     }
     let _ = d.w.despawn(eid) catch { _ => () }
     if (eid == d.locked) {
         d.step = 1u32
     }
-    d.last_probe = "Despawned index ${eid.index()} (gen ${eid.gen()}). Slot added to free list."
+    d.last_probe = "Checked out Room ${101u32 + eid.index()} (edition ${eid.gen()}). Slot #${eid.index()} returned to the free list."
 }
 
 pub fn EntityDemo.probe(mut d: EntityDemo, raw: u64) {
     let eid = cells.EntityId.from_raw(raw)
     let alive = d.w.is_alive(eid)
     if (alive) {
-        d.last_probe = "w.is_alive(index ${eid.index()}, gen ${eid.gen()}) = true"
+        d.last_probe = "Keycard accepted: Room ${101u32 + eid.index()} (edition ${eid.gen()}) is active."
     } else {
-        d.last_probe = "w.is_alive(index ${eid.index()}, gen ${eid.gen()}) = false (stale handle rejected)"
+        d.last_probe = "Expired keycard blocked: slot #${eid.index()}, edition ${eid.gen()} is no longer valid."
     }
 }
 
@@ -324,7 +321,7 @@ pub struct ArchetypeDemo {
     pub c_pos: cells.ComponentId
     pub c_hp: cells.ComponentId
     pub c_active: cells.ComponentId
-    pub c_overheat: cells.ComponentId
+    pub c_light: cells.ComponentId
     pub entities: Vec<cells.EntityId>
     pub labels: Vec<str>
     pub next_x: f32
@@ -338,13 +335,13 @@ pub struct ArchetypeDemo {
 }
 
 priv fn arch_sig_key(has_pos: bool, has_hp: bool, has_active: bool) -> str {
-    if (has_pos && has_hp && has_active) { "pos + hp + active" }
-    else if (has_pos && has_hp) { "pos + hp" }
-    else if (has_pos && has_active) { "pos + active" }
-    else if (has_hp && has_active) { "hp + active" }
-    else if (has_pos) { "pos" }
-    else if (has_hp) { "hp" }
-    else if (has_active) { "active" }
+    if (has_pos && has_hp && has_active) { "seat + luggage + vip" }
+    else if (has_pos && has_hp) { "seat + luggage" }
+    else if (has_pos && has_active) { "seat + vip" }
+    else if (has_hp && has_active) { "luggage + vip" }
+    else if (has_pos) { "seat" }
+    else if (has_hp) { "luggage" }
+    else if (has_active) { "vip" }
     else { "empty" }
 }
 
@@ -359,22 +356,22 @@ priv fn arch_sig_id(has_pos: bool, has_hp: bool, has_active: bool) -> u32 {
 pub fn ArchetypeDemo.new() -> ArchetypeDemo {
     let w = cells.World.new()
     let c_pos = w.register_component(cells.ComponentSpec {
-        key: "pos",
+        key: "seat",
         storage: cells.StorageMode.Table,
         layout: cells.ColumnKind.Floats { lanes: 2u32 },
     }) catch { _ => cells.ComponentId.new(0u32) }
     let c_hp = w.register_component(cells.ComponentSpec {
-        key: "hp",
+        key: "luggage",
         storage: cells.StorageMode.Table,
         layout: cells.ColumnKind.Words,
     }) catch { _ => cells.ComponentId.new(1u32) }
     let c_active = w.register_component(cells.ComponentSpec {
-        key: "active",
+        key: "vip",
         storage: cells.StorageMode.Tag,
         layout: cells.ColumnKind.Tag,
     }) catch { _ => cells.ComponentId.new(2u32) }
-    let c_overheat = w.register_component(cells.ComponentSpec {
-        key: "overheat",
+    let c_light = w.register_component(cells.ComponentSpec {
+        key: "light",
         storage: cells.StorageMode.Sparse,
         layout: cells.ColumnKind.Words,
     }) catch { _ => cells.ComponentId.new(3u32) }
@@ -386,35 +383,35 @@ pub fn ArchetypeDemo.new() -> ArchetypeDemo {
     let _ = set_pos2(mut w, e0, c_pos, 12.0f32, 8.0f32) catch { _ => () }
     let _ = w.add_tag(e0, c_active) catch { _ => () }
     entities.push(e0)
-    labels.push("probe")
+    labels.push("Maya")
 
     let e1 = w.spawn()
     let _ = set_pos2(mut w, e1, c_pos, 24.0f32, 16.0f32) catch { _ => () }
     let _ = w.set_word(e1, c_hp, 100u64) catch { _ => () }
     let _ = w.add_tag(e1, c_active) catch { _ => () }
-    let _ = w.set_word(e1, c_overheat, 1u64) catch { _ => () }
+    let _ = w.set_word(e1, c_light, 1u64) catch { _ => () }
     entities.push(e1)
-    labels.push("turret")
+    labels.push("Leo")
 
     let e2 = w.spawn()
     let _ = set_pos2(mut w, e2, c_pos, 36.0f32, 4.0f32) catch { _ => () }
     let _ = w.set_word(e2, c_hp, 80u64) catch { _ => () }
     entities.push(e2)
-    labels.push("beacon")
+    labels.push("Sam")
 
     let e3 = w.spawn()
     let _ = set_pos2(mut w, e3, c_pos, 48.0f32, 20.0f32) catch { _ => () }
     let _ = w.set_word(e3, c_hp, 95u64) catch { _ => () }
     let _ = w.add_tag(e3, c_active) catch { _ => () }
     entities.push(e3)
-    labels.push("drone")
+    labels.push("Nora")
 
     ArchetypeDemo {
         w: move w,
         c_pos,
         c_hp,
         c_active,
-        c_overheat,
+        c_light,
         entities: move entities,
         labels: move labels,
         next_x: 60.0f32,
@@ -424,7 +421,7 @@ pub fn ArchetypeDemo.new() -> ArchetypeDemo {
         last_moved_raw: 0u64,
         last_from: "",
         last_to: "",
-        last_event: "Toggle Table or Tag to move a row between trays. Toggle Sparse to keep it still.",
+        last_event: "Toggle seat, luggage, or vip to move a passenger between cars. Toggle light to leave them seated.",
     }
 }
 
@@ -434,20 +431,20 @@ pub fn ArchetypeDemo.reset(mut d: ArchetypeDemo) {
 
 pub fn ArchetypeDemo.spawn(mut d: ArchetypeDemo) {
     if (d.w.live_count() >= 10u64) {
-        d.last_event = "Limit reached (10 entities). Despawn one first."
+        d.last_event = "Train full (10 passengers). Remove one first."
         return
     }
     let e = d.w.spawn()
     let _ = set_pos2(mut d.w, e, d.c_pos, d.next_x, 12.0f32) catch { _ => () }
     let _ = d.w.add_tag(e, d.c_active) catch { _ => () }
     d.next_x = d.next_x + 12.0f32
-    let lbl = "unit_${d.next_num}"
+    let lbl = "guest_${d.next_num}"
     d.next_num += 1u32
     d.entities.push(e)
     d.labels.push(lbl.clone())
     d.last_kind = "spawn"
     d.last_moved_raw = e.raw
-    d.last_event = "Spawned $lbl (#${e.index()}) in tray [pos + active]."
+    d.last_event = "Boarded $lbl (#${e.index()}) into car [seat + vip]."
 }
 
 pub fn ArchetypeDemo.despawn(mut d: ArchetypeDemo, raw: u64) {
@@ -466,7 +463,7 @@ pub fn ArchetypeDemo.despawn(mut d: ArchetypeDemo, raw: u64) {
     d.entities = move keep_e
     d.labels = move keep_l
     d.last_kind = "despawn"
-    d.last_event = "Despawned #${eid.index()} with O(1) swap-remove."
+    d.last_event = "Passenger #${eid.index()} exited the train with O(1) swap-remove."
 }
 
 pub fn ArchetypeDemo.toggle_comp(mut d: ArchetypeDemo, raw: u64, comp_idx: u32) {
@@ -491,7 +488,7 @@ pub fn ArchetypeDemo.toggle_comp(mut d: ArchetypeDemo, raw: u64, comp_idx: u32) 
         d.last_moved_raw = eid.raw
         d.last_from = before.clone()
         d.last_to = after.clone()
-        d.last_event = "Row move (Table): #${eid.index()} moved [$before] -> [$after]."
+        d.last_event = "Car move (Table): #${eid.index()} moved [$before] -> [$after]."
     } else if (comp_idx == 1u32) {
         if (d.w.has_component(eid, d.c_hp)) {
             let _ = d.w.remove_component(eid, d.c_hp) catch { _ => false }
@@ -504,7 +501,7 @@ pub fn ArchetypeDemo.toggle_comp(mut d: ArchetypeDemo, raw: u64, comp_idx: u32) 
         d.last_moved_raw = eid.raw
         d.last_from = before.clone()
         d.last_to = after.clone()
-        d.last_event = "Row move (Table): #${eid.index()} moved [$before] -> [$after]."
+        d.last_event = "Car move (Table): #${eid.index()} moved [$before] -> [$after]."
     } else if (comp_idx == 2u32) {
         if (d.w.has_component(eid, d.c_active)) {
             let _ = d.w.remove_component(eid, d.c_active) catch { _ => false }
@@ -517,18 +514,18 @@ pub fn ArchetypeDemo.toggle_comp(mut d: ArchetypeDemo, raw: u64, comp_idx: u32) 
         d.last_moved_raw = eid.raw
         d.last_from = before.clone()
         d.last_to = after.clone()
-        d.last_event = "Row move (Tag): #${eid.index()} moved [$before] -> [$after]."
+        d.last_event = "Car move (Tag): #${eid.index()} moved [$before] -> [$after]."
     } else {
         d.last_kind = "sparse"
         d.last_moved_raw = eid.raw
         d.last_from = before.clone()
         d.last_to = before
-        if (d.w.has_component(eid, d.c_overheat)) {
-            let _ = d.w.remove_component(eid, d.c_overheat) catch { _ => false }
-            d.last_event = "Sparse detach: removed overheat from #${eid.index()}. Row moves stayed ${d.row_moves}."
+        if (d.w.has_component(eid, d.c_light)) {
+            let _ = d.w.remove_component(eid, d.c_light) catch { _ => false }
+            d.last_event = "Reading light off (Sparse): turned off light for #${eid.index()}. Car moves stayed ${d.row_moves}."
         } else {
-            let _ = d.w.set_word(eid, d.c_overheat, 1u64) catch { _ => () }
-            d.last_event = "Sparse attach: added overheat to #${eid.index()}. Row moves stayed ${d.row_moves}."
+            let _ = d.w.set_word(eid, d.c_light, 1u64) catch { _ => () }
+            d.last_event = "Reading light on (Sparse): turned on light for #${eid.index()}. Car moves stayed ${d.row_moves}."
         }
     }
 }
@@ -553,11 +550,11 @@ pub fn ArchetypeDemo.snapshot_json(d: ArchetypeDemo) -> str {
     for i in 0..d.entities.len() {
         if (i > 0u64) { b.push_byte(44u8) }
         let e = d.entities[i]
-        let lbl = if (i < d.labels.len()) { d.labels[i] } else { "unit" }
+        let lbl = if (i < d.labels.len()) { d.labels[i] } else { "guest" }
         let hp_has = d.w.has_component(e, d.c_hp)
         let pos_has = d.w.has_component(e, d.c_pos)
         let act_has = d.w.has_component(e, d.c_active)
-        let ovh_has = d.w.has_component(e, d.c_overheat)
+        let light_has = d.w.has_component(e, d.c_light)
         let (px, py) = get_pos2(d.w, e, d.c_pos)
         let hp = d.w.try_get_word(e, d.c_hp) ?? 0u64
         b.push_str("{\"raw\":")
@@ -576,8 +573,8 @@ pub fn ArchetypeDemo.snapshot_json(d: ArchetypeDemo) -> str {
         push_json_bool(mut b, hp_has)
         b.push_str(",\"has_active\":")
         push_json_bool(mut b, act_has)
-        b.push_str(",\"has_overheat\":")
-        push_json_bool(mut b, ovh_has)
+        b.push_str(",\"has_light\":")
+        push_json_bool(mut b, light_has)
         b.push_str(",\"x\":")
         push_json_f32(mut b, px)
         b.push_str(",\"y\":")
@@ -837,35 +834,40 @@ pub fn RelationDemo.new() -> RelationDemo {
         flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_AUTO_OVERRIDE),
     }) catch { _ => cells.ComponentId.new(1u32) }
 
-    let core = w.spawn()
-    let wing_l = w.spawn()
-    let wing_r = w.spawn()
-    let thruster = w.spawn()
-    let laser = w.spawn()
-    let _ = w.link(wing_l, child_of, core) catch { _ => false }
-    let _ = w.link(wing_r, child_of, core) catch { _ => false }
-    let _ = w.link(thruster, child_of, wing_l) catch { _ => false }
-    let _ = w.link(laser, child_of, wing_l) catch { _ => false }
+    let beam = w.spawn()
+    let left_arm = w.spawn()
+    let right_arm = w.spawn()
+    let star = w.spawn()
+    let bell = w.spawn()
+    let moon = w.spawn()
+    let _ = w.link(left_arm, child_of, beam) catch { _ => false }
+    let _ = w.link(right_arm, child_of, beam) catch { _ => false }
+    let _ = w.link(star, child_of, left_arm) catch { _ => false }
+    let _ = w.link(bell, child_of, left_arm) catch { _ => false }
+    let _ = w.link(moon, child_of, right_arm) catch { _ => false }
 
     let tree: Vec<NamedEntity> = [
-        NamedEntity { id: core, label: "core" },
-        NamedEntity { id: wing_l, label: "wing_l" },
-        NamedEntity { id: wing_r, label: "wing_r" },
-        NamedEntity { id: thruster, label: "thruster" },
-        NamedEntity { id: laser, label: "laser" },
+        NamedEntity { id: beam, label: "beam" },
+        NamedEntity { id: left_arm, label: "left_arm" },
+        NamedEntity { id: right_arm, label: "right_arm" },
+        NamedEntity { id: star, label: "star" },
+        NamedEntity { id: bell, label: "bell" },
+        NamedEntity { id: moon, label: "moon" },
     ]
 
     let prefab = w.spawn()
     let _ = w.set_word(prefab, c_hp, 100u64) catch { _ => () }
     let _ = w.set_word(prefab, c_armor, 25u64) catch { _ => () }
 
-    let d0 = w.instantiate_prefab(prefab) catch { _ => w.spawn() }
-    let d1 = w.instantiate_prefab(prefab) catch { _ => w.spawn() }
-    let _ = w.set_word(d1, c_hp, 60u64) catch { _ => () }
+    let c0 = w.instantiate_prefab(prefab) catch { _ => w.spawn() }
+    let c1 = w.instantiate_prefab(prefab) catch { _ => w.spawn() }
+    let _ = w.set_word(c1, c_hp, 60u64) catch { _ => () }
+    let c2 = w.instantiate_prefab(prefab) catch { _ => w.spawn() }
 
     let instances: Vec<NamedEntity> = [
-        NamedEntity { id: d0, label: "drone_0" },
-        NamedEntity { id: d1, label: "drone_1" },
+        NamedEntity { id: c0, label: "cookie_0" },
+        NamedEntity { id: c1, label: "cookie_1" },
+        NamedEntity { id: c2, label: "cookie_2" },
     ]
 
     RelationDemo {
@@ -876,9 +878,9 @@ pub fn RelationDemo.new() -> RelationDemo {
         tree: move tree,
         prefab,
         instances: move instances,
-        next_unit: 2u32,
+        next_unit: 1u32,
         cycle_rejected: false,
-        last_event: "Select a spacecraft part to add modules, reparent, test cycles, or cascade-delete.",
+        last_event: "Select a mobile piece to hang charms, reparent, test loops, or unhook a branch.",
     }
 }
 
@@ -898,38 +900,38 @@ priv fn prune_tree(mut d: RelationDemo) {
 
 pub fn RelationDemo.add_child(mut d: RelationDemo, parent_raw: u64) {
     if (d.tree.len() >= 10u64) {
-        d.last_event = "Tree limit reached (10 nodes). Cascade-delete a branch first."
+        d.last_event = "Mobile limit reached (10 pieces). Unhook a branch first."
         return
     }
     let parent = cells.EntityId.from_raw(parent_raw)
     if (!d.w.is_alive(parent)) {
-        d.last_event = "Select a live parent node first."
+        d.last_event = "Select a live parent piece first."
         return
     }
     let child = d.w.spawn()
     let _ = d.w.link(child, d.child_of, parent) catch { _ => false }
-    let label = "node_${d.next_unit}"
+    let label = "charm_${d.next_unit}"
     d.next_unit += 1u32
     d.cycle_rejected = false
     d.tree.push(NamedEntity { id: child, label: label.clone() })
-    d.last_event = "Linked $label ChildOf #${parent.index()} (depth ${d.w.hierarchy_depth(child)})."
+    d.last_event = "Hung $label under #${parent.index()} (depth ${d.w.hierarchy_depth(child)})."
 }
 
 pub fn RelationDemo.reparent(mut d: RelationDemo, child_raw: u64, parent_raw: u64) {
     let child = cells.EntityId.from_raw(child_raw)
     let parent = cells.EntityId.from_raw(parent_raw)
     if (!d.w.is_alive(child) || !d.w.is_alive(parent) || child == parent) {
-        d.last_event = "Select two different live nodes to reparent."
+        d.last_event = "Select two different pieces to reparent."
         return
     }
     let rejected = false
     let res = try {
         let _ = d.w.link(child, d.child_of, parent)?
-        "Reparented #${child.index()} under #${parent.index()} (depth ${d.w.hierarchy_depth(child)})."
+        "Moved #${child.index()} under #${parent.index()} (depth ${d.w.hierarchy_depth(child)})."
     } catch {
         cells.Error.CycleDetected { .. } => {
             rejected = true
-            "Rejected: CycleDetected. ChildOf enforces an acyclic tree."
+            "Rejected: CycleDetected. Hanging mobile cannot loop back on itself."
         },
         _ => "Rejected: invalid link.",
     }
@@ -939,7 +941,7 @@ pub fn RelationDemo.reparent(mut d: RelationDemo, child_raw: u64, parent_raw: u6
 
 pub fn RelationDemo.try_cycle(mut d: RelationDemo) {
     if (d.tree.len() < 2u64) {
-        d.last_event = "Need at least 2 nodes to test a cycle."
+        d.last_event = "Need at least 2 pieces to test a loop."
         return
     }
     let root = d.tree[0].id
@@ -953,7 +955,7 @@ pub fn RelationDemo.try_cycle(mut d: RelationDemo) {
         }
     }
     if (deepest == root) {
-        d.last_event = "Add a child node first to test cycle detection."
+        d.last_event = "Hang a piece first to test loop detection."
         return
     }
     let ok = try {
@@ -965,9 +967,9 @@ pub fn RelationDemo.try_cycle(mut d: RelationDemo) {
     }
     d.cycle_rejected = ok
     if (ok) {
-        d.last_event = "Blocked: link(#${root.index()} -> #${deepest.index()}) returned Error.CycleDetected."
+        d.last_event = "Blocked: CycleDetected. Hanging #${root.index()} under #${deepest.index()} would make a loop."
     } else {
-        d.last_event = "No cycle detected."
+        d.last_event = "No loop detected."
     }
 }
 
@@ -979,25 +981,25 @@ pub fn RelationDemo.despawn_cascade(mut d: RelationDemo, raw: u64) {
     prune_tree(mut d)
     let removed = before - d.tree.len()
     d.cycle_rejected = false
-    d.last_event = "Cascade despawned #${target.index()}: removed $removed node(s)."
+    d.last_event = "Unhooked #${target.index()}: removed $removed piece(s) from the mobile."
 }
 
 pub fn RelationDemo.instantiate(mut d: RelationDemo) {
     if (d.instances.len() >= 6u64) {
-        d.last_event = "Instance limit reached (6)."
+        d.last_event = "Cookie tray limit reached (6)."
         return
     }
     let inst = d.w.instantiate_prefab(d.prefab) catch { _ => return }
-    let label = "drone_${d.instances.len()}"
+    let label = "cookie_${d.instances.len()}"
     d.instances.push(NamedEntity { id: inst, label: label.clone() })
     d.cycle_rejected = false
-    d.last_event = "Instantiated $label IsA prefab (armor copied via AUTO_OVERRIDE)."
+    d.last_event = "Baked $label from recipe (frosting copied via AUTO_OVERRIDE)."
 }
 
 pub fn RelationDemo.set_prefab_hp(mut d: RelationDemo, hp: u64) {
     let _ = d.w.set_word(d.prefab, d.c_hp, hp) catch { _ => () }
     d.cycle_rejected = false
-    d.last_event = "Set prefab hp=$hp. Inheriting instances update automatically."
+    d.last_event = "Updated recipe size=$hp. Inheriting cookies update automatically."
 }
 
 pub fn RelationDemo.override_hp(mut d: RelationDemo, raw: u64, hp: u64) {
@@ -1006,10 +1008,10 @@ pub fn RelationDemo.override_hp(mut d: RelationDemo, raw: u64, hp: u64) {
     d.cycle_rejected = false
     if (hp == 0u64) {
         let _ = d.w.remove_component(inst, d.c_hp) catch { _ => false }
-        d.last_event = "Cleared local hp on #${inst.index()}. Now inherits from prefab."
+        d.last_event = "Cleared custom size on #${inst.index()}. Now inherits from recipe."
     } else {
         let _ = d.w.set_word(inst, d.c_hp, hp) catch { _ => () }
-        d.last_event = "Overrode local hp=$hp on #${inst.index()}."
+        d.last_event = "Set custom size=$hp on #${inst.index()}."
     }
 }
 
@@ -1181,10 +1183,13 @@ pub fn SpatialRollbackDemo.new() -> SpatialRollbackDemo fails { cells.Error } {
         last_shock_x: 0.0f32,
         last_shock_y: 0.0f32,
         last_shock_tick: 0u64,
-        last_event: "Drag the scanner box to wake/sleep entities, or trigger a shockwave and rewind.",
+        last_event: "Drag the lantern window to wake sleeping fireflies, or rewind the billiard tape for a late cue shot.",
     }
     sr_sync_spatial(mut d)
     sr_capture(mut d)
+    for _ in 0..8u32 {
+        d.step(0.032f32)
+    }
     d
 }
 
@@ -1229,7 +1234,7 @@ pub fn SpatialRollbackDemo.set_observer(mut d: SpatialRollbackDemo, cx: f32, cy:
 
 pub fn SpatialRollbackDemo.restore(mut d: SpatialRollbackDemo, tick: u64) {
     if (!d.ring.has_tick(tick)) {
-        d.last_event = "Tick $tick is outside the 32-frame rollback ring."
+        d.last_event = "Tick $tick is outside the 32-tick tape loop."
         return
     }
     let _ = d.ring.restore(mut d.w, tick) catch { _ => () }
@@ -1240,7 +1245,7 @@ pub fn SpatialRollbackDemo.restore(mut d: SpatialRollbackDemo, tick: u64) {
     }
     sr_sync_spatial(mut d)
     let h = cells.net.rollback_checksum(d.w) catch { _ => 0u64 }
-    d.last_event = "Restored tick $tick (checksum matches snapshot)."
+    d.last_event = "Rewound tape to tick $tick (checksum matches saved frame)."
     let _ = h
 }
 
@@ -1268,7 +1273,7 @@ pub fn SpatialRollbackDemo.shockwave(mut d: SpatialRollbackDemo, cx: f32, cy: f3
     d.last_shock_x = safe_cx
     d.last_shock_y = safe_cy
     d.last_shock_tick = d.w.tick
-    d.last_event = "Shockwave applied at tick ${d.w.tick}. Rewind the rail to undo it."
+    d.last_event = "Cue shot struck at tick ${d.w.tick}. Scrub the tape rail to rewind it."
 }
 
 pub fn SpatialRollbackDemo.late_input(mut d: SpatialRollbackDemo, ticks_back: u64) {
@@ -1305,7 +1310,7 @@ pub fn SpatialRollbackDemo.late_input(mut d: SpatialRollbackDemo, ticks_back: u6
         d.step(0.032f32)
     }
     let h = cells.net.rollback_checksum(d.w) catch { _ => 0u64 }
-    d.last_event = "Rewound to tick $target_tick, injected shockwave, replayed $back tick(s)."
+    d.last_event = "Rewound to tick $target_tick, applied late cue shot, replayed $back tick(s)."
     let _ = h
 }
 
@@ -1380,7 +1385,7 @@ priv fn cmd_block_despawn(w: cells.World, h: cells.CmdHeader, payload: [u8]) -> 
     let _ = w
     let _ = payload
     if (h.kind is cells.CmdKind.Despawn) {
-        .Some(cells.Error.ValidationRejected { reason: "despawn blocked by guard" })
+        .Some(cells.Error.ValidationRejected { reason: "Manager rule: occupied tables cannot be cleared" })
     } else {
         .None
     }
@@ -1422,7 +1427,7 @@ pub fn CommandDemo.new() -> CommandDemo {
         if (acts[i]) {
             let _ = w.add_tag(e, c_active) catch { _ => () }
         }
-        entities.push(NamedEntity { id: e, label: "p$i" })
+        entities.push(NamedEntity { id: e, label: "Table ${i + 1u64}" })
     }
 
     let cbs: Vec<cells.CommandBuffer> = [cells.CommandBuffer.new(0u32)]
@@ -1434,10 +1439,10 @@ pub fn CommandDemo.new() -> CommandDemo {
         cbs: move cbs,
         pending_ops: [],
         pending_targets: [],
-        next_id: 4u32,
+        next_id: 5u32,
         last_rejected: false,
         flush_count: 0u64,
-        last_event: "Queue spawn, despawn, or tag ops into CommandBuffer, then flush.",
+        last_event: "Clip seat, clear, or VIP tickets onto the kitchen rail, then serve the batch.",
     }
 }
 
@@ -1447,40 +1452,40 @@ pub fn CommandDemo.reset(mut d: CommandDemo) {
 
 pub fn CommandDemo.queue_spawn(mut d: CommandDemo) {
     if (d.entities.len() + d.pending_ops.len() >= 12u64) {
-        d.last_event = "Staging limit reached. Flush or reset first."
+        d.last_event = "Ticket rail full. Serve or reset first."
         return
     }
     d.cbs[0].push_spawn()
-    d.pending_ops.push("spawn")
+    d.pending_ops.push("seat new table")
     d.pending_targets.push(0u64)
     d.last_rejected = false
-    d.last_event = "Queued push_spawn(). World is unchanged until flush."
+    d.last_event = "Clipped ticket: seat new table. Dining room is unchanged until served."
 }
 
 pub fn CommandDemo.queue_despawn(mut d: CommandDemo, raw: u64) {
     let eid = cells.EntityId.from_raw(raw)
     if (!d.w.is_alive(eid)) { return }
     d.cbs[0].push_despawn(eid)
-    d.pending_ops.push("despawn #${eid.index()}")
+    d.pending_ops.push("clear Table #${eid.index() + 1u32}")
     d.pending_targets.push(eid.raw)
     d.last_rejected = false
-    d.last_event = "Queued push_despawn(#${eid.index()}). World is unchanged until flush."
+    d.last_event = "Clipped ticket: clear Table #${eid.index() + 1u32}. Dining room is unchanged until served."
 }
 
 pub fn CommandDemo.queue_tag(mut d: CommandDemo, raw: u64) {
     let eid = cells.EntityId.from_raw(raw)
     if (!d.w.is_alive(eid)) { return }
     d.cbs[0].push_add_tag(eid, d.c_active)
-    d.pending_ops.push("tag active #${eid.index()}")
+    d.pending_ops.push("mark VIP #${eid.index() + 1u32}")
     d.pending_targets.push(eid.raw)
     d.last_rejected = false
-    d.last_event = "Queued push_add_tag(#${eid.index()}, active)."
+    d.last_event = "Clipped ticket: mark VIP #${eid.index() + 1u32}. Dining room is unchanged until served."
 }
 
 pub fn CommandDemo.flush(mut d: CommandDemo, guarded: bool) {
     let op_count = d.pending_ops.len()
     if (op_count == 0u64) {
-        d.last_event = "CommandBuffer is empty. Queue an operation first."
+        d.last_event = "Ticket rail is empty. Clip a ticket first."
         return
     }
     let pending = d.cbs.pop() ?? cells.CommandBuffer.new(0u32)
@@ -1516,7 +1521,7 @@ pub fn CommandDemo.flush(mut d: CommandDemo, guarded: bool) {
     d.pending_targets.clear()
     d.last_rejected = rejected
     if (rejected) {
-        d.last_event = "ValidationRejected: $err_msg. Whole batch aborted; world untouched."
+        d.last_event = "Batch rejected: $err_msg. Dining room untouched."
         return
     }
 
@@ -1529,12 +1534,12 @@ pub fn CommandDemo.flush(mut d: CommandDemo, guarded: bool) {
     for se in spawned {
         let _ = d.w.set_word(se, d.c_hp, 80u64) catch { _ => () }
         let _ = d.w.add_tag(se, d.c_active) catch { _ => () }
-        keep.push(NamedEntity { id: se, label: "p${d.next_id}" })
+        keep.push(NamedEntity { id: se, label: "Table ${d.next_id}" })
         d.next_id += 1u32
     }
     d.entities = move keep
     d.flush_count += 1u64
-    d.last_event = "Flushed $op_count command(s). Spawned ${spawned.len()}, live=${d.w.live_count()}."
+    d.last_event = "Served $op_count ticket(s). Seated ${spawned.len()}, occupied=${d.w.live_count()}."
 }
 
 pub fn CommandDemo.snapshot_json(d: CommandDemo) -> str {
@@ -1584,8 +1589,8 @@ pub fn CommandDemo.snapshot_json(d: CommandDemo) -> str {
 
 pub struct ObserverEventDemo {
     pub w: cells.World
-    pub c_key: cells.ComponentId
-    pub c_unlocked: cells.ComponentId
+    pub c_rain: cells.ComponentId
+    pub c_awning: cells.ComponentId
     pub hero: cells.EntityId
     pub door: cells.EntityId
     pub events: cells.EventQueue<u64>
@@ -1597,34 +1602,34 @@ pub struct ObserverEventDemo {
 
 pub fn ObserverEventDemo.new() -> ObserverEventDemo fails { cells.Error } {
     let w = cells.World.new()
-    let c_key = w.register_component(cells.ComponentSpec {
-        key: "key",
+    let c_rain = w.register_component(cells.ComponentSpec {
+        key: "rain",
         storage: cells.StorageMode.Tag,
         layout: cells.ColumnKind.Tag,
     })?
-    let c_unlocked = w.register_component(cells.ComponentSpec {
-        key: "unlocked",
+    let c_awning = w.register_component(cells.ComponentSpec {
+        key: "awning_open",
         storage: cells.StorageMode.Tag,
         layout: cells.ColumnKind.Tag,
     })?
     let _ = w.observe(cells.ObserverSpec {
         kind: cells.HookKind.OnAdd,
-        component: .Some(c_key),
+        component: .Some(c_rain),
         tag: 1u64,
     })?
     let hero = w.spawn()
     let door = w.spawn()
     ObserverEventDemo {
         w: move w,
-        c_key,
-        c_unlocked,
+        c_rain,
+        c_awning,
         hero,
         door,
         events: cells.EventQueue.with_capacity<u64>(16u64),
         write_buf: [],
         flush_count: 0u64,
         swap_count: 0u64,
-        last_event: "Give the hero a Key to queue OnAdd(key), then flush observers.",
+        last_event: "Trigger the rain sensor to queue OnAdd(rain), then run watchers to open the patio awning.",
     }
 }
 
@@ -1634,16 +1639,16 @@ pub fn ObserverEventDemo.reset(mut d: ObserverEventDemo) {
 }
 
 pub fn ObserverEventDemo.give_key(mut d: ObserverEventDemo) {
-    let _ = d.w.add_tag(d.hero, d.c_key) catch { _ => () }
-    d.last_event = "Added Key tag to hero. Pending observers: ${d.w.pending_observer_count()}."
+    let _ = d.w.add_tag(d.hero, d.c_rain) catch { _ => () }
+    d.last_event = "Rain sensor tripped on patio. Pending watchers: ${d.w.pending_observer_count()}."
 }
 
 pub fn ObserverEventDemo.flush_observers(mut d: ObserverEventDemo) {
     let door_id = d.door
-    let unlocked_c = d.c_unlocked
+    let awning_c = d.c_awning
     let fired = d.w.flush_observers(|mut _world, trig, mut cb| {
         if (trig.tag == 1u64) {
-            cb.push_add_tag(door_id, unlocked_c)
+            cb.push_add_tag(door_id, awning_c)
         }
         .None
     }) catch { _ => 0u64 }
@@ -1651,9 +1656,9 @@ pub fn ObserverEventDemo.flush_observers(mut d: ObserverEventDemo) {
     if (fired > 0u64) {
         d.events.push(1u64)
         d.write_buf.push(1u64)
-        d.last_event = "Flushed $fired observer(s): airlock door unlocked, queued event door_unlocked."
+        d.last_event = "Ran $fired watcher(s): patio awning opened and postcard #1 dropped into the tray."
     } else {
-        d.last_event = "No pending observers to flush."
+        d.last_event = "No pending watchers to run."
     }
 }
 
@@ -1661,22 +1666,22 @@ pub fn ObserverEventDemo.push_event(mut d: ObserverEventDemo, code: u64) {
     let safe_code = if (code >= 1u64 && code <= 3u64) { code } else { 2u64 }
     d.events.push(safe_code)
     d.write_buf.push(safe_code)
-    d.last_event = "Pushed event #$safe_code to write buffer (${d.write_buf.len()} pending)."
+    d.last_event = "Dropped postcard #$safe_code onto incoming tray (${d.write_buf.len()} waiting)."
 }
 
 pub fn ObserverEventDemo.swap_events(mut d: ObserverEventDemo) {
     d.events.swap()
     d.write_buf.clear()
     d.swap_count += 1u64
-    d.last_event = "Swapped EventQueue buffers. ${d.events.len()} event(s) ready in read buffer."
+    d.last_event = "Spun the mail turntable. ${d.events.len()} postcard(s) ready to read."
 }
 
 pub fn ObserverEventDemo.snapshot_json(d: ObserverEventDemo) -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("{\"hero_has_key\":")
-    push_json_bool(mut b, d.w.has_component(d.hero, d.c_key))
-    b.push_str(",\"door_unlocked\":")
-    push_json_bool(mut b, d.w.has_component(d.door, d.c_unlocked))
+    b.push_str("{\"patio_wet\":")
+    push_json_bool(mut b, d.w.has_component(d.hero, d.c_rain))
+    b.push_str(",\"awning_open\":")
+    push_json_bool(mut b, d.w.has_component(d.door, d.c_awning))
     b.push_str(",\"pending_observers\":")
     b.push_u64(d.w.pending_observer_count())
     b.push_str(",\"flush_count\":")
