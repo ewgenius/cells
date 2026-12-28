@@ -1,0 +1,218 @@
+/* Scoped styles for Containment Sector 09 (SectorLab) */
+
+.sec-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 420 / 240;
+  background: var(--abyss-screen);
+  overflow: hidden;
+  touch-action: none;
+}
+
+.sec-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.sec-overlay {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  z-index: 3;
+  user-select: none;
+}
+
+/* Faint decorative cell coordinate indices */
+.sec-cell-labels {
+  pointer-events: none;
+}
+
+.sec-cell-coord {
+  font-family: var(--mono);
+  font-size: 7px;
+  fill: rgba(121, 148, 145, 0.34);
+  letter-spacing: 0.04em;
+}
+
+/* Draggable surveillance spotlight AABB */
+.sec-spotlight {
+  cursor: grab;
+  touch-action: none;
+}
+
+.sec-spotlight.is-dragging {
+  cursor: grabbing;
+}
+
+.sec-spot-rect {
+  fill: rgba(245, 184, 65, 0.03);
+  stroke: rgba(245, 184, 65, 0.56);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+  transition: fill 120ms ease, stroke 120ms ease;
+}
+
+.sec-spotlight:hover .sec-spot-rect,
+.sec-spotlight.is-dragging .sec-spot-rect {
+  fill: rgba(245, 184, 65, 0.07);
+  stroke: var(--abyss-amber);
+}
+
+.sec-spot-handles {
+  fill: none;
+  stroke: var(--abyss-amber);
+  stroke-width: 2;
+  stroke-linecap: square;
+  pointer-events: none;
+}
+
+.sec-spot-cross {
+  stroke: rgba(245, 184, 65, 0.42);
+  stroke-width: 1;
+  pointer-events: none;
+}
+
+.sec-spot-label {
+  font-family: var(--mono);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  fill: var(--abyss-amber);
+  pointer-events: none;
+  paint-order: stroke;
+  stroke: rgba(3, 7, 10, 0.92);
+  stroke-width: 3;
+  stroke-linejoin: round;
+}
+
+/* Clickable anomalies & target brackets */
+.sec-entity {
+  cursor: pointer;
+}
+
+.sec-hit {
+  fill: transparent;
+  stroke: none;
+}
+
+.sec-hover-ring {
+  fill: none;
+  stroke: rgba(62, 230, 197, 0.45);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 110ms ease;
+}
+
+.sec-entity.is-dormant .sec-hover-ring {
+  stroke: rgba(90, 178, 232, 0.48);
+}
+
+.sec-entity:hover .sec-hover-ring {
+  opacity: 1;
+}
+
+.sec-bracket-group {
+  pointer-events: none;
+}
+
+.sec-bracket {
+  fill: none;
+  stroke: var(--abyss-bone);
+  stroke-width: 1.5;
+  stroke-linecap: square;
+}
+
+.sec-entity.is-dormant .sec-bracket {
+  stroke: var(--abyss-sonar);
+}
+
+.sec-entity-tag {
+  font-family: var(--mono);
+  font-size: 7.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  fill: var(--abyss-bone);
+  paint-order: stroke;
+  stroke: rgba(3, 7, 10, 0.92);
+  stroke-width: 3;
+  stroke-linejoin: round;
+}
+
+.sec-entity.is-dormant .sec-entity-tag {
+  fill: var(--abyss-sonar);
+}
+
+/* Breach epicenter marker */
+.sec-shock-marker {
+  pointer-events: none;
+}
+
+.sec-shock-cross {
+  stroke: var(--abyss-crimson);
+  stroke-width: 1.4;
+}
+
+.sec-shock-label {
+  font-family: var(--mono);
+  font-size: 7.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  fill: #ff8b95;
+  paint-order: stroke;
+  stroke: rgba(3, 7, 10, 0.92);
+  stroke-width: 3;
+  stroke-linejoin: round;
+}
+
+/* Docked case controls below Mini ECS Inspector */
+.sec-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sec-breach-btn {
+  width: 100%;
+}
+
+.sec-readout {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--abyss-border);
+  background: var(--abyss-hull);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+}
+
+.sec-readout-val.is-awake {
+  color: var(--abyss-phosphor);
+  font-weight: 600;
+}
+
+.sec-readout-val.is-dormant {
+  color: var(--abyss-text-dim);
+}
+
+.sec-readout-val.is-cells {
+  color: var(--abyss-amber);
+  font-weight: 600;
+}
+
+.sec-readout-sep {
+  color: var(--abyss-text-label);
+}

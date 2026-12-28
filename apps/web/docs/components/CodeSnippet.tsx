@@ -1,22 +1,38 @@
 import { tokenizeLine } from "./tokenize.ts";
 
+export type CodeHighlightTone =
+  | "phosphor"
+  | "amber"
+  | "crimson"
+  | "dim"
+  | "coral"
+  | "teal";
+
 export interface CodeSnippetProps {
   code: string;
   lang?: "blood" | "js" | "text";
   highlightLine?: number;
-  highlightTone?: "coral" | "teal" | "amber";
+  highlightTone?: CodeHighlightTone;
   note?: string;
+}
+
+function normalizeTone(tone: CodeHighlightTone): "phosphor" | "amber" | "crimson" | "dim" {
+  if (tone === "teal") return "phosphor";
+  if (tone === "coral") return "crimson";
+  return tone;
 }
 
 export function CodeSnippet({
   code,
   lang = "blood",
   highlightLine,
-  highlightTone = "coral",
+  highlightTone = "phosphor",
   note,
 }: CodeSnippetProps) {
   const lines = code.replace(/^\n+|\n+$/g, "").split("\n");
-  const showHighlight = highlightLine !== undefined && highlightLine >= 1 && highlightLine <= lines.length;
+  const showHighlight =
+    highlightLine !== undefined && highlightLine >= 1 && highlightLine <= lines.length;
+  const tone = normalizeTone(highlightTone);
 
   return (
     <div className="code-snippet">
@@ -26,8 +42,8 @@ export function CodeSnippet({
           {lang}
         </span>
         {showHighlight && (
-          <span className={`code-snippet-line-pill is-${highlightTone}`}>
-            Line {highlightLine}
+          <span className={`code-snippet-line-pill is-${tone}`}>
+            LINE {highlightLine}
           </span>
         )}
       </div>
@@ -44,7 +60,7 @@ export function CodeSnippet({
                 key={lineNum}
                 className={
                   isActive
-                    ? `code-snippet-line is-highlight is-${highlightTone}`
+                    ? `code-snippet-line is-highlight is-${tone}`
                     : "code-snippet-line"
                 }
               >
@@ -52,15 +68,17 @@ export function CodeSnippet({
                   {lineNum}
                 </span>
                 <span className="code-snippet-txt">
-                  {tokens.length === 0 ? " " : tokens.map((tok, ti) =>
-                    tok.kind === "plain" ? (
-                      tok.text
-                    ) : (
-                      <span key={ti} className={`tok-${tok.kind}`}>
-                        {tok.text}
-                      </span>
-                    ),
-                  )}
+                  {tokens.length === 0
+                    ? " "
+                    : tokens.map((tok, ti) =>
+                        tok.kind === "plain" ? (
+                          tok.text
+                        ) : (
+                          <span key={ti} className={`tok-${tok.kind}`}>
+                            {tok.text}
+                          </span>
+                        ),
+                      )}
                 </span>
               </span>
             );
@@ -69,7 +87,7 @@ export function CodeSnippet({
       </pre>
 
       {note && (
-        <div className={`code-snippet-note${showHighlight ? ` is-${highlightTone}` : ""}`}>
+        <div className={`code-snippet-note${showHighlight ? ` is-${tone}` : ""}`}>
           <span className="code-snippet-note-dot" aria-hidden="true" />
           <span>{note}</span>
         </div>

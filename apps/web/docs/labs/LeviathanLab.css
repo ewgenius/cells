@@ -1,0 +1,302 @@
+/* Scoped styles for LeviathanLab (.lev-* prefix only) */
+
+.lev-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 440 / 280;
+  background: var(--abyss-screen);
+  user-select: none;
+}
+
+.lev-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.lev-overlay {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  z-index: 2;
+  overflow: visible;
+}
+
+/* Interactive hit targets */
+.lev-hit {
+  cursor: pointer;
+  outline: none;
+}
+
+.lev-hit-circle {
+  fill: rgba(62, 230, 197, 0);
+  stroke: transparent;
+  stroke-width: 1.5;
+  transition: stroke 120ms ease, fill 120ms ease;
+}
+
+.lev-hit:hover .lev-hit-circle {
+  fill: rgba(62, 230, 197, 0.08);
+  stroke: rgba(62, 230, 197, 0.42);
+}
+
+.lev-hit.is-amber:hover .lev-hit-circle {
+  fill: rgba(245, 184, 65, 0.09);
+  stroke: rgba(245, 184, 65, 0.48);
+}
+
+.lev-hit:focus-visible .lev-hit-circle {
+  stroke: var(--abyss-phosphor);
+  stroke-width: 2;
+  stroke-dasharray: 3 2;
+}
+
+/* Segment labels and callouts */
+.lev-node-label {
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  fill: var(--abyss-text-dim);
+  pointer-events: none;
+}
+
+.lev-node-label.is-selected {
+  fill: var(--abyss-text);
+  font-weight: 700;
+}
+
+.lev-node-label.is-amber {
+  fill: var(--abyss-amber);
+}
+
+.lev-node-label.is-crimson {
+  fill: #ff8b95;
+}
+
+.lev-tag-bg {
+  fill: rgba(5, 9, 12, 0.86);
+  stroke: rgba(62, 230, 197, 0.36);
+  stroke-width: 0.85;
+}
+
+.lev-tag-bg.is-amber {
+  stroke: rgba(245, 184, 65, 0.56);
+}
+
+.lev-tag-bg.is-crimson {
+  stroke: rgba(242, 73, 87, 0.72);
+}
+
+.lev-tag-text {
+  font-family: var(--mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  fill: var(--abyss-phosphor);
+  pointer-events: none;
+}
+
+.lev-tag-text.is-amber {
+  fill: var(--abyss-amber);
+}
+
+.lev-tag-text.is-crimson {
+  fill: #ff9ea6;
+}
+
+/* Selected reticle bracket */
+.lev-reticle {
+  fill: none;
+  stroke: var(--abyss-phosphor);
+  stroke-width: 1.6;
+  stroke-linecap: square;
+  pointer-events: none;
+}
+
+.lev-reticle.is-amber {
+  stroke: var(--abyss-amber);
+}
+
+.lev-reticle.is-crimson {
+  stroke: var(--abyss-crimson);
+}
+
+/* Cycle rejected bounce arc */
+.lev-cycle-glow {
+  fill: none;
+  stroke: rgba(242, 73, 87, 0.28);
+  stroke-width: 6;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.lev-cycle-arc {
+  fill: none;
+  stroke: var(--abyss-crimson);
+  stroke-width: 2;
+  stroke-dasharray: 6 4;
+  stroke-linecap: round;
+  pointer-events: none;
+  animation: lev-dash 0.9s linear infinite;
+}
+
+.lev-cycle-badge-bg {
+  fill: rgba(28, 7, 10, 0.94);
+  stroke: var(--abyss-crimson);
+  stroke-width: 1.1;
+}
+
+.lev-cycle-badge-text {
+  font-family: var(--mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  fill: #ff9ea6;
+  pointer-events: none;
+}
+
+@keyframes lev-dash {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+
+/* Hive Brood tethers */
+.lev-orbit-ring {
+  fill: none;
+  stroke: rgba(34, 84, 120, 0.42);
+  stroke-width: 1;
+  stroke-dasharray: 3 5;
+  pointer-events: none;
+}
+
+.lev-tether {
+  fill: none;
+  stroke: rgba(62, 230, 197, 0.56);
+  stroke-width: 1.4;
+  pointer-events: none;
+}
+
+.lev-tether-glow {
+  fill: none;
+  stroke: rgba(62, 230, 197, 0.16);
+  stroke-width: 4.5;
+  pointer-events: none;
+}
+
+.lev-tether-snip {
+  fill: none;
+  stroke: rgba(245, 184, 65, 0.65);
+  stroke-width: 1.3;
+  stroke-dasharray: 4 3;
+  pointer-events: none;
+}
+
+.lev-snip-mark {
+  stroke: var(--abyss-amber);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+/* Viewport corner telemetry readout */
+.lev-hud-text {
+  font-family: var(--mono);
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  fill: var(--abyss-text-label);
+  pointer-events: none;
+}
+
+.lev-hud-val {
+  fill: var(--abyss-phosphor);
+}
+
+.lev-hud-val.is-amber {
+  fill: var(--abyss-amber);
+}
+
+.lev-hud-val.is-crimson {
+  fill: #ff8b95;
+}
+
+/* Docked controls */
+.lev-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lev-btn-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.lev-btn-row .abyss-btn {
+  width: 100%;
+  min-width: 0;
+  padding: 0 10px;
+  font-size: 11px;
+}
+
+.lev-slider-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-ctl);
+  border: 1px solid var(--abyss-border);
+  background: var(--abyss-hull);
+}
+
+.lev-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lev-slider-label {
+  color: var(--abyss-text-dim);
+  font-weight: 600;
+}
+
+.lev-slider-val {
+  color: var(--abyss-phosphor);
+  font-weight: 700;
+}
+
+.lev-slider-block .abyss-range {
+  width: 100%;
+  flex: 0 0 auto;
+}
+
+.lev-override-btn {
+  width: 100%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lev-cycle-arc {
+    animation: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .lev-btn-row {
+    grid-template-columns: 1fr;
+  }
+}

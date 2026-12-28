@@ -1,0 +1,193 @@
+/* Abyssal Sonar showcase styles (.snr-* scoped) */
+
+.snr-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 440 / 280;
+  background: var(--abyss-screen);
+  overflow: hidden;
+}
+
+.snr-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+
+.snr-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.snr-water-hit {
+  fill: transparent;
+  cursor: crosshair;
+}
+
+.snr-scope-label {
+  font-family: var(--mono);
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  fill: rgba(121, 148, 145, 0.72);
+  pointer-events: none;
+  user-select: none;
+}
+
+.snr-range-label {
+  font-family: var(--mono);
+  font-size: 7.5px;
+  fill: rgba(90, 178, 232, 0.56);
+  pointer-events: none;
+  user-select: none;
+}
+
+.snr-ping-origin {
+  pointer-events: none;
+}
+
+.snr-ping-origin circle {
+  fill: var(--abyss-phosphor);
+  opacity: 0.9;
+}
+
+.snr-ping-origin line {
+  stroke: var(--abyss-phosphor);
+  stroke-width: 1;
+  opacity: 0.65;
+}
+
+.snr-contact {
+  cursor: pointer;
+  outline: none;
+}
+
+.snr-contact-hit {
+  fill: transparent;
+}
+
+.snr-reticle {
+  fill: none;
+  stroke: var(--abyss-phosphor);
+  stroke-width: 1.5;
+  stroke-linecap: square;
+  pointer-events: none;
+}
+
+.snr-contact.is-amber .snr-reticle {
+  stroke: var(--abyss-amber);
+}
+
+.snr-contact.is-crimson .snr-reticle {
+  stroke: var(--abyss-crimson);
+}
+
+.snr-contact.is-dim .snr-reticle {
+  stroke: var(--abyss-sonar);
+}
+
+.snr-contact:focus-visible .snr-reticle,
+.snr-contact:focus-visible .snr-contact-hit {
+  stroke: var(--abyss-bone);
+  stroke-width: 1.5;
+}
+
+.snr-contact-tag {
+  font-family: var(--mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  fill: var(--abyss-phosphor);
+  paint-order: stroke;
+  stroke: var(--abyss-screen);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+  pointer-events: none;
+  user-select: none;
+}
+
+.snr-contact.is-amber .snr-contact-tag {
+  fill: var(--abyss-amber);
+}
+
+.snr-contact.is-crimson .snr-contact-tag {
+  fill: #ff8b95;
+}
+
+.snr-contact.is-dim .snr-contact-tag {
+  fill: #8fd2f7;
+}
+
+.snr-cue {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 6;
+  pointer-events: none;
+}
+
+.snr-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.snr-ping-btn {
+  width: 100%;
+}
+
+.snr-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.snr-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--abyss-border);
+  background: var(--abyss-hull);
+  min-width: 0;
+}
+
+.snr-metric-k {
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--abyss-text-label);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.snr-metric-v {
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--abyss-text);
+}
+
+.snr-metric-v.is-phosphor {
+  color: var(--abyss-phosphor);
+}
+
+.snr-metric-v.is-amber {
+  color: var(--abyss-amber);
+}
+
+@media (max-width: 420px) {
+  .snr-metrics {
+    grid-template-columns: 1fr;
+  }
+}

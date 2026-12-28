@@ -1,97 +1,65 @@
 // WebAssembly bridge for /docs.wasm.
 
-export interface EntityHandleSnap {
+export interface SonarEntitySnap {
   raw: string;
   hex: string;
   index: number;
   gen: number;
-  flags: number;
-  role: string;
-  alive: boolean;
-}
-
-export interface EntityDemoSnap {
-  live: number;
-  step: number;
-  locked_raw: string;
-  locked_index: number;
-  locked_gen: number;
-  locked_alive: boolean;
-  last_fire_blocked: boolean;
-  last_probe: string;
-  handles: EntityHandleSnap[];
-}
-
-export interface ArchetypeSummary {
-  tick: number;
-  liveCount: number;
-  archetypeCount: number;
-  edgeCount: number;
-}
-
-export interface ArchetypeEntitySnap {
-  raw: string;
-  index: number;
   label: string;
-  arch_id: number;
-  arch_label: string;
-  has_pos: boolean;
-  has_hp: boolean;
-  has_active: boolean;
-  has_light: boolean;
   x: number;
   y: number;
-  hp: number;
-}
-
-export interface ArchetypeDemoSnap {
-  summary: ArchetypeSummary;
-  row_moves: number;
-  last_kind: string;
-  last_moved_raw: string;
-  last_from: string;
-  last_to: string;
-  last_event: string;
-  entities: ArchetypeEntitySnap[];
-}
-
-export interface QueryEntitySnap {
-  raw: string;
-  index: number;
-  x: number;
-  y: number;
-  active: boolean;
-  dead: boolean;
-  shield: boolean;
+  vx: number;
+  vy: number;
+  depth: number;
+  pinged: boolean;
   matched: boolean;
+  arch_label: string;
 }
 
-export interface QueryDemoSnap {
+export interface SonarDemoSnap {
   tick: number;
-  since_tick: number;
-  last_mutated_raw: string;
+  ping_x: number;
+  ping_y: number;
+  ping_r: number;
+  ping_active: boolean;
+  ping_count: number;
+  observer_hits: number;
+  queue_len: number;
   matched_count: number;
-  entities: QueryEntitySnap[];
+  last_event: string;
+  recent_blips: number[];
+  entities: SonarEntitySnap[];
 }
 
 export interface TreeNodeSnap {
   raw: string;
+  hex: string;
   index: number;
+  gen: number;
   label: string;
   parent: string;
   depth: number;
+  x: number;
+  y: number;
+  arch_label: string;
 }
 
 export interface PrefabInstanceSnap {
   raw: string;
+  hex: string;
   index: number;
+  gen: number;
   label: string;
   hp: number;
   hp_overridden: boolean;
   armor: number;
+  x: number;
+  y: number;
+  arch_label: string;
 }
 
 export interface RelationDemoSnap {
+  tick: number;
   last_event: string;
   cycle_rejected: boolean;
   tree: TreeNodeSnap[];
@@ -100,46 +68,20 @@ export interface RelationDemoSnap {
   instances: PrefabInstanceSnap[];
 }
 
-export interface CommandEntitySnap {
-  raw: string;
-  index: number;
-  label: string;
-  hp: number;
-  active: boolean;
-}
-
-export interface CommandPendingSnap {
-  op: string;
-  target: string;
-}
-
-export interface CommandDemoSnap {
-  live: number;
-  flush_count: number;
-  last_rejected: boolean;
-  last_event: string;
-  entities: CommandEntitySnap[];
-  pending: CommandPendingSnap[];
-}
-
-export interface ObserverEventDemoSnap {
-  patio_wet: boolean;
-  awning_open: boolean;
-  pending_observers: number;
-  flush_count: number;
-  swap_count: number;
-  write_buf: number[];
-  read_buf: number[];
-  last_event: string;
-}
-
 export interface SpatialEntitySnap {
+  raw: string;
+  hex: string;
   index: number;
+  gen: number;
+  label: string;
   x: number;
   y: number;
+  vx: number;
+  vy: number;
   dormant: boolean;
   cx: number;
   cy: number;
+  arch_label: string;
 }
 
 export interface RollbackHistoryEntry {
@@ -165,10 +107,15 @@ export interface SpatialRollbackSnap {
 }
 
 export interface ScriptEntitySnap {
+  raw: string;
+  hex: string;
   index: number;
+  gen: number;
+  label: string;
   x: number;
   y: number;
   hp: number;
+  arch_label: string;
 }
 
 export interface ScriptDemoSnap {
@@ -183,13 +130,6 @@ export interface ScriptDemoSnap {
   entities: ScriptEntitySnap[];
 }
 
-export interface QueryFilterState {
-  withActive: boolean;
-  withoutDead: boolean;
-  withShield: boolean;
-  changedOnly: boolean;
-}
-
 interface DocsWasmExports {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?: () => void;
@@ -198,48 +138,12 @@ interface DocsWasmExports {
   docs_init: () => bigint | number;
   docs_destroy: (handle: bigint) => void;
 
-  docs_ent_spawn: (h: bigint) => void;
-  docs_ent_despawn: (h: bigint, raw: bigint) => void;
-  docs_ent_probe: (h: bigint, raw: bigint) => void;
-  docs_ent_fire: (h: bigint) => void;
-  docs_ent_step: (h: bigint, step: number) => void;
-  docs_ent_reset: (h: bigint) => void;
-  docs_ent_json: (h: bigint, ptr: number, len: number) => number;
+  docs_sonar_step: (h: bigint, dt: number) => void;
+  docs_sonar_ping: (h: bigint, x: number, y: number) => void;
+  docs_sonar_reset: (h: bigint) => void;
+  docs_sonar_json: (h: bigint, pingedOnly: number, ptr: number, len: number) => number;
 
-  docs_arch_spawn: (h: bigint) => void;
-  docs_arch_despawn: (h: bigint, raw: bigint) => void;
-  docs_arch_toggle: (h: bigint, raw: bigint, compIdx: number) => void;
-  docs_arch_reset: (h: bigint) => void;
-  docs_arch_json: (h: bigint, ptr: number, len: number) => number;
-
-  docs_query_step: (h: bigint, dt: number) => void;
-  docs_query_toggle: (h: bigint, raw: bigint, flagKind: number) => void;
-  docs_query_mutate: (h: bigint, raw: bigint) => void;
-  docs_query_reset: (h: bigint) => void;
-  docs_query_json: (
-    h: bigint,
-    withActive: number,
-    withoutDead: number,
-    withShield: number,
-    changedOnly: number,
-    ptr: number,
-    len: number,
-  ) => number;
-
-  docs_cmd_queue_spawn: (h: bigint) => void;
-  docs_cmd_queue_despawn: (h: bigint, raw: bigint) => void;
-  docs_cmd_queue_tag: (h: bigint, raw: bigint) => void;
-  docs_cmd_flush: (h: bigint, guarded: number) => void;
-  docs_cmd_reset: (h: bigint) => void;
-  docs_cmd_json: (h: bigint, ptr: number, len: number) => number;
-
-  docs_obs_give_key: (h: bigint) => void;
-  docs_obs_flush: (h: bigint) => void;
-  docs_obs_push: (h: bigint, code: bigint) => void;
-  docs_obs_swap: (h: bigint) => void;
-  docs_obs_reset: (h: bigint) => void;
-  docs_obs_json: (h: bigint, ptr: number, len: number) => number;
-
+  docs_rel_step: (h: bigint, dt: number) => void;
   docs_rel_add_child: (h: bigint, parentRaw: bigint) => void;
   docs_rel_reparent: (h: bigint, childRaw: bigint, parentRaw: bigint) => void;
   docs_rel_try_cycle: (h: bigint) => void;
@@ -356,140 +260,32 @@ export class DocsWasm {
     return JSON.parse(text) as T;
   }
 
-  // Entity lab
-  entSnap(): EntityDemoSnap {
-    return this.readJson<EntityDemoSnap>((p, n) => this.e.docs_ent_json(this.h, p, n));
-  }
-  entSpawn(): EntityDemoSnap {
-    this.e.docs_ent_spawn(this.h);
-    return this.entSnap();
-  }
-  entDespawn(raw: string): EntityDemoSnap {
-    this.e.docs_ent_despawn(this.h, BigInt(raw));
-    return this.entSnap();
-  }
-  entProbe(raw: string): EntityDemoSnap {
-    this.e.docs_ent_probe(this.h, BigInt(raw));
-    return this.entSnap();
-  }
-  entFire(): EntityDemoSnap {
-    this.e.docs_ent_fire(this.h);
-    return this.entSnap();
-  }
-  entStep(step: number): EntityDemoSnap {
-    this.e.docs_ent_step(this.h, step >>> 0);
-    return this.entSnap();
-  }
-  entReset(): EntityDemoSnap {
-    this.e.docs_ent_reset(this.h);
-    return this.entSnap();
-  }
-
-  // Archetype lab
-  archSnap(): ArchetypeDemoSnap {
-    return this.readJson<ArchetypeDemoSnap>((p, n) => this.e.docs_arch_json(this.h, p, n));
-  }
-  archSpawn(): ArchetypeDemoSnap {
-    this.e.docs_arch_spawn(this.h);
-    return this.archSnap();
-  }
-  archDespawn(raw: string): ArchetypeDemoSnap {
-    this.e.docs_arch_despawn(this.h, BigInt(raw));
-    return this.archSnap();
-  }
-  archToggle(raw: string, compIdx: number): ArchetypeDemoSnap {
-    this.e.docs_arch_toggle(this.h, BigInt(raw), compIdx >>> 0);
-    return this.archSnap();
-  }
-  archReset(): ArchetypeDemoSnap {
-    this.e.docs_arch_reset(this.h);
-    return this.archSnap();
-  }
-
-  // Query lab
-  querySnap(f: QueryFilterState): QueryDemoSnap {
-    return this.readJson<QueryDemoSnap>((p, n) =>
-      this.e.docs_query_json(
-        this.h,
-        f.withActive ? 1 : 0,
-        f.withoutDead ? 1 : 0,
-        f.withShield ? 1 : 0,
-        f.changedOnly ? 1 : 0,
-        p,
-        n,
-      ),
+  // Abyssal Sonar showcase
+  sonarSnap(pingedOnly = false): SonarDemoSnap {
+    return this.readJson<SonarDemoSnap>((p, n) =>
+      this.e.docs_sonar_json(this.h, pingedOnly ? 1 : 0, p, n),
     );
   }
-  queryStep(dt: number, f: QueryFilterState): QueryDemoSnap {
-    this.e.docs_query_step(this.h, dt);
-    return this.querySnap(f);
+  sonarStep(dt: number, pingedOnly = false): SonarDemoSnap {
+    this.e.docs_sonar_step(this.h, dt);
+    return this.sonarSnap(pingedOnly);
   }
-  queryToggle(raw: string, flagKind: number, f: QueryFilterState): QueryDemoSnap {
-    this.e.docs_query_toggle(this.h, BigInt(raw), flagKind >>> 0);
-    return this.querySnap(f);
+  sonarPing(x: number, y: number, pingedOnly = false): SonarDemoSnap {
+    this.e.docs_sonar_ping(this.h, x, y);
+    return this.sonarSnap(pingedOnly);
   }
-  queryMutate(raw: string, f: QueryFilterState): QueryDemoSnap {
-    this.e.docs_query_mutate(this.h, BigInt(raw));
-    return this.querySnap(f);
-  }
-  queryReset(f: QueryFilterState): QueryDemoSnap {
-    this.e.docs_query_reset(this.h);
-    return this.querySnap(f);
+  sonarReset(pingedOnly = false): SonarDemoSnap {
+    this.e.docs_sonar_reset(this.h);
+    return this.sonarSnap(pingedOnly);
   }
 
-  // CommandBuffer lab
-  cmdSnap(): CommandDemoSnap {
-    return this.readJson<CommandDemoSnap>((p, n) => this.e.docs_cmd_json(this.h, p, n));
-  }
-  cmdQueueSpawn(): CommandDemoSnap {
-    this.e.docs_cmd_queue_spawn(this.h);
-    return this.cmdSnap();
-  }
-  cmdQueueDespawn(raw: string): CommandDemoSnap {
-    this.e.docs_cmd_queue_despawn(this.h, BigInt(raw));
-    return this.cmdSnap();
-  }
-  cmdQueueTag(raw: string): CommandDemoSnap {
-    this.e.docs_cmd_queue_tag(this.h, BigInt(raw));
-    return this.cmdSnap();
-  }
-  cmdFlush(guarded: boolean): CommandDemoSnap {
-    this.e.docs_cmd_flush(this.h, guarded ? 1 : 0);
-    return this.cmdSnap();
-  }
-  cmdReset(): CommandDemoSnap {
-    this.e.docs_cmd_reset(this.h);
-    return this.cmdSnap();
-  }
-
-  // Observers & EventQueue lab
-  obsSnap(): ObserverEventDemoSnap {
-    return this.readJson<ObserverEventDemoSnap>((p, n) => this.e.docs_obs_json(this.h, p, n));
-  }
-  obsGiveKey(): ObserverEventDemoSnap {
-    this.e.docs_obs_give_key(this.h);
-    return this.obsSnap();
-  }
-  obsFlush(): ObserverEventDemoSnap {
-    this.e.docs_obs_flush(this.h);
-    return this.obsSnap();
-  }
-  obsPush(code: number): ObserverEventDemoSnap {
-    this.e.docs_obs_push(this.h, BigInt(code));
-    return this.obsSnap();
-  }
-  obsSwap(): ObserverEventDemoSnap {
-    this.e.docs_obs_swap(this.h);
-    return this.obsSnap();
-  }
-  obsReset(): ObserverEventDemoSnap {
-    this.e.docs_obs_reset(this.h);
-    return this.obsSnap();
-  }
-
-  // Relation & Prefab lab
+  // Leviathan & Brood showcase
   relSnap(): RelationDemoSnap {
     return this.readJson<RelationDemoSnap>((p, n) => this.e.docs_rel_json(this.h, p, n));
+  }
+  relStep(dt: number): RelationDemoSnap {
+    this.e.docs_rel_step(this.h, dt);
+    return this.relSnap();
   }
   relAddChild(parentRaw: string): RelationDemoSnap {
     this.e.docs_rel_add_child(this.h, BigInt(parentRaw));
@@ -524,7 +320,7 @@ export class DocsWasm {
     return this.relSnap();
   }
 
-  // Spatial & Rollback lab
+  // Containment Sector 09 showcase
   srSnap(): SpatialRollbackSnap {
     return this.readJson<SpatialRollbackSnap>((p, n) => this.e.docs_sr_json(this.h, p, n));
   }
@@ -553,7 +349,7 @@ export class DocsWasm {
     return this.srSnap();
   }
 
-  // PlasmaScript lab
+  // Possessed Swarm (PlasmaScript) showcase
   psSnap(): ScriptDemoSnap {
     return this.readJson<ScriptDemoSnap>((p, n) => this.e.docs_ps_json(this.h, p, n));
   }

@@ -7,9 +7,10 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
             return
         },
     }
-    app.query.step(0.016f32)
+    app.sonar.step(0.016f32)
+    app.rel.step(0.016f32)
     app.sr.step(0.016f32)
     app.ps.step(0.016f32)
-    let msg = "docs wasm labs ready: ent=${app.ent.w.live_count()} arch=${app.arch.w.archetype_count()} query=${app.query.entities.len()} rel=${app.rel.tree.len()} sr=${app.sr.entities.len()} ps=${app.ps.entities.len()}"
+    let msg = "docs wasm showcases ready: sonar=${app.sonar.entities.len()} rel=${app.rel.tree.len()} sr=${app.sr.entities.len()} ps=${app.ps.entities.len()}"
     std.sys.Stdio.write_out("$msg\n")?
 }

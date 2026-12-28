@@ -1,25 +1,18 @@
 import { useDocsWasm } from "./useDocsWasm.ts";
 import { CodeBlock } from "./CodeBlock.tsx";
-import { EntityLab } from "./labs/EntityLab.tsx";
-import { ArchetypeLab } from "./labs/ArchetypeLab.tsx";
-import { QueryLab } from "./labs/QueryLab.tsx";
-import { CommandLab } from "./labs/CommandLab.tsx";
-import { RelationLab } from "./labs/RelationLab.tsx";
-import { ObserverEventLab } from "./labs/ObserverEventLab.tsx";
-import { SpatialRollbackLab } from "./labs/SpatialRollbackLab.tsx";
-import { PlasmaScriptLab } from "./labs/PlasmaScriptLab.tsx";
+import { SonarLab } from "./labs/SonarLab.tsx";
+import { LeviathanLab } from "./labs/LeviathanLab.tsx";
+import { SectorLab } from "./labs/SectorLab.tsx";
+import { SwarmLab } from "./labs/SwarmLab.tsx";
 
 const TOC = [
   { id: "overview", label: "Overview" },
-  { id: "install", label: "Install" },
-  { id: "entities", label: "Entities" },
-  { id: "archetypes", label: "Archetypes" },
-  { id: "queries", label: "Queries & Ticks" },
-  { id: "commands", label: "CommandBuffer" },
-  { id: "relations", label: "Relations & Prefabs" },
-  { id: "events", label: "Observers & Events" },
-  { id: "spatial-net", label: "Spatial & Rollback" },
-  { id: "plasmascript", label: "PlasmaScript" },
+  { id: "install", label: "Install (v0.0.5)" },
+  { id: "core", label: "Core Model" },
+  { id: "sonar", label: "Abyssal Sonar" },
+  { id: "relations", label: "Leviathan & Brood" },
+  { id: "spatial-net", label: "Sector 09" },
+  { id: "plasmascript", label: "Possessed Swarm" },
   { id: "demos", label: "Demos" },
 ];
 
@@ -52,7 +45,7 @@ export function DocsApp() {
     if (wasmState.status === "error") {
       return <div className="lab-loading is-err">Failed to load /docs.wasm: {wasmState.error}</div>;
     }
-    return <div className="lab-loading">Loading interactive WASM lab...</div>;
+    return <div className="lab-loading">Loading telemetry module (/docs.wasm)...</div>;
   };
 
   return (
@@ -61,7 +54,7 @@ export function DocsApp() {
         <a className="nav-brand" href="/">
           <img src="/logo.svg" alt="" width="24" height="24" />
           <span className="nav-name">Cells</span>
-          <span className="nav-pill">Docs</span>
+          <span className="nav-pill">Docs · v0.0.5</span>
         </a>
         <div className="nav-links">
           <a href="/">Home</a>
@@ -79,7 +72,7 @@ export function DocsApp() {
 
       <div className="docs-layout">
         <aside className="docs-toc" aria-label="Table of contents">
-          <div className="toc-title">On this page</div>
+          <div className="toc-title">Telemetry Index</div>
           {TOC.map((item) => (
             <a key={item.id} href={`#${item.id}`} className="toc-link">
               {item.label}
@@ -99,11 +92,12 @@ export function DocsApp() {
 
         <main className="docs-main">
           <section id="overview" className="doc-sec doc-hero">
-            <div className="hero-kicker">Interactive Guide</div>
+            <div className="hero-kicker">Interactive Guide · v0.0.5</div>
             <h1>Cells ECS Documentation</h1>
             <p className="doc-lead">
               Cells is a modular Entity Component System framework written in Blood.
-              Every interactive lab below runs a real <code>cells.World</code> compiled to WebAssembly.
+              Every showcase below runs a live <code>cells.World</code> compiled to WebAssembly.
+              Click any entity in a viewport to inspect its real-time <code>EntityId</code>, archetype, and components.
             </p>
 
             <h2>Packages</h2>
@@ -131,18 +125,18 @@ export function DocsApp() {
 
           <section id="install" className="doc-sec">
             <h2>Install &amp; Quickstart</h2>
-            <p>Add the core package to your Blood project:</p>
+            <p>Add the core package to your Blood project (<code>v0.0.5</code>):</p>
             <CodeBlock
               lang="sh"
-              code={`blood pkg add github:ewgenius/cells@v0.0.4 --path=pkg/cells
+              code={`blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells
 blood pkg lock`}
             />
             <p>Add optional packages the same way:</p>
             <CodeBlock
               lang="sh"
-              code={`blood pkg add github:ewgenius/cells@v0.0.4 --path=pkg/cells-physics
-blood pkg add github:ewgenius/cells@v0.0.4 --path=pkg/cells-spatial
-blood pkg add github:ewgenius/cells@v0.0.4 --path=pkg/cells-sched --caps=Scheduler`}
+              code={`blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells-physics
+blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells-spatial
+blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells-sched --caps=Scheduler`}
             />
             <p>Run the full workspace verification suite:</p>
             <CodeBlock
@@ -153,22 +147,11 @@ blood check && blood test --release && blood lint`}
             />
           </section>
 
-          <section id="entities" className="doc-sec">
-            <h2>Entities (<code>EntityId</code>)</h2>
+          <section id="core" className="doc-sec">
+            <h2>Core Model</h2>
             <p>
-              An entity is a 64-bit generational handle. It holds no data.
-              When you despawn an entity, its index returns to a free list and its generation increases.
-              Old handles fail <code>w.is_alive(id)</code> instead of hitting a recycled slot.
-            </p>
-            {wasm ? <EntityLab wasm={wasm} /> : renderLabFallback()}
-          </section>
-
-          <section id="archetypes" className="doc-sec">
-            <h2>Components &amp; Archetypes</h2>
-            <p>
-              Register each component once with a <code>StorageMode</code> and <code>ColumnKind</code>.
-              <code>Table</code> and <code>Tag</code> components pack entities into contiguous archetype trays.
-              <code>Sparse</code> components attach on a side index without moving rows.
+              Every entity is a 64-bit generational handle (<code>flags</code> 4b, <code>generation</code> 28b, <code>index</code> 32b).
+              When an entity despawns, its slot returns to a free list with a higher generation so stale handles fail <code>w.is_alive(id)</code>.
             </p>
             <div className="table-wrap">
               <table>
@@ -197,69 +180,78 @@ blood check && blood test --release && blood lint`}
                     <td><code>Sparse</code></td>
                     <td>Paged sparse-set lookup</td>
                     <td>No</td>
-                    <td>Rare or toggled state</td>
+                    <td>Rare or toggled state (<code>pinged</code>, <code>dormant</code>)</td>
                   </tr>
                 </tbody>
               </table>
             </div>
-            {wasm ? <ArchetypeLab wasm={wasm} /> : renderLabFallback()}
+            <p>
+              Queue structural edits inside a <code>CommandBuffer</code> during iteration or across parallel workers.
+              Validate batches with <code>w.flush_commands_guarded</code> using <code>CommandHeader</code> and <code>CommandKind</code>:
+            </p>
+            <CodeBlock
+              lang="blood"
+              code={`let w = cells.World.new()
+let c_pos = w.register_component(cells.ComponentSpec {
+    key: "pos",
+    storage: cells.StorageMode.Table,
+    layout: cells.ColumnKind.Floats { lanes: 2u32 },
+})?
+let q = w.register_query(cells.QueryFilter {
+    with_components: [c_pos],
+    without_components: [c_dead],
+})?
+
+fn guard(w: cells.World, h: cells.CommandHeader, payload: [u8]) -> Option<cells.Error> {
+    if (h.kind is cells.CommandKind.Despawn) {
+        .Some(cells.Error.ValidationRejected { reason: "locked" })
+    } else {
+        .None
+    }
+}`}
+            />
+            <p>
+              In <code>v0.0.5</code>, query filters use <code>with_components</code> / <code>without_components</code>, command types use <code>CommandHeader</code> / <code>CommandKind</code> (with <code>payload_offset</code>), relation edges use <code>(source, relation, target)</code>, and PlasmaScript uses <code>register_component_name</code>.
+            </p>
           </section>
 
-          <section id="queries" className="doc-sec">
-            <h2>Cached Queries &amp; Change Ticks</h2>
+          <section id="sonar" className="doc-sec">
+            <h2>Observers, Events &amp; Queries</h2>
             <p>
-              A <code>QueryFilter</code> matches entities by component presence, relations, enabled state, and change ticks.
-              Call <code>w.advance_tick()</code> once per step to drive <code>changed_since</code> and <code>added_since</code>.
+              Observers (<code>w.observe</code>) react to component lifecycle transitions wave-by-wave via <code>w.flush_observers</code> instead of polling every entity.
+              Double-buffered <code>EventQueue&lt;E&gt;</code> carries contact blips safely to consumers on <code>swap()</code>.
+              Click any echo in the scope to inspect its live <code>Sparse</code> tag, or click open water to emit a manual ping.
             </p>
-            {wasm ? <QueryLab wasm={wasm} /> : renderLabFallback()}
-          </section>
-
-          <section id="commands" className="doc-sec">
-            <h2>Deferred Commands (<code>CommandBuffer</code>)</h2>
-            <p>
-              Queue structural edits into a <code>CommandBuffer</code> during iteration or across parallel workers.
-              <code>w.flush_commands</code> applies the batch at a sync point.
-              <code>w.flush_commands_guarded</code> validates every command first and rejects bad batches cleanly.
-            </p>
-            {wasm ? <CommandLab wasm={wasm} /> : renderLabFallback()}
+            {wasm ? <SonarLab wasm={wasm} /> : renderLabFallback()}
           </section>
 
           <section id="relations" className="doc-sec">
             <h2>Relations, Hierarchies &amp; Prefabs</h2>
             <p>
-              Relations are directed edges <code>(src, rel, dst)</code> that do not fragment archetypes.
+              Relations are directed edges <code>(source, relation, target)</code> stored without fragmenting archetypes.
               <code>REL_CHILD_OF</code> enforces an exclusive, acyclic tree with cascade delete.
               <code>REL_IS_A</code> resolves inherited prefab components and copies fields flagged <code>COMP_FLAG_AUTO_OVERRIDE</code>.
             </p>
-            {wasm ? <RelationLab wasm={wasm} /> : renderLabFallback()}
-          </section>
-
-          <section id="events" className="doc-sec">
-            <h2>Observers &amp; Events</h2>
-            <p>
-              Observers (<code>w.observe</code>) react to component lifecycle transitions wave-by-wave via <code>w.flush_observers</code>.
-              Double-buffered <code>EventQueue&lt;E&gt;</code> passes frame-scoped messages cleanly between systems.
-            </p>
-            {wasm ? <ObserverEventLab wasm={wasm} /> : renderLabFallback()}
+            {wasm ? <LeviathanLab wasm={wasm} /> : renderLabFallback()}
           </section>
 
           <section id="spatial-net" className="doc-sec">
             <h2>Spatial Hash Grid &amp; Rollback</h2>
             <p>
-              <code>cells.spatial</code> provides 2D and 3D spatial hash grids, Morton ordering, and area-of-interest diffs.
-              <code>cells.net</code> captures components flagged <code>COMP_FLAG_ROLLBACK</code> into a fixed-size <code>RollbackRing</code> with FNV-1a checksums.
+              <code>cells.spatial</code> provides 2D and 3D spatial hash grids, Morton ordering, and area-of-interest diffs so distant entities sleep.
+              <code>cells.net</code> captures components flagged <code>COMP_FLAG_ROLLBACK</code> into a fixed-size <code>RollbackRing</code> with deterministic FNV-1a checksums.
             </p>
-            {wasm ? <SpatialRollbackLab wasm={wasm} /> : renderLabFallback()}
+            {wasm ? <SectorLab wasm={wasm} /> : renderLabFallback()}
           </section>
 
           <section id="plasmascript" className="doc-sec">
             <h2>PlasmaScript</h2>
             <p>
               <code>plasmascript</code> is a small JavaScript subset running on a deterministic bytecode VM written in Blood.
-              Script state lives in three <code>Sparse</code> ECS components, so rollback snapshots restore running scripts automatically.
+              All per-entity script state lives in three <code>Sparse</code> ECS components, so rollback snapshots restore running scripts automatically.
               If a live edit fails to compile, the previous bytecode keeps running.
             </p>
-            {wasm ? <PlasmaScriptLab wasm={wasm} /> : renderLabFallback()}
+            {wasm ? <SwarmLab wasm={wasm} /> : renderLabFallback()}
           </section>
 
           <section id="demos" className="doc-sec">

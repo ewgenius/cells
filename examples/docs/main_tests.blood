@@ -1,58 +1,67 @@
 namespace examples.docs
 
-test "docs entity demo recycles slot and rejects stale handle" {
-    let d = EntityDemo.new()
-    assert d.step == 0u32
-    assert d.w.live_count() == 3u64
-    let alice = d.history[1]
-    assert d.w.is_alive(alice)
-    d.run_step(1u32)
-    assert d.w.live_count() == 2u64
-    assert !d.w.is_alive(d.history[1])
-    d.run_step(3u32)
-    assert d.last_fire_blocked
-    assert d.w.live_count() == 3u64
-    let j = d.snapshot_json()
-    assert j.contains("\"alive\":false")
-    assert j.contains("\"Alice\"")
-    assert j.contains("\"Bob\"")
+test "sonar demo triggers OnAdd observer, swaps event queue, and filters query" {
+    let d = SonarDemo.new()?
+    assert d.entities.len() == 10u64
+    assert d.ping_count == 1u64
+    assert d.observer_hits > 0u64
+
+    let j_all = d.snapshot_json(false)
+    assert j_all.contains("\"LEVIATHAN\"")
+    assert j_all.contains("\"SIGNAL\"")
+    assert j_all.contains("\"matched_count\":10")
+
+    let j_pinged = d.snapshot_json(true)
+    assert j_pinged.contains("\"pinged\":true")
+    assert j_pinged.contains("\"queue_len\"")
+
+    // New ping clears c_pinged and re-triggers genuine OnAdd observers on sweep.
+    let hits_before = d.observer_hits
+    d.ping(220.0f32, 140.0f32)
+    assert d.ping_count == 2u64
+    for _ in 0..24u32 {
+        d.step(0.032f32)
+    }
+    assert d.observer_hits > hits_before
+    assert d.last_event_count > 0u64
+    assert d.events.len() == d.last_event_count
 }
 
-test "docs archetype demo distinguishes table move and sparse attach" {
-    let d = ArchetypeDemo.new()
-    let e0 = d.entities[0]
-    let arch_before = d.w.archetype_count()
-    d.toggle_comp(e0.raw, 3u32) // Sparse light
-    assert d.w.has_component(e0, d.c_light)
-    assert d.w.archetype_count() == arch_before
-    assert d.row_moves == 0u64
-    d.toggle_comp(e0.raw, 1u32) // Table luggage
-    assert d.w.has_component(e0, d.c_hp)
-    assert d.row_moves == 1u64
-    let j = d.snapshot_json()
-    assert j.contains("seat + luggage + vip")
-    assert j.contains("\"has_light\"")
-    assert j.contains("\"Maya\"")
+test "sonar demo auto-pings after wave exits and cooldown elapses" {
+    let d = SonarDemo.new()?
+    let p0 = d.ping_count
+    // Expand beyond 480 radius (~3s) and wait past 1.8s cooldown (~5s total).
+    for _ in 0..110u32 {
+        d.step(0.05f32)
+    }
+    assert d.ping_count > p0
 }
 
-test "docs query demo steps and filters entities" {
-    let d = QueryDemo.new()
-    d.step(0.016f32)
-    let e0 = d.entities[0]
-    d.mutate_entity(e0.raw)
-    let j = d.snapshot_json(true, true, false, false)
-    assert j.contains("\"matched_count\"")
-    let j_chg = d.snapshot_json(false, false, false, true)
-    assert j_chg.contains("\"tick\"")
-}
-
-test "docs relation demo rejects cycle and inherits prefab hp" {
+test "relation demo animates leviathan, rejects cycle, and inherits prefab hp" {
     let d = RelationDemo.new()
     assert d.tree.len() == 6u64
     assert d.instances.len() == 3u64
+    let j0 = d.snapshot_json()
+    assert j0.contains("\"head\"")
+    assert j0.contains("\"fin_l\"")
+    assert j0.contains("\"brood_0\"")
+    assert j0.contains("\"brood_1\"")
+    assert j0.contains("\"brood_2\"")
+    assert j0.contains("\"is_a\"")
+    assert j0.contains("\"pos + hp\"")
+    assert j0.contains("\"child\"")
+
+    let hx0 = d.w.try_get_float_lane(d.tree[0].id, d.c_pos, 0u64) ?? 0.0f32
+    for _ in 0..12u32 {
+        d.step(0.032f32)
+    }
+    let hx1 = d.w.try_get_float_lane(d.tree[0].id, d.c_pos, 0u64) ?? 0.0f32
+    assert hx1 != hx0
+
     d.try_cycle()
     assert d.cycle_rejected
     assert d.last_event.contains("CycleDetected")
+
     d.set_prefab_hp(120u64)
     let c0_hp = d.w.get_word_resolved(d.instances[0].id, d.c_hp) ?? 0u64
     let c1_hp = d.w.get_word_resolved(d.instances[1].id, d.c_hp) ?? 0u64
@@ -62,43 +71,15 @@ test "docs relation demo rejects cycle and inherits prefab hp" {
     assert c2_hp == 120u64
 }
 
-test "docs command demo defers edits and rejects guarded despawn" {
-    let d = CommandDemo.new()
-    assert d.w.live_count() == 4u64
-    assert d.snapshot_json().contains("\"Table 1\"")
-    d.queue_despawn(d.entities[1].id.raw)
-    assert d.w.live_count() == 4u64
-    d.flush(true)
-    assert d.last_rejected
-    assert d.last_event.contains("Manager rule")
-    assert d.w.live_count() == 4u64
-    d.queue_despawn(d.entities[1].id.raw)
-    d.queue_spawn()
-    d.flush(false)
-    assert !d.last_rejected
-    assert d.w.live_count() == 4u64
-}
-
-test "docs observer and event queue demo unlocks door and swaps buffers" {
-    let d = ObserverEventDemo.new()?
-    assert !d.w.has_component(d.door, d.c_awning)
-    d.give_key()
-    assert d.w.pending_observer_count() > 0u64
-    d.flush_observers()
-    assert d.w.has_component(d.door, d.c_awning)
-    let j = d.snapshot_json()
-    assert j.contains("\"patio_wet\":true")
-    assert j.contains("\"awning_open\":true")
-    assert d.write_buf.len() == 1u64
-    assert d.events.len() == 0u64
-    d.swap_events()
-    assert d.write_buf.len() == 0u64
-    assert d.events.len() == 1u64
-}
-
-test "docs spatial rollback demo restores checksum" {
+test "spatial rollback demo restores checksum and replays late input" {
     let d = SpatialRollbackDemo.new()?
     assert d.history_ticks.len() == 9u64
+    let j = d.snapshot_json()
+    assert j.contains("\"ANOMALY-01\"")
+    assert j.contains("\"ANOMALY-18\"")
+    assert j.contains("\"pos + vel\"")
+    assert j.contains("\"hex\":\"0x")
+
     let t0 = d.history_ticks[0]
     let h0 = d.history_hashes[0]
     d.step(0.032f32)
@@ -106,16 +87,23 @@ test "docs spatial rollback demo restores checksum" {
     d.restore(t0)
     let h_after = cells.net.rollback_checksum(d.w) ?? 0u64
     assert h_after == h0
+
     d.step(0.032f32)
     d.step(0.032f32)
     d.late_input(2u64)
     assert d.last_event.contains("Rewound")
 }
 
-test "docs plasmascript demo steps, moves beacon, and preserves bytecode on error" {
+test "plasmascript demo steps, moves beacon, and preserves bytecode on error" {
     let d = ScriptDemo.new()?
     d.set_beacon(160.0f32, 90.0f32)
-    assert d.snapshot_json().contains("\"beacon_x\":160")
+    let j = d.snapshot_json()
+    assert j.contains("\"beacon_x\":160")
+    assert j.contains("\"VESSEL-01\"")
+    assert j.contains("\"VESSEL-06\"")
+    assert j.contains("\"pos + hp + lure\"")
+    assert j.contains("\"hex\":\"0x")
+
     d.step(0.016f32)
     assert d.last_stats.invocations == 6u64
     let bad = d.upsert("function onTick( { broken")

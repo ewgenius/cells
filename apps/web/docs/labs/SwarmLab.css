@@ -1,0 +1,257 @@
+/* Scoped styles for SwarmLab (Possessed Swarm / PlasmaScript showcase). */
+
+.swm-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: var(--abyss-screen);
+}
+
+.swm-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 2;
+  touch-action: none;
+  user-select: none;
+}
+
+.swm-overlay.is-dragging {
+  cursor: grabbing;
+}
+
+/* Vessel click hitboxes and target reticle */
+.swm-vessel-hit {
+  cursor: pointer;
+  outline: none;
+}
+
+.swm-vessel-hit:hover .swm-hover-ring,
+.swm-vessel-hit:focus-visible .swm-hover-ring {
+  opacity: 0.72;
+}
+
+.swm-hover-ring {
+  fill: none;
+  stroke: var(--abyss-phosphor);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.swm-reticle-bracket {
+  fill: none;
+  stroke-width: 1.5;
+  stroke-linecap: square;
+}
+
+.swm-reticle-bracket.is-phosphor {
+  stroke: var(--abyss-phosphor);
+}
+
+.swm-reticle-bracket.is-amber {
+  stroke: var(--abyss-amber);
+}
+
+.swm-reticle-bracket.is-crimson {
+  stroke: var(--abyss-crimson);
+}
+
+.swm-reticle-label-bg {
+  fill: rgba(5, 9, 12, 0.88);
+  stroke: var(--abyss-border-hi);
+  stroke-width: 0.8;
+}
+
+.swm-reticle-label {
+  font-family: var(--mono);
+  font-size: 7.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  fill: var(--abyss-text);
+}
+
+.swm-vessel-idx {
+  font-family: var(--mono);
+  font-size: 6.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  fill: var(--abyss-text-label);
+  pointer-events: none;
+}
+
+/* Draggable Signal Lure */
+.swm-lure {
+  cursor: grab;
+  outline: none;
+}
+
+.swm-lure.is-dragging {
+  cursor: grabbing;
+}
+
+.swm-lure:focus-visible .swm-lure-ring {
+  stroke: var(--abyss-bone);
+  stroke-width: 1.6;
+}
+
+.swm-lure-halo {
+  fill: rgba(62, 230, 197, 0.08);
+  stroke: rgba(62, 230, 197, 0.34);
+  stroke-width: 0.9;
+  stroke-dasharray: 2 2;
+}
+
+.swm-lure.is-contained .swm-lure-halo {
+  fill: rgba(245, 184, 65, 0.09);
+  stroke: rgba(245, 184, 65, 0.45);
+}
+
+.swm-lure-ring {
+  fill: rgba(5, 9, 12, 0.7);
+  stroke: var(--abyss-phosphor);
+  stroke-width: 1.15;
+}
+
+.swm-lure.is-contained .swm-lure-ring {
+  stroke: var(--abyss-amber);
+}
+
+.swm-lure-tick {
+  stroke: var(--abyss-phosphor);
+  stroke-width: 1.1;
+  stroke-linecap: round;
+}
+
+.swm-lure.is-contained .swm-lure-tick {
+  stroke: var(--abyss-amber);
+}
+
+.swm-lure-core {
+  fill: var(--abyss-bone);
+}
+
+.swm-lure-label-bg {
+  fill: rgba(5, 9, 12, 0.84);
+  stroke: var(--abyss-phosphor-border);
+  stroke-width: 0.7;
+}
+
+.swm-lure.is-contained .swm-lure-label-bg {
+  stroke: var(--abyss-amber-border);
+}
+
+.swm-lure-label {
+  font-family: var(--mono);
+  font-size: 7px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  fill: var(--abyss-phosphor);
+  pointer-events: none;
+}
+
+.swm-lure.is-contained .swm-lure-label {
+  fill: var(--abyss-amber);
+}
+
+/* Case HUD badge in top-right of viewport */
+.swm-hud-bg {
+  fill: rgba(5, 9, 12, 0.8);
+  stroke: var(--abyss-border-hi);
+  stroke-width: 0.75;
+}
+
+.swm-hud-text {
+  font-family: var(--mono);
+  font-size: 6.8px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  fill: var(--abyss-text-label);
+  pointer-events: none;
+}
+
+/* Docked script editor panel inside .abyss-case-controls */
+.swm-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.swm-controls-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.swm-controls-title {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--abyss-text-label);
+}
+
+.swm-editor {
+  width: 100%;
+  min-height: 158px;
+  max-height: 220px;
+  resize: vertical;
+  box-sizing: border-box;
+  padding: 9px 10px;
+  border-radius: var(--radius-ctl);
+  border: 1px solid var(--abyss-border-hi);
+  background: var(--abyss-screen);
+  color: var(--abyss-text);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  tab-size: 4;
+  white-space: pre;
+  overflow: auto;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.swm-editor:focus-visible {
+  outline: none;
+  border-color: var(--abyss-phosphor-border);
+  box-shadow: 0 0 0 2px rgba(62, 230, 197, 0.18);
+}
+
+.swm-editor.is-dirty {
+  border-color: var(--abyss-amber-border);
+}
+
+.swm-diag {
+  padding: 6px 8px;
+  border-radius: var(--radius-ctl);
+  border: 1px solid var(--abyss-amber-border);
+  background: var(--abyss-amber-soft);
+  color: var(--abyss-amber);
+  font-family: var(--mono);
+  font-size: 10.2px;
+  line-height: 1.38;
+  word-break: break-word;
+}
+
+.swm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.swm-inject-btn {
+  flex: 1 1 140px;
+  justify-content: center;
+}
+
+.swm-meta {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--abyss-text-label);
+  white-space: nowrap;
+}
