@@ -34,15 +34,15 @@
 }
 
 .lev-hit-circle {
-  fill: rgba(62, 230, 197, 0);
+  fill: rgba(255, 53, 71, 0);
   stroke: transparent;
   stroke-width: 1.5;
   transition: stroke 120ms ease, fill 120ms ease;
 }
 
 .lev-hit:hover .lev-hit-circle {
-  fill: rgba(62, 230, 197, 0.08);
-  stroke: rgba(62, 230, 197, 0.42);
+  fill: rgba(255, 53, 71, 0.08);
+  stroke: rgba(255, 53, 71, 0.42);
 }
 
 .lev-hit.is-amber:hover .lev-hit-circle {
@@ -76,12 +76,12 @@
 }
 
 .lev-node-label.is-crimson {
-  fill: #ff8b95;
+  fill: #ff9ca5;
 }
 
 .lev-tag-bg {
-  fill: rgba(5, 9, 12, 0.86);
-  stroke: rgba(62, 230, 197, 0.36);
+  fill: rgba(7, 1, 2, 0.86);
+  stroke: rgba(255, 53, 71, 0.36);
   stroke-width: 0.85;
 }
 
@@ -90,7 +90,7 @@
 }
 
 .lev-tag-bg.is-crimson {
-  stroke: rgba(242, 73, 87, 0.72);
+  stroke: rgba(255, 53, 71, 0.72);
 }
 
 .lev-tag-text {
@@ -107,7 +107,7 @@
 }
 
 .lev-tag-text.is-crimson {
-  fill: #ff9ea6;
+  fill: #ffb2ba;
 }
 
 /* Selected reticle bracket */
@@ -130,7 +130,7 @@
 /* Cycle rejected bounce arc */
 .lev-cycle-glow {
   fill: none;
-  stroke: rgba(242, 73, 87, 0.28);
+  stroke: rgba(255, 53, 71, 0.28);
   stroke-width: 6;
   stroke-linecap: round;
   pointer-events: none;
@@ -157,7 +157,7 @@
   font-size: 8.5px;
   font-weight: 700;
   letter-spacing: 0.1em;
-  fill: #ff9ea6;
+  fill: #ffb2ba;
   pointer-events: none;
 }
 
@@ -173,7 +173,7 @@
 /* Hive Brood tethers */
 .lev-orbit-ring {
   fill: none;
-  stroke: rgba(34, 84, 120, 0.42);
+  stroke: rgba(128, 24, 38, 0.42);
   stroke-width: 1;
   stroke-dasharray: 3 5;
   pointer-events: none;
@@ -181,14 +181,14 @@
 
 .lev-tether {
   fill: none;
-  stroke: rgba(62, 230, 197, 0.56);
+  stroke: rgba(255, 53, 71, 0.56);
   stroke-width: 1.4;
   pointer-events: none;
 }
 
 .lev-tether-glow {
   fill: none;
-  stroke: rgba(62, 230, 197, 0.16);
+  stroke: rgba(255, 53, 71, 0.16);
   stroke-width: 4.5;
   pointer-events: none;
 }
@@ -227,7 +227,7 @@
 }
 
 .lev-hud-val.is-crimson {
-  fill: #ff8b95;
+  fill: #ff9ca5;
 }
 
 /* Docked controls */

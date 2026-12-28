@@ -319,11 +319,11 @@ function renderTank(
     if (isSelected) {
       ctx.strokeStyle = isContained
         ? "rgba(245, 184, 65, 0.52)"
-        : "rgba(62, 230, 197, 0.48)";
+        : "rgba(255, 53, 71, 0.48)";
     } else {
       ctx.strokeStyle = isContained
         ? "rgba(245, 184, 65, 0.2)"
-        : "rgba(34, 84, 120, 0.42)";
+        : "rgba(128, 24, 38, 0.42)";
     }
     ctx.beginPath();
     ctx.moveTo(e.x, e.y);

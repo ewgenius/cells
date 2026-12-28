@@ -60,7 +60,7 @@
 }
 
 .swm-reticle-label-bg {
-  fill: rgba(5, 9, 12, 0.88);
+  fill: rgba(7, 1, 2, 0.88);
   stroke: var(--abyss-border-hi);
   stroke-width: 0.8;
 }
@@ -98,8 +98,8 @@
 }
 
 .swm-lure-halo {
-  fill: rgba(62, 230, 197, 0.08);
-  stroke: rgba(62, 230, 197, 0.34);
+  fill: rgba(255, 53, 71, 0.08);
+  stroke: rgba(255, 53, 71, 0.34);
   stroke-width: 0.9;
   stroke-dasharray: 2 2;
 }
@@ -110,7 +110,7 @@
 }
 
 .swm-lure-ring {
-  fill: rgba(5, 9, 12, 0.7);
+  fill: rgba(7, 1, 2, 0.7);
   stroke: var(--abyss-phosphor);
   stroke-width: 1.15;
 }
@@ -134,7 +134,7 @@
 }
 
 .swm-lure-label-bg {
-  fill: rgba(5, 9, 12, 0.84);
+  fill: rgba(7, 1, 2, 0.84);
   stroke: var(--abyss-phosphor-border);
   stroke-width: 0.7;
 }
@@ -158,7 +158,7 @@
 
 /* Case HUD badge in top-right of viewport */
 .swm-hud-bg {
-  fill: rgba(5, 9, 12, 0.8);
+  fill: rgba(7, 1, 2, 0.8);
   stroke: var(--abyss-border-hi);
   stroke-width: 0.75;
 }
@@ -217,7 +217,7 @@
 .swm-editor:focus-visible {
   outline: none;
   border-color: var(--abyss-phosphor-border);
-  box-shadow: 0 0 0 2px rgba(62, 230, 197, 0.18);
+  box-shadow: 0 0 0 2px rgba(255, 53, 71, 0.18);
 }
 
 .swm-editor.is-dirty {

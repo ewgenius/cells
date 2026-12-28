@@ -159,10 +159,10 @@ function drawLeviathanCanvas(
         : ABYSS.phosphor;
 
     ctx.strokeStyle = snap.cycle_rejected
-      ? "rgba(242, 73, 87, 0.24)"
+      ? "rgba(255, 53, 71, 0.24)"
       : isFin
         ? "rgba(245, 184, 65, 0.22)"
-        : "rgba(62, 230, 197, 0.2)";
+        : "rgba(255, 53, 71, 0.2)";
     ctx.lineWidth = isFin ? 5 : 6.5;
     ctx.beginPath();
     ctx.moveTo(node.x, node.y);
@@ -201,11 +201,11 @@ function drawLeviathanCanvas(
         ? ABYSS.crimson
         : isFin
           ? ABYSS.amber
-          : "#c73d49"
+          : "#d92638"
       : isFin
         ? ABYSS.amber
         : isSelected
-          ? "#6cf0d5"
+          ? "#ff6e7b"
           : ABYSS.phosphor;
 
     if (isHead) {
@@ -214,7 +214,7 @@ function drawLeviathanCanvas(
       // Bioluminescent sensor eye glint
       const ex = node.x + Math.cos(angle) * 6;
       const ey = node.y + Math.sin(angle) * 6;
-      ctx.fillStyle = snap.cycle_rejected ? "#ffd0d4" : ABYSS.bone;
+      ctx.fillStyle = snap.cycle_rejected ? "#ffe4e6" : ABYSS.bone;
       ctx.fillRect(Math.round(ex - 1), Math.round(ey - 1), 2, 2);
     } else if (isFin) {
       // Flared pectoral fin pointing away from parent

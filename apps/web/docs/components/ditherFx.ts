@@ -4,15 +4,15 @@
  */
 
 export const ABYSS = {
-  void: "#05090c",
-  hull: "#0a1116",
-  phosphor: "#3ee6c5",
-  phosphorDim: "#175e53",
+  void: "#030001",
+  hull: "#0c0305",
+  phosphor: "#ff3547",
+  phosphorDim: "#7a111c",
   amber: "#f5b841",
-  crimson: "#f24957",
-  deep: "#225478",
-  deepDark: "#0c2030",
-  bone: "#d7e8e5",
+  crimson: "#ff3547",
+  deep: "#5e1822",
+  deepDark: "#240409",
+  bone: "#fff1f2",
 } as const;
 
 const BAYER_4X4 = [
@@ -60,9 +60,9 @@ export function clearAbyss(
   const cy = h * 0.44;
   const r = Math.max(w, h) * 0.72;
   const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
-  grad.addColorStop(0, "rgba(12, 32, 48, 0.58)");
-  grad.addColorStop(0.55, "rgba(8, 20, 29, 0.24)");
-  grad.addColorStop(1, "rgba(5, 9, 12, 0)");
+  grad.addColorStop(0, "rgba(42, 3, 8, 0.58)");
+  grad.addColorStop(0.55, "rgba(16, 1, 3, 0.24)");
+  grad.addColorStop(1, "rgba(7, 1, 2, 0)");
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 }
@@ -74,7 +74,7 @@ export function drawAbyssDepthGrid(
   h: number,
   cellW: number,
   cellH: number,
-  color = "rgba(34, 84, 120, 0.34)",
+  color = "rgba(128, 24, 38, 0.34)",
 ): void {
   if (w <= 0 || h <= 0 || cellW <= 0 || cellH <= 0) return;
 
@@ -89,7 +89,7 @@ export function drawAbyssDepthGrid(
   }
 
   // Crisp crosshair ticks at grid nodes
-  ctx.fillStyle = "rgba(62, 230, 197, 0.22)";
+  ctx.fillStyle = "rgba(255, 53, 71, 0.22)";
   for (let x = cellW; x < w; x += cellW) {
     const px = Math.round(x);
     for (let y = cellH; y < h; y += cellH) {

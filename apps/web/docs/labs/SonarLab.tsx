@@ -153,11 +153,11 @@ function renderSonarScope(
   pingedOnly: boolean,
 ): void {
   clearAbyss(ctx, VIEW_W, VIEW_H);
-  drawAbyssDepthGrid(ctx, VIEW_W, VIEW_H, 44, 40, "rgba(34, 84, 120, 0.28)");
+  drawAbyssDepthGrid(ctx, VIEW_W, VIEW_H, 44, 40, "rgba(128, 24, 38, 0.28)");
 
   // Subtle concentric sonar range rings and cardinal axes
   ctx.save();
-  ctx.strokeStyle = "rgba(62, 230, 197, 0.11)";
+  ctx.strokeStyle = "rgba(255, 53, 71, 0.11)";
   ctx.lineWidth = 1;
   for (const r of RANGE_RADII) {
     ctx.beginPath();
@@ -165,7 +165,7 @@ function renderSonarScope(
     ctx.stroke();
   }
 
-  ctx.strokeStyle = "rgba(34, 84, 120, 0.34)";
+  ctx.strokeStyle = "rgba(128, 24, 38, 0.34)";
   ctx.beginPath();
   ctx.moveTo(CENTER_X, 8);
   ctx.lineTo(CENTER_X, VIEW_H - 8);
@@ -174,7 +174,7 @@ function renderSonarScope(
   ctx.stroke();
 
   // Outer bearing ticks on the 156px ring
-  ctx.strokeStyle = "rgba(62, 230, 197, 0.2)";
+  ctx.strokeStyle = "rgba(255, 53, 71, 0.2)";
   for (let i = 0; i < 24; i += 1) {
     const a = (i / 24) * Math.PI * 2;
     const inner = i % 6 === 0 ? 148 : 152;
@@ -192,14 +192,14 @@ function renderSonarScope(
     const a0 = sweepAngle - (i + 1) * 0.055;
     const a1 = sweepAngle - i * 0.055;
     const fade = (trailSteps - i) / trailSteps;
-    ctx.fillStyle = `rgba(62, 230, 197, ${(0.048 * fade).toFixed(4)})`;
+    ctx.fillStyle = `rgba(255, 53, 71, ${(0.048 * fade).toFixed(4)})`;
     ctx.beginPath();
     ctx.moveTo(CENTER_X, CENTER_Y);
     ctx.arc(CENTER_X, CENTER_Y, sweepRadius, a0, a1);
     ctx.closePath();
     ctx.fill();
   }
-  ctx.strokeStyle = "rgba(62, 230, 197, 0.32)";
+  ctx.strokeStyle = "rgba(255, 53, 71, 0.32)";
   ctx.lineWidth = 1.25;
   ctx.beginPath();
   ctx.moveTo(CENTER_X, CENTER_Y);
@@ -239,7 +239,7 @@ function renderSonarScope(
     } else {
       const blipAlpha = isSelected ? 0.72 : 0.42;
       drawDitherBlob(ctx, entity.x, entity.y, isSelected ? 6 : 4, isSelected ? 5 : 4, ABYSS.deep, blipAlpha, entity.index + 2, 2);
-      ctx.fillStyle = isSelected ? "rgba(90, 178, 232, 0.75)" : "rgba(34, 84, 120, 0.85)";
+      ctx.fillStyle = isSelected ? "rgba(255, 142, 152, 0.75)" : "rgba(128, 24, 38, 0.85)";
       ctx.fillRect(Math.round(entity.x) - 1, Math.round(entity.y) - 1, 2, 2);
     }
   }

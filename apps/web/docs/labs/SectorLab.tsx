@@ -177,9 +177,9 @@ function drawSectorFrame(
 
       ctx.fillStyle = occupied
         ? shockActive
-          ? "rgba(242, 73, 87, 0.34)"
+          ? "rgba(255, 53, 71, 0.34)"
           : "rgba(245, 184, 65, 0.28)"
-        : "rgba(62, 230, 197, 0.22)";
+        : "rgba(255, 53, 71, 0.22)";
       ctx.fillRect(cx0, cy0, CELL_SIZE, 1);
       ctx.fillRect(cx0, cy0 + CELL_SIZE - 1, CELL_SIZE, 1);
       ctx.fillRect(cx0, cy0, 1, CELL_SIZE);
@@ -242,9 +242,9 @@ function drawSectorFrame(
     const glow = ctx.createRadialGradient(e.x, e.y, 0, e.x, e.y, isSelected ? 20 : 15);
     glow.addColorStop(
       0,
-      agitated ? "rgba(242, 73, 87, 0.34)" : "rgba(62, 230, 197, 0.3)",
+      agitated ? "rgba(255, 53, 71, 0.34)" : "rgba(255, 53, 71, 0.3)",
     );
-    glow.addColorStop(1, "rgba(5, 9, 12, 0)");
+    glow.addColorStop(1, "rgba(7, 1, 2, 0)");
     ctx.fillStyle = glow;
     ctx.beginPath();
     ctx.arc(e.x, e.y, isSelected ? 20 : 15, 0, Math.PI * 2);
