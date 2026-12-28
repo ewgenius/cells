@@ -135,28 +135,99 @@ priv fn get_vel2(w: cells.World, eid: cells.EntityId, c_vel: cells.ComponentId) 
 pub struct EntityDemo {
     pub w: cells.World
     pub history: Vec<cells.EntityId>
+    pub roles: Vec<str>
+    pub locked: cells.EntityId
+    pub step: u32
+    pub last_fire_blocked: bool
     pub last_probe: str
+}
+
+priv fn ent_role_for(idx: u32, gen: u32) -> str {
+    if (gen > 1u32) {
+        if (idx == 1u32) { "medic" } else { "scout" }
+    } else {
+        if (idx == 0u32) { "cargo" }
+        else if (idx == 1u32) { "hostile" }
+        else if (idx == 2u32) { "relay" }
+        else { "probe" }
+    }
 }
 
 pub fn EntityDemo.new() -> EntityDemo {
     let w = cells.World.new()
-    let history: Vec<cells.EntityId> = []
     let e0 = w.spawn()
     let e1 = w.spawn()
     let e2 = w.spawn()
-    history.push(e0)
-    history.push(e1)
-    history.push(e2)
+    let history: Vec<cells.EntityId> = [e0, e1, e2]
+    let roles: Vec<str> = ["cargo", "hostile", "relay"]
     let _ = w.despawn(e1) catch { _ => () }
     EntityDemo {
         w: move w,
         history: move history,
-        last_probe: "Spawned 3 entities and despawned slot 1. Click Spawn to recycle it.",
+        roles: move roles,
+        locked: e1,
+        step: 1u32,
+        last_fire_blocked: false,
+        last_probe: "Bay #1 hostile destroyed. Slot #1 returned to the free list.",
     }
 }
 
 pub fn EntityDemo.reset(mut d: EntityDemo) {
     d = EntityDemo.new()
+}
+
+pub fn EntityDemo.run_step(mut d: EntityDemo, target_step: u32) {
+    let w = cells.World.new()
+    let e0 = w.spawn()
+    let e1 = w.spawn()
+    let e2 = w.spawn()
+    let history: Vec<cells.EntityId> = [e0, e1, e2]
+    let roles: Vec<str> = ["cargo", "hostile", "relay"]
+    let locked = e1
+    let last_fire_blocked = false
+    let msg = "Probe locked onto bay #1 hostile (index ${e1.index()}, gen ${e1.gen()})."
+
+    if (target_step >= 1u32) {
+        let _ = w.despawn(e1) catch { _ => () }
+        msg = "Bay #1 hostile destroyed. Slot #1 returned to free list."
+    }
+    if (target_step >= 2u32) {
+        let e3 = w.spawn()
+        history.push(e3)
+        roles.push("medic")
+        msg = "Friendly medic docked in slot #${e3.index()} at gen ${e3.gen()}. Old lock is gen ${locked.gen()}."
+    }
+    if (target_step >= 3u32) {
+        let alive = w.is_alive(locked)
+        last_fire_blocked = !alive
+        if (!alive) {
+            msg = "Blocked: w.is_alive(index ${locked.index()}, gen ${locked.gen()}) = false. Medic in bay #1 is safe."
+        } else {
+            msg = "Hit live target (index ${locked.index()}, gen ${locked.gen()})."
+        }
+    }
+
+    let clamped = if (target_step > 3u32) { 3u32 } else { target_step }
+    d = EntityDemo {
+        w: move w,
+        history: move history,
+        roles: move roles,
+        locked,
+        step: clamped,
+        last_fire_blocked,
+        last_probe: msg,
+    }
+}
+
+pub fn EntityDemo.fire_probe(mut d: EntityDemo) {
+    let alive = d.w.is_alive(d.locked)
+    d.last_fire_blocked = !alive
+    d.step = 3u32
+    if (!alive) {
+        d.last_probe = "Blocked: w.is_alive(index ${d.locked.index()}, gen ${d.locked.gen()}) = false. Probe fizzled safely."
+    } else {
+        d.last_probe = "Hit live target (index ${d.locked.index()}, gen ${d.locked.gen()})."
+    }
 }
 
 pub fn EntityDemo.spawn(mut d: EntityDemo) {
@@ -165,11 +236,17 @@ pub fn EntityDemo.spawn(mut d: EntityDemo) {
         return
     }
     let e = d.w.spawn()
+    let role = ent_role_for(e.index(), e.gen())
     d.history.push(e)
+    d.roles.push(role.clone())
     if (d.history.len() > 16u64) {
         let _ = d.history.remove(0u64) catch { _ => e }
+        let _ = d.roles.remove(0u64) catch { _ => "" }
     }
-    d.last_probe = "Spawned index ${e.index()} with generation ${e.gen()}."
+    if (e.index() == d.locked.index() && e.gen() != d.locked.gen()) {
+        d.step = 2u32
+    }
+    d.last_probe = "Docked $role at index ${e.index()} with generation ${e.gen()}."
 }
 
 pub fn EntityDemo.despawn(mut d: EntityDemo, raw: u64) {
@@ -179,6 +256,9 @@ pub fn EntityDemo.despawn(mut d: EntityDemo, raw: u64) {
         return
     }
     let _ = d.w.despawn(eid) catch { _ => () }
+    if (eid == d.locked) {
+        d.step = 1u32
+    }
     d.last_probe = "Despawned index ${eid.index()} (gen ${eid.gen()}). Slot added to free list."
 }
 
@@ -196,12 +276,25 @@ pub fn EntityDemo.snapshot_json(d: EntityDemo) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"live\":")
     b.push_u64(d.w.live_count())
+    b.push_str(",\"step\":")
+    b.push_u64(d.step.to_u64())
+    b.push_str(",\"locked_raw\":")
+    push_u64_str(mut b, d.locked.raw)
+    b.push_str(",\"locked_index\":")
+    b.push_u64(d.locked.index().to_u64())
+    b.push_str(",\"locked_gen\":")
+    b.push_u64(d.locked.gen().to_u64())
+    b.push_str(",\"locked_alive\":")
+    push_json_bool(mut b, d.w.is_alive(d.locked))
+    b.push_str(",\"last_fire_blocked\":")
+    push_json_bool(mut b, d.last_fire_blocked)
     b.push_str(",\"last_probe\":")
     push_json_str(mut b, d.last_probe)
     b.push_str(",\"handles\":[")
     for i in 0..d.history.len() {
         if (i > 0u64) { b.push_byte(44u8) }
         let e = d.history[i]
+        let role = if (i < d.roles.len()) { d.roles[i] } else { "probe" }
         b.push_str("{\"raw\":")
         push_u64_str(mut b, e.raw)
         b.push_str(",\"hex\":")
@@ -212,6 +305,8 @@ pub fn EntityDemo.snapshot_json(d: EntityDemo) -> str {
         b.push_u64(e.gen().to_u64())
         b.push_str(",\"flags\":")
         b.push_u64(e.flags().to_u64())
+        b.push_str(",\"role\":")
+        push_json_str(mut b, role)
         b.push_str(",\"alive\":")
         push_json_bool(mut b, d.w.is_alive(e))
         b.push_byte(125u8)
@@ -229,9 +324,16 @@ pub struct ArchetypeDemo {
     pub c_pos: cells.ComponentId
     pub c_hp: cells.ComponentId
     pub c_active: cells.ComponentId
-    pub c_selected: cells.ComponentId
+    pub c_overheat: cells.ComponentId
     pub entities: Vec<cells.EntityId>
+    pub labels: Vec<str>
     pub next_x: f32
+    pub next_num: u32
+    pub row_moves: u64
+    pub last_kind: str
+    pub last_moved_raw: u64
+    pub last_from: str
+    pub last_to: str
     pub last_event: str
 }
 
@@ -271,45 +373,58 @@ pub fn ArchetypeDemo.new() -> ArchetypeDemo {
         storage: cells.StorageMode.Tag,
         layout: cells.ColumnKind.Tag,
     }) catch { _ => cells.ComponentId.new(2u32) }
-    let c_selected = w.register_component(cells.ComponentSpec {
-        key: "selected",
+    let c_overheat = w.register_component(cells.ComponentSpec {
+        key: "overheat",
         storage: cells.StorageMode.Sparse,
         layout: cells.ColumnKind.Words,
     }) catch { _ => cells.ComponentId.new(3u32) }
 
     let entities: Vec<cells.EntityId> = []
+    let labels: Vec<str> = []
+
     let e0 = w.spawn()
     let _ = set_pos2(mut w, e0, c_pos, 12.0f32, 8.0f32) catch { _ => () }
     let _ = w.add_tag(e0, c_active) catch { _ => () }
     entities.push(e0)
+    labels.push("probe")
 
     let e1 = w.spawn()
     let _ = set_pos2(mut w, e1, c_pos, 24.0f32, 16.0f32) catch { _ => () }
     let _ = w.set_word(e1, c_hp, 100u64) catch { _ => () }
     let _ = w.add_tag(e1, c_active) catch { _ => () }
-    let _ = w.set_word(e1, c_selected, 1u64) catch { _ => () }
+    let _ = w.set_word(e1, c_overheat, 1u64) catch { _ => () }
     entities.push(e1)
+    labels.push("turret")
 
     let e2 = w.spawn()
     let _ = set_pos2(mut w, e2, c_pos, 36.0f32, 4.0f32) catch { _ => () }
     let _ = w.set_word(e2, c_hp, 80u64) catch { _ => () }
     entities.push(e2)
+    labels.push("beacon")
 
     let e3 = w.spawn()
     let _ = set_pos2(mut w, e3, c_pos, 48.0f32, 20.0f32) catch { _ => () }
     let _ = w.set_word(e3, c_hp, 95u64) catch { _ => () }
     let _ = w.add_tag(e3, c_active) catch { _ => () }
     entities.push(e3)
+    labels.push("drone")
 
     ArchetypeDemo {
         w: move w,
         c_pos,
         c_hp,
         c_active,
-        c_selected,
+        c_overheat,
         entities: move entities,
+        labels: move labels,
         next_x: 60.0f32,
-        last_event: "Select an entity and toggle Table, Tag, or Sparse components.",
+        next_num: 4u32,
+        row_moves: 0u64,
+        last_kind: "idle",
+        last_moved_raw: 0u64,
+        last_from: "",
+        last_to: "",
+        last_event: "Toggle Table or Tag to move a row between trays. Toggle Sparse to keep it still.",
     }
 }
 
@@ -326,19 +441,31 @@ pub fn ArchetypeDemo.spawn(mut d: ArchetypeDemo) {
     let _ = set_pos2(mut d.w, e, d.c_pos, d.next_x, 12.0f32) catch { _ => () }
     let _ = d.w.add_tag(e, d.c_active) catch { _ => () }
     d.next_x = d.next_x + 12.0f32
+    let lbl = "unit_${d.next_num}"
+    d.next_num += 1u32
     d.entities.push(e)
-    d.last_event = "Spawned #${e.index()} in archetype [pos + active]."
+    d.labels.push(lbl.clone())
+    d.last_kind = "spawn"
+    d.last_moved_raw = e.raw
+    d.last_event = "Spawned $lbl (#${e.index()}) in tray [pos + active]."
 }
 
 pub fn ArchetypeDemo.despawn(mut d: ArchetypeDemo, raw: u64) {
     let eid = cells.EntityId.from_raw(raw)
     if (!d.w.is_alive(eid)) { return }
     let _ = d.w.despawn(eid) catch { _ => () }
-    let keep: Vec<cells.EntityId> = []
-    for e in d.entities {
-        if (d.w.is_alive(e)) { keep.push(e) }
+    let keep_e: Vec<cells.EntityId> = []
+    let keep_l: Vec<str> = []
+    for i in 0..d.entities.len() {
+        let e = d.entities[i]
+        if (d.w.is_alive(e)) {
+            keep_e.push(e)
+            keep_l.push(d.labels[i].clone())
+        }
     }
-    d.entities = move keep
+    d.entities = move keep_e
+    d.labels = move keep_l
+    d.last_kind = "despawn"
     d.last_event = "Despawned #${eid.index()} with O(1) swap-remove."
 }
 
@@ -359,7 +486,12 @@ pub fn ArchetypeDemo.toggle_comp(mut d: ArchetypeDemo, raw: u64, comp_idx: u32) 
             let _ = set_pos2(mut d.w, eid, d.c_pos, 10.0f32 + eid.index().to_f32() * 6.0f32, 14.0f32) catch { _ => () }
         }
         let after = arch_sig_key(d.w.has_component(eid, d.c_pos), d.w.has_component(eid, d.c_hp), d.w.has_component(eid, d.c_active))
-        d.last_event = "Row move (Table): #$raw -> [$after] (from [$before])"
+        d.row_moves += 1u64
+        d.last_kind = "table"
+        d.last_moved_raw = eid.raw
+        d.last_from = before.clone()
+        d.last_to = after.clone()
+        d.last_event = "Row move (Table): #${eid.index()} moved [$before] -> [$after]."
     } else if (comp_idx == 1u32) {
         if (d.w.has_component(eid, d.c_hp)) {
             let _ = d.w.remove_component(eid, d.c_hp) catch { _ => false }
@@ -367,6 +499,11 @@ pub fn ArchetypeDemo.toggle_comp(mut d: ArchetypeDemo, raw: u64, comp_idx: u32) 
             let _ = d.w.set_word(eid, d.c_hp, 100u64) catch { _ => () }
         }
         let after = arch_sig_key(d.w.has_component(eid, d.c_pos), d.w.has_component(eid, d.c_hp), d.w.has_component(eid, d.c_active))
+        d.row_moves += 1u64
+        d.last_kind = "table"
+        d.last_moved_raw = eid.raw
+        d.last_from = before.clone()
+        d.last_to = after.clone()
         d.last_event = "Row move (Table): #${eid.index()} moved [$before] -> [$after]."
     } else if (comp_idx == 2u32) {
         if (d.w.has_component(eid, d.c_active)) {
@@ -375,14 +512,23 @@ pub fn ArchetypeDemo.toggle_comp(mut d: ArchetypeDemo, raw: u64, comp_idx: u32) 
             let _ = d.w.add_tag(eid, d.c_active) catch { _ => () }
         }
         let after = arch_sig_key(d.w.has_component(eid, d.c_pos), d.w.has_component(eid, d.c_hp), d.w.has_component(eid, d.c_active))
+        d.row_moves += 1u64
+        d.last_kind = "tag"
+        d.last_moved_raw = eid.raw
+        d.last_from = before.clone()
+        d.last_to = after.clone()
         d.last_event = "Row move (Tag): #${eid.index()} moved [$before] -> [$after]."
     } else {
-        if (d.w.has_component(eid, d.c_selected)) {
-            let _ = d.w.remove_component(eid, d.c_selected) catch { _ => false }
-            d.last_event = "Sparse detach: removed 'selected' from #${eid.index()}. No archetype move."
+        d.last_kind = "sparse"
+        d.last_moved_raw = eid.raw
+        d.last_from = before.clone()
+        d.last_to = before
+        if (d.w.has_component(eid, d.c_overheat)) {
+            let _ = d.w.remove_component(eid, d.c_overheat) catch { _ => false }
+            d.last_event = "Sparse detach: removed overheat from #${eid.index()}. Row moves stayed ${d.row_moves}."
         } else {
-            let _ = d.w.set_word(eid, d.c_selected, 1u64) catch { _ => () }
-            d.last_event = "Sparse attach: added 'selected' to #${eid.index()}. No archetype move."
+            let _ = d.w.set_word(eid, d.c_overheat, 1u64) catch { _ => () }
+            d.last_event = "Sparse attach: added overheat to #${eid.index()}. Row moves stayed ${d.row_moves}."
         }
     }
 }
@@ -391,22 +537,35 @@ pub fn ArchetypeDemo.snapshot_json(d: ArchetypeDemo) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"summary\":")
     b.push_str(d.w.inspect_summary_json())
+    b.push_str(",\"row_moves\":")
+    b.push_u64(d.row_moves)
+    b.push_str(",\"last_kind\":")
+    push_json_str(mut b, d.last_kind)
+    b.push_str(",\"last_moved_raw\":")
+    push_u64_str(mut b, d.last_moved_raw)
+    b.push_str(",\"last_from\":")
+    push_json_str(mut b, d.last_from)
+    b.push_str(",\"last_to\":")
+    push_json_str(mut b, d.last_to)
     b.push_str(",\"last_event\":")
     push_json_str(mut b, d.last_event)
     b.push_str(",\"entities\":[")
     for i in 0..d.entities.len() {
         if (i > 0u64) { b.push_byte(44u8) }
         let e = d.entities[i]
+        let lbl = if (i < d.labels.len()) { d.labels[i] } else { "unit" }
         let hp_has = d.w.has_component(e, d.c_hp)
         let pos_has = d.w.has_component(e, d.c_pos)
         let act_has = d.w.has_component(e, d.c_active)
-        let sel_has = d.w.has_component(e, d.c_selected)
+        let ovh_has = d.w.has_component(e, d.c_overheat)
         let (px, py) = get_pos2(d.w, e, d.c_pos)
         let hp = d.w.try_get_word(e, d.c_hp) ?? 0u64
         b.push_str("{\"raw\":")
         push_u64_str(mut b, e.raw)
         b.push_str(",\"index\":")
         b.push_u64(e.index().to_u64())
+        b.push_str(",\"label\":")
+        push_json_str(mut b, lbl)
         b.push_str(",\"arch_id\":")
         b.push_u64(arch_sig_id(pos_has, hp_has, act_has).to_u64())
         b.push_str(",\"arch_label\":")
@@ -417,8 +576,8 @@ pub fn ArchetypeDemo.snapshot_json(d: ArchetypeDemo) -> str {
         push_json_bool(mut b, hp_has)
         b.push_str(",\"has_active\":")
         push_json_bool(mut b, act_has)
-        b.push_str(",\"has_selected\":")
-        push_json_bool(mut b, sel_has)
+        b.push_str(",\"has_overheat\":")
+        push_json_bool(mut b, ovh_has)
         b.push_str(",\"x\":")
         push_json_f32(mut b, px)
         b.push_str(",\"y\":")
@@ -444,6 +603,7 @@ pub struct QueryDemo {
     pub c_shield: cells.ComponentId
     pub entities: Vec<cells.EntityId>
     pub mutated_since_tick: u64
+    pub last_mutated_raw: u64
 }
 
 pub fn QueryDemo.new() -> QueryDemo {
@@ -506,6 +666,7 @@ pub fn QueryDemo.new() -> QueryDemo {
         c_shield,
         entities: move entities,
         mutated_since_tick: 1u64,
+        last_mutated_raw: 0u64,
     }
 }
 
@@ -567,6 +728,7 @@ pub fn QueryDemo.mutate_entity(mut d: QueryDemo, raw: u64) {
     if (!d.w.is_alive(eid)) { return }
     let _ = d.w.advance_tick()
     d.mutated_since_tick = d.w.tick
+    d.last_mutated_raw = eid.raw
     let (x, y) = get_pos2(d.w, eid, d.c_pos)
     let _ = set_pos2(mut d.w, eid, d.c_pos, clamp_f32(x + 8.0f32, 18.0f32, 382.0f32), y) catch { _ => () }
     if (d.w.has_component(eid, d.c_shield)) {
@@ -600,6 +762,8 @@ pub fn QueryDemo.snapshot_json(
     b.push_u64(d.w.tick)
     b.push_str(",\"since_tick\":")
     b.push_u64(d.mutated_since_tick)
+    b.push_str(",\"last_mutated_raw\":")
+    push_u64_str(mut b, d.last_mutated_raw)
     b.push_str(",\"matched_count\":")
     b.push_u64(matched.len())
     b.push_str(",\"entities\":[")
@@ -654,6 +818,7 @@ pub struct RelationDemo {
     pub prefab: cells.EntityId
     pub instances: Vec<NamedEntity>
     pub next_unit: u32
+    pub cycle_rejected: bool
     pub last_event: str
 }
 
@@ -672,35 +837,35 @@ pub fn RelationDemo.new() -> RelationDemo {
         flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_AUTO_OVERRIDE),
     }) catch { _ => cells.ComponentId.new(1u32) }
 
-    let root = w.spawn()
-    let squad_a = w.spawn()
-    let squad_b = w.spawn()
-    let scout = w.spawn()
-    let medic = w.spawn()
-    let _ = w.link(squad_a, child_of, root) catch { _ => false }
-    let _ = w.link(squad_b, child_of, root) catch { _ => false }
-    let _ = w.link(scout, child_of, squad_a) catch { _ => false }
-    let _ = w.link(medic, child_of, squad_a) catch { _ => false }
+    let core = w.spawn()
+    let wing_l = w.spawn()
+    let wing_r = w.spawn()
+    let thruster = w.spawn()
+    let laser = w.spawn()
+    let _ = w.link(wing_l, child_of, core) catch { _ => false }
+    let _ = w.link(wing_r, child_of, core) catch { _ => false }
+    let _ = w.link(thruster, child_of, wing_l) catch { _ => false }
+    let _ = w.link(laser, child_of, wing_l) catch { _ => false }
 
     let tree: Vec<NamedEntity> = [
-        NamedEntity { id: root, label: "root" },
-        NamedEntity { id: squad_a, label: "squad_a" },
-        NamedEntity { id: squad_b, label: "squad_b" },
-        NamedEntity { id: scout, label: "scout" },
-        NamedEntity { id: medic, label: "medic" },
+        NamedEntity { id: core, label: "core" },
+        NamedEntity { id: wing_l, label: "wing_l" },
+        NamedEntity { id: wing_r, label: "wing_r" },
+        NamedEntity { id: thruster, label: "thruster" },
+        NamedEntity { id: laser, label: "laser" },
     ]
 
     let prefab = w.spawn()
     let _ = w.set_word(prefab, c_hp, 100u64) catch { _ => () }
     let _ = w.set_word(prefab, c_armor, 25u64) catch { _ => () }
 
-    let u0 = w.instantiate_prefab(prefab) catch { _ => w.spawn() }
-    let u1 = w.instantiate_prefab(prefab) catch { _ => w.spawn() }
-    let _ = w.set_word(u1, c_hp, 60u64) catch { _ => () }
+    let d0 = w.instantiate_prefab(prefab) catch { _ => w.spawn() }
+    let d1 = w.instantiate_prefab(prefab) catch { _ => w.spawn() }
+    let _ = w.set_word(d1, c_hp, 60u64) catch { _ => () }
 
     let instances: Vec<NamedEntity> = [
-        NamedEntity { id: u0, label: "unit_0" },
-        NamedEntity { id: u1, label: "unit_1" },
+        NamedEntity { id: d0, label: "drone_0" },
+        NamedEntity { id: d1, label: "drone_1" },
     ]
 
     RelationDemo {
@@ -712,7 +877,8 @@ pub fn RelationDemo.new() -> RelationDemo {
         prefab,
         instances: move instances,
         next_unit: 2u32,
-        last_event: "Select a tree node to add children, reparent, test cycle checks, or cascade-delete.",
+        cycle_rejected: false,
+        last_event: "Select a spacecraft part to add modules, reparent, test cycles, or cascade-delete.",
     }
 }
 
@@ -744,6 +910,7 @@ pub fn RelationDemo.add_child(mut d: RelationDemo, parent_raw: u64) {
     let _ = d.w.link(child, d.child_of, parent) catch { _ => false }
     let label = "node_${d.next_unit}"
     d.next_unit += 1u32
+    d.cycle_rejected = false
     d.tree.push(NamedEntity { id: child, label: label.clone() })
     d.last_event = "Linked $label ChildOf #${parent.index()} (depth ${d.w.hierarchy_depth(child)})."
 }
@@ -755,13 +922,18 @@ pub fn RelationDemo.reparent(mut d: RelationDemo, child_raw: u64, parent_raw: u6
         d.last_event = "Select two different live nodes to reparent."
         return
     }
+    let rejected = false
     let res = try {
         let _ = d.w.link(child, d.child_of, parent)?
         "Reparented #${child.index()} under #${parent.index()} (depth ${d.w.hierarchy_depth(child)})."
     } catch {
-        cells.Error.CycleDetected { .. } => "Rejected: CycleDetected. ChildOf enforces an acyclic tree.",
+        cells.Error.CycleDetected { .. } => {
+            rejected = true
+            "Rejected: CycleDetected. ChildOf enforces an acyclic tree."
+        },
         _ => "Rejected: invalid link.",
     }
+    d.cycle_rejected = rejected
     d.last_event = res
 }
 
@@ -791,6 +963,7 @@ pub fn RelationDemo.try_cycle(mut d: RelationDemo) {
         cells.Error.CycleDetected { .. } => true,
         _ => false,
     }
+    d.cycle_rejected = ok
     if (ok) {
         d.last_event = "Blocked: link(#${root.index()} -> #${deepest.index()}) returned Error.CycleDetected."
     } else {
@@ -805,6 +978,7 @@ pub fn RelationDemo.despawn_cascade(mut d: RelationDemo, raw: u64) {
     let _ = d.w.despawn(target) catch { _ => () }
     prune_tree(mut d)
     let removed = before - d.tree.len()
+    d.cycle_rejected = false
     d.last_event = "Cascade despawned #${target.index()}: removed $removed node(s)."
 }
 
@@ -814,19 +988,22 @@ pub fn RelationDemo.instantiate(mut d: RelationDemo) {
         return
     }
     let inst = d.w.instantiate_prefab(d.prefab) catch { _ => return }
-    let label = "unit_${d.instances.len()}"
+    let label = "drone_${d.instances.len()}"
     d.instances.push(NamedEntity { id: inst, label: label.clone() })
+    d.cycle_rejected = false
     d.last_event = "Instantiated $label IsA prefab (armor copied via AUTO_OVERRIDE)."
 }
 
 pub fn RelationDemo.set_prefab_hp(mut d: RelationDemo, hp: u64) {
     let _ = d.w.set_word(d.prefab, d.c_hp, hp) catch { _ => () }
+    d.cycle_rejected = false
     d.last_event = "Set prefab hp=$hp. Inheriting instances update automatically."
 }
 
 pub fn RelationDemo.override_hp(mut d: RelationDemo, raw: u64, hp: u64) {
     let inst = cells.EntityId.from_raw(raw)
     if (!d.w.is_alive(inst)) { return }
+    d.cycle_rejected = false
     if (hp == 0u64) {
         let _ = d.w.remove_component(inst, d.c_hp) catch { _ => false }
         d.last_event = "Cleared local hp on #${inst.index()}. Now inherits from prefab."
@@ -840,6 +1017,8 @@ pub fn RelationDemo.snapshot_json(d: RelationDemo) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"last_event\":")
     push_json_str(mut b, d.last_event)
+    b.push_str(",\"cycle_rejected\":")
+    push_json_bool(mut b, d.cycle_rejected)
     b.push_str(",\"tree\":[")
     for i in 0..d.tree.len() {
         if (i > 0u64) { b.push_byte(44u8) }
@@ -912,6 +1091,9 @@ pub struct SpatialRollbackDemo {
     pub obs_hh: f32
     pub history_ticks: Vec<u64>
     pub history_hashes: Vec<u64>
+    pub last_shock_x: f32
+    pub last_shock_y: f32
+    pub last_shock_tick: u64
     pub last_event: str
 }
 
@@ -996,7 +1178,10 @@ pub fn SpatialRollbackDemo.new() -> SpatialRollbackDemo fails { cells.Error } {
         obs_hh: 64.0f32,
         history_ticks: [],
         history_hashes: [],
-        last_event: "Drag the observer box to wake/sleep entities, then scrub the rollback ring.",
+        last_shock_x: 0.0f32,
+        last_shock_y: 0.0f32,
+        last_shock_tick: 0u64,
+        last_event: "Drag the scanner box to wake/sleep entities, or trigger a shockwave and rewind.",
     }
     sr_sync_spatial(mut d)
     sr_capture(mut d)
@@ -1059,6 +1244,71 @@ pub fn SpatialRollbackDemo.restore(mut d: SpatialRollbackDemo, tick: u64) {
     let _ = h
 }
 
+pub fn SpatialRollbackDemo.shockwave(mut d: SpatialRollbackDemo, cx: f32, cy: f32) {
+    let safe_cx = clamp_f32(cx, 12.0f32, 408.0f32)
+    let safe_cy = clamp_f32(cy, 12.0f32, 228.0f32)
+    for e in d.entities {
+        if (!d.w.is_alive(e)) { continue }
+        let (x, y) = get_pos2(d.w, e, d.c_pos)
+        let (vx, vy) = get_vel2(d.w, e, d.c_vel)
+        let dx = x - safe_cx
+        let dy = y - safe_cy
+        let dist2 = dx * dx + dy * dy
+        if (dist2 < 1.0f32) {
+            dx = 1.0f32
+            dy = 0.0f32
+            dist2 = 1.0f32
+        }
+        let inv = 1.0f32 / (dist2.to_f64().sqrt()).to_f32()
+        let falloff = clamp_f32(160.0f32 / (dist2.to_f64().sqrt().to_f32() + 24.0f32), 0.35f32, 1.8f32)
+        let nvx = clamp_f32(vx + dx * inv * 95.0f32 * falloff, -180.0f32, 180.0f32)
+        let nvy = clamp_f32(vy + dy * inv * 95.0f32 * falloff, -160.0f32, 160.0f32)
+        let _ = set_pos2(mut d.w, e, d.c_vel, nvx, nvy) catch { _ => () }
+    }
+    d.last_shock_x = safe_cx
+    d.last_shock_y = safe_cy
+    d.last_shock_tick = d.w.tick
+    d.last_event = "Shockwave applied at tick ${d.w.tick}. Rewind the rail to undo it."
+}
+
+pub fn SpatialRollbackDemo.late_input(mut d: SpatialRollbackDemo, ticks_back: u64) {
+    let n = d.history_ticks.len()
+    if (n < 2u64) {
+        d.shockwave(d.obs_x, d.obs_y)
+        d.step(0.032f32)
+        return
+    }
+    let back = if (ticks_back >= n) { n - 1u64 } else { ticks_back }
+    if (back == 0u64) { back = 1u64 }
+    let idx = n - 1u64 - back
+    let target_tick = d.history_ticks[idx]
+    let _ = d.ring.restore(mut d.w, target_tick) catch { _ => () }
+
+    // Truncate branch history after target_tick before re-simulating.
+    let keep_t: Vec<u64> = []
+    let keep_h: Vec<u64> = []
+    for i in 0..(idx + 1u64) {
+        keep_t.push(d.history_ticks[i])
+        keep_h.push(d.history_hashes[i])
+    }
+    d.history_ticks = move keep_t
+    d.history_hashes = move keep_h
+
+    for e in d.entities {
+        if (!d.w.is_alive(e)) { continue }
+        let (x, y) = get_pos2(d.w, e, d.c_pos)
+        let _ = d.grids[0].upsert(e.index(), x, y)
+    }
+    sr_sync_spatial(mut d)
+    d.shockwave(d.obs_x, d.obs_y)
+    for _ in 0..back {
+        d.step(0.032f32)
+    }
+    let h = cells.net.rollback_checksum(d.w) catch { _ => 0u64 }
+    d.last_event = "Rewound to tick $target_tick, injected shockwave, replayed $back tick(s)."
+    let _ = h
+}
+
 pub fn SpatialRollbackDemo.snapshot_json(d: SpatialRollbackDemo) -> str {
     let checksum = cells.net.rollback_checksum(d.w) catch { _ => 0u64 }
     let b = std.bytes.Bytes.new()
@@ -1076,6 +1326,12 @@ pub fn SpatialRollbackDemo.snapshot_json(d: SpatialRollbackDemo) -> str {
     push_json_f32(mut b, d.obs_hw)
     b.push_str(",\"obs_hh\":")
     push_json_f32(mut b, d.obs_hh)
+    b.push_str(",\"last_shock_x\":")
+    push_json_f32(mut b, d.last_shock_x)
+    b.push_str(",\"last_shock_y\":")
+    push_json_f32(mut b, d.last_shock_y)
+    b.push_str(",\"last_shock_tick\":")
+    b.push_u64(d.last_shock_tick)
     b.push_str(",\"last_event\":")
     push_json_str(mut b, d.last_event)
     b.push_str(",\"entities\":[")
@@ -1117,18 +1373,346 @@ pub fn SpatialRollbackDemo.snapshot_json(d: SpatialRollbackDemo) -> str {
 }
 
 // =============================================================================
-// 6. PlasmaScript Live Hot-Reload Demo
+// 6. CommandBuffer Staging & Guarded Flush Demo
+// =============================================================================
+
+priv fn cmd_block_despawn(w: cells.World, h: cells.CmdHeader, payload: [u8]) -> Option<cells.Error> {
+    let _ = w
+    let _ = payload
+    if (h.kind is cells.CmdKind.Despawn) {
+        .Some(cells.Error.ValidationRejected { reason: "despawn blocked by guard" })
+    } else {
+        .None
+    }
+}
+
+pub struct CommandDemo {
+    pub w: cells.World
+    pub c_hp: cells.ComponentId
+    pub c_active: cells.ComponentId
+    pub entities: Vec<NamedEntity>
+    pub cbs: Vec<cells.CommandBuffer>
+    pub pending_ops: Vec<str>
+    pub pending_targets: Vec<u64>
+    pub next_id: u32
+    pub last_rejected: bool
+    pub flush_count: u64
+    pub last_event: str
+}
+
+pub fn CommandDemo.new() -> CommandDemo {
+    let w = cells.World.new()
+    let c_hp = w.register_component(cells.ComponentSpec {
+        key: "hp",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    }) catch { _ => cells.ComponentId.new(0u32) }
+    let c_active = w.register_component(cells.ComponentSpec {
+        key: "active",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    }) catch { _ => cells.ComponentId.new(1u32) }
+
+    let entities: Vec<NamedEntity> = []
+    let hps: [u64; 4] = [100u64, 15u64, 100u64, 20u64]
+    let acts: [bool; 4] = [true, false, true, false]
+    for i in 0..4u64 {
+        let e = w.spawn()
+        let _ = w.set_word(e, c_hp, hps[i]) catch { _ => () }
+        if (acts[i]) {
+            let _ = w.add_tag(e, c_active) catch { _ => () }
+        }
+        entities.push(NamedEntity { id: e, label: "p$i" })
+    }
+
+    let cbs: Vec<cells.CommandBuffer> = [cells.CommandBuffer.new(0u32)]
+    CommandDemo {
+        w: move w,
+        c_hp,
+        c_active,
+        entities: move entities,
+        cbs: move cbs,
+        pending_ops: [],
+        pending_targets: [],
+        next_id: 4u32,
+        last_rejected: false,
+        flush_count: 0u64,
+        last_event: "Queue spawn, despawn, or tag ops into CommandBuffer, then flush.",
+    }
+}
+
+pub fn CommandDemo.reset(mut d: CommandDemo) {
+    d = CommandDemo.new()
+}
+
+pub fn CommandDemo.queue_spawn(mut d: CommandDemo) {
+    if (d.entities.len() + d.pending_ops.len() >= 12u64) {
+        d.last_event = "Staging limit reached. Flush or reset first."
+        return
+    }
+    d.cbs[0].push_spawn()
+    d.pending_ops.push("spawn")
+    d.pending_targets.push(0u64)
+    d.last_rejected = false
+    d.last_event = "Queued push_spawn(). World is unchanged until flush."
+}
+
+pub fn CommandDemo.queue_despawn(mut d: CommandDemo, raw: u64) {
+    let eid = cells.EntityId.from_raw(raw)
+    if (!d.w.is_alive(eid)) { return }
+    d.cbs[0].push_despawn(eid)
+    d.pending_ops.push("despawn #${eid.index()}")
+    d.pending_targets.push(eid.raw)
+    d.last_rejected = false
+    d.last_event = "Queued push_despawn(#${eid.index()}). World is unchanged until flush."
+}
+
+pub fn CommandDemo.queue_tag(mut d: CommandDemo, raw: u64) {
+    let eid = cells.EntityId.from_raw(raw)
+    if (!d.w.is_alive(eid)) { return }
+    d.cbs[0].push_add_tag(eid, d.c_active)
+    d.pending_ops.push("tag active #${eid.index()}")
+    d.pending_targets.push(eid.raw)
+    d.last_rejected = false
+    d.last_event = "Queued push_add_tag(#${eid.index()}, active)."
+}
+
+pub fn CommandDemo.flush(mut d: CommandDemo, guarded: bool) {
+    let op_count = d.pending_ops.len()
+    if (op_count == 0u64) {
+        d.last_event = "CommandBuffer is empty. Queue an operation first."
+        return
+    }
+    let pending = d.cbs.pop() ?? cells.CommandBuffer.new(0u32)
+    d.cbs.push(cells.CommandBuffer.new(0u32))
+
+    let rejected = false
+    let err_msg = ""
+    let spawned: Vec<cells.EntityId> = []
+    if (guarded) {
+        spawned = d.w.flush_commands_guarded(pending, cmd_block_despawn) catch {
+            cells.Error.ValidationRejected { reason } => {
+                rejected = true
+                err_msg = reason
+                []
+            },
+            other => {
+                rejected = true
+                err_msg = std.text.show(other)
+                []
+            },
+        }
+    } else {
+        spawned = d.w.flush_commands(pending) catch {
+            other => {
+                rejected = true
+                err_msg = std.text.show(other)
+                []
+            },
+        }
+    }
+
+    d.pending_ops.clear()
+    d.pending_targets.clear()
+    d.last_rejected = rejected
+    if (rejected) {
+        d.last_event = "ValidationRejected: $err_msg. Whole batch aborted; world untouched."
+        return
+    }
+
+    let keep: Vec<NamedEntity> = []
+    for n in d.entities {
+        if (d.w.is_alive(n.id)) {
+            keep.push(NamedEntity { id: n.id, label: n.label.clone() })
+        }
+    }
+    for se in spawned {
+        let _ = d.w.set_word(se, d.c_hp, 80u64) catch { _ => () }
+        let _ = d.w.add_tag(se, d.c_active) catch { _ => () }
+        keep.push(NamedEntity { id: se, label: "p${d.next_id}" })
+        d.next_id += 1u32
+    }
+    d.entities = move keep
+    d.flush_count += 1u64
+    d.last_event = "Flushed $op_count command(s). Spawned ${spawned.len()}, live=${d.w.live_count()}."
+}
+
+pub fn CommandDemo.snapshot_json(d: CommandDemo) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"live\":")
+    b.push_u64(d.w.live_count())
+    b.push_str(",\"flush_count\":")
+    b.push_u64(d.flush_count)
+    b.push_str(",\"last_rejected\":")
+    push_json_bool(mut b, d.last_rejected)
+    b.push_str(",\"last_event\":")
+    push_json_str(mut b, d.last_event)
+    b.push_str(",\"entities\":[")
+    for i in 0..d.entities.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        let n = d.entities[i]
+        let hp = d.w.try_get_word(n.id, d.c_hp) ?? 0u64
+        let active = d.w.has_component(n.id, d.c_active)
+        b.push_str("{\"raw\":")
+        push_u64_str(mut b, n.id.raw)
+        b.push_str(",\"index\":")
+        b.push_u64(n.id.index().to_u64())
+        b.push_str(",\"label\":")
+        push_json_str(mut b, n.label)
+        b.push_str(",\"hp\":")
+        b.push_u64(hp)
+        b.push_str(",\"active\":")
+        push_json_bool(mut b, active)
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"pending\":[")
+    for i in 0..d.pending_ops.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        b.push_str("{\"op\":")
+        push_json_str(mut b, d.pending_ops[i])
+        b.push_str(",\"target\":")
+        push_u64_str(mut b, d.pending_targets[i])
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    json_bytes_to_str(b)
+}
+
+// =============================================================================
+// 7. Observers & Double-Buffered EventQueue Demo
+// =============================================================================
+
+pub struct ObserverEventDemo {
+    pub w: cells.World
+    pub c_key: cells.ComponentId
+    pub c_unlocked: cells.ComponentId
+    pub hero: cells.EntityId
+    pub door: cells.EntityId
+    pub events: cells.EventQueue<u64>
+    pub write_buf: Vec<u64>
+    pub flush_count: u64
+    pub swap_count: u64
+    pub last_event: str
+}
+
+pub fn ObserverEventDemo.new() -> ObserverEventDemo fails { cells.Error } {
+    let w = cells.World.new()
+    let c_key = w.register_component(cells.ComponentSpec {
+        key: "key",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+    let c_unlocked = w.register_component(cells.ComponentSpec {
+        key: "unlocked",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    })?
+    let _ = w.observe(cells.ObserverSpec {
+        kind: cells.HookKind.OnAdd,
+        component: .Some(c_key),
+        tag: 1u64,
+    })?
+    let hero = w.spawn()
+    let door = w.spawn()
+    ObserverEventDemo {
+        w: move w,
+        c_key,
+        c_unlocked,
+        hero,
+        door,
+        events: cells.EventQueue.with_capacity<u64>(16u64),
+        write_buf: [],
+        flush_count: 0u64,
+        swap_count: 0u64,
+        last_event: "Give the hero a Key to queue OnAdd(key), then flush observers.",
+    }
+}
+
+pub fn ObserverEventDemo.reset(mut d: ObserverEventDemo) {
+    let next = ObserverEventDemo.new() catch { _ => return }
+    d = move next
+}
+
+pub fn ObserverEventDemo.give_key(mut d: ObserverEventDemo) {
+    let _ = d.w.add_tag(d.hero, d.c_key) catch { _ => () }
+    d.last_event = "Added Key tag to hero. Pending observers: ${d.w.pending_observer_count()}."
+}
+
+pub fn ObserverEventDemo.flush_observers(mut d: ObserverEventDemo) {
+    let door_id = d.door
+    let unlocked_c = d.c_unlocked
+    let fired = d.w.flush_observers(|mut _world, trig, mut cb| {
+        if (trig.tag == 1u64) {
+            cb.push_add_tag(door_id, unlocked_c)
+        }
+        .None
+    }) catch { _ => 0u64 }
+    d.flush_count += fired
+    if (fired > 0u64) {
+        d.events.push(1u64)
+        d.write_buf.push(1u64)
+        d.last_event = "Flushed $fired observer(s): airlock door unlocked, queued event door_unlocked."
+    } else {
+        d.last_event = "No pending observers to flush."
+    }
+}
+
+pub fn ObserverEventDemo.push_event(mut d: ObserverEventDemo, code: u64) {
+    let safe_code = if (code >= 1u64 && code <= 3u64) { code } else { 2u64 }
+    d.events.push(safe_code)
+    d.write_buf.push(safe_code)
+    d.last_event = "Pushed event #$safe_code to write buffer (${d.write_buf.len()} pending)."
+}
+
+pub fn ObserverEventDemo.swap_events(mut d: ObserverEventDemo) {
+    d.events.swap()
+    d.write_buf.clear()
+    d.swap_count += 1u64
+    d.last_event = "Swapped EventQueue buffers. ${d.events.len()} event(s) ready in read buffer."
+}
+
+pub fn ObserverEventDemo.snapshot_json(d: ObserverEventDemo) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"hero_has_key\":")
+    push_json_bool(mut b, d.w.has_component(d.hero, d.c_key))
+    b.push_str(",\"door_unlocked\":")
+    push_json_bool(mut b, d.w.has_component(d.door, d.c_unlocked))
+    b.push_str(",\"pending_observers\":")
+    b.push_u64(d.w.pending_observer_count())
+    b.push_str(",\"flush_count\":")
+    b.push_u64(d.flush_count)
+    b.push_str(",\"swap_count\":")
+    b.push_u64(d.swap_count)
+    b.push_str(",\"write_buf\":[")
+    for i in 0..d.write_buf.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        b.push_u64(d.write_buf[i])
+    }
+    b.push_str("],\"read_buf\":[")
+    let r = d.events.read()
+    for i in 0..r.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        b.push_u64(r[i])
+    }
+    b.push_str("],\"last_event\":")
+    push_json_str(mut b, d.last_event)
+    b.push_byte(125u8)
+    json_bytes_to_str(b)
+}
+
+// =============================================================================
+// 8. PlasmaScript Live Hot-Reload Demo
 // =============================================================================
 
 pub const DEFAULT_SCRIPT: str = r#"function onTick(ctx) {
     let x = ctx.get("x")
     let y = ctx.get("y")
-    let dx = x - 210
-    let dy = y - 110
-    let nx = x - dy * ctx.dt * 1.4
-    let ny = y + dx * ctx.dt * 1.4
-    ctx.set("x", nx)
-    ctx.set("y", ny)
+    let bx = ctx.get("bx")
+    let by = ctx.get("by")
+    let dx = x - bx
+    let dy = y - by
+    ctx.set("x", x - dy * ctx.dt * 1.4)
+    ctx.set("y", y + dx * ctx.dt * 1.4)
     let hp = ctx.get("hp")
     if (hp < 100) {
         ctx.set("hp", hp + 1)
@@ -1142,6 +1726,9 @@ pub struct ScriptDemo {
     pub w: cells.World
     pub c_pos: cells.ComponentId
     pub c_hp: cells.ComponentId
+    pub c_beacon: cells.ComponentId
+    pub beacon_x: f32
+    pub beacon_y: f32
     pub entities: Vec<cells.EntityId>
     pub engine: plasmascript.ScriptEngine
     pub script_id: u32
@@ -1164,10 +1751,17 @@ pub fn ScriptDemo.new() -> ScriptDemo fails { cells.Error } {
         storage: cells.StorageMode.Table,
         layout: cells.ColumnKind.Words,
     })?
+    let c_beacon = w.register_component(cells.ComponentSpec {
+        key: "beacon",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 2u32 },
+    })?
 
     let engine = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
     engine.bind_float_lane("x", c_pos, 0u64)
     engine.bind_float_lane("y", c_pos, 1u64)
+    engine.bind_float_lane("bx", c_beacon, 0u64)
+    engine.bind_float_lane("by", c_beacon, 1u64)
     engine.bind_word("hp", c_hp)
     let sid = engine.register_script("demo", DEFAULT_SCRIPT) catch { _ => 0u32 }
 
@@ -1177,6 +1771,7 @@ pub fn ScriptDemo.new() -> ScriptDemo fails { cells.Error } {
     for i in 0..6u64 {
         let e = w.spawn()
         let _ = set_pos2(mut w, e, c_pos, xs[i], ys[i]) catch { _ => () }
+        let _ = set_pos2(mut w, e, c_beacon, 210.0f32, 110.0f32) catch { _ => () }
         let _ = w.set_word(e, c_hp, 45u64 + i * 9u64) catch { _ => () }
         let _ = engine.attach(mut w, e, sid) catch { _ => false }
         entities.push(e)
@@ -1186,14 +1781,25 @@ pub fn ScriptDemo.new() -> ScriptDemo fails { cells.Error } {
         w: move w,
         c_pos,
         c_hp,
+        c_beacon,
+        beacon_x: 210.0f32,
+        beacon_y: 110.0f32,
         entities: move entities,
         engine: move engine,
         script_id: sid,
-        last_status: "Compiled and attached to 6 entities.",
+        last_status: "Compiled and attached to 6 probes.",
         last_error: "",
         last_pulses: [],
         last_stats: plasmascript.ScriptStats.zero(),
         ticks: 0u64,
+    }
+}
+
+pub fn ScriptDemo.set_beacon(mut d: ScriptDemo, bx: f32, by: f32) {
+    d.beacon_x = clamp_f32(bx, 24.0f32, 396.0f32)
+    d.beacon_y = clamp_f32(by, 24.0f32, 196.0f32)
+    for e in d.entities {
+        let _ = set_pos2(mut d.w, e, d.c_beacon, d.beacon_x, d.beacon_y) catch { _ => () }
     }
 }
 
@@ -1248,6 +1854,10 @@ pub fn ScriptDemo.snapshot_json(d: ScriptDemo) -> str {
     push_json_str(mut b, d.last_status)
     b.push_str(",\"error\":")
     push_json_str(mut b, d.last_error)
+    b.push_str(",\"beacon_x\":")
+    push_json_f32(mut b, d.beacon_x)
+    b.push_str(",\"beacon_y\":")
+    push_json_f32(mut b, d.beacon_y)
     b.push_str(",\"invocations\":")
     b.push_u64(d.last_stats.invocations)
     b.push_str(",\"steps\":")
@@ -1285,7 +1895,9 @@ pub struct DocsApp {
     pub ent: EntityDemo
     pub arch: ArchetypeDemo
     pub query: QueryDemo
+    pub cmd: CommandDemo
     pub rel: RelationDemo
+    pub obs: ObserverEventDemo
     pub sr: SpatialRollbackDemo
     pub ps: ScriptDemo
 }
@@ -1295,7 +1907,9 @@ pub fn DocsApp.new() -> DocsApp fails { cells.Error } {
         ent: EntityDemo.new(),
         arch: ArchetypeDemo.new(),
         query: QueryDemo.new(),
+        cmd: CommandDemo.new(),
         rel: RelationDemo.new(),
+        obs: ObserverEventDemo.new()?,
         sr: SpatialRollbackDemo.new()?,
         ps: ScriptDemo.new()?,
     }

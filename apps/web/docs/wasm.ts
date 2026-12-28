@@ -1,4 +1,4 @@
-// Zero-import WebAssembly bridge for /docs.wasm.
+// WebAssembly bridge for /docs.wasm.
 
 export interface EntityHandleSnap {
   raw: string;
@@ -6,11 +6,18 @@ export interface EntityHandleSnap {
   index: number;
   gen: number;
   flags: number;
+  role: string;
   alive: boolean;
 }
 
 export interface EntityDemoSnap {
   live: number;
+  step: number;
+  locked_raw: string;
+  locked_index: number;
+  locked_gen: number;
+  locked_alive: boolean;
+  last_fire_blocked: boolean;
   last_probe: string;
   handles: EntityHandleSnap[];
 }
@@ -25,12 +32,13 @@ export interface ArchetypeSummary {
 export interface ArchetypeEntitySnap {
   raw: string;
   index: number;
+  label: string;
   arch_id: number;
   arch_label: string;
   has_pos: boolean;
   has_hp: boolean;
   has_active: boolean;
-  has_selected: boolean;
+  has_overheat: boolean;
   x: number;
   y: number;
   hp: number;
@@ -38,6 +46,11 @@ export interface ArchetypeEntitySnap {
 
 export interface ArchetypeDemoSnap {
   summary: ArchetypeSummary;
+  row_moves: number;
+  last_kind: string;
+  last_moved_raw: string;
+  last_from: string;
+  last_to: string;
   last_event: string;
   entities: ArchetypeEntitySnap[];
 }
@@ -56,6 +69,7 @@ export interface QueryEntitySnap {
 export interface QueryDemoSnap {
   tick: number;
   since_tick: number;
+  last_mutated_raw: string;
   matched_count: number;
   entities: QueryEntitySnap[];
 }
@@ -79,10 +93,44 @@ export interface PrefabInstanceSnap {
 
 export interface RelationDemoSnap {
   last_event: string;
+  cycle_rejected: boolean;
   tree: TreeNodeSnap[];
   prefab_hp: number;
   prefab_armor: number;
   instances: PrefabInstanceSnap[];
+}
+
+export interface CommandEntitySnap {
+  raw: string;
+  index: number;
+  label: string;
+  hp: number;
+  active: boolean;
+}
+
+export interface CommandPendingSnap {
+  op: string;
+  target: string;
+}
+
+export interface CommandDemoSnap {
+  live: number;
+  flush_count: number;
+  last_rejected: boolean;
+  last_event: string;
+  entities: CommandEntitySnap[];
+  pending: CommandPendingSnap[];
+}
+
+export interface ObserverEventDemoSnap {
+  hero_has_key: boolean;
+  door_unlocked: boolean;
+  pending_observers: number;
+  flush_count: number;
+  swap_count: number;
+  write_buf: number[];
+  read_buf: number[];
+  last_event: string;
 }
 
 export interface SpatialEntitySnap {
@@ -107,6 +155,9 @@ export interface SpatialRollbackSnap {
   obs_y: number;
   obs_hw: number;
   obs_hh: number;
+  last_shock_x: number;
+  last_shock_y: number;
+  last_shock_tick: number;
   last_event: string;
   entities: SpatialEntitySnap[];
   active_count: number;
@@ -124,6 +175,8 @@ export interface ScriptDemoSnap {
   tick: number;
   status: string;
   error: string;
+  beacon_x: number;
+  beacon_y: number;
   invocations: number;
   steps: number;
   pulses: number[];
@@ -148,6 +201,8 @@ interface DocsWasmExports {
   docs_ent_spawn: (h: bigint) => void;
   docs_ent_despawn: (h: bigint, raw: bigint) => void;
   docs_ent_probe: (h: bigint, raw: bigint) => void;
+  docs_ent_fire: (h: bigint) => void;
+  docs_ent_step: (h: bigint, step: number) => void;
   docs_ent_reset: (h: bigint) => void;
   docs_ent_json: (h: bigint, ptr: number, len: number) => number;
 
@@ -171,6 +226,20 @@ interface DocsWasmExports {
     len: number,
   ) => number;
 
+  docs_cmd_queue_spawn: (h: bigint) => void;
+  docs_cmd_queue_despawn: (h: bigint, raw: bigint) => void;
+  docs_cmd_queue_tag: (h: bigint, raw: bigint) => void;
+  docs_cmd_flush: (h: bigint, guarded: number) => void;
+  docs_cmd_reset: (h: bigint) => void;
+  docs_cmd_json: (h: bigint, ptr: number, len: number) => number;
+
+  docs_obs_give_key: (h: bigint) => void;
+  docs_obs_flush: (h: bigint) => void;
+  docs_obs_push: (h: bigint, code: bigint) => void;
+  docs_obs_swap: (h: bigint) => void;
+  docs_obs_reset: (h: bigint) => void;
+  docs_obs_json: (h: bigint, ptr: number, len: number) => number;
+
   docs_rel_add_child: (h: bigint, parentRaw: bigint) => void;
   docs_rel_reparent: (h: bigint, childRaw: bigint, parentRaw: bigint) => void;
   docs_rel_try_cycle: (h: bigint) => void;
@@ -184,10 +253,13 @@ interface DocsWasmExports {
   docs_sr_step: (h: bigint, dt: number) => void;
   docs_sr_observer: (h: bigint, cx: number, cy: number, hw: number, hh: number) => void;
   docs_sr_restore: (h: bigint, tick: bigint) => void;
+  docs_sr_shockwave: (h: bigint, x: number, y: number) => void;
+  docs_sr_late_input: (h: bigint, ticksBack: bigint) => void;
   docs_sr_reset: (h: bigint) => void;
   docs_sr_json: (h: bigint, ptr: number, len: number) => number;
 
   docs_ps_step: (h: bigint, dt: number) => void;
+  docs_ps_beacon: (h: bigint, bx: number, by: number) => void;
   docs_ps_upsert: (h: bigint, ptr: number, len: number) => number;
   docs_ps_reset: (h: bigint) => void;
   docs_ps_json: (h: bigint, ptr: number, len: number) => number;
@@ -300,6 +372,14 @@ export class DocsWasm {
     this.e.docs_ent_probe(this.h, BigInt(raw));
     return this.entSnap();
   }
+  entFire(): EntityDemoSnap {
+    this.e.docs_ent_fire(this.h);
+    return this.entSnap();
+  }
+  entStep(step: number): EntityDemoSnap {
+    this.e.docs_ent_step(this.h, step >>> 0);
+    return this.entSnap();
+  }
   entReset(): EntityDemoSnap {
     this.e.docs_ent_reset(this.h);
     return this.entSnap();
@@ -357,6 +437,56 @@ export class DocsWasm {
     return this.querySnap(f);
   }
 
+  // CommandBuffer lab
+  cmdSnap(): CommandDemoSnap {
+    return this.readJson<CommandDemoSnap>((p, n) => this.e.docs_cmd_json(this.h, p, n));
+  }
+  cmdQueueSpawn(): CommandDemoSnap {
+    this.e.docs_cmd_queue_spawn(this.h);
+    return this.cmdSnap();
+  }
+  cmdQueueDespawn(raw: string): CommandDemoSnap {
+    this.e.docs_cmd_queue_despawn(this.h, BigInt(raw));
+    return this.cmdSnap();
+  }
+  cmdQueueTag(raw: string): CommandDemoSnap {
+    this.e.docs_cmd_queue_tag(this.h, BigInt(raw));
+    return this.cmdSnap();
+  }
+  cmdFlush(guarded: boolean): CommandDemoSnap {
+    this.e.docs_cmd_flush(this.h, guarded ? 1 : 0);
+    return this.cmdSnap();
+  }
+  cmdReset(): CommandDemoSnap {
+    this.e.docs_cmd_reset(this.h);
+    return this.cmdSnap();
+  }
+
+  // Observers & EventQueue lab
+  obsSnap(): ObserverEventDemoSnap {
+    return this.readJson<ObserverEventDemoSnap>((p, n) => this.e.docs_obs_json(this.h, p, n));
+  }
+  obsGiveKey(): ObserverEventDemoSnap {
+    this.e.docs_obs_give_key(this.h);
+    return this.obsSnap();
+  }
+  obsFlush(): ObserverEventDemoSnap {
+    this.e.docs_obs_flush(this.h);
+    return this.obsSnap();
+  }
+  obsPush(code: number): ObserverEventDemoSnap {
+    this.e.docs_obs_push(this.h, BigInt(code));
+    return this.obsSnap();
+  }
+  obsSwap(): ObserverEventDemoSnap {
+    this.e.docs_obs_swap(this.h);
+    return this.obsSnap();
+  }
+  obsReset(): ObserverEventDemoSnap {
+    this.e.docs_obs_reset(this.h);
+    return this.obsSnap();
+  }
+
   // Relation & Prefab lab
   relSnap(): RelationDemoSnap {
     return this.readJson<RelationDemoSnap>((p, n) => this.e.docs_rel_json(this.h, p, n));
@@ -410,6 +540,14 @@ export class DocsWasm {
     this.e.docs_sr_restore(this.h, BigInt(tick));
     return this.srSnap();
   }
+  srShockwave(x: number, y: number): SpatialRollbackSnap {
+    this.e.docs_sr_shockwave(this.h, x, y);
+    return this.srSnap();
+  }
+  srLateInput(ticksBack: number): SpatialRollbackSnap {
+    this.e.docs_sr_late_input(this.h, BigInt(Math.max(1, Math.round(ticksBack))));
+    return this.srSnap();
+  }
   srReset(): SpatialRollbackSnap {
     this.e.docs_sr_reset(this.h);
     return this.srSnap();
@@ -421,6 +559,10 @@ export class DocsWasm {
   }
   psStep(dt: number): ScriptDemoSnap {
     this.e.docs_ps_step(this.h, dt);
+    return this.psSnap();
+  }
+  psBeacon(bx: number, by: number): ScriptDemoSnap {
+    this.e.docs_ps_beacon(this.h, bx, by);
     return this.psSnap();
   }
   psUpsert(src: string): { ok: boolean; snap: ScriptDemoSnap } {

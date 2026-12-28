@@ -53,6 +53,20 @@ pub fn docs_ent_probe(handle: u64, raw: u64) {
     app.ent.probe(raw)
 }
 
+@export("docs_ent_fire")
+pub fn docs_ent_fire(handle: u64) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.ent.fire_probe()
+}
+
+@export("docs_ent_step")
+pub fn docs_ent_step(handle: u64, step: u32) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.ent.run_step(step)
+}
+
 @export("docs_ent_reset")
 pub fn docs_ent_reset(handle: u64) {
     let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
@@ -154,6 +168,94 @@ pub fn docs_query_json(
     copy_str_to_slice(json, mut out)
 }
 
+// ── CommandBuffer Lab ────────────────────────────────────────────────────────
+
+@export("docs_cmd_queue_spawn")
+pub fn docs_cmd_queue_spawn(handle: u64) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.cmd.queue_spawn()
+}
+
+@export("docs_cmd_queue_despawn")
+pub fn docs_cmd_queue_despawn(handle: u64, raw: u64) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.cmd.queue_despawn(raw)
+}
+
+@export("docs_cmd_queue_tag")
+pub fn docs_cmd_queue_tag(handle: u64, raw: u64) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.cmd.queue_tag(raw)
+}
+
+@export("docs_cmd_flush")
+pub fn docs_cmd_flush(handle: u64, guarded: u32) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.cmd.flush(guarded != 0u32)
+}
+
+@export("docs_cmd_reset")
+pub fn docs_cmd_reset(handle: u64) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.cmd.reset()
+}
+
+@export("docs_cmd_json")
+pub fn docs_cmd_json(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    copy_str_to_slice(app.cmd.snapshot_json(), mut out)
+}
+
+// ── Observers & Events Lab ───────────────────────────────────────────────────
+
+@export("docs_obs_give_key")
+pub fn docs_obs_give_key(handle: u64) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.obs.give_key()
+}
+
+@export("docs_obs_flush")
+pub fn docs_obs_flush(handle: u64) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.obs.flush_observers()
+}
+
+@export("docs_obs_push")
+pub fn docs_obs_push(handle: u64, code: u64) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.obs.push_event(code)
+}
+
+@export("docs_obs_swap")
+pub fn docs_obs_swap(handle: u64) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.obs.swap_events()
+}
+
+@export("docs_obs_reset")
+pub fn docs_obs_reset(handle: u64) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.obs.reset()
+}
+
+@export("docs_obs_json")
+pub fn docs_obs_json(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    copy_str_to_slice(app.obs.snapshot_json(), mut out)
+}
+
 // ── Relation & Prefab Lab ────────────────────────────────────────────────────
 
 @export("docs_rel_add_child")
@@ -242,6 +344,20 @@ pub fn docs_sr_restore(handle: u64, tick: u64) {
     app.sr.restore(tick)
 }
 
+@export("docs_sr_shockwave")
+pub fn docs_sr_shockwave(handle: u64, x: f32, y: f32) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.sr.shockwave(x, y)
+}
+
+@export("docs_sr_late_input")
+pub fn docs_sr_late_input(handle: u64, ticks_back: u64) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.sr.late_input(ticks_back)
+}
+
 @export("docs_sr_reset")
 pub fn docs_sr_reset(handle: u64) {
     let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
@@ -263,6 +379,13 @@ pub fn docs_ps_step(handle: u64, dt: f32) {
     let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
     defer { std.hot.box_put<DocsApp>(handle, move app) }
     app.ps.step(dt)
+}
+
+@export("docs_ps_beacon")
+pub fn docs_ps_beacon(handle: u64, bx: f32, by: f32) {
+    let .Some(app) = std.hot.try_box_take<DocsApp>(handle) else { return }
+    defer { std.hot.box_put<DocsApp>(handle, move app) }
+    app.ps.set_beacon(bx, by)
 }
 
 @export("docs_ps_upsert")

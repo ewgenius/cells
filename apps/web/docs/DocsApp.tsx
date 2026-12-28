@@ -3,7 +3,9 @@ import { CodeBlock } from "./CodeBlock.tsx";
 import { EntityLab } from "./labs/EntityLab.tsx";
 import { ArchetypeLab } from "./labs/ArchetypeLab.tsx";
 import { QueryLab } from "./labs/QueryLab.tsx";
+import { CommandLab } from "./labs/CommandLab.tsx";
 import { RelationLab } from "./labs/RelationLab.tsx";
+import { ObserverEventLab } from "./labs/ObserverEventLab.tsx";
 import { SpatialRollbackLab } from "./labs/SpatialRollbackLab.tsx";
 import { PlasmaScriptLab } from "./labs/PlasmaScriptLab.tsx";
 
@@ -11,7 +13,7 @@ const TOC = [
   { id: "overview", label: "Overview" },
   { id: "install", label: "Install" },
   { id: "entities", label: "Entities" },
-  { id: "archetypes", label: "Components & Archetypes" },
+  { id: "archetypes", label: "Archetypes" },
   { id: "queries", label: "Queries & Ticks" },
   { id: "commands", label: "CommandBuffer" },
   { id: "relations", label: "Relations & Prefabs" },
@@ -101,7 +103,7 @@ export function DocsApp() {
             <h1>Cells ECS Documentation</h1>
             <p className="doc-lead">
               Cells is a modular Entity Component System framework written in Blood.
-              Every interactive lab on this page runs a real <code>cells.World</code> compiled to WebAssembly.
+              Every interactive lab below runs a real <code>cells.World</code> compiled to WebAssembly.
             </p>
 
             <h2>Packages</h2>
@@ -155,22 +157,9 @@ blood check && blood test --release && blood lint`}
             <h2>Entities (<code>EntityId</code>)</h2>
             <p>
               An entity is a 64-bit generational handle. It holds no data.
-              It identifies one row across component storage.
+              When you despawn an entity, its index returns to a free list and its generation increases.
+              Old handles fail <code>w.is_alive(id)</code> instead of hitting a recycled slot.
             </p>
-            <p>
-              When you despawn an entity, its index returns to a free list and its generation increments (skipping <code>0</code>, the null sentinel).
-              Any old handle fails <code>w.is_alive(id)</code> instead of referencing a recycled slot.
-            </p>
-            <CodeBlock
-              lang="blood"
-              code={`let w = cells.World.new()
-let e0 = w.spawn()
-let e1 = w.spawn()
-w.despawn(e0)?
-let recycled = w.spawn() // same index as e0, higher generation
-assert !w.is_alive(e0)
-assert w.is_alive(recycled)`}
-            />
             {wasm ? <EntityLab wasm={wasm} /> : renderLabFallback()}
           </section>
 
@@ -178,8 +167,8 @@ assert w.is_alive(recycled)`}
             <h2>Components &amp; Archetypes</h2>
             <p>
               Register each component once with a <code>StorageMode</code> and <code>ColumnKind</code>.
-              <code>Table</code> and <code>Tag</code> components group entities into contiguous archetype tables with 64-row metadata blocks.
-              <code>Sparse</code> components attach and detach without moving rows.
+              <code>Table</code> and <code>Tag</code> components pack entities into contiguous archetype trays.
+              <code>Sparse</code> components attach on a side index without moving rows.
             </p>
             <div className="table-wrap">
               <table>
@@ -187,7 +176,7 @@ assert w.is_alive(recycled)`}
                   <tr>
                     <th>StorageMode</th>
                     <th>Memory Layout</th>
-                    <th>Archetype Move</th>
+                    <th>Row Move</th>
                     <th>Best For</th>
                   </tr>
                 </thead>
@@ -208,50 +197,19 @@ assert w.is_alive(recycled)`}
                     <td><code>Sparse</code></td>
                     <td>Paged sparse-set lookup</td>
                     <td>No</td>
-                    <td>Rare or frequently toggled state</td>
+                    <td>Rare or toggled state</td>
                   </tr>
                 </tbody>
               </table>
             </div>
-            <CodeBlock
-              lang="blood"
-              code={`let c_pos = w.register_component(cells.ComponentSpec {
-    key: "pos",
-    storage: cells.StorageMode.Table,
-    layout: cells.ColumnKind.Floats { lanes: 2u32 },
-})?
-let c_active = w.register_component(cells.ComponentSpec {
-    key: "active",
-    storage: cells.StorageMode.Tag,
-    layout: cells.ColumnKind.Tag,
-})?`}
-            />
             {wasm ? <ArchetypeLab wasm={wasm} /> : renderLabFallback()}
           </section>
 
           <section id="queries" className="doc-sec">
             <h2>Cached Queries &amp; Change Ticks</h2>
             <p>
-              A <code>QueryFilter</code> matches entities by component presence (<code>with_comps</code>, <code>without_comps</code>, <code>any_of</code>), relations, enabled state, and change ticks (<code>changed_since</code>, <code>added_since</code>).
-              Call <code>w.advance_tick()</code> once per simulation step to advance change tracking.
-            </p>
-            <CodeBlock
-              lang="blood"
-              code={`let q = w.register_query(cells.QueryFilter {
-    with_comps: [c_score, c_active],
-    without_comps: [c_dead],
-})?
-
-w.for_each_block_words_mut(q, c_score) { count, mut scores =>
-    for i in 0..count {
-        scores[i] += 1u64
-    }
-}?
-let _ = w.advance_tick()`}
-            />
-            <p>
-              Block iterators operate on archetype-level (<code>Table</code> and <code>Tag</code>) matches and stamp block change metadata.
-              Use <code>query_for_each_entity</code> or <code>query_count</code> when filtering by <code>Sparse</code> components, relations, or <code>changed_since</code>.
+              A <code>QueryFilter</code> matches entities by component presence, relations, enabled state, and change ticks.
+              Call <code>w.advance_tick()</code> once per step to drive <code>changed_since</code> and <code>added_since</code>.
             </p>
             {wasm ? <QueryLab wasm={wasm} /> : renderLabFallback()}
           </section>
@@ -259,67 +217,38 @@ let _ = w.advance_tick()`}
           <section id="commands" className="doc-sec">
             <h2>Deferred Commands (<code>CommandBuffer</code>)</h2>
             <p>
-              Record structural edits (spawn, despawn, add/remove component, link/unlink) into a <code>CommandBuffer</code> during iteration or across parallel workers.
-              <code>merge_command_buffers</code> sorts buffers by <code>worker_id</code>, and <code>w.flush_commands(cb)</code> validates the batch before applying mutations.
+              Queue structural edits into a <code>CommandBuffer</code> during iteration or across parallel workers.
+              <code>w.flush_commands</code> applies the batch at a sync point.
+              <code>w.flush_commands_guarded</code> validates every command first and rejects bad batches cleanly.
             </p>
-            <CodeBlock
-              lang="blood"
-              code={`let cb = cells.CommandBuffer.new(0u32)
-cb.push_despawn(expired)
-cb.push_add_tag(target, c_active)
-let spawned = w.flush_commands(cb)?`}
-            />
+            {wasm ? <CommandLab wasm={wasm} /> : renderLabFallback()}
           </section>
 
           <section id="relations" className="doc-sec">
             <h2>Relations, Hierarchies &amp; Prefabs</h2>
             <p>
-              Relations are directed edges <code>(src, rel, dst)</code> stored without fragmenting archetypes.
-              <code>REL_CHILD_OF</code> maintains an exclusive, acyclic tree with cascade delete.
-              <code>REL_IS_A</code> resolves inherited prefab components and copies fields marked <code>COMP_FLAG_AUTO_OVERRIDE</code>.
+              Relations are directed edges <code>(src, rel, dst)</code> that do not fragment archetypes.
+              <code>REL_CHILD_OF</code> enforces an exclusive, acyclic tree with cascade delete.
+              <code>REL_IS_A</code> resolves inherited prefab components and copies fields flagged <code>COMP_FLAG_AUTO_OVERRIDE</code>.
             </p>
-            <CodeBlock
-              lang="blood"
-              code={`let child_of = cells.RelationId.new(cells.REL_CHILD_OF)
-let _ = w.link(child, child_of, root)?
-
-let inst = w.instantiate_prefab(prefab)?
-let hp = w.get_word_resolved(inst, c_hp)?`}
-            />
             {wasm ? <RelationLab wasm={wasm} /> : renderLabFallback()}
           </section>
 
           <section id="events" className="doc-sec">
             <h2>Observers &amp; Events</h2>
             <p>
-              Use observers (<code>w.observe(spec)</code>) to react to component add, change, remove, enable, or disable transitions wave-by-wave via <code>w.flush_observers(handler)</code>.
-              Use double-buffered <code>EventQueue&lt;E&gt;</code> for frame-scoped messages between systems (<code>push</code>, <code>swap</code>, <code>read</code>).
+              Observers (<code>w.observe</code>) react to component lifecycle transitions wave-by-wave via <code>w.flush_observers</code>.
+              Double-buffered <code>EventQueue&lt;E&gt;</code> passes frame-scoped messages cleanly between systems.
             </p>
-            <CodeBlock
-              lang="text"
-              label="Double-buffered queue"
-              code={`Frame N:   systems -> push() -> [ write buf ]    [ read buf ] -> read()
-                                      |                ^
-                                      +--- swap() -----+`}
-            />
+            {wasm ? <ObserverEventLab wasm={wasm} /> : renderLabFallback()}
           </section>
 
           <section id="spatial-net" className="doc-sec">
             <h2>Spatial Hash Grid &amp; Rollback</h2>
             <p>
-              <code>cells.spatial</code> provides 2D and 3D spatial hash grids, Morton ordering, and Roaring area-of-interest diffs.
-              <code>cells.net</code> captures only components flagged <code>COMP_FLAG_ROLLBACK</code> into a fixed-size <code>RollbackRing</code> and computes deterministic FNV-1a checksums.
+              <code>cells.spatial</code> provides 2D and 3D spatial hash grids, Morton ordering, and area-of-interest diffs.
+              <code>cells.net</code> captures components flagged <code>COMP_FLAG_ROLLBACK</code> into a fixed-size <code>RollbackRing</code> with FNV-1a checksums.
             </p>
-            <CodeBlock
-              lang="blood"
-              code={`let grid = cells.spatial.Grid2D.new(60.0f32)?
-let vis = grid.query_aabb(min_x, min_y, max_x, max_y)
-
-let ring = cells.net.RollbackRing.new(32u64)?
-ring.capture(w)?
-// ... advance ticks ...
-ring.restore(mut w, saved_tick)?`}
-            />
             {wasm ? <SpatialRollbackLab wasm={wasm} /> : renderLabFallback()}
           </section>
 
@@ -327,19 +256,9 @@ ring.restore(mut w, saved_tick)?`}
             <h2>PlasmaScript</h2>
             <p>
               <code>plasmascript</code> is a small JavaScript subset running on a deterministic bytecode VM written in Blood.
-              All per-entity script state lives in three <code>Sparse</code> ECS components (<code>plasmascript.ref</code>, <code>plasmascript.vars</code>, <code>plasmascript.fiber</code>), so rollback snapshots restore running scripts automatically.
+              Script state lives in three <code>Sparse</code> ECS components, so rollback snapshots restore running scripts automatically.
+              If a live edit fails to compile, the previous bytecode keeps running.
             </p>
-            <p>
-              Live edits compile through <code>upsert_script</code>. If a script fails to compile, the previous bytecode stays active.
-            </p>
-            <CodeBlock
-              lang="blood"
-              code={`let engine = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
-engine.bind_float_lane("x", c_pos, 0u64)
-engine.bind_word("hp", c_hp)
-let sid = engine.register_script("demo", script_src)?
-let _ = engine.attach(mut w, entity, sid)?`}
-            />
             {wasm ? <PlasmaScriptLab wasm={wasm} /> : renderLabFallback()}
           </section>
 
