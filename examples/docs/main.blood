@@ -1,0 +1,15 @@
+namespace examples.docs
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let app = DocsApp.new() catch {
+        err => {
+            std.sys.Stdio.eprintln("docs init failed: ${std.text.show(err)}\n")
+            return
+        },
+    }
+    app.query.step(0.016f32)
+    app.sr.step(0.016f32)
+    app.ps.step(0.016f32)
+    let msg = "docs wasm labs ready: ent=${app.ent.w.live_count()} arch=${app.arch.w.archetype_count()} query=${app.query.entities.len()} rel=${app.rel.tree.len()} sr=${app.sr.entities.len()} ps=${app.ps.entities.len()}"
+    std.sys.Stdio.write_out("$msg\n")?
+}

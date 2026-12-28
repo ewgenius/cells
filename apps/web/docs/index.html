@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Cells Docs | Entity Component System written in Blood</title>
+  <meta name="description" content="Interactive guide to the Cells ECS framework written in Blood, with live WebAssembly examples.">
+  <meta name="theme-color" content="#030001">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Cells">
+  <meta property="og:title" content="Cells Docs | Entity Component System written in Blood">
+  <meta property="og:description" content="Interactive guide to the Cells ECS framework written in Blood, with live WebAssembly examples.">
+  <meta property="og:image" content="/og.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Cells ECS framework arterial blood-flow simulation">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Cells Docs | Entity Component System written in Blood">
+  <meta name="twitter:description" content="Interactive guide to the Cells ECS framework written in Blood, with live WebAssembly examples.">
+  <meta name="twitter:image" content="/og.png">
+  <meta name="twitter:image:alt" content="Cells ECS framework arterial blood-flow simulation">
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <link rel="preload" href="/fonts/OpenMonoKinky-Regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/OpenMonoKinky-Medium.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/OpenMonoKinky-Bold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/fonts/fonts.css">
+  <script>
+    (function () {
+      var d = document.documentElement;
+      d.classList.add('fonts-loading');
+      var done = false;
+      function reveal() {
+        if (done) return;
+        done = true;
+        requestAnimationFrame(function () {
+          d.classList.add('fonts-revealing');
+          d.classList.remove('fonts-loading');
+          setTimeout(function () {
+            d.classList.remove('fonts-revealing');
+            d.classList.add('fonts-ready');
+          }, 720);
+        });
+      }
+      var timer = setTimeout(reveal, 1500);
+      if (document.fonts && document.fonts.load) {
+        Promise.all([
+          document.fonts.load('400 1em OpenMono'),
+          document.fonts.load('500 1em OpenMono'),
+          document.fonts.load('700 1em OpenMono'),
+          document.fonts.ready
+        ]).then(function () { clearTimeout(timer); reveal(); }, function () { clearTimeout(timer); reveal(); });
+      } else {
+        clearTimeout(timer);
+        reveal();
+      }
+    })();
+  </script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="./main.tsx"></script>
+</body>
+</html>

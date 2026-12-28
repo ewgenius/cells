@@ -15,6 +15,8 @@ export default defineConfig({
 			notFoundHandling: "single-page-application",
 			runWorkerFirst: [
 				"/",
+				"/docs",
+				"/docs/",
 				"/health",
 				"/bloodstream",
 				"/bloodstream/",

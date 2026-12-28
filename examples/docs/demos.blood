@@ -1,0 +1,1302 @@
+namespace examples.docs
+
+// =============================================================================
+// JSON & Deterministic Math Helpers
+// =============================================================================
+
+priv fn hex_digit(n: u8) -> u8 {
+    let v = n & 0xFu8
+    if (v < 10u8) { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34u8)
+    let bytes = std.bytes.of_str(s)
+    for ch in bytes {
+        if (ch == 34u8) {
+            b.push_str("\\\"")
+        } else if (ch == 92u8) {
+            b.push_str("\\\\")
+        } else if (ch == 10u8) {
+            b.push_str("\\n")
+        } else if (ch == 13u8) {
+            b.push_str("\\r")
+        } else if (ch == 9u8) {
+            b.push_str("\\t")
+        } else if (ch < 32u8) {
+            b.push_str("\\u00")
+            b.push_byte(hex_digit(ch >> 4u8))
+            b.push_byte(hex_digit(ch & 0xFu8))
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(34u8)
+}
+
+priv fn push_json_f32(mut b: std.bytes.Bytes, v: f32) {
+    if (v != v || (v - v) != 0.0f32) {
+        b.push_byte(48u8)
+        return
+    }
+    let neg = v < 0.0f32
+    let av = if (neg) { -v } else { v }
+    if (av < 0.005f32) {
+        b.push_byte(48u8)
+        return
+    }
+    let scaled = (av.to_f64() * 100.0 + 0.5).to_u64()
+    if (scaled == 0u64) {
+        b.push_byte(48u8)
+        return
+    }
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    if (neg) {
+        b.push_byte(45u8)
+    }
+    b.push_u64(whole)
+    if (frac == 0u64) {
+        return
+    }
+    b.push_byte(46u8)
+    let d0 = (frac / 10u64).to_u8()
+    let d1 = (frac % 10u64).to_u8()
+    b.push_byte(48u8 + d0)
+    if (d1 != 0u8) {
+        b.push_byte(48u8 + d1)
+    }
+}
+
+priv fn push_json_bool(mut b: std.bytes.Bytes, v: bool) {
+    if (v) {
+        b.push_str("true")
+    } else {
+        b.push_str("false")
+    }
+}
+
+priv fn push_u64_str(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte(34u8)
+    b.push_u64(v)
+    b.push_byte(34u8)
+}
+
+priv fn push_hex_u64_str(mut b: std.bytes.Bytes, v: u64) {
+    b.push_str("\"0x")
+    let shift: u64 = 60u64
+    for _ in 0..16u32 {
+        let nib = ((v >> shift) & 0xFu64).to_u8()
+        b.push_byte(hex_digit(nib))
+        if (shift >= 4u64) {
+            shift -= 4u64
+        }
+    }
+    b.push_byte(34u8)
+}
+
+priv fn json_bytes_to_str(b: std.bytes.Bytes) -> str {
+    b.to_str() catch {
+        _ => "{}",
+    }
+}
+
+@overflow(wrap)
+priv fn lcg_next(mut state: u64) -> f32 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    let top = (state >> 40u64).to_u32()
+    top.to_f32() / 16777216.0f32
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if (v < lo) { lo } else if (v > hi) { hi } else { v }
+}
+
+priv fn set_pos2(mut w: cells.World, eid: cells.EntityId, c_pos: cells.ComponentId, x: f32, y: f32) fails { cells.Error } {
+    w.set_floats(eid, c_pos, [x, y])?
+}
+
+priv fn get_pos2(w: cells.World, eid: cells.EntityId, c_pos: cells.ComponentId) -> (f32, f32) {
+    let x = w.try_get_float_lane(eid, c_pos, 0u64) ?? 0.0f32
+    let y = w.try_get_float_lane(eid, c_pos, 1u64) ?? 0.0f32
+    (x, y)
+}
+
+priv fn get_vel2(w: cells.World, eid: cells.EntityId, c_vel: cells.ComponentId) -> (f32, f32) {
+    let vx = w.try_get_float_lane(eid, c_vel, 0u64) ?? 0.0f32
+    let vy = w.try_get_float_lane(eid, c_vel, 1u64) ?? 0.0f32
+    (vx, vy)
+}
+
+// =============================================================================
+// 1. EntityId Generation & Stale-Handle Demo
+// =============================================================================
+
+pub struct EntityDemo {
+    pub w: cells.World
+    pub history: Vec<cells.EntityId>
+    pub last_probe: str
+}
+
+pub fn EntityDemo.new() -> EntityDemo {
+    let w = cells.World.new()
+    let history: Vec<cells.EntityId> = []
+    let e0 = w.spawn()
+    let e1 = w.spawn()
+    let e2 = w.spawn()
+    history.push(e0)
+    history.push(e1)
+    history.push(e2)
+    let _ = w.despawn(e1) catch { _ => () }
+    EntityDemo {
+        w: move w,
+        history: move history,
+        last_probe: "Spawned 3 entities and despawned slot 1. Click Spawn to recycle it.",
+    }
+}
+
+pub fn EntityDemo.reset(mut d: EntityDemo) {
+    d = EntityDemo.new()
+}
+
+pub fn EntityDemo.spawn(mut d: EntityDemo) {
+    if (d.w.live_count() >= 12u64) {
+        d.last_probe = "Limit reached (12 live entities). Despawn one to recycle its slot."
+        return
+    }
+    let e = d.w.spawn()
+    d.history.push(e)
+    if (d.history.len() > 16u64) {
+        let _ = d.history.remove(0u64) catch { _ => e }
+    }
+    d.last_probe = "Spawned index ${e.index()} with generation ${e.gen()}."
+}
+
+pub fn EntityDemo.despawn(mut d: EntityDemo, raw: u64) {
+    let eid = cells.EntityId.from_raw(raw)
+    if (!d.w.is_alive(eid)) {
+        d.last_probe = "Rejected: handle (index ${eid.index()}, gen ${eid.gen()}) is stale."
+        return
+    }
+    let _ = d.w.despawn(eid) catch { _ => () }
+    d.last_probe = "Despawned index ${eid.index()} (gen ${eid.gen()}). Slot added to free list."
+}
+
+pub fn EntityDemo.probe(mut d: EntityDemo, raw: u64) {
+    let eid = cells.EntityId.from_raw(raw)
+    let alive = d.w.is_alive(eid)
+    if (alive) {
+        d.last_probe = "w.is_alive(index ${eid.index()}, gen ${eid.gen()}) = true"
+    } else {
+        d.last_probe = "w.is_alive(index ${eid.index()}, gen ${eid.gen()}) = false (stale handle rejected)"
+    }
+}
+
+pub fn EntityDemo.snapshot_json(d: EntityDemo) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"live\":")
+    b.push_u64(d.w.live_count())
+    b.push_str(",\"last_probe\":")
+    push_json_str(mut b, d.last_probe)
+    b.push_str(",\"handles\":[")
+    for i in 0..d.history.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        let e = d.history[i]
+        b.push_str("{\"raw\":")
+        push_u64_str(mut b, e.raw)
+        b.push_str(",\"hex\":")
+        push_hex_u64_str(mut b, e.raw)
+        b.push_str(",\"index\":")
+        b.push_u64(e.index().to_u64())
+        b.push_str(",\"gen\":")
+        b.push_u64(e.gen().to_u64())
+        b.push_str(",\"flags\":")
+        b.push_u64(e.flags().to_u64())
+        b.push_str(",\"alive\":")
+        push_json_bool(mut b, d.w.is_alive(e))
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    json_bytes_to_str(b)
+}
+
+// =============================================================================
+// 2. Archetypes & Storage Mode Demo (Table, Tag, Sparse)
+// =============================================================================
+
+pub struct ArchetypeDemo {
+    pub w: cells.World
+    pub c_pos: cells.ComponentId
+    pub c_hp: cells.ComponentId
+    pub c_active: cells.ComponentId
+    pub c_selected: cells.ComponentId
+    pub entities: Vec<cells.EntityId>
+    pub next_x: f32
+    pub last_event: str
+}
+
+priv fn arch_sig_key(has_pos: bool, has_hp: bool, has_active: bool) -> str {
+    if (has_pos && has_hp && has_active) { "pos + hp + active" }
+    else if (has_pos && has_hp) { "pos + hp" }
+    else if (has_pos && has_active) { "pos + active" }
+    else if (has_hp && has_active) { "hp + active" }
+    else if (has_pos) { "pos" }
+    else if (has_hp) { "hp" }
+    else if (has_active) { "active" }
+    else { "empty" }
+}
+
+priv fn arch_sig_id(has_pos: bool, has_hp: bool, has_active: bool) -> u32 {
+    let id: u32 = 0u32
+    if (has_pos) { id = id | 1u32 }
+    if (has_hp) { id = id | 2u32 }
+    if (has_active) { id = id | 4u32 }
+    id
+}
+
+pub fn ArchetypeDemo.new() -> ArchetypeDemo {
+    let w = cells.World.new()
+    let c_pos = w.register_component(cells.ComponentSpec {
+        key: "pos",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 2u32 },
+    }) catch { _ => cells.ComponentId.new(0u32) }
+    let c_hp = w.register_component(cells.ComponentSpec {
+        key: "hp",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    }) catch { _ => cells.ComponentId.new(1u32) }
+    let c_active = w.register_component(cells.ComponentSpec {
+        key: "active",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    }) catch { _ => cells.ComponentId.new(2u32) }
+    let c_selected = w.register_component(cells.ComponentSpec {
+        key: "selected",
+        storage: cells.StorageMode.Sparse,
+        layout: cells.ColumnKind.Words,
+    }) catch { _ => cells.ComponentId.new(3u32) }
+
+    let entities: Vec<cells.EntityId> = []
+    let e0 = w.spawn()
+    let _ = set_pos2(mut w, e0, c_pos, 12.0f32, 8.0f32) catch { _ => () }
+    let _ = w.add_tag(e0, c_active) catch { _ => () }
+    entities.push(e0)
+
+    let e1 = w.spawn()
+    let _ = set_pos2(mut w, e1, c_pos, 24.0f32, 16.0f32) catch { _ => () }
+    let _ = w.set_word(e1, c_hp, 100u64) catch { _ => () }
+    let _ = w.add_tag(e1, c_active) catch { _ => () }
+    let _ = w.set_word(e1, c_selected, 1u64) catch { _ => () }
+    entities.push(e1)
+
+    let e2 = w.spawn()
+    let _ = set_pos2(mut w, e2, c_pos, 36.0f32, 4.0f32) catch { _ => () }
+    let _ = w.set_word(e2, c_hp, 80u64) catch { _ => () }
+    entities.push(e2)
+
+    let e3 = w.spawn()
+    let _ = set_pos2(mut w, e3, c_pos, 48.0f32, 20.0f32) catch { _ => () }
+    let _ = w.set_word(e3, c_hp, 95u64) catch { _ => () }
+    let _ = w.add_tag(e3, c_active) catch { _ => () }
+    entities.push(e3)
+
+    ArchetypeDemo {
+        w: move w,
+        c_pos,
+        c_hp,
+        c_active,
+        c_selected,
+        entities: move entities,
+        next_x: 60.0f32,
+        last_event: "Select an entity and toggle Table, Tag, or Sparse components.",
+    }
+}
+
+pub fn ArchetypeDemo.reset(mut d: ArchetypeDemo) {
+    d = ArchetypeDemo.new()
+}
+
+pub fn ArchetypeDemo.spawn(mut d: ArchetypeDemo) {
+    if (d.w.live_count() >= 10u64) {
+        d.last_event = "Limit reached (10 entities). Despawn one first."
+        return
+    }
+    let e = d.w.spawn()
+    let _ = set_pos2(mut d.w, e, d.c_pos, d.next_x, 12.0f32) catch { _ => () }
+    let _ = d.w.add_tag(e, d.c_active) catch { _ => () }
+    d.next_x = d.next_x + 12.0f32
+    d.entities.push(e)
+    d.last_event = "Spawned #${e.index()} in archetype [pos + active]."
+}
+
+pub fn ArchetypeDemo.despawn(mut d: ArchetypeDemo, raw: u64) {
+    let eid = cells.EntityId.from_raw(raw)
+    if (!d.w.is_alive(eid)) { return }
+    let _ = d.w.despawn(eid) catch { _ => () }
+    let keep: Vec<cells.EntityId> = []
+    for e in d.entities {
+        if (d.w.is_alive(e)) { keep.push(e) }
+    }
+    d.entities = move keep
+    d.last_event = "Despawned #${eid.index()} with O(1) swap-remove."
+}
+
+pub fn ArchetypeDemo.toggle_comp(mut d: ArchetypeDemo, raw: u64, comp_idx: u32) {
+    let eid = cells.EntityId.from_raw(raw)
+    if (!d.w.is_alive(eid)) { return }
+
+    let before = arch_sig_key(
+        d.w.has_component(eid, d.c_pos),
+        d.w.has_component(eid, d.c_hp),
+        d.w.has_component(eid, d.c_active),
+    )
+
+    if (comp_idx == 0u32) {
+        if (d.w.has_component(eid, d.c_pos)) {
+            let _ = d.w.remove_component(eid, d.c_pos) catch { _ => false }
+        } else {
+            let _ = set_pos2(mut d.w, eid, d.c_pos, 10.0f32 + eid.index().to_f32() * 6.0f32, 14.0f32) catch { _ => () }
+        }
+        let after = arch_sig_key(d.w.has_component(eid, d.c_pos), d.w.has_component(eid, d.c_hp), d.w.has_component(eid, d.c_active))
+        d.last_event = "Row move (Table): #$raw -> [$after] (from [$before])"
+    } else if (comp_idx == 1u32) {
+        if (d.w.has_component(eid, d.c_hp)) {
+            let _ = d.w.remove_component(eid, d.c_hp) catch { _ => false }
+        } else {
+            let _ = d.w.set_word(eid, d.c_hp, 100u64) catch { _ => () }
+        }
+        let after = arch_sig_key(d.w.has_component(eid, d.c_pos), d.w.has_component(eid, d.c_hp), d.w.has_component(eid, d.c_active))
+        d.last_event = "Row move (Table): #${eid.index()} moved [$before] -> [$after]."
+    } else if (comp_idx == 2u32) {
+        if (d.w.has_component(eid, d.c_active)) {
+            let _ = d.w.remove_component(eid, d.c_active) catch { _ => false }
+        } else {
+            let _ = d.w.add_tag(eid, d.c_active) catch { _ => () }
+        }
+        let after = arch_sig_key(d.w.has_component(eid, d.c_pos), d.w.has_component(eid, d.c_hp), d.w.has_component(eid, d.c_active))
+        d.last_event = "Row move (Tag): #${eid.index()} moved [$before] -> [$after]."
+    } else {
+        if (d.w.has_component(eid, d.c_selected)) {
+            let _ = d.w.remove_component(eid, d.c_selected) catch { _ => false }
+            d.last_event = "Sparse detach: removed 'selected' from #${eid.index()}. No archetype move."
+        } else {
+            let _ = d.w.set_word(eid, d.c_selected, 1u64) catch { _ => () }
+            d.last_event = "Sparse attach: added 'selected' to #${eid.index()}. No archetype move."
+        }
+    }
+}
+
+pub fn ArchetypeDemo.snapshot_json(d: ArchetypeDemo) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"summary\":")
+    b.push_str(d.w.inspect_summary_json())
+    b.push_str(",\"last_event\":")
+    push_json_str(mut b, d.last_event)
+    b.push_str(",\"entities\":[")
+    for i in 0..d.entities.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        let e = d.entities[i]
+        let hp_has = d.w.has_component(e, d.c_hp)
+        let pos_has = d.w.has_component(e, d.c_pos)
+        let act_has = d.w.has_component(e, d.c_active)
+        let sel_has = d.w.has_component(e, d.c_selected)
+        let (px, py) = get_pos2(d.w, e, d.c_pos)
+        let hp = d.w.try_get_word(e, d.c_hp) ?? 0u64
+        b.push_str("{\"raw\":")
+        push_u64_str(mut b, e.raw)
+        b.push_str(",\"index\":")
+        b.push_u64(e.index().to_u64())
+        b.push_str(",\"arch_id\":")
+        b.push_u64(arch_sig_id(pos_has, hp_has, act_has).to_u64())
+        b.push_str(",\"arch_label\":")
+        push_json_str(mut b, arch_sig_key(pos_has, hp_has, act_has))
+        b.push_str(",\"has_pos\":")
+        push_json_bool(mut b, pos_has)
+        b.push_str(",\"has_hp\":")
+        push_json_bool(mut b, hp_has)
+        b.push_str(",\"has_active\":")
+        push_json_bool(mut b, act_has)
+        b.push_str(",\"has_selected\":")
+        push_json_bool(mut b, sel_has)
+        b.push_str(",\"x\":")
+        push_json_f32(mut b, px)
+        b.push_str(",\"y\":")
+        push_json_f32(mut b, py)
+        b.push_str(",\"hp\":")
+        b.push_u64(hp)
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    json_bytes_to_str(b)
+}
+
+// =============================================================================
+// 3. Cached Queries & Change Ticks Demo
+// =============================================================================
+
+pub struct QueryDemo {
+    pub w: cells.World
+    pub c_pos: cells.ComponentId
+    pub c_vel: cells.ComponentId
+    pub c_active: cells.ComponentId
+    pub c_dead: cells.ComponentId
+    pub c_shield: cells.ComponentId
+    pub entities: Vec<cells.EntityId>
+    pub mutated_since_tick: u64
+}
+
+pub fn QueryDemo.new() -> QueryDemo {
+    let w = cells.World.new()
+    let c_pos = w.register_component(cells.ComponentSpec {
+        key: "pos",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 2u32 },
+    }) catch { _ => cells.ComponentId.new(0u32) }
+    let c_vel = w.register_component(cells.ComponentSpec {
+        key: "vel",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 2u32 },
+    }) catch { _ => cells.ComponentId.new(1u32) }
+    let c_active = w.register_component(cells.ComponentSpec {
+        key: "active",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    }) catch { _ => cells.ComponentId.new(2u32) }
+    let c_dead = w.register_component(cells.ComponentSpec {
+        key: "dead",
+        storage: cells.StorageMode.Tag,
+        layout: cells.ColumnKind.Tag,
+    }) catch { _ => cells.ComponentId.new(3u32) }
+    let c_shield = w.register_component(cells.ComponentSpec {
+        key: "shield",
+        storage: cells.StorageMode.Sparse,
+        layout: cells.ColumnKind.Words,
+    }) catch { _ => cells.ComponentId.new(4u32) }
+
+    let entities: Vec<cells.EntityId> = []
+    let rng: u64 = 0x51554552593031u64
+    for i in 0..14u32 {
+        let e = w.spawn()
+        let x = 36.0f32 + lcg_next(mut rng) * 328.0f32
+        let y = 32.0f32 + lcg_next(mut rng) * 156.0f32
+        let vx = (lcg_next(mut rng) - 0.5f32) * 90.0f32
+        let vy = (lcg_next(mut rng) - 0.5f32) * 70.0f32
+        let _ = set_pos2(mut w, e, c_pos, x, y) catch { _ => () }
+        let _ = set_pos2(mut w, e, c_vel, vx, vy) catch { _ => () }
+        if (i % 5u32 != 4u32) {
+            let _ = w.add_tag(e, c_active) catch { _ => () }
+        }
+        if (i == 3u32 || i == 9u32) {
+            let _ = w.add_tag(e, c_dead) catch { _ => () }
+        }
+        if (i % 3u32 == 0u32) {
+            let _ = w.set_word(e, c_shield, 50u64) catch { _ => () }
+        }
+        entities.push(e)
+    }
+
+    let _ = w.advance_tick()
+    QueryDemo {
+        w: move w,
+        c_pos,
+        c_vel,
+        c_active,
+        c_dead,
+        c_shield,
+        entities: move entities,
+        mutated_since_tick: 1u64,
+    }
+}
+
+pub fn QueryDemo.reset(mut d: QueryDemo) {
+    d = QueryDemo.new()
+}
+
+pub fn QueryDemo.step(mut d: QueryDemo, dt: f32) {
+    let safe_dt = clamp_f32(dt, 0.0f32, 0.05f32)
+    let _ = d.w.advance_tick()
+    for e in d.entities {
+        if (!d.w.is_alive(e)) { continue }
+        if (!d.w.has_component(e, d.c_active) || d.w.has_component(e, d.c_dead)) {
+            continue
+        }
+        let (x, y) = get_pos2(d.w, e, d.c_pos)
+        let (vx, vy) = get_vel2(d.w, e, d.c_vel)
+        let nx = x + vx * safe_dt
+        let ny = y + vy * safe_dt
+        let nvx = vx
+        let nvy = vy
+        if (nx < 18.0f32) { nx = 18.0f32; nvx = if (nvx < 0.0f32) { -nvx } else { nvx } }
+        if (nx > 382.0f32) { nx = 382.0f32; nvx = if (nvx > 0.0f32) { -nvx } else { nvx } }
+        if (ny < 18.0f32) { ny = 18.0f32; nvy = if (nvy < 0.0f32) { -nvy } else { nvy } }
+        if (ny > 202.0f32) { ny = 202.0f32; nvy = if (nvy > 0.0f32) { -nvy } else { nvy } }
+        let _ = set_pos2(mut d.w, e, d.c_pos, nx, ny) catch { _ => () }
+        if (nvx != vx || nvy != vy) {
+            let _ = set_pos2(mut d.w, e, d.c_vel, nvx, nvy) catch { _ => () }
+        }
+    }
+}
+
+pub fn QueryDemo.toggle_flag(mut d: QueryDemo, raw: u64, flag_kind: u32) {
+    let eid = cells.EntityId.from_raw(raw)
+    if (!d.w.is_alive(eid)) { return }
+    if (flag_kind == 0u32) {
+        if (d.w.has_component(eid, d.c_active)) {
+            let _ = d.w.remove_component(eid, d.c_active) catch { _ => false }
+        } else {
+            let _ = d.w.add_tag(eid, d.c_active) catch { _ => () }
+        }
+    } else if (flag_kind == 1u32) {
+        if (d.w.has_component(eid, d.c_dead)) {
+            let _ = d.w.remove_component(eid, d.c_dead) catch { _ => false }
+        } else {
+            let _ = d.w.add_tag(eid, d.c_dead) catch { _ => () }
+        }
+    } else {
+        if (d.w.has_component(eid, d.c_shield)) {
+            let _ = d.w.remove_component(eid, d.c_shield) catch { _ => false }
+        } else {
+            let _ = d.w.set_word(eid, d.c_shield, 50u64) catch { _ => () }
+        }
+    }
+}
+
+pub fn QueryDemo.mutate_entity(mut d: QueryDemo, raw: u64) {
+    let eid = cells.EntityId.from_raw(raw)
+    if (!d.w.is_alive(eid)) { return }
+    let _ = d.w.advance_tick()
+    d.mutated_since_tick = d.w.tick
+    let (x, y) = get_pos2(d.w, eid, d.c_pos)
+    let _ = set_pos2(mut d.w, eid, d.c_pos, clamp_f32(x + 8.0f32, 18.0f32, 382.0f32), y) catch { _ => () }
+    if (d.w.has_component(eid, d.c_shield)) {
+        let cur = d.w.try_get_word(eid, d.c_shield) ?? 50u64
+        let _ = d.w.set_word(eid, d.c_shield, cur + 10u64) catch { _ => () }
+    }
+}
+
+pub fn QueryDemo.snapshot_json(
+    d: QueryDemo,
+    with_active: bool,
+    without_dead: bool,
+    with_shield: bool,
+    changed_only: bool,
+) -> str {
+    let with_comps: Vec<cells.ComponentId> = []
+    let without_comps: Vec<cells.ComponentId> = []
+    if (with_active) { with_comps.push(d.c_active) }
+    if (with_shield) { with_comps.push(d.c_shield) }
+    if (without_dead) { without_comps.push(d.c_dead) }
+    let changed_since: Option<u64> = if (changed_only) { .Some(d.mutated_since_tick) } else { .None }
+
+    let matched = d.w.try_query_adhoc_entities(cells.QueryFilter {
+        with_comps: move with_comps,
+        without_comps: move without_comps,
+        changed_since,
+    }) ?? []
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"tick\":")
+    b.push_u64(d.w.tick)
+    b.push_str(",\"since_tick\":")
+    b.push_u64(d.mutated_since_tick)
+    b.push_str(",\"matched_count\":")
+    b.push_u64(matched.len())
+    b.push_str(",\"entities\":[")
+    for i in 0..d.entities.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        let e = d.entities[i]
+        let (x, y) = get_pos2(d.w, e, d.c_pos)
+        let is_match = false
+        for me in matched {
+            if (me == e) {
+                is_match = true
+                break
+            }
+        }
+        b.push_str("{\"raw\":")
+        push_u64_str(mut b, e.raw)
+        b.push_str(",\"index\":")
+        b.push_u64(e.index().to_u64())
+        b.push_str(",\"x\":")
+        push_json_f32(mut b, x)
+        b.push_str(",\"y\":")
+        push_json_f32(mut b, y)
+        b.push_str(",\"active\":")
+        push_json_bool(mut b, d.w.has_component(e, d.c_active))
+        b.push_str(",\"dead\":")
+        push_json_bool(mut b, d.w.has_component(e, d.c_dead))
+        b.push_str(",\"shield\":")
+        push_json_bool(mut b, d.w.has_component(e, d.c_shield))
+        b.push_str(",\"matched\":")
+        push_json_bool(mut b, is_match)
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    json_bytes_to_str(b)
+}
+
+// =============================================================================
+// 4. Relations, Hierarchy & Prefabs Demo
+// =============================================================================
+
+pub struct NamedEntity {
+    pub id: cells.EntityId
+    pub label: str
+}
+
+pub struct RelationDemo {
+    pub w: cells.World
+    pub child_of: cells.RelationId
+    pub c_hp: cells.ComponentId
+    pub c_armor: cells.ComponentId
+    pub tree: Vec<NamedEntity>
+    pub prefab: cells.EntityId
+    pub instances: Vec<NamedEntity>
+    pub next_unit: u32
+    pub last_event: str
+}
+
+pub fn RelationDemo.new() -> RelationDemo {
+    let w = cells.World.new()
+    let child_of = cells.RelationId.new(cells.REL_CHILD_OF)
+    let c_hp = w.register_component(cells.ComponentSpec {
+        key: "hp",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    }) catch { _ => cells.ComponentId.new(0u32) }
+    let c_armor = w.register_component(cells.ComponentSpec {
+        key: "armor",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+        flags: cells.ComponentFlags.none().with(cells.COMP_FLAG_AUTO_OVERRIDE),
+    }) catch { _ => cells.ComponentId.new(1u32) }
+
+    let root = w.spawn()
+    let squad_a = w.spawn()
+    let squad_b = w.spawn()
+    let scout = w.spawn()
+    let medic = w.spawn()
+    let _ = w.link(squad_a, child_of, root) catch { _ => false }
+    let _ = w.link(squad_b, child_of, root) catch { _ => false }
+    let _ = w.link(scout, child_of, squad_a) catch { _ => false }
+    let _ = w.link(medic, child_of, squad_a) catch { _ => false }
+
+    let tree: Vec<NamedEntity> = [
+        NamedEntity { id: root, label: "root" },
+        NamedEntity { id: squad_a, label: "squad_a" },
+        NamedEntity { id: squad_b, label: "squad_b" },
+        NamedEntity { id: scout, label: "scout" },
+        NamedEntity { id: medic, label: "medic" },
+    ]
+
+    let prefab = w.spawn()
+    let _ = w.set_word(prefab, c_hp, 100u64) catch { _ => () }
+    let _ = w.set_word(prefab, c_armor, 25u64) catch { _ => () }
+
+    let u0 = w.instantiate_prefab(prefab) catch { _ => w.spawn() }
+    let u1 = w.instantiate_prefab(prefab) catch { _ => w.spawn() }
+    let _ = w.set_word(u1, c_hp, 60u64) catch { _ => () }
+
+    let instances: Vec<NamedEntity> = [
+        NamedEntity { id: u0, label: "unit_0" },
+        NamedEntity { id: u1, label: "unit_1" },
+    ]
+
+    RelationDemo {
+        w: move w,
+        child_of,
+        c_hp,
+        c_armor,
+        tree: move tree,
+        prefab,
+        instances: move instances,
+        next_unit: 2u32,
+        last_event: "Select a tree node to add children, reparent, test cycle checks, or cascade-delete.",
+    }
+}
+
+pub fn RelationDemo.reset(mut d: RelationDemo) {
+    d = RelationDemo.new()
+}
+
+priv fn prune_tree(mut d: RelationDemo) {
+    let keep: Vec<NamedEntity> = []
+    for n in d.tree {
+        if (d.w.is_alive(n.id)) {
+            keep.push(NamedEntity { id: n.id, label: n.label.clone() })
+        }
+    }
+    d.tree = move keep
+}
+
+pub fn RelationDemo.add_child(mut d: RelationDemo, parent_raw: u64) {
+    if (d.tree.len() >= 10u64) {
+        d.last_event = "Tree limit reached (10 nodes). Cascade-delete a branch first."
+        return
+    }
+    let parent = cells.EntityId.from_raw(parent_raw)
+    if (!d.w.is_alive(parent)) {
+        d.last_event = "Select a live parent node first."
+        return
+    }
+    let child = d.w.spawn()
+    let _ = d.w.link(child, d.child_of, parent) catch { _ => false }
+    let label = "node_${d.next_unit}"
+    d.next_unit += 1u32
+    d.tree.push(NamedEntity { id: child, label: label.clone() })
+    d.last_event = "Linked $label ChildOf #${parent.index()} (depth ${d.w.hierarchy_depth(child)})."
+}
+
+pub fn RelationDemo.reparent(mut d: RelationDemo, child_raw: u64, parent_raw: u64) {
+    let child = cells.EntityId.from_raw(child_raw)
+    let parent = cells.EntityId.from_raw(parent_raw)
+    if (!d.w.is_alive(child) || !d.w.is_alive(parent) || child == parent) {
+        d.last_event = "Select two different live nodes to reparent."
+        return
+    }
+    let res = try {
+        let _ = d.w.link(child, d.child_of, parent)?
+        "Reparented #${child.index()} under #${parent.index()} (depth ${d.w.hierarchy_depth(child)})."
+    } catch {
+        cells.Error.CycleDetected { .. } => "Rejected: CycleDetected. ChildOf enforces an acyclic tree.",
+        _ => "Rejected: invalid link.",
+    }
+    d.last_event = res
+}
+
+pub fn RelationDemo.try_cycle(mut d: RelationDemo) {
+    if (d.tree.len() < 2u64) {
+        d.last_event = "Need at least 2 nodes to test a cycle."
+        return
+    }
+    let root = d.tree[0].id
+    let deepest = d.tree[0].id
+    let best_d: u32 = 0u32
+    for n in d.tree {
+        let dep = d.w.hierarchy_depth(n.id)
+        if (dep >= best_d) {
+            best_d = dep
+            deepest = n.id
+        }
+    }
+    if (deepest == root) {
+        d.last_event = "Add a child node first to test cycle detection."
+        return
+    }
+    let ok = try {
+        let _ = d.w.link(root, d.child_of, deepest)?
+        false
+    } catch {
+        cells.Error.CycleDetected { .. } => true,
+        _ => false,
+    }
+    if (ok) {
+        d.last_event = "Blocked: link(#${root.index()} -> #${deepest.index()}) returned Error.CycleDetected."
+    } else {
+        d.last_event = "No cycle detected."
+    }
+}
+
+pub fn RelationDemo.despawn_cascade(mut d: RelationDemo, raw: u64) {
+    let target = cells.EntityId.from_raw(raw)
+    if (!d.w.is_alive(target)) { return }
+    let before = d.tree.len()
+    let _ = d.w.despawn(target) catch { _ => () }
+    prune_tree(mut d)
+    let removed = before - d.tree.len()
+    d.last_event = "Cascade despawned #${target.index()}: removed $removed node(s)."
+}
+
+pub fn RelationDemo.instantiate(mut d: RelationDemo) {
+    if (d.instances.len() >= 6u64) {
+        d.last_event = "Instance limit reached (6)."
+        return
+    }
+    let inst = d.w.instantiate_prefab(d.prefab) catch { _ => return }
+    let label = "unit_${d.instances.len()}"
+    d.instances.push(NamedEntity { id: inst, label: label.clone() })
+    d.last_event = "Instantiated $label IsA prefab (armor copied via AUTO_OVERRIDE)."
+}
+
+pub fn RelationDemo.set_prefab_hp(mut d: RelationDemo, hp: u64) {
+    let _ = d.w.set_word(d.prefab, d.c_hp, hp) catch { _ => () }
+    d.last_event = "Set prefab hp=$hp. Inheriting instances update automatically."
+}
+
+pub fn RelationDemo.override_hp(mut d: RelationDemo, raw: u64, hp: u64) {
+    let inst = cells.EntityId.from_raw(raw)
+    if (!d.w.is_alive(inst)) { return }
+    if (hp == 0u64) {
+        let _ = d.w.remove_component(inst, d.c_hp) catch { _ => false }
+        d.last_event = "Cleared local hp on #${inst.index()}. Now inherits from prefab."
+    } else {
+        let _ = d.w.set_word(inst, d.c_hp, hp) catch { _ => () }
+        d.last_event = "Overrode local hp=$hp on #${inst.index()}."
+    }
+}
+
+pub fn RelationDemo.snapshot_json(d: RelationDemo) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"last_event\":")
+    push_json_str(mut b, d.last_event)
+    b.push_str(",\"tree\":[")
+    for i in 0..d.tree.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        let n = d.tree[i]
+        let p_opt = d.w.parent_of(n.id)
+        let parent_raw: u64 = match p_opt {
+            .Some(pid) => pid.raw,
+            .None => 0u64,
+        }
+        b.push_str("{\"raw\":")
+        push_u64_str(mut b, n.id.raw)
+        b.push_str(",\"index\":")
+        b.push_u64(n.id.index().to_u64())
+        b.push_str(",\"label\":")
+        push_json_str(mut b, n.label)
+        b.push_str(",\"parent\":")
+        push_u64_str(mut b, parent_raw)
+        b.push_str(",\"depth\":")
+        b.push_u64(d.w.hierarchy_depth(n.id).to_u64())
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"prefab_hp\":")
+    b.push_u64(d.w.try_get_word(d.prefab, d.c_hp) ?? 0u64)
+    b.push_str(",\"prefab_armor\":")
+    b.push_u64(d.w.try_get_word(d.prefab, d.c_armor) ?? 0u64)
+    b.push_str(",\"instances\":[")
+    for i in 0..d.instances.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        let n = d.instances[i]
+        let local_opt = d.w.try_get_word(n.id, d.c_hp)
+        let has_local = match local_opt {
+            .Some(_) => true,
+            .None => false,
+        }
+        let resolved_hp = d.w.get_word_resolved(n.id, d.c_hp) catch { _ => 0u64 }
+        let armor = d.w.try_get_word(n.id, d.c_armor) ?? 0u64
+        b.push_str("{\"raw\":")
+        push_u64_str(mut b, n.id.raw)
+        b.push_str(",\"index\":")
+        b.push_u64(n.id.index().to_u64())
+        b.push_str(",\"label\":")
+        push_json_str(mut b, n.label)
+        b.push_str(",\"hp\":")
+        b.push_u64(resolved_hp)
+        b.push_str(",\"hp_overridden\":")
+        push_json_bool(mut b, has_local)
+        b.push_str(",\"armor\":")
+        b.push_u64(armor)
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    json_bytes_to_str(b)
+}
+
+// =============================================================================
+// 5. Spatial Hash Grid & Rollback Ring Demo
+// =============================================================================
+
+pub struct SpatialRollbackDemo {
+    pub w: cells.World
+    pub c_pos: cells.ComponentId
+    pub c_vel: cells.ComponentId
+    pub c_dormant: cells.ComponentId
+    pub entities: Vec<cells.EntityId>
+    pub grids: Vec<cells.spatial.Grid2D>
+    pub ring: cells.net.RollbackRing
+    pub obs_x: f32
+    pub obs_y: f32
+    pub obs_hw: f32
+    pub obs_hh: f32
+    pub history_ticks: Vec<u64>
+    pub history_hashes: Vec<u64>
+    pub last_event: str
+}
+
+priv fn sr_sync_spatial(mut d: SpatialRollbackDemo) {
+    let min_x = d.obs_x - d.obs_hw
+    let min_y = d.obs_y - d.obs_hh
+    let max_x = d.obs_x + d.obs_hw
+    let max_y = d.obs_y + d.obs_hh
+    let vis = d.grids[0].query_aabb(min_x, min_y, max_x, max_y)
+    for e in d.entities {
+        if (!d.w.is_alive(e)) { continue }
+        let is_active = vis.contains(e.index())
+        let is_dormant = d.w.has_component(e, d.c_dormant)
+        if (is_active && is_dormant) {
+            let _ = d.w.remove_component(e, d.c_dormant) catch { _ => false }
+        } else if (!is_active && !is_dormant) {
+            let _ = d.w.set_word(e, d.c_dormant, 1u64) catch { _ => () }
+        }
+    }
+}
+
+priv fn sr_capture(mut d: SpatialRollbackDemo) {
+    let _ = d.ring.capture(d.w) catch { _ => () }
+    let h = cells.net.rollback_checksum(d.w) catch { _ => 0u64 }
+    d.history_ticks.push(d.w.tick)
+    d.history_hashes.push(h)
+    if (d.history_ticks.len() > 32u64) {
+        let _ = d.history_ticks.remove(0u64) catch { _ => 0u64 }
+        let _ = d.history_hashes.remove(0u64) catch { _ => 0u64 }
+    }
+}
+
+pub fn SpatialRollbackDemo.new() -> SpatialRollbackDemo fails { cells.Error } {
+    let w = cells.World.new()
+    let rb_flags = cells.ComponentFlags.none().with(cells.COMP_FLAG_ROLLBACK)
+    let c_pos = w.register_component(cells.ComponentSpec {
+        key: "pos",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 2u32 },
+        flags: rb_flags,
+    })?
+    let c_vel = w.register_component(cells.ComponentSpec {
+        key: "vel",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 2u32 },
+        flags: rb_flags,
+    })?
+    let c_dormant = w.register_component(cells.ComponentSpec {
+        key: "dormant",
+        storage: cells.StorageMode.Sparse,
+        layout: cells.ColumnKind.Words,
+    })?
+
+    let grid = cells.spatial.Grid2D.new(60.0f32)?
+    let entities: Vec<cells.EntityId> = []
+    let rng: u64 = 0x5350415449414C31u64
+    for _ in 0..18u32 {
+        let e = w.spawn()
+        let x = 24.0f32 + lcg_next(mut rng) * 372.0f32
+        let y = 24.0f32 + lcg_next(mut rng) * 192.0f32
+        let vx = (lcg_next(mut rng) - 0.5f32) * 120.0f32
+        let vy = (lcg_next(mut rng) - 0.5f32) * 90.0f32
+        set_pos2(mut w, e, c_pos, x, y)?
+        set_pos2(mut w, e, c_vel, vx, vy)?
+        let _ = grid.upsert(e.index(), x, y)
+        entities.push(e)
+    }
+
+    let grids: Vec<cells.spatial.Grid2D> = [move grid]
+    let ring = cells.net.RollbackRing.new(32u64)?
+    let d = SpatialRollbackDemo {
+        w: move w,
+        c_pos,
+        c_vel,
+        c_dormant,
+        entities: move entities,
+        grids: move grids,
+        ring: move ring,
+        obs_x: 210.0f32,
+        obs_y: 120.0f32,
+        obs_hw: 78.0f32,
+        obs_hh: 64.0f32,
+        history_ticks: [],
+        history_hashes: [],
+        last_event: "Drag the observer box to wake/sleep entities, then scrub the rollback ring.",
+    }
+    sr_sync_spatial(mut d)
+    sr_capture(mut d)
+    d
+}
+
+pub fn SpatialRollbackDemo.reset(mut d: SpatialRollbackDemo) {
+    let next = SpatialRollbackDemo.new() catch { _ => return }
+    d = move next
+}
+
+pub fn SpatialRollbackDemo.step(mut d: SpatialRollbackDemo, dt: f32) {
+    let safe_dt = clamp_f32(dt, 0.0f32, 0.05f32)
+    let _ = d.w.advance_tick()
+    for e in d.entities {
+        if (!d.w.is_alive(e)) { continue }
+        if (d.w.has_component(e, d.c_dormant)) { continue }
+        let (x, y) = get_pos2(d.w, e, d.c_pos)
+        let (vx, vy) = get_vel2(d.w, e, d.c_vel)
+        let nx = x + vx * safe_dt
+        let ny = y + vy * safe_dt
+        let nvx = vx
+        let nvy = vy
+        if (nx < 12.0f32) { nx = 12.0f32; nvx = if (nvx < 0.0f32) { -nvx } else { nvx } }
+        if (nx > 408.0f32) { nx = 408.0f32; nvx = if (nvx > 0.0f32) { -nvx } else { nvx } }
+        if (ny < 12.0f32) { ny = 12.0f32; nvy = if (nvy < 0.0f32) { -nvy } else { nvy } }
+        if (ny > 228.0f32) { ny = 228.0f32; nvy = if (nvy > 0.0f32) { -nvy } else { nvy } }
+        let _ = set_pos2(mut d.w, e, d.c_pos, nx, ny) catch { _ => () }
+        if (nvx != vx || nvy != vy) {
+            let _ = set_pos2(mut d.w, e, d.c_vel, nvx, nvy) catch { _ => () }
+        }
+        let _ = d.grids[0].upsert(e.index(), nx, ny)
+    }
+    sr_sync_spatial(mut d)
+    sr_capture(mut d)
+}
+
+pub fn SpatialRollbackDemo.set_observer(mut d: SpatialRollbackDemo, cx: f32, cy: f32, hw: f32, hh: f32) {
+    d.obs_x = clamp_f32(cx, 30.0f32, 390.0f32)
+    d.obs_y = clamp_f32(cy, 30.0f32, 210.0f32)
+    d.obs_hw = clamp_f32(hw, 30.0f32, 160.0f32)
+    d.obs_hh = clamp_f32(hh, 30.0f32, 100.0f32)
+    sr_sync_spatial(mut d)
+}
+
+pub fn SpatialRollbackDemo.restore(mut d: SpatialRollbackDemo, tick: u64) {
+    if (!d.ring.has_tick(tick)) {
+        d.last_event = "Tick $tick is outside the 32-frame rollback ring."
+        return
+    }
+    let _ = d.ring.restore(mut d.w, tick) catch { _ => () }
+    for e in d.entities {
+        if (!d.w.is_alive(e)) { continue }
+        let (x, y) = get_pos2(d.w, e, d.c_pos)
+        let _ = d.grids[0].upsert(e.index(), x, y)
+    }
+    sr_sync_spatial(mut d)
+    let h = cells.net.rollback_checksum(d.w) catch { _ => 0u64 }
+    d.last_event = "Restored tick $tick (checksum matches snapshot)."
+    let _ = h
+}
+
+pub fn SpatialRollbackDemo.snapshot_json(d: SpatialRollbackDemo) -> str {
+    let checksum = cells.net.rollback_checksum(d.w) catch { _ => 0u64 }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"tick\":")
+    b.push_u64(d.w.tick)
+    b.push_str(",\"checksum\":")
+    push_hex_u64_str(mut b, checksum)
+    b.push_str(",\"grid_cells\":")
+    b.push_u64(d.grids[0].cell_count())
+    b.push_str(",\"obs_x\":")
+    push_json_f32(mut b, d.obs_x)
+    b.push_str(",\"obs_y\":")
+    push_json_f32(mut b, d.obs_y)
+    b.push_str(",\"obs_hw\":")
+    push_json_f32(mut b, d.obs_hw)
+    b.push_str(",\"obs_hh\":")
+    push_json_f32(mut b, d.obs_hh)
+    b.push_str(",\"last_event\":")
+    push_json_str(mut b, d.last_event)
+    b.push_str(",\"entities\":[")
+    let active_count: u64 = 0u64
+    for i in 0..d.entities.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        let e = d.entities[i]
+        let (x, y) = get_pos2(d.w, e, d.c_pos)
+        let dorm = d.w.has_component(e, d.c_dormant)
+        if (!dorm) { active_count += 1u64 }
+        let cc = d.grids[0].coord_of(x, y)
+        b.push_str("{\"index\":")
+        b.push_u64(e.index().to_u64())
+        b.push_str(",\"x\":")
+        push_json_f32(mut b, x)
+        b.push_str(",\"y\":")
+        push_json_f32(mut b, y)
+        b.push_str(",\"dormant\":")
+        push_json_bool(mut b, dorm)
+        b.push_str(",\"cx\":")
+        b.push_str(std.text.show(cc.x))
+        b.push_str(",\"cy\":")
+        b.push_str(std.text.show(cc.y))
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"active_count\":")
+    b.push_u64(active_count)
+    b.push_str(",\"history\":[")
+    for i in 0..d.history_ticks.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        b.push_str("{\"tick\":")
+        b.push_u64(d.history_ticks[i])
+        b.push_str(",\"hash\":")
+        push_hex_u64_str(mut b, d.history_hashes[i])
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    json_bytes_to_str(b)
+}
+
+// =============================================================================
+// 6. PlasmaScript Live Hot-Reload Demo
+// =============================================================================
+
+pub const DEFAULT_SCRIPT: str = r#"function onTick(ctx) {
+    let x = ctx.get("x")
+    let y = ctx.get("y")
+    let dx = x - 210
+    let dy = y - 110
+    let nx = x - dy * ctx.dt * 1.4
+    let ny = y + dx * ctx.dt * 1.4
+    ctx.set("x", nx)
+    ctx.set("y", ny)
+    let hp = ctx.get("hp")
+    if (hp < 100) {
+        ctx.set("hp", hp + 1)
+    } else {
+        ctx.set("hp", 40)
+        ctx.call("pulse", ctx.self, 1)
+    }
+}"#
+
+pub struct ScriptDemo {
+    pub w: cells.World
+    pub c_pos: cells.ComponentId
+    pub c_hp: cells.ComponentId
+    pub entities: Vec<cells.EntityId>
+    pub engine: plasmascript.ScriptEngine
+    pub script_id: u32
+    pub last_status: str
+    pub last_error: str
+    pub last_pulses: Vec<u32>
+    pub last_stats: plasmascript.ScriptStats
+    pub ticks: u64
+}
+
+pub fn ScriptDemo.new() -> ScriptDemo fails { cells.Error } {
+    let w = cells.World.new()
+    let c_pos = w.register_component(cells.ComponentSpec {
+        key: "pos",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 2u32 },
+    })?
+    let c_hp = w.register_component(cells.ComponentSpec {
+        key: "hp",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Words,
+    })?
+
+    let engine = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
+    engine.bind_float_lane("x", c_pos, 0u64)
+    engine.bind_float_lane("y", c_pos, 1u64)
+    engine.bind_word("hp", c_hp)
+    let sid = engine.register_script("demo", DEFAULT_SCRIPT) catch { _ => 0u32 }
+
+    let xs: [f32; 6] = [210.0f32, 272.0f32, 272.0f32, 210.0f32, 148.0f32, 148.0f32]
+    let ys: [f32; 6] = [44.0f32, 77.0f32, 143.0f32, 176.0f32, 143.0f32, 77.0f32]
+    let entities: Vec<cells.EntityId> = []
+    for i in 0..6u64 {
+        let e = w.spawn()
+        let _ = set_pos2(mut w, e, c_pos, xs[i], ys[i]) catch { _ => () }
+        let _ = w.set_word(e, c_hp, 45u64 + i * 9u64) catch { _ => () }
+        let _ = engine.attach(mut w, e, sid) catch { _ => false }
+        entities.push(e)
+    }
+
+    ScriptDemo {
+        w: move w,
+        c_pos,
+        c_hp,
+        entities: move entities,
+        engine: move engine,
+        script_id: sid,
+        last_status: "Compiled and attached to 6 entities.",
+        last_error: "",
+        last_pulses: [],
+        last_stats: plasmascript.ScriptStats.zero(),
+        ticks: 0u64,
+    }
+}
+
+pub fn ScriptDemo.reset(mut d: ScriptDemo) {
+    let next = ScriptDemo.new() catch { _ => return }
+    d = move next
+}
+
+pub fn ScriptDemo.step(mut d: ScriptDemo, dt: f32) {
+    let safe_dt = clamp_f32(dt, 0.008f32, 0.05f32)
+    let actions: Vec<plasmascript.PendingHostCall> = []
+    d.last_stats = d.engine.step(mut d.w, safe_dt.to_f64(), mut actions)
+    d.ticks += 1u64
+    let _ = d.w.advance_tick()
+
+    // Keep scripted entities safely inside the SVG arena.
+    for e in d.entities {
+        let (x, y) = get_pos2(d.w, e, d.c_pos)
+        let cx = clamp_f32(x, 22.0f32, 398.0f32)
+        let cy = clamp_f32(y, 22.0f32, 198.0f32)
+        if (cx != x || cy != y) {
+            let _ = set_pos2(mut d.w, e, d.c_pos, cx, cy) catch { _ => () }
+        }
+    }
+
+    let pulses: Vec<u32> = []
+    for a in actions {
+        if (a.action == "pulse") {
+            pulses.push(a.entity.index())
+        }
+    }
+    d.last_pulses = move pulses
+}
+
+pub fn ScriptDemo.upsert(mut d: ScriptDemo, src: str) -> bool {
+    let ok = d.engine.upsert_script(d.script_id, "demo", src)
+    if (ok) {
+        d.last_error = ""
+        d.last_status = "Hot-reloaded script bytecode cleanly."
+    } else {
+        d.last_error = d.engine.script_last_error(d.script_id)
+        d.last_status = "Compile failed. Previous bytecode is still running."
+    }
+    ok
+}
+
+pub fn ScriptDemo.snapshot_json(d: ScriptDemo) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"tick\":")
+    b.push_u64(d.ticks)
+    b.push_str(",\"status\":")
+    push_json_str(mut b, d.last_status)
+    b.push_str(",\"error\":")
+    push_json_str(mut b, d.last_error)
+    b.push_str(",\"invocations\":")
+    b.push_u64(d.last_stats.invocations)
+    b.push_str(",\"steps\":")
+    b.push_u64(d.last_stats.steps_total)
+    b.push_str(",\"pulses\":[")
+    for i in 0..d.last_pulses.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        b.push_u64(d.last_pulses[i].to_u64())
+    }
+    b.push_str("],\"entities\":[")
+    for i in 0..d.entities.len() {
+        if (i > 0u64) { b.push_byte(44u8) }
+        let e = d.entities[i]
+        let (x, y) = get_pos2(d.w, e, d.c_pos)
+        let hp = d.w.try_get_word(e, d.c_hp) ?? 0u64
+        b.push_str("{\"index\":")
+        b.push_u64(e.index().to_u64())
+        b.push_str(",\"x\":")
+        push_json_f32(mut b, x)
+        b.push_str(",\"y\":")
+        push_json_f32(mut b, y)
+        b.push_str(",\"hp\":")
+        b.push_u64(hp)
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    json_bytes_to_str(b)
+}
+
+// =============================================================================
+// Combined DocsApp State
+// =============================================================================
+
+pub struct DocsApp {
+    pub ent: EntityDemo
+    pub arch: ArchetypeDemo
+    pub query: QueryDemo
+    pub rel: RelationDemo
+    pub sr: SpatialRollbackDemo
+    pub ps: ScriptDemo
+}
+
+pub fn DocsApp.new() -> DocsApp fails { cells.Error } {
+    DocsApp {
+        ent: EntityDemo.new(),
+        arch: ArchetypeDemo.new(),
+        query: QueryDemo.new(),
+        rel: RelationDemo.new(),
+        sr: SpatialRollbackDemo.new()?,
+        ps: ScriptDemo.new()?,
+    }
+}

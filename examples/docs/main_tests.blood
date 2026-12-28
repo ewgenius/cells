@@ -1,0 +1,69 @@
+namespace examples.docs
+
+test "docs entity demo recycles slot and rejects stale handle" {
+    let d = EntityDemo.new()
+    assert d.w.live_count() == 2u64
+    let stale = d.history[1]
+    assert !d.w.is_alive(stale)
+    d.spawn()
+    assert d.w.live_count() == 3u64
+    assert !d.w.is_alive(stale)
+    let j = d.snapshot_json()
+    assert j.contains("\"alive\":false")
+}
+
+test "docs archetype demo distinguishes table move and sparse attach" {
+    let d = ArchetypeDemo.new()
+    let e0 = d.entities[0]
+    let arch_before = d.w.archetype_count()
+    d.toggle_comp(e0.raw, 3u32) // Sparse selected
+    assert d.w.has_component(e0, d.c_selected)
+    assert d.w.archetype_count() == arch_before
+    d.toggle_comp(e0.raw, 1u32) // Table hp
+    assert d.w.has_component(e0, d.c_hp)
+    assert d.snapshot_json().contains("pos + hp + active")
+}
+
+test "docs query demo steps and filters entities" {
+    let d = QueryDemo.new()
+    d.step(0.016f32)
+    let e0 = d.entities[0]
+    d.mutate_entity(e0.raw)
+    let j = d.snapshot_json(true, true, false, false)
+    assert j.contains("\"matched_count\"")
+    let j_chg = d.snapshot_json(false, false, false, true)
+    assert j_chg.contains("\"tick\"")
+}
+
+test "docs relation demo rejects cycle and inherits prefab hp" {
+    let d = RelationDemo.new()
+    d.try_cycle()
+    assert d.last_event.contains("CycleDetected")
+    d.set_prefab_hp(120u64)
+    let u0_hp = d.w.get_word_resolved(d.instances[0].id, d.c_hp) ?? 0u64
+    let u1_hp = d.w.get_word_resolved(d.instances[1].id, d.c_hp) ?? 0u64
+    assert u0_hp == 120u64
+    assert u1_hp == 60u64
+}
+
+test "docs spatial rollback demo restores checksum" {
+    let d = SpatialRollbackDemo.new()?
+    let t0 = d.history_ticks[0]
+    let h0 = d.history_hashes[0]
+    d.step(0.032f32)
+    d.step(0.032f32)
+    d.restore(t0)
+    let h_after = cells.net.rollback_checksum(d.w) ?? 0u64
+    assert h_after == h0
+}
+
+test "docs plasmascript demo steps and preserves bytecode on compile error" {
+    let d = ScriptDemo.new()?
+    d.step(0.016f32)
+    assert d.last_stats.invocations == 6u64
+    let bad = d.upsert("function onTick( { broken")
+    assert !bad
+    assert d.last_error.len() > 0u64
+    d.step(0.016f32)
+    assert d.last_stats.invocations == 12u64
+}
