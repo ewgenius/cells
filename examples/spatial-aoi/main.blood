@@ -7,7 +7,7 @@ priv fn run_example() -> str fails { cells.Error } {
         storage: cells.StorageMode.Tag,
         layout: cells.ColumnKind.Tag,
     })?
-    let q_active = w.register_query(cells.QueryFilter { without_comps: [c_dormant] })?
+    let q_active = w.register_query(cells.QueryFilter { without_components: [c_dormant] })?
 
     let e0 = w.spawn()
     let e1 = w.spawn()

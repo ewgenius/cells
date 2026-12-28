@@ -4,14 +4,14 @@ namespace cells
 /// `.Some(dst)` matches exact outgoing pair `(rel, dst)`; `.None` matches wildcard `(rel, *)`.
 @derive(Copy, Eq, Hash, Show)
 pub struct RelationFilter {
-    pub rel: RelationId
+    pub relation: RelationId
     pub target: Option<EntityId> = .None
 }
 
 /// Filter specification for cached and ad-hoc ECS queries.
 pub struct QueryFilter {
-    pub with_comps: Vec<ComponentId> = []
-    pub without_comps: Vec<ComponentId> = []
+    pub with_components: Vec<ComponentId> = []
+    pub without_components: Vec<ComponentId> = []
     pub any_of: Vec<ComponentId> = []
     pub with_relations: Vec<RelationFilter> = []
     pub without_relations: Vec<RelationFilter> = []
@@ -214,7 +214,7 @@ priv fn partition_filter(w: World, filter: QueryFilter) -> PartitionedFilter fai
     let sparse_without: Vec<ComponentId> = []
     let table_any_of: Vec<ComponentId> = []
     let sparse_any_of: Vec<ComponentId> = []
-    for cid in filter.with_comps {
+    for cid in filter.with_components {
         let (storage, _, _, _) = require_component_meta(w, cid)?
         if (is_sparse_storage(storage)) {
             sparse_with.push(cid)
@@ -222,7 +222,7 @@ priv fn partition_filter(w: World, filter: QueryFilter) -> PartitionedFilter fai
             table_with.push(cid)
         }
     }
-    for cid in filter.without_comps {
+    for cid in filter.without_components {
         let (storage, _, _, _) = require_component_meta(w, cid)?
         if (is_sparse_storage(storage)) {
             sparse_without.push(cid)
@@ -239,13 +239,13 @@ priv fn partition_filter(w: World, filter: QueryFilter) -> PartitionedFilter fai
         }
     }
     for rf in filter.with_relations {
-        if (w.registry.relation(rf.rel) is .None) {
-            fail Error.RelationNotFound { id: rf.rel }
+        if (w.registry.relation(rf.relation) is .None) {
+            fail Error.RelationNotFound { id: rf.relation }
         }
     }
     for rf in filter.without_relations {
-        if (w.registry.relation(rf.rel) is .None) {
-            fail Error.RelationNotFound { id: rf.rel }
+        if (w.registry.relation(rf.relation) is .None) {
+            fail Error.RelationNotFound { id: rf.relation }
         }
     }
     PartitionedFilter {
@@ -326,12 +326,12 @@ priv fn relation_predicates_match(
     without_rels: Vec<RelationFilter>,
 ) -> bool {
     for rf in with_rels {
-        if (!has_outgoing_relation(w.relations, eid, rf.rel, rf.target)) {
+        if (!has_outgoing_relation(w.relations, eid, rf.relation, rf.target)) {
             return false
         }
     }
     for rf in without_rels {
-        if (has_outgoing_relation(w.relations, eid, rf.rel, rf.target)) {
+        if (has_outgoing_relation(w.relations, eid, rf.relation, rf.target)) {
             return false
         }
     }
@@ -652,12 +652,12 @@ pub fn World.query_adhoc_entities(w: World, filter: QueryFilter) -> Vec<EntityId
 
 /// Runs an ad-hoc entity query, returning `.None` if any referenced component or relation is unregistered.
 pub fn World.try_query_adhoc_entities(w: World, filter: QueryFilter) -> Option<Vec<EntityId>> {
-    for cid in filter.with_comps {
+    for cid in filter.with_components {
         if (w.registry.component(cid) is .None) {
             return .None
         }
     }
-    for cid in filter.without_comps {
+    for cid in filter.without_components {
         if (w.registry.component(cid) is .None) {
             return .None
         }
@@ -668,12 +668,12 @@ pub fn World.try_query_adhoc_entities(w: World, filter: QueryFilter) -> Option<V
         }
     }
     for rf in filter.with_relations {
-        if (w.registry.relation(rf.rel) is .None) {
+        if (w.registry.relation(rf.relation) is .None) {
             return .None
         }
     }
     for rf in filter.without_relations {
-        if (w.registry.relation(rf.rel) is .None) {
+        if (w.registry.relation(rf.relation) is .None) {
             return .None
         }
     }

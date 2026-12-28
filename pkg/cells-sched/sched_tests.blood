@@ -33,7 +33,7 @@ priv fn build_worker_cmds(wid: u64) -> cells.CommandBuffer {
     cb
 }
 
-priv fn reject_all_validator(w: cells.World, h: cells.CmdHeader, payload: [u8]) -> Option<cells.Error> {
+priv fn reject_all_validator(w: cells.World, h: cells.CommandHeader, payload: [u8]) -> Option<cells.Error> {
     let _ = w
     let _ = h
     let _ = payload
@@ -41,7 +41,7 @@ priv fn reject_all_validator(w: cells.World, h: cells.CmdHeader, payload: [u8]) 
 }
 
 test "sched package links core" {
-    assert core_version() == "0.0.1"
+    assert core_version() == "0.0.5"
 }
 
 test "sched: pool chunk parallel mutation" {

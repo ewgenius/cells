@@ -1046,8 +1046,8 @@ pub fn RobotSim.new(seed: u64) -> RobotSim fails { cells.Error } {
 
     // Register 3 PlasmaScript slots.
     let scripts = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
-    scripts.register_comp_name("robot_link", c_robot_tag)
-    scripts.register_comp_name("prop", c_prop_tag)
+    scripts.register_component_name("robot_link", c_robot_tag)
+    scripts.register_component_name("prop", c_prop_tag)
     scripts.bind_float_lane("robot.mode", c_robot_ctrl, 0u64)
     scripts.bind_float_lane("robot.gravity", c_robot_ctrl, 1u64)
     scripts.bind_float_lane("robot.gyro", c_robot_ctrl, 2u64)

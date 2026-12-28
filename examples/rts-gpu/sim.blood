@@ -804,15 +804,15 @@ pub fn RtsSim.new(seed: u64) -> RtsSim fails { cells.Error } {
     let r_child_of = cells.RelationId.new(cells.REL_CHILD_OF)
     let r_target = w.register_relation(cells.RelationSpec { key: "target", exclusive: true })?
 
-    let q_combat = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_stats, c_aux, c_meta, c_combat] })?
-    let q_harvesters = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_stats, c_aux, c_meta, c_harvester] })?
-    let q_buildings = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_stats, c_aux, c_meta, c_building] })?
-    let q_projectiles = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_stats, c_aux, c_meta, c_projectile] })?
-    let q_fx = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_stats, c_aux, c_meta, c_fx] })?
-    let q_crystals = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_stats, c_aux, c_meta, c_crystal] })?
-    let q_rocks = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_aux, c_meta, c_rock] })?
-    let q_movers = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel] })?
-    let q_under_fire = w.register_query(cells.QueryFilter { with_comps: [c_meta, c_under_fire] })?
+    let q_combat = w.register_query(cells.QueryFilter { with_components: [c_pos, c_stats, c_aux, c_meta, c_combat] })?
+    let q_harvesters = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel, c_stats, c_aux, c_meta, c_harvester] })?
+    let q_buildings = w.register_query(cells.QueryFilter { with_components: [c_pos, c_stats, c_aux, c_meta, c_building] })?
+    let q_projectiles = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel, c_stats, c_aux, c_meta, c_projectile] })?
+    let q_fx = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel, c_stats, c_aux, c_meta, c_fx] })?
+    let q_crystals = w.register_query(cells.QueryFilter { with_components: [c_pos, c_stats, c_aux, c_meta, c_crystal] })?
+    let q_rocks = w.register_query(cells.QueryFilter { with_components: [c_pos, c_aux, c_meta, c_rock] })?
+    let q_movers = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel] })?
+    let q_under_fire = w.register_query(cells.QueryFilter { with_components: [c_meta, c_under_fire] })?
 
     let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnAdd, component: .Some(c_combat), tag: 1u64 })?
     let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnRemove, component: .Some(c_combat), tag: 2u64 })?
@@ -917,8 +917,8 @@ pub fn RtsSim.rewind_to_index(mut s: RtsSim, idx: u64) -> bool fails { cells.Err
     let en = s.saved_meta[idx].edges.len()
     for ei in 0..en {
         let ed = s.saved_meta[idx].edges[ei]
-        if (s.w.is_alive(ed.src) && s.w.is_alive(ed.dst)) {
-            let _ = s.w.link(ed.src, ed.rel, ed.dst)?
+        if (s.w.is_alive(ed.source) && s.w.is_alive(ed.target)) {
+            let _ = s.w.link(ed.source, ed.relation, ed.target)?
         }
     }
     s.w.tick = target_tick

@@ -3,7 +3,7 @@ namespace cells.net
 /// Single component change emitted inside a `DeltaPacket`.
 pub struct ComponentDelta {
     pub entity: cells.EntityId
-    pub comp: cells.ComponentId
+    pub component: cells.ComponentId
     pub payload: cells.SnapshotPayload
 }
 
@@ -105,7 +105,7 @@ pub fn DeltaTracker.build_delta(dt: DeltaTracker, w: cells.World, observer_id: u
                     let gen = live_gen.lookup(e_idx) ?? 1u32
                     let eid = cells.EntityId.from_parts(e_idx, gen)
                     let payload = read_table_payload(w, eid, cid, layout)?
-                    changes.push(ComponentDelta { entity: eid, comp: cid, payload })
+                    changes.push(ComponentDelta { entity: eid, component: cid, payload })
                 }
             }
         }
@@ -119,7 +119,7 @@ pub fn DeltaTracker.build_delta(dt: DeltaTracker, w: cells.World, observer_id: u
                 if (desc.storage is cells.StorageMode.Sparse && desc.flags.is_replicated()) {
                     let t = w.component_changed_tick(eid, sc.id)?
                     if (since == 0u64 || t > since) {
-                        changes.push(ComponentDelta { entity: eid, comp: sc.id, payload: sc.payload.clone() })
+                        changes.push(ComponentDelta { entity: eid, component: sc.id, payload: sc.payload.clone() })
                     }
                 }
             }
@@ -136,11 +136,11 @@ pub fn apply_delta(mut w: cells.World, packet: DeltaPacket) fails { cells.Error 
             w.restore_entity(ch.entity)?
         }
         match ch.payload {
-            cells.SnapshotPayload.Tag => w.add_tag(ch.entity, ch.comp)?,
-            cells.SnapshotPayload.Word { value } => w.set_word(ch.entity, ch.comp, value)?,
-            cells.SnapshotPayload.Bytes { data } => w.set_bytes(ch.entity, ch.comp, data.view_of())?,
-            cells.SnapshotPayload.Blob { data } => w.set_blob(ch.entity, ch.comp, data.view_of())?,
-            cells.SnapshotPayload.Floats { data } => w.set_floats(ch.entity, ch.comp, data.view_of())?,
+            cells.SnapshotPayload.Tag => w.add_tag(ch.entity, ch.component)?,
+            cells.SnapshotPayload.Word { value } => w.set_word(ch.entity, ch.component, value)?,
+            cells.SnapshotPayload.Bytes { data } => w.set_bytes(ch.entity, ch.component, data.view_of())?,
+            cells.SnapshotPayload.Blob { data } => w.set_blob(ch.entity, ch.component, data.view_of())?,
+            cells.SnapshotPayload.Floats { data } => w.set_floats(ch.entity, ch.component, data.view_of())?,
         }
     }
     w.tick = packet.to_tick

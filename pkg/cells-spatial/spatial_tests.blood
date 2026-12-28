@@ -6,7 +6,7 @@ test "spatial package links core and bitmap" {
     let inserted = set.insert(42u32)
     assert inserted
     assert set.contains(42u32)
-    assert cells.version() == "0.0.1"
+    assert cells.version() == "0.0.5"
 }
 
 test "spatial: Morton 2D and 3D round-trips including negative coords" {
@@ -76,7 +76,7 @@ test "spatial: 2D/3D grids, AOI diffs, and dormancy integration" {
         storage: cells.StorageMode.Tag,
         layout: cells.ColumnKind.Tag,
     })?
-    let q_active = w.register_query(cells.QueryFilter { without_comps: [c_dormant] })?
+    let q_active = w.register_query(cells.QueryFilter { without_components: [c_dormant] })?
     let e0 = w.spawn()
     let e1 = w.spawn()
     let e2 = w.spawn()

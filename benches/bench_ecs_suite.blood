@@ -39,7 +39,7 @@ priv fn build_pos_vel_world(
         storage: cells.StorageMode.Table,
         layout: cells.ColumnKind.Bytes { stride: 12u32, align: 4u32 },
     })?
-    let q = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel] })?
+    let q = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel] })?
     let es = w.spawn_batch_with([c_tf, c_pos, c_rot, c_vel], count)?
     w.for_each_archetype_bytes_mut(q, c_vel) { n, mut vel =>
         let vx = std.f32.to_bits(1.0f32)
@@ -167,7 +167,7 @@ priv fn build_frag_world(
             layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 },
         })?)
     }
-    let q = w.register_query(cells.QueryFilter { with_comps: [c_data] })?
+    let q = w.register_query(cells.QueryFilter { with_components: [c_data] })?
     let last_e = cells.EntityId.null()
     for ti in 0..26 {
         let es = w.spawn_batch_with([c_data, frag_comps[ti]], per_arch)?
@@ -659,7 +659,7 @@ priv fn build_pos_vel_soa_world(
         storage: cells.StorageMode.Table,
         layout: cells.ColumnKind.Floats { lanes: 3u32 },
     })?
-    let q = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel] })?
+    let q = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel] })?
     let es = w.spawn_batch_with([c_tf, c_pos, c_rot, c_vel], count)?
     w.for_each_archetype_floats_mut(q, c_vel) { li, n, mut lane =>
         let v = (li + 1u64).to_f32()
@@ -729,7 +729,7 @@ priv fn build_frag_soa_world(
             layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 },
         })?)
     }
-    let q = w.register_query(cells.QueryFilter { with_comps: [c_data] })?
+    let q = w.register_query(cells.QueryFilter { with_components: [c_data] })?
     let last_e = cells.EntityId.null()
     for ti in 0..26 {
         let es = w.spawn_batch_with([c_data, frag_comps[ti]], per_arch)?

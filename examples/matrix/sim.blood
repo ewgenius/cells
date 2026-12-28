@@ -3694,9 +3694,9 @@ pub fn MatrixSim.new(seed: u64) -> MatrixSim fails { cells.Error } {
 
     // Register 3 PlasmaScript slots (all disabled by default for clean manual play).
     let scripts = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
-    scripts.register_comp_name("neo", c_player_tag)
-    scripts.register_comp_name("prop", c_prop_tag)
-    scripts.register_comp_name("bullet", c_bullet_tag)
+    scripts.register_component_name("neo", c_player_tag)
+    scripts.register_component_name("prop", c_prop_tag)
+    scripts.register_component_name("bullet", c_bullet_tag)
     scripts.bind_float_lane("mtx.time_scale", c_ctrl, 0u64)
     scripts.bind_float_lane("mtx.bullet_time", c_ctrl, 1u64)
     scripts.bind_float_lane("mtx.neo_boost", c_ctrl, 2u64)

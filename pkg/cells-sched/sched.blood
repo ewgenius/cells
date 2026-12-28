@@ -21,7 +21,7 @@ pub fn par_mutate_chunks<T: std.Portable>(
 pub fn merge_and_flush_guarded(
     mut w: cells.World,
     buffers: [cells.CommandBuffer],
-    validator: fn(cells.World, cells.CmdHeader, [u8]) -> Option<cells.Error>,
+    validator: fn(cells.World, cells.CommandHeader, [u8]) -> Option<cells.Error>,
 ) -> Vec<cells.EntityId> fails { cells.Error } {
     let merged = cells.CommandBuffer.new(0u32)
     cells.merge_command_buffers(buffers, mut merged)
@@ -42,7 +42,7 @@ pub fn par_record_and_flush_guarded(
     mut w: cells.World,
     workers: u64,
     record_worker: u64 -> cells.CommandBuffer from {},
-    validator: fn(cells.World, cells.CmdHeader, [u8]) -> Option<cells.Error>,
+    validator: fn(cells.World, cells.CommandHeader, [u8]) -> Option<cells.Error>,
 ) -> Vec<cells.EntityId> needs { std.tasks.Tasks } fails { cells.Error } {
     if (workers == 0u64) {
         return []

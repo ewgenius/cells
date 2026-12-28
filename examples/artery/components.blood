@@ -439,26 +439,26 @@ pub fn ArteryComponents.register(mut w: cells.World) -> ArteryComponents fails {
 
 pub fn ArteryQueries.register(mut w: cells.World, c: ArteryComponents) -> ArteryQueries fails { cells.Error } {
     let q_all = w.register_query(cells.QueryFilter {
-        with_comps: [c.c_body],
-        without_comps: [c.c_player_tag],
+        with_components: [c.c_body],
+        without_components: [c.c_player_tag],
     })?
     let q_layer0 = w.register_query(cells.QueryFilter {
-        with_comps: [c.c_body, c.c_layer0],
-        without_comps: [c.c_player_tag],
+        with_components: [c.c_body, c.c_layer0],
+        without_components: [c.c_player_tag],
     })?
     let q_layer1 = w.register_query(cells.QueryFilter {
-        with_comps: [c.c_body, c.c_layer1],
-        without_comps: [c.c_player_tag],
+        with_components: [c.c_body, c.c_layer1],
+        without_components: [c.c_player_tag],
     })?
     let q_layer2 = w.register_query(cells.QueryFilter {
-        with_comps: [c.c_body, c.c_layer2],
-        without_comps: [c.c_player_tag],
+        with_components: [c.c_body, c.c_layer2],
+        without_components: [c.c_player_tag],
     })?
-    let q_ery = w.register_query(cells.QueryFilter { with_comps: [c.c_body, c.c_ery] })?
-    let q_plt = w.register_query(cells.QueryFilter { with_comps: [c.c_body, c.c_plt] })?
-    let q_leu = w.register_query(cells.QueryFilter { with_comps: [c.c_body, c.c_leu] })?
-    let q_virus = w.register_query(cells.QueryFilter { with_comps: [c.c_body, c.c_virus] })?
-    let q_bacteria = w.register_query(cells.QueryFilter { with_comps: [c.c_body, c.c_bacteria] })?
+    let q_ery = w.register_query(cells.QueryFilter { with_components: [c.c_body, c.c_ery] })?
+    let q_plt = w.register_query(cells.QueryFilter { with_components: [c.c_body, c.c_plt] })?
+    let q_leu = w.register_query(cells.QueryFilter { with_components: [c.c_body, c.c_leu] })?
+    let q_virus = w.register_query(cells.QueryFilter { with_components: [c.c_body, c.c_virus] })?
+    let q_bacteria = w.register_query(cells.QueryFilter { with_components: [c.c_body, c.c_bacteria] })?
     ArteryQueries { q_all, q_layer0, q_layer1, q_layer2, q_ery, q_plt, q_leu, q_virus, q_bacteria }
 }
 

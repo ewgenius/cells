@@ -741,16 +741,16 @@ pub fn QueryDemo.snapshot_json(
     with_shield: bool,
     changed_only: bool,
 ) -> str {
-    let with_comps: Vec<cells.ComponentId> = []
-    let without_comps: Vec<cells.ComponentId> = []
-    if (with_active) { with_comps.push(d.c_active) }
-    if (with_shield) { with_comps.push(d.c_shield) }
-    if (without_dead) { without_comps.push(d.c_dead) }
+    let with_components: Vec<cells.ComponentId> = []
+    let without_components: Vec<cells.ComponentId> = []
+    if (with_active) { with_components.push(d.c_active) }
+    if (with_shield) { with_components.push(d.c_shield) }
+    if (without_dead) { without_components.push(d.c_dead) }
     let changed_since: Option<u64> = if (changed_only) { .Some(d.mutated_since_tick) } else { .None }
 
     let matched = d.w.try_query_adhoc_entities(cells.QueryFilter {
-        with_comps: move with_comps,
-        without_comps: move without_comps,
+        with_components: move with_components,
+        without_components: move without_components,
         changed_since,
     }) ?? []
 
@@ -1381,10 +1381,10 @@ pub fn SpatialRollbackDemo.snapshot_json(d: SpatialRollbackDemo) -> str {
 // 6. CommandBuffer Staging & Guarded Flush Demo
 // =============================================================================
 
-priv fn cmd_block_despawn(w: cells.World, h: cells.CmdHeader, payload: [u8]) -> Option<cells.Error> {
+priv fn cmd_block_despawn(w: cells.World, h: cells.CommandHeader, payload: [u8]) -> Option<cells.Error> {
     let _ = w
     let _ = payload
-    if (h.kind is cells.CmdKind.Despawn) {
+    if (h.kind is cells.CommandKind.Despawn) {
         .Some(cells.Error.ValidationRejected { reason: "Manager rule: occupied tables cannot be cleared" })
     } else {
         .None

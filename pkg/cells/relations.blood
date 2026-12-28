@@ -24,9 +24,9 @@ pub fn HierarchyNode.empty() -> HierarchyNode {
 /// Directed edge record used for snapshot hydration via `World.from_snapshot_with_edges`.
 @derive(Copy, Eq, Hash, Show)
 pub struct SnapshotEdge {
-    pub src: EntityId
-    pub rel: RelationId
-    pub dst: EntityId
+    pub source: EntityId
+    pub relation: RelationId
+    pub target: EntityId
 }
 
 /// Non-fragmenting adjacency store and depth-ordered `ChildOf` hierarchy index.
@@ -730,7 +730,7 @@ pub fn World.from_snapshot_with_edges(
 ) -> World fails { Error } {
     let w = World.from_snapshot(move registry, tick, entities)?
     for e in edges {
-        let _ = w.link(e.src, e.rel, e.dst)?
+        let _ = w.link(e.source, e.relation, e.target)?
     }
     w
 }
@@ -742,12 +742,12 @@ pub fn World.despawn_closure(w: World, id: EntityId) -> Vec<EntityId> fails { Er
 }
 
 priv fn snapshot_edge_less(a: SnapshotEdge, b: SnapshotEdge) -> bool {
-    if (a.rel.raw != b.rel.raw) {
-        a.rel.raw < b.rel.raw
-    } else if (a.src.raw != b.src.raw) {
-        a.src.raw < b.src.raw
+    if (a.relation.raw != b.relation.raw) {
+        a.relation.raw < b.relation.raw
+    } else if (a.source.raw != b.source.raw) {
+        a.source.raw < b.source.raw
     } else {
-        a.dst.raw < b.dst.raw
+        a.target.raw < b.target.raw
     }
 }
 
@@ -786,9 +786,9 @@ pub fn World.entity_edges(w: World, id: EntityId) -> Vec<SnapshotEdge> fails { E
                 .None => false,
             }
             if (sym && id.raw > dst.raw) {
-                sorted_insert_snapshot_edge(mut out, SnapshotEdge { src: dst, rel, dst: id })
+                sorted_insert_snapshot_edge(mut out, SnapshotEdge { source: dst, relation: rel, target: id })
             } else {
-                sorted_insert_snapshot_edge(mut out, SnapshotEdge { src: id, rel, dst })
+                sorted_insert_snapshot_edge(mut out, SnapshotEdge { source: id, relation: rel, target: dst })
             }
         }
     }
@@ -802,9 +802,9 @@ pub fn World.entity_edges(w: World, id: EntityId) -> Vec<SnapshotEdge> fails { E
                 .None => false,
             }
             if (sym && src.raw > id.raw) {
-                sorted_insert_snapshot_edge(mut out, SnapshotEdge { src: id, rel, dst: src })
+                sorted_insert_snapshot_edge(mut out, SnapshotEdge { source: id, relation: rel, target: src })
             } else {
-                sorted_insert_snapshot_edge(mut out, SnapshotEdge { src, rel, dst: id })
+                sorted_insert_snapshot_edge(mut out, SnapshotEdge { source: src, relation: rel, target: id })
             }
         }
     }

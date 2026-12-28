@@ -19,7 +19,7 @@ priv fn run_example() -> str fails { cells.Error } {
     })?
 
     let q_active = w.register_query(cells.QueryFilter {
-        with_comps: [c_id, c_tag],
+        with_components: [c_id, c_tag],
     })?
 
     let e0 = w.spawn()
@@ -37,7 +37,7 @@ priv fn run_example() -> str fails { cells.Error } {
     let matched: u64 = 0u64
     w.query_for_each_entity(q_active) { _ => matched += 1u64 }?
     let sum: u64 = 0u64
-    let active = w.query_adhoc_entities(cells.QueryFilter { with_comps: [c_id, c_tag] })?
+    let active = w.query_adhoc_entities(cells.QueryFilter { with_components: [c_id, c_tag] })?
     for eid in active {
         sum += w.get_word(eid, c_id)?
     }

@@ -2857,16 +2857,16 @@ pub fn FlockSim.new(seed: u64, bird_count: u32) -> FlockSim fails { cells.Error 
     })?
 
     let q_birds = w.register_query(cells.QueryFilter {
-        with_comps: [c_pos, c_vel, c_wing, c_behavior, c_meta, c_bird],
+        with_components: [c_pos, c_vel, c_wing, c_behavior, c_meta, c_bird],
     })?
     let q_fish = w.register_query(cells.QueryFilter {
-        with_comps: [c_pos, c_vel, c_fish_state, c_fish],
+        with_components: [c_pos, c_vel, c_fish_state, c_fish],
     })?
     let q_bread = w.register_query(cells.QueryFilter {
-        with_comps: [c_pos, c_vel, c_bread_state, c_bread],
+        with_components: [c_pos, c_vel, c_bread_state, c_bread],
     })?
     let q_trees = w.register_query(cells.QueryFilter {
-        with_comps: [c_pos, c_tree],
+        with_components: [c_pos, c_tree],
     })?
 
     let flock_entity = w.spawn_with([c_flock_counts, c_flock_center, c_flock_tuning, c_flock_audio, c_flock_wind, c_flock])?
@@ -2895,13 +2895,13 @@ pub fn FlockSim.new(seed: u64, bird_count: u32) -> FlockSim fails { cells.Error 
     let fisher_entity = w.spawn_with([c_fisher_state, c_fisher])?
 
     let scripts = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
-    scripts.register_comp_name("flock", c_flock)
-    scripts.register_comp_name("bird", c_bird)
-    scripts.register_comp_name("fish", c_fish)
-    scripts.register_comp_name("bread", c_bread)
-    scripts.register_comp_name("tree", c_tree)
-    scripts.register_comp_name("hawk", c_hawk)
-    scripts.register_comp_name("fisher", c_fisher)
+    scripts.register_component_name("flock", c_flock)
+    scripts.register_component_name("bird", c_bird)
+    scripts.register_component_name("fish", c_fish)
+    scripts.register_component_name("bread", c_bread)
+    scripts.register_component_name("tree", c_tree)
+    scripts.register_component_name("hawk", c_hawk)
+    scripts.register_component_name("fisher", c_fisher)
     scripts.bind_float_lane("flock.count", c_flock_counts, 0u64)
     scripts.bind_float_lane("flock.flying", c_flock_counts, 1u64)
     scripts.bind_float_lane("flock.perched", c_flock_counts, 2u64)

@@ -2069,7 +2069,7 @@ pub fn NeonCitySim.new(seed: u64) -> NeonCitySim fails { cells.Error } {
         key: "building", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
     })?
     let q_buildings = w.register_query(cells.QueryFilter {
-        with_comps: [c_bldg_geom, c_bldg_style, c_building],
+        with_components: [c_bldg_geom, c_bldg_style, c_building],
     })?
 
     // Traffic Signals
@@ -2080,7 +2080,7 @@ pub fn NeonCitySim.new(seed: u64) -> NeonCitySim fails { cells.Error } {
         key: "signal", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
     })?
     let q_signals = w.register_query(cells.QueryFilter {
-        with_comps: [c_sig_state, c_signal],
+        with_components: [c_sig_state, c_signal],
     })?
 
     // Ground Cars (also carry VTOL state during takeoff/sky cruise/landing)
@@ -2100,7 +2100,7 @@ pub fn NeonCitySim.new(seed: u64) -> NeonCitySim fails { cells.Error } {
         key: "car", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
     })?
     let q_cars = w.register_query(cells.QueryFilter {
-        with_comps: [c_car_pos, c_car_drive, c_car_style, c_car_vtol, c_car],
+        with_components: [c_car_pos, c_car_drive, c_car_style, c_car_vtol, c_car],
     })?
 
     // Flying Cars
@@ -2117,7 +2117,7 @@ pub fn NeonCitySim.new(seed: u64) -> NeonCitySim fails { cells.Error } {
         key: "flyer", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
     })?
     let q_flyers = w.register_query(cells.QueryFilter {
-        with_comps: [c_fly_pos, c_fly_drive, c_fly_style, c_flyer],
+        with_components: [c_fly_pos, c_fly_drive, c_fly_style, c_flyer],
     })?
 
     // Pedestrians
@@ -2134,7 +2134,7 @@ pub fn NeonCitySim.new(seed: u64) -> NeonCitySim fails { cells.Error } {
         key: "ped", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag, flags: none,
     })?
     let q_peds = w.register_query(cells.QueryFilter {
-        with_comps: [c_ped_pos, c_ped_ai, c_ped_style, c_ped],
+        with_components: [c_ped_pos, c_ped_ai, c_ped_style, c_ped],
     })?
 
     // City Controller
@@ -2157,25 +2157,25 @@ pub fn NeonCitySim.new(seed: u64) -> NeonCitySim fails { cells.Error } {
     w.set_floats(city_entity, c_city_state, [0.0, 0.0, 0.0, 0.0])?
 
     let scripts = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
-    scripts.register_comp_name("city", c_city)
-    scripts.register_comp_name("building", c_building)
-    scripts.register_comp_name("bldg_geom", c_bldg_geom)
-    scripts.register_comp_name("bldg_style", c_bldg_style)
-    scripts.register_comp_name("signal", c_signal)
-    scripts.register_comp_name("sig_state", c_sig_state)
-    scripts.register_comp_name("car", c_car)
-    scripts.register_comp_name("car_pos", c_car_pos)
-    scripts.register_comp_name("car_drive", c_car_drive)
-    scripts.register_comp_name("car_style", c_car_style)
-    scripts.register_comp_name("car_vtol", c_car_vtol)
-    scripts.register_comp_name("flyer", c_flyer)
-    scripts.register_comp_name("fly_pos", c_fly_pos)
-    scripts.register_comp_name("fly_drive", c_fly_drive)
-    scripts.register_comp_name("fly_style", c_fly_style)
-    scripts.register_comp_name("ped", c_ped)
-    scripts.register_comp_name("ped_pos", c_ped_pos)
-    scripts.register_comp_name("ped_ai", c_ped_ai)
-    scripts.register_comp_name("ped_style", c_ped_style)
+    scripts.register_component_name("city", c_city)
+    scripts.register_component_name("building", c_building)
+    scripts.register_component_name("bldg_geom", c_bldg_geom)
+    scripts.register_component_name("bldg_style", c_bldg_style)
+    scripts.register_component_name("signal", c_signal)
+    scripts.register_component_name("sig_state", c_sig_state)
+    scripts.register_component_name("car", c_car)
+    scripts.register_component_name("car_pos", c_car_pos)
+    scripts.register_component_name("car_drive", c_car_drive)
+    scripts.register_component_name("car_style", c_car_style)
+    scripts.register_component_name("car_vtol", c_car_vtol)
+    scripts.register_component_name("flyer", c_flyer)
+    scripts.register_component_name("fly_pos", c_fly_pos)
+    scripts.register_component_name("fly_drive", c_fly_drive)
+    scripts.register_component_name("fly_style", c_fly_style)
+    scripts.register_component_name("ped", c_ped)
+    scripts.register_component_name("ped_pos", c_ped_pos)
+    scripts.register_component_name("ped_ai", c_ped_ai)
+    scripts.register_component_name("ped_style", c_ped_style)
     scripts.bind_float_lane("city.cars", c_city_counts, 0u64)
     scripts.bind_float_lane("city.flyers", c_city_counts, 1u64)
     scripts.bind_float_lane("city.peds", c_city_counts, 2u64)

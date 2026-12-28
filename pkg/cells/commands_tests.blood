@@ -13,10 +13,10 @@ priv fn command_flush_zero_alloc(
     w.flush_commands_in_place(cb, noop_validator)?
 }
 
-priv fn reject_despawn_validator(w: World, header: CmdHeader, payload: [u8]) -> Option<Error> {
+priv fn reject_despawn_validator(w: World, header: CommandHeader, payload: [u8]) -> Option<Error> {
     let _ = w
     let _ = payload
-    if (header.kind is CmdKind.Despawn) {
+    if (header.kind is CommandKind.Despawn) {
         .Some(Error.ValidationRejected { reason: "despawn blocked by guard" })
     } else {
         .None

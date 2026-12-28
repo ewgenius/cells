@@ -5,14 +5,14 @@ description: Use the Cells ECS framework in Blood. Load when writing or editing 
 
 # Cells ECS
 
-Pure-Blood, zero-`unsafe`, `caps: []` Entity Component System. Keep `pkg/cells` application-agnostic (no rendering, transport, persistence, or domain logic) and keep iteration order deterministic.
+Pure-Blood, `caps: []` Entity Component System. Keep `pkg/cells` application-agnostic (no rendering, transport, persistence, or domain logic) and keep iteration order deterministic.
 
 ## Packages
 
 Add packages with:
 
 ```sh
-blood pkg add github:ewgenius/cells@v0.0.4 --path=pkg/cells
+blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells
 blood pkg lock
 ```
 
@@ -46,7 +46,7 @@ let c_tag = w.register_component(cells.ComponentSpec {
 })?
 
 let q_active = w.register_query(cells.QueryFilter {
-    with_comps: [c_id, c_tag],
+    with_components: [c_id, c_tag],
 })?
 
 let e0 = w.spawn()
@@ -77,7 +77,7 @@ w.despawn(e0)?
 
 ## Queries & Zero-Alloc Hot Loops
 
-- Register cached queries once with `w.register_query(cells.QueryFilter { with_comps, without_comps, any_of, with_relations, without_relations, changed_since, added_since, enabled_only })` and reuse the `QueryHandle` every tick; reserve `query_adhoc_*` for one-off lookups.
+- Register cached queries once with `w.register_query(cells.QueryFilter { with_components, without_components, any_of, with_relations, without_relations, changed_since, added_since, enabled_only })` and reuse the `QueryHandle` every tick; reserve `query_adhoc_*` for one-off lookups.
 - Iterate dense columns in chunks (`for_each_block_words_mut`, `for_each_block_words_rw`, `for_each_block_bytes_mut`, `for_each_block_bytes_rw`, `for_each_archetype_floats_mut`, `with_archetype_float_lane_mut`) instead of per-entity `get_*` / `set_*` in hot loops. These iterators enforce archetype-level (`Table`/`Tag`) filters only and stamp block `changed_tick` / `dirty_mask`; use `query_for_each_entity` or `query_count` when filtering by `Sparse` components, relations, `enabled_only`, or `changed_since` / `added_since`.
 - Call `w.advance_tick()` once per simulation step to drive `changed_since` and `added_since` filters.
 - Reuse scratch `Vec` / `buf<u8>` via `.clear()` so steady-state ticks make zero heap allocations and buffer copies; prove hot loops in `*_tests.blood` with `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
@@ -86,13 +86,13 @@ w.despawn(e0)?
 ## Structural Mutations, Relations & Events
 
 - **Deferred commands:** During iteration, record structural edits into `CommandBuffer.new(worker_id)` (`push_spawn`, `push_despawn`, `push_set_word`, `push_set_bytes`, `push_set_blob`, `push_add_tag`, `push_remove_component`, `push_set_enabled`, `push_link`, `push_unlink`), merge worker buffers deterministically with `merge_command_buffers`, and commit at sync points via `w.flush_commands(cb)` (or `flush_commands_guarded`).
-- **Relations & prefabs:** Connect entities with `w.link(src, rel, dst)` / `w.unlink(src, rel, dst)`.
+- **Relations & prefabs:** Connect entities with `w.link(source, relation, target)` / `w.unlink(source, relation, target)`.
   - Built-in `RelationId.new(cells.REL_CHILD_OF)`: exclusive, acyclic, cascade-deletes children; traverse top-down with `w.for_each_depth_level` (or `children_of` / `parent_of`).
   - Built-in `RelationId.new(cells.REL_IS_A)`: instantiate via `w.instantiate_prefab(prefab)` and read inherited data via `has_component_resolved`, `get_word_resolved`, `get_bytes_resolved`, and `get_blob_resolved`.
   - Custom relations: `w.register_relation(cells.RelationSpec { key, exclusive, symmetric, acyclic, fragmenting, on_delete, on_delete_target })`.
 - **Hooks & events:** Attach lifecycle observers via `w.observe(spec)` and drain them with `w.flush_observers(handler)`. Pass frame-scoped events through double-buffered `EventQueue.new<E>()` (`push`, `swap`, `read`).
 - **Infallible lookups:** Use `try_get_word`, `try_get_bytes`, `try_get_blob`, `try_get_floats`, `try_get_float_lane`, `try_entity_components`, and `try_query_adhoc_entities` when missing entities/components are expected (avoids matching all `cells.Error` variants under `silent_catch`).
-- **Transactions & spatial value semantics:** `cells.tx` supports atomic `Op.SpawnWith { components }` and `Op.SetFloats`, and `Journal.undo` / `redo` return `TxDiff` (`spawned`, `removed`, `restored`, `modified_components`). Mutate `cells.spatial.Grid2D` in place inside containers (e.g. `idx.grid[0].upsert(...)`) rather than copying it to a local.
+- **Transactions & spatial value semantics:** `cells.tx` supports atomic `Op.SpawnWith { components }` and `Op.SetFloats`, and `Journal.undo` / `redo` return `Diff` (`spawned`, `removed`, `restored`, `modified_components`). Mutate `cells.spatial.Grid2D` in place inside containers (e.g. `idx.grid[0].upsert(...)`) rather than copying it to a local.
 - **Inspection:** Serialize debug state with `w.inspect_summary_json()`, `w.inspect_entity_json(raw)`, and `w.inspect_archetype_entities_json(arch_id, offset, limit)`.
 
 ## Exact Signatures, Examples & Verification

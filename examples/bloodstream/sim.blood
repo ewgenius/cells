@@ -3053,17 +3053,17 @@ pub fn BloodSim.new(seed: u64, creature_count: u32) -> BloodSim fails { cells.Er
     let r_phagocytosing = w.register_relation(cells.RelationSpec { key: "phagocytosing", exclusive: true })?
     let r_pumps_for = w.register_relation(cells.RelationSpec { key: "pumps_for", exclusive: false })?
 
-    let q_lobes = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_phys, c_flow, c_vitals, c_anim, c_meta, c_lobe] })?
-    let q_vessels = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_phys, c_flow, c_meta, c_vessel] })?
-    let q_organs = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_phys, c_flow, c_meta, c_organ] })?
-    let q_cells = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_phys, c_flow, c_meta, c_cell] })?
-    let q_erythro = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_phys, c_flow, c_meta, c_erythrocyte] })?
-    let q_thrombo = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_phys, c_flow, c_meta, c_thrombocyte] })?
-    let q_leuko = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_phys, c_flow, c_meta, c_leukocyte] })?
-    let q_bacteria = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_phys, c_flow, c_meta, c_bacteria] })?
-    let q_wounds = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_phys, c_flow, c_meta, c_wound] })?
-    let q_particles = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_phys, c_flow, c_meta, c_particle] })?
-    let q_inflamed = w.register_query(cells.QueryFilter { with_comps: [c_meta, c_inflamed] })?
+    let q_lobes = w.register_query(cells.QueryFilter { with_components: [c_pos, c_phys, c_flow, c_vitals, c_anim, c_meta, c_lobe] })?
+    let q_vessels = w.register_query(cells.QueryFilter { with_components: [c_pos, c_phys, c_flow, c_meta, c_vessel] })?
+    let q_organs = w.register_query(cells.QueryFilter { with_components: [c_pos, c_phys, c_flow, c_meta, c_organ] })?
+    let q_cells = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel, c_phys, c_flow, c_meta, c_cell] })?
+    let q_erythro = w.register_query(cells.QueryFilter { with_components: [c_pos, c_phys, c_flow, c_meta, c_erythrocyte] })?
+    let q_thrombo = w.register_query(cells.QueryFilter { with_components: [c_pos, c_phys, c_flow, c_meta, c_thrombocyte] })?
+    let q_leuko = w.register_query(cells.QueryFilter { with_components: [c_pos, c_phys, c_flow, c_meta, c_leukocyte] })?
+    let q_bacteria = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel, c_phys, c_flow, c_meta, c_bacteria] })?
+    let q_wounds = w.register_query(cells.QueryFilter { with_components: [c_pos, c_phys, c_flow, c_meta, c_wound] })?
+    let q_particles = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel, c_phys, c_flow, c_meta, c_particle] })?
+    let q_inflamed = w.register_query(cells.QueryFilter { with_components: [c_meta, c_inflamed] })?
 
     let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnAdd, component: .Some(c_wound), tag: 1u64 })?
     let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnRemove, component: .Some(c_wound), tag: 2u64 })?
@@ -3076,9 +3076,9 @@ pub fn BloodSim.new(seed: u64, creature_count: u32) -> BloodSim fails { cells.Er
     let rollback = cells.net.RollbackRing.new(MAX_SNAPSHOTS * SNAPSHOT_STRIDE)?
 
     let scripts = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
-    scripts.register_comp_name("lobe", c_lobe)
-    scripts.register_comp_name("wound", c_wound)
-    scripts.register_comp_name("meta", c_meta)
+    scripts.register_component_name("lobe", c_lobe)
+    scripts.register_component_name("wound", c_wound)
+    scripts.register_component_name("meta", c_meta)
     scripts.bind_float_lane("lobe.o2", c_phys, 0u64)
     scripts.bind_float_lane("lobe.vol", c_phys, 1u64)
     scripts.bind_float_lane("lobe.infl", c_phys, 2u64)
@@ -3298,8 +3298,8 @@ pub fn BloodSim.rewind_to_index(mut s: BloodSim, idx: u64) -> bool fails { cells
     let en = s.saved_meta[idx].edges.len()
     for ei in 0..en {
         let ed = s.saved_meta[idx].edges[ei]
-        if (s.w.is_alive(ed.src) && s.w.is_alive(ed.dst)) {
-            let _ = s.w.link(ed.src, ed.rel, ed.dst)?
+        if (s.w.is_alive(ed.source) && s.w.is_alive(ed.target)) {
+            let _ = s.w.link(ed.source, ed.relation, ed.target)?
         }
     }
 

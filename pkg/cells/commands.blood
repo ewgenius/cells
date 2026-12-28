@@ -2,7 +2,7 @@ namespace cells
 
 /// Deferred mutation command variants encoded into flat `CommandBuffer`s.
 @derive(Copy, Eq, Show)
-pub enum CmdKind {
+pub enum CommandKind {
     Spawn,
     Despawn,
     AddTag,
@@ -19,19 +19,19 @@ pub enum CmdKind {
 
 /// Fixed-size header referencing an optional byte slice in `CommandBuffer.payloads`.
 @derive(Copy, Eq, Show)
-pub struct CmdHeader {
-    pub kind: CmdKind
+pub struct CommandHeader {
+    pub kind: CommandKind
     pub entity: EntityId
     pub component: ComponentId
     pub word_or_flag: u64
-    pub payload_off: u64
+    pub payload_offset: u64
     pub payload_len: u64
 }
 
 /// Flat, reusable deferred command buffer with zero per-command allocation.
 pub struct CommandBuffer {
     pub worker_id: u32
-    priv headers: Vec<CmdHeader>
+    priv headers: Vec<CommandHeader>
     priv payloads: buf<u8>
 }
 
@@ -93,91 +93,91 @@ priv fn append_str_payload(mut payloads: buf<u8>, s: str) -> (u64, u64) {
 }
 
 pub fn CommandBuffer.push_spawn(mut cb: CommandBuffer) {
-    cb.headers.push(CmdHeader {
-        kind: CmdKind.Spawn,
+    cb.headers.push(CommandHeader {
+        kind: CommandKind.Spawn,
         entity: EntityId.null(),
         component: ComponentId.new(0u32),
         word_or_flag: 0u64,
-        payload_off: 0u64,
+        payload_offset: 0u64,
         payload_len: 0u64,
     })
 }
 
 pub fn CommandBuffer.push_despawn(mut cb: CommandBuffer, entity: EntityId) {
-    cb.headers.push(CmdHeader {
-        kind: CmdKind.Despawn,
+    cb.headers.push(CommandHeader {
+        kind: CommandKind.Despawn,
         entity,
         component: ComponentId.new(0u32),
         word_or_flag: 0u64,
-        payload_off: 0u64,
+        payload_offset: 0u64,
         payload_len: 0u64,
     })
 }
 
 pub fn CommandBuffer.push_add_tag(mut cb: CommandBuffer, entity: EntityId, component: ComponentId) {
-    cb.headers.push(CmdHeader {
-        kind: CmdKind.AddTag,
+    cb.headers.push(CommandHeader {
+        kind: CommandKind.AddTag,
         entity,
         component,
         word_or_flag: 0u64,
-        payload_off: 0u64,
+        payload_offset: 0u64,
         payload_len: 0u64,
     })
 }
 
 pub fn CommandBuffer.push_set_word(mut cb: CommandBuffer, entity: EntityId, component: ComponentId, value: u64) {
-    cb.headers.push(CmdHeader {
-        kind: CmdKind.SetWord,
+    cb.headers.push(CommandHeader {
+        kind: CommandKind.SetWord,
         entity,
         component,
         word_or_flag: value,
-        payload_off: 0u64,
+        payload_offset: 0u64,
         payload_len: 0u64,
     })
 }
 
 pub fn CommandBuffer.push_set_bytes(mut cb: CommandBuffer, entity: EntityId, component: ComponentId, bytes: [u8]) {
     let (off, len) = append_payload(mut cb.payloads, bytes)
-    cb.headers.push(CmdHeader {
-        kind: CmdKind.SetBytes,
+    cb.headers.push(CommandHeader {
+        kind: CommandKind.SetBytes,
         entity,
         component,
         word_or_flag: 0u64,
-        payload_off: off,
+        payload_offset: off,
         payload_len: len,
     })
 }
 
 pub fn CommandBuffer.push_set_blob(mut cb: CommandBuffer, entity: EntityId, component: ComponentId, bytes: [u8]) {
     let (off, len) = append_payload(mut cb.payloads, bytes)
-    cb.headers.push(CmdHeader {
-        kind: CmdKind.SetBlob,
+    cb.headers.push(CommandHeader {
+        kind: CommandKind.SetBlob,
         entity,
         component,
         word_or_flag: 0u64,
-        payload_off: off,
+        payload_offset: off,
         payload_len: len,
     })
 }
 
 pub fn CommandBuffer.push_remove_component(mut cb: CommandBuffer, entity: EntityId, component: ComponentId) {
-    cb.headers.push(CmdHeader {
-        kind: CmdKind.RemoveComponent,
+    cb.headers.push(CommandHeader {
+        kind: CommandKind.RemoveComponent,
         entity,
         component,
         word_or_flag: 0u64,
-        payload_off: 0u64,
+        payload_offset: 0u64,
         payload_len: 0u64,
     })
 }
 
 pub fn CommandBuffer.push_set_enabled(mut cb: CommandBuffer, entity: EntityId, component: ComponentId, enabled: bool) {
-    cb.headers.push(CmdHeader {
-        kind: CmdKind.SetEnabled,
+    cb.headers.push(CommandHeader {
+        kind: CommandKind.SetEnabled,
         entity,
         component,
         word_or_flag: if (enabled) { 1u64 } else { 0u64 },
-        payload_off: 0u64,
+        payload_offset: 0u64,
         payload_len: 0u64,
     })
 }
@@ -185,46 +185,46 @@ pub fn CommandBuffer.push_set_enabled(mut cb: CommandBuffer, entity: EntityId, c
 pub fn CommandBuffer.push_set_resource(mut cb: CommandBuffer, key: str, value: [u8]) {
     let (key_off, key_len) = append_str_payload(mut cb.payloads, key)
     let (_, val_len) = append_payload(mut cb.payloads, value)
-    cb.headers.push(CmdHeader {
-        kind: CmdKind.SetResource,
+    cb.headers.push(CommandHeader {
+        kind: CommandKind.SetResource,
         entity: EntityId.null(),
         component: ComponentId.new(0u32),
         word_or_flag: key_len,
-        payload_off: key_off,
+        payload_offset: key_off,
         payload_len: key_len + val_len,
     })
 }
 
 pub fn CommandBuffer.push_remove_resource(mut cb: CommandBuffer, key: str) {
     let (key_off, key_len) = append_str_payload(mut cb.payloads, key)
-    cb.headers.push(CmdHeader {
-        kind: CmdKind.RemoveResource,
+    cb.headers.push(CommandHeader {
+        kind: CommandKind.RemoveResource,
         entity: EntityId.null(),
         component: ComponentId.new(0u32),
         word_or_flag: key_len,
-        payload_off: key_off,
+        payload_offset: key_off,
         payload_len: key_len,
     })
 }
 
 pub fn CommandBuffer.push_link(mut cb: CommandBuffer, src: EntityId, rel: RelationId, dst: EntityId) {
-    cb.headers.push(CmdHeader {
-        kind: CmdKind.Link,
+    cb.headers.push(CommandHeader {
+        kind: CommandKind.Link,
         entity: src,
         component: ComponentId.new(rel.raw),
         word_or_flag: dst.raw,
-        payload_off: 0u64,
+        payload_offset: 0u64,
         payload_len: 0u64,
     })
 }
 
 pub fn CommandBuffer.push_unlink(mut cb: CommandBuffer, src: EntityId, rel: RelationId, dst: EntityId) {
-    cb.headers.push(CmdHeader {
-        kind: CmdKind.Unlink,
+    cb.headers.push(CommandHeader {
+        kind: CommandKind.Unlink,
         entity: src,
         component: ComponentId.new(rel.raw),
         word_or_flag: dst.raw,
-        payload_off: 0u64,
+        payload_offset: 0u64,
         payload_len: 0u64,
     })
 }
@@ -256,12 +256,12 @@ pub fn merge_command_buffers(buffers: [CommandBuffer], mut out: CommandBuffer) {
             let _ = append_payload(mut out.payloads, std.buf.view_of(src.payloads))
         }
         for h in src.headers {
-            let next_h = CmdHeader {
+            let next_h = CommandHeader {
                 kind: h.kind,
                 entity: h.entity,
                 component: h.component,
                 word_or_flag: h.word_or_flag,
-                payload_off: h.payload_off + base_off,
+                payload_offset: h.payload_offset + base_off,
                 payload_len: h.payload_len,
             }
             out.headers.push(next_h)
@@ -270,21 +270,21 @@ pub fn merge_command_buffers(buffers: [CommandBuffer], mut out: CommandBuffer) {
 }
 
 /// Default permissive command validator guard.
-pub fn noop_validator(w: World, header: CmdHeader, payload: [u8]) -> Option<Error> {
+pub fn noop_validator(w: World, header: CommandHeader, payload: [u8]) -> Option<Error> {
     let _ = w
     let _ = header
     let _ = payload
     .None
 }
 
-priv fn payload_slice(cb: CommandBuffer, h: CmdHeader) -> [u8] from { cb } {
-    std.buf.slice_u8(cb.payloads, h.payload_off, h.payload_off + h.payload_len)
+priv fn payload_slice(cb: CommandBuffer, h: CommandHeader) -> [u8] from { cb } {
+    std.buf.slice_u8(cb.payloads, h.payload_offset, h.payload_offset + h.payload_len)
 }
 
 priv fn was_despawned_before(cb: CommandBuffer, upto: u64, entity: EntityId) -> bool {
     for j in 0..upto {
         let prev = cb.headers[j]
-        if (prev.kind is CmdKind.Despawn && prev.entity == entity) {
+        if (prev.kind is CommandKind.Despawn && prev.entity == entity) {
             return true
         }
     }
@@ -297,11 +297,11 @@ priv fn has_component_in_batch(w: World, cb: CommandBuffer, upto: u64, entity: E
         let prev = cb.headers[j]
         if (prev.entity == entity && prev.component == comp) {
             match prev.kind {
-                CmdKind.AddTag => state = true,
-                CmdKind.SetWord => state = true,
-                CmdKind.SetBytes => state = true,
-                CmdKind.SetBlob => state = true,
-                CmdKind.RemoveComponent => state = false,
+                CommandKind.AddTag => state = true,
+                CommandKind.SetWord => state = true,
+                CommandKind.SetBytes => state = true,
+                CommandKind.SetBlob => state = true,
+                CommandKind.RemoveComponent => state = false,
                 _ => {},
             }
         }
@@ -312,7 +312,7 @@ priv fn has_component_in_batch(w: World, cb: CommandBuffer, upto: u64, entity: E
 priv fn validate_command_batch(
     w: World,
     cb: CommandBuffer,
-    validator: fn(World, CmdHeader, [u8]) -> Option<Error>,
+    validator: fn(World, CommandHeader, [u8]) -> Option<Error>,
 ) fails { Error } {
     let n = cb.headers.len()
     for i in 0..n {
@@ -322,15 +322,15 @@ priv fn validate_command_batch(
             fail err
         }
         match h.kind {
-            CmdKind.Spawn => {},
-            CmdKind.Despawn => {
+            CommandKind.Spawn => {},
+            CommandKind.Despawn => {
                 if (was_despawned_before(cb, i, h.entity)) {
                     fail Error.EntityNotFound { id: h.entity }
                 }
                 let _ = require_alive(w, h.entity)?
                 let _ = collect_despawn_closure(w, h.entity)?
             },
-            CmdKind.AddTag => {
+            CommandKind.AddTag => {
                 if (was_despawned_before(cb, i, h.entity)) {
                     fail Error.EntityNotFound { id: h.entity }
                 }
@@ -340,7 +340,7 @@ priv fn validate_command_batch(
                     fail Error.InvalidLayout { message: "AddTag requires ColumnKind.Tag" }
                 }
             },
-            CmdKind.SetWord => {
+            CommandKind.SetWord => {
                 if (was_despawned_before(cb, i, h.entity)) {
                     fail Error.EntityNotFound { id: h.entity }
                 }
@@ -350,7 +350,7 @@ priv fn validate_command_batch(
                     fail Error.InvalidLayout { message: "SetWord requires ColumnKind.Words" }
                 }
             },
-            CmdKind.SetBytes => {
+            CommandKind.SetBytes => {
                 if (was_despawned_before(cb, i, h.entity)) {
                     fail Error.EntityNotFound { id: h.entity }
                 }
@@ -365,7 +365,7 @@ priv fn validate_command_batch(
                     _ => fail Error.InvalidLayout { message: "SetBytes requires ColumnKind.Bytes" },
                 }
             },
-            CmdKind.SetBlob => {
+            CommandKind.SetBlob => {
                 if (was_despawned_before(cb, i, h.entity)) {
                     fail Error.EntityNotFound { id: h.entity }
                 }
@@ -375,14 +375,14 @@ priv fn validate_command_batch(
                     fail Error.InvalidLayout { message: "SetBlob requires ColumnKind.Blobs" }
                 }
             },
-            CmdKind.RemoveComponent => {
+            CommandKind.RemoveComponent => {
                 if (was_despawned_before(cb, i, h.entity)) {
                     fail Error.EntityNotFound { id: h.entity }
                 }
                 let _ = require_alive(w, h.entity)?
                 let _ = require_component_meta(w, h.component)?
             },
-            CmdKind.SetEnabled => {
+            CommandKind.SetEnabled => {
                 if (was_despawned_before(cb, i, h.entity)) {
                     fail Error.EntityNotFound { id: h.entity }
                 }
@@ -395,7 +395,7 @@ priv fn validate_command_batch(
                     fail Error.ComponentNotPresent { entity: h.entity, component: h.component }
                 }
             },
-            CmdKind.SetResource => {
+            CommandKind.SetResource => {
                 let key_len = h.word_or_flag
                 if (key_len > h.payload_len) {
                     fail Error.InvalidCommand { reason: "SetResource key length exceeds payload" }
@@ -404,12 +404,12 @@ priv fn validate_command_batch(
                     std.Malformed { .. } => fail Error.InvalidCommand { reason: "SetResource key is not valid UTF-8" },
                 }
             },
-            CmdKind.RemoveResource => {
+            CommandKind.RemoveResource => {
                 std.bytes.validate_utf8(payload) catch {
                     std.Malformed { .. } => fail Error.InvalidCommand { reason: "RemoveResource key is not valid UTF-8" },
                 }
             },
-            CmdKind.Link => {
+            CommandKind.Link => {
                 let dst = EntityId.from_raw(h.word_or_flag)
                 let rel = RelationId.new(h.component.raw)
                 if (was_despawned_before(cb, i, h.entity)) {
@@ -425,7 +425,7 @@ priv fn validate_command_batch(
                     fail Error.CycleDetected { from: h.entity, to: dst }
                 }
             },
-            CmdKind.Unlink => {
+            CommandKind.Unlink => {
                 let dst = EntityId.from_raw(h.word_or_flag)
                 let rel = RelationId.new(h.component.raw)
                 if (was_despawned_before(cb, i, h.entity)) {
@@ -442,39 +442,39 @@ priv fn validate_command_batch(
     }
 }
 
-priv fn apply_command(mut w: World, cb: CommandBuffer, h: CmdHeader) -> Option<EntityId> fails { Error } {
+priv fn apply_command(mut w: World, cb: CommandBuffer, h: CommandHeader) -> Option<EntityId> fails { Error } {
     let payload = payload_slice(cb, h)
     match h.kind {
-        CmdKind.Spawn => .Some(w.spawn()),
-        CmdKind.Despawn => {
+        CommandKind.Spawn => .Some(w.spawn()),
+        CommandKind.Despawn => {
             w.despawn(h.entity)?
             .None
         },
-        CmdKind.AddTag => {
+        CommandKind.AddTag => {
             w.add_tag(h.entity, h.component)?
             .None
         },
-        CmdKind.SetWord => {
+        CommandKind.SetWord => {
             w.set_word(h.entity, h.component, h.word_or_flag)?
             .None
         },
-        CmdKind.SetBytes => {
+        CommandKind.SetBytes => {
             w.set_bytes(h.entity, h.component, payload)?
             .None
         },
-        CmdKind.SetBlob => {
+        CommandKind.SetBlob => {
             w.set_blob(h.entity, h.component, payload)?
             .None
         },
-        CmdKind.RemoveComponent => {
+        CommandKind.RemoveComponent => {
             let _ = w.remove_component(h.entity, h.component)?
             .None
         },
-        CmdKind.SetEnabled => {
+        CommandKind.SetEnabled => {
             w.set_enabled(h.entity, h.component, h.word_or_flag != 0u64)?
             .None
         },
-        CmdKind.SetResource => {
+        CommandKind.SetResource => {
             let key_len = h.word_or_flag
             let key = std.text.from_utf8_slice(payload[0..key_len]) catch {
                 std.Malformed { .. } => fail Error.InvalidCommand { reason: "SetResource key is not valid UTF-8" },
@@ -482,18 +482,18 @@ priv fn apply_command(mut w: World, cb: CommandBuffer, h: CmdHeader) -> Option<E
             w.set_resource(key, payload[key_len..])
             .None
         },
-        CmdKind.RemoveResource => {
+        CommandKind.RemoveResource => {
             let key = std.text.from_utf8_slice(payload) catch {
                 std.Malformed { .. } => fail Error.InvalidCommand { reason: "RemoveResource key is not valid UTF-8" },
             }
             let _ = w.remove_resource(key)
             .None
         },
-        CmdKind.Link => {
+        CommandKind.Link => {
             let _ = w.link(h.entity, RelationId.new(h.component.raw), EntityId.from_raw(h.word_or_flag))?
             .None
         },
-        CmdKind.Unlink => {
+        CommandKind.Unlink => {
             let _ = w.unlink(h.entity, RelationId.new(h.component.raw), EntityId.from_raw(h.word_or_flag))?
             .None
         },
@@ -505,7 +505,7 @@ priv fn apply_command(mut w: World, cb: CommandBuffer, h: CmdHeader) -> Option<E
 pub fn World.flush_commands_in_place(
     mut w: World,
     cb: CommandBuffer,
-    validator: fn(World, CmdHeader, [u8]) -> Option<Error>,
+    validator: fn(World, CommandHeader, [u8]) -> Option<Error>,
 ) fails { Error } {
     if (cb.is_empty()) {
         return
@@ -523,7 +523,7 @@ pub fn World.flush_commands_in_place(
 pub fn World.flush_commands_guarded(
     mut w: World,
     cb: CommandBuffer,
-    validator: fn(World, CmdHeader, [u8]) -> Option<Error>,
+    validator: fn(World, CommandHeader, [u8]) -> Option<Error>,
 ) -> Vec<EntityId> fails { Error } {
     let spawned: Vec<EntityId> = []
     if (cb.is_empty()) {

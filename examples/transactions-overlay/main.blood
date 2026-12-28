@@ -31,14 +31,14 @@ priv fn run_example() -> str fails { cells.Error, cells.tx.Error } {
         op_id: cells.tx.OpId.new(2u64),
         actor,
         turn: .Some(turn),
-        ops: [cells.tx.Op.SetWord { entity: e, comp: c_val_a, value: 42u64 }],
+        ops: [cells.tx.Op.SetWord { entity: e, component: c_val_a, value: 42u64 }],
     })?
     // Replaying OpId(2) is a no-op.
     let dup = journal.apply(mut active_w, cells.tx.Request {
         op_id: cells.tx.OpId.new(2u64),
         actor,
         turn: .Some(turn),
-        ops: [cells.tx.Op.SetWord { entity: e, comp: c_val_a, value: 999u64 }],
+        ops: [cells.tx.Op.SetWord { entity: e, component: c_val_a, value: 999u64 }],
     })?
     assert !dup.applied
 

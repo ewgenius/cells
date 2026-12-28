@@ -382,11 +382,11 @@ priv fn apply_single_effect(
             }
             e.stats.effects_applied += 1u64
         },
-        ScriptEffect.AddTag { entity, comp } => {
+        ScriptEffect.AddTag { entity, component: comp } => {
             if (!w.is_alive(entity)) {
                 return
             }
-            let .Some(cid) = e.fields.lookup_comp(comp) else {
+            let .Some(cid) = e.fields.lookup_component(comp) else {
                 return
             }
             w.add_tag(entity, cid) catch {
@@ -398,11 +398,11 @@ priv fn apply_single_effect(
             }
             e.stats.effects_applied += 1u64
         },
-        ScriptEffect.RemoveComp { entity, comp } => {
+        ScriptEffect.RemoveComponent { entity, component: comp } => {
             if (!w.is_alive(entity)) {
                 return
             }
-            let .Some(cid) = e.fields.lookup_comp(comp) else {
+            let .Some(cid) = e.fields.lookup_component(comp) else {
                 return
             }
             let _ = w.remove_component(entity, cid) catch {
@@ -588,10 +588,10 @@ pub fn ScriptEngine.new(mut w: cells.World, limits: Limits) -> ScriptEngine fail
         flags: rb_flags,
     })?
     let q_refs = w.register_query(cells.QueryFilter {
-        with_comps: [c_script_ref],
+        with_components: [c_script_ref],
     })?
     let q_fibers = w.register_query(cells.QueryFilter {
-        with_comps: [c_script_fiber],
+        with_components: [c_script_fiber],
     })?
     ScriptEngine {
         c_script_ref,
@@ -641,8 +641,8 @@ pub fn ScriptEngine.bind_tag(mut e: ScriptEngine, name: str, comp: cells.Compone
     e.fields.bind_field(name, comp, FieldKind.Tag)
 }
 
-pub fn ScriptEngine.register_comp_name(mut e: ScriptEngine, name: str, comp: cells.ComponentId) {
-    e.fields.register_comp_name(name, comp)
+pub fn ScriptEngine.register_component_name(mut e: ScriptEngine, name: str, comp: cells.ComponentId) {
+    e.fields.register_component_name(name, comp)
 }
 
 /// Registers lifecycle observers for `comp` tagged with `0x5053_0000 | comp.raw`.
@@ -1031,7 +1031,7 @@ pub fn ScriptEngine.step(
             continue
         }
         let (hook_bit, hook_slot) = hook_kind_to_script_hook(trig.event.kind)
-        let comp_name = e.fields.comp_name_of(trig.event.component)
+        let comp_name = e.fields.component_name_of(trig.event.component)
         let refs = read_script_refs(w, e.c_script_ref, ent)
         for pair in refs {
             let sid = pair.0

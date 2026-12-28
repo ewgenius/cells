@@ -86,10 +86,10 @@ Adding or removing a `Table` or `Tag` component follows a cached graph edge to t
 
 ### Cached Queries & Block Loops
 
-A `QueryFilter` matches entities by component presence (`with_comps`, `without_comps`, `any_of`), relations (`with_relations`, `without_relations`), enabled state (`enabled_only`), and change ticks (`changed_since`, `added_since`, driven by `w.advance_tick()`).
+A `QueryFilter` matches entities by component presence (`with_components`, `without_components`, `any_of`), relations (`with_relations`, `without_relations`), enabled state (`enabled_only`), and change ticks (`changed_since`, `added_since`, driven by `w.advance_tick()`).
 
 ```text
-QueryFilter { with: [Score, Active], without: [Dead] }
+QueryFilter { with_components: [Score, Active], without_components: [Dead] }
         │
         ▼ (cached incrementally on register_query)
   [Archetype A] ──► block 0 (64 rows) ──► mut [u64]
@@ -98,8 +98,8 @@ QueryFilter { with: [Score, Active], without: [Dead] }
 
 ```blood
 let q = w.register_query(cells.QueryFilter {
-    with_comps: [c_score, c_active],
-    without_comps: [c_dead],
+    with_components: [c_score, c_active],
+    without_components: [c_dead],
 })?
 
 w.for_each_block_words_mut(q, c_score) { count, mut scores =>
@@ -131,7 +131,7 @@ let spawned = w.flush_commands(cb)?
 
 ### Relations, Hierarchies & Prefabs
 
-Relations are directed edges `(src, rel, dst)` stored non-fragmentingly in `RelationStore` adjacency maps, with configurable rules (`exclusive`, `symmetric`, `acyclic`) and delete policies (`Remove`, `Cascade`, `Fail`).
+Relations are directed edges `(source, relation, target)` stored non-fragmentingly in `RelationStore` adjacency maps, with configurable rules (`exclusive`, `symmetric`, `acyclic`) and delete policies (`Remove`, `Cascade`, `Fail`).
 
 ```text
   ChildOf (exclusive, acyclic, cascade)      IsA (prefab inheritance)
@@ -158,7 +158,7 @@ Relations are directed edges `(src, rel, dst)` stored non-fragmentingly in `Rela
 
 ### PlasmaScript (`plasmascript`)
 
-`plasmascript` is a small JavaScript subset running on a minimal, deterministic bytecode VM written in pure Blood (`caps: []`, zero-`unsafe`, no external runtime). Because it needs no FFI or host JS engine, it compiles directly into zero-import **WebAssembly** builds alongside `cells` and enforces per-call execution caps (`Limits`: max steps, heap items, and call depth).
+`plasmascript` is a small JavaScript subset running on a minimal, deterministic bytecode VM written in pure Blood (`caps: []`, no external runtime). Because it needs no FFI or host JS engine, it compiles directly into zero-import **WebAssembly** builds alongside `cells` and enforces per-call execution caps (`Limits`: max steps, heap items, and call depth).
 
 Scripts do not hold hidden state outside the `World`. `ScriptEngine` stores all per-entity script state in three `Sparse`, `COMP_FLAG_ROLLBACK` components:
 
@@ -215,16 +215,16 @@ async function onSpawn(ctx) {
 Add `cells` to your Blood project:
 
 ```sh
-blood pkg add github:ewgenius/cells@v0.0.4 --path=pkg/cells
+blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells
 blood pkg lock
 ```
 
 Add optional packages the same way:
 
 ```sh
-blood pkg add github:ewgenius/cells@v0.0.4 --path=pkg/cells-physics
-blood pkg add github:ewgenius/cells@v0.0.4 --path=pkg/cells-spatial
-blood pkg add github:ewgenius/cells@v0.0.4 --path=pkg/cells-sched --caps=Scheduler
+blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells-physics
+blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells-spatial
+blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells-sched --caps=Scheduler
 ```
 
 ## Quickstart

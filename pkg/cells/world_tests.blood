@@ -276,7 +276,7 @@ test "world: rw block accessors, query block iterators, and zero-alloc hot loops
         layout: ColumnKind.Words,
     })?
 
-    let q_pv = w.register_query(QueryFilter { with_comps: [c_pos, c_vel] })?
+    let q_pv = w.register_query(QueryFilter { with_components: [c_pos, c_vel] })?
     let es = w.spawn_batch_with([c_pos, c_vel], 100u64)?
     let arch = w.entity_archetype(es[0])?
     w.for_each_block_bytes_mut(q_pv, c_vel) { count, mut vel =>
@@ -310,7 +310,7 @@ test "world: rw block accessors, query block iterators, and zero-alloc hot loops
     assert std.f32.from_bits(std.bytes.load_u32_le(p99, 8u64)) == 6.0f32
 
     // Words RW + for_each_archetype_words_mut
-    let q_ab = w.register_query(QueryFilter { with_comps: [c_a, c_b] })?
+    let q_ab = w.register_query(QueryFilter { with_components: [c_a, c_b] })?
     let wes = w.spawn_batch_with([c_a, c_b], 10u64)?
     let warch = w.entity_archetype(wes[0])?
     w.for_each_archetype_words_mut(q_ab, c_a) { mut ws =>
@@ -491,7 +491,7 @@ test "world: planar Floats SoA columns, SIMD iteration, sparse, hooks, and snaps
     })?
     let _ = w.observe(ObserverSpec { kind: HookKind.OnRemove, component: .Some(c_pos), tag: 77u64 })?
 
-    let q = w.register_query(QueryFilter { with_comps: [c_pos, c_vel] })?
+    let q = w.register_query(QueryFilter { with_components: [c_pos, c_vel] })?
     let es = w.spawn_batch_with([c_pos, c_vel], 16u64)?
     let arch = w.entity_archetype(es[0])?
     w.with_archetype_float_lane_mut(arch, c_vel, 0u64) { n, mut xs =>

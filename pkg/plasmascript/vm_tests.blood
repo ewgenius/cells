@@ -240,7 +240,7 @@ test "vm: HOST_VAR_GET/SET, HOST_GET, HOST_SET, HOST_CALL, and HOST_LOG" {
     let e = w.spawn()
     w.set_word(e, c_hp, 42u64)?
     let fields = FieldRegistry.new()
-    fields.register_comp_name("hp", c_hp)
+    fields.register_component_name("hp", c_hp)
     fields.bind_field("hp", c_hp, FieldKind.Word)
 
     let code: Vec<Inst> = [

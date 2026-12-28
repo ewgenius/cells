@@ -32,25 +32,25 @@ test "ids: cell id pairs and wildcards" {
     let p = CellId.pair(rel, 99u32, 0u8)
     assert p.is_pair()
     assert !p.is_wildcard()
-    assert p.rel_id() == REL_CHILD_OF
+    assert p.relation_id() == REL_CHILD_OF
     assert p.target_index() == 99u32
 
     let wt = CellId.wildcard_target(rel)
     assert wt.is_pair()
     assert wt.is_wildcard()
-    assert wt.rel_id() == REL_CHILD_OF
+    assert wt.relation_id() == REL_CHILD_OF
     assert wt.target_index() == ID_WILDCARD
 
-    let wr = CellId.wildcard_rel(12u32)
+    let wr = CellId.wildcard_relation(12u32)
     assert wr.is_pair()
     assert wr.is_wildcard()
-    assert wr.rel_id() == ID_WILDCARD
+    assert wr.relation_id() == ID_WILDCARD
     assert wr.target_index() == 12u32
 
     let flagged = p.with_flags(FLAG_DONT_FRAGMENT | FLAG_AUTO_OVERRIDE)
     assert (flagged.flags() & FLAG_DONT_FRAGMENT) != 0u8
     assert (flagged.flags() & FLAG_AUTO_OVERRIDE) != 0u8
-    assert flagged.rel_id() == REL_CHILD_OF
+    assert flagged.relation_id() == REL_CHILD_OF
     assert flagged.target_index() == 99u32
 }
 

@@ -352,7 +352,7 @@ pub fn FieldRegistry.new() -> FieldRegistry {
     }
 }
 
-pub fn FieldRegistry.register_comp_name(mut reg: FieldRegistry, name: str, comp: cells.ComponentId) {
+pub fn FieldRegistry.register_component_name(mut reg: FieldRegistry, name: str, comp: cells.ComponentId) {
     reg.comps.insert(name.clone(), comp)
     reg.comp_names.insert(comp.raw, name.clone())
 }
@@ -365,19 +365,19 @@ pub fn FieldRegistry.lookup_field(reg: FieldRegistry, name: str) -> Option<Field
     reg.fields.lookup(name)
 }
 
-pub fn FieldRegistry.lookup_comp(reg: FieldRegistry, name: str) -> Option<cells.ComponentId> {
+pub fn FieldRegistry.lookup_component(reg: FieldRegistry, name: str) -> Option<cells.ComponentId> {
     reg.comps.lookup(name)
 }
 
-pub fn FieldRegistry.comp_name_of(reg: FieldRegistry, comp: cells.ComponentId) -> str {
+pub fn FieldRegistry.component_name_of(reg: FieldRegistry, comp: cells.ComponentId) -> str {
     reg.comp_names.lookup(comp.raw) ?? ""
 }
 
-pub fn FieldRegistry.has_comp(reg: FieldRegistry, w: cells.World, entity: cells.EntityId, comp_name: str) -> bool {
+pub fn FieldRegistry.has_component(reg: FieldRegistry, w: cells.World, entity: cells.EntityId, comp_name: str) -> bool {
     if (!w.is_alive(entity)) {
         return false
     }
-    let .Some(cid) = reg.lookup_comp(comp_name) else {
+    let .Some(cid) = reg.lookup_component(comp_name) else {
         return false
     }
     w.has_component(entity, cid)
@@ -451,8 +451,8 @@ pub struct FiberSnapshot {
 
 pub enum ScriptEffect {
     SetField { entity: cells.EntityId, field: str, value: f64 },
-    AddTag { entity: cells.EntityId, comp: str },
-    RemoveComp { entity: cells.EntityId, comp: str },
+    AddTag { entity: cells.EntityId, component: str },
+    RemoveComponent { entity: cells.EntityId, component: str },
     Despawn { entity: cells.EntityId },
     EmitEvent { topic: str, entity: cells.EntityId, value: f64 },
     CallAction { action: str, entity: cells.EntityId, arg0: f64, arg1: f64 },

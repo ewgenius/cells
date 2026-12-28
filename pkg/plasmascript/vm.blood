@@ -179,12 +179,12 @@ priv fn call_host(
         },
         HOST_HAS => {
             let comp = arg_str(args, 0u64)
-            Val.Bool { value: fields.has_comp(w, ctx.self_entity, comp) }
+            Val.Bool { value: fields.has_component(w, ctx.self_entity, comp) }
         },
         HOST_HAS_OF => {
             let e = if (args.len() >= 1u64) { resolve_entity(ctx, args[0]) } else { cells.EntityId.null() }
             let comp = arg_str(args, 1u64)
-            Val.Bool { value: fields.has_comp(w, e, comp) }
+            Val.Bool { value: fields.has_component(w, e, comp) }
         },
         HOST_SET => {
             let field = arg_str(args, 0u64)
@@ -201,12 +201,12 @@ priv fn call_host(
         },
         HOST_ADD_TAG => {
             let comp = arg_str(args, 0u64)
-            ctx.effects.push(ScriptEffect.AddTag { entity: ctx.self_entity, comp })
+            ctx.effects.push(ScriptEffect.AddTag { entity: ctx.self_entity, component: comp })
             Val.Undefined
         },
         HOST_REMOVE => {
             let comp = arg_str(args, 0u64)
-            ctx.effects.push(ScriptEffect.RemoveComp { entity: ctx.self_entity, comp })
+            ctx.effects.push(ScriptEffect.RemoveComponent { entity: ctx.self_entity, component: comp })
             Val.Undefined
         },
         HOST_DESPAWN => {

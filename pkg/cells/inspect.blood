@@ -433,27 +433,27 @@ pub fn World.inspect_entity_json(w: World, entity_raw: u64) -> str {
     let wrote_edge = false
     for ei in 0..edges.len() {
         let edge = edges[ei]
-        if (edge.src != eid) {
+        if (edge.source != eid) {
             continue
         }
         if (wrote_edge) {
             b.push_byte(44u8)
         }
         wrote_edge = true
-        let rkey = match w.registry.relation(edge.rel) {
+        let rkey = match w.registry.relation(edge.relation) {
             .Some(d) => d.key,
             .None => "",
         }
         b.push_str("{\"relId\":")
-        b.push_u64(edge.rel.raw.to_u64())
+        b.push_u64(edge.relation.raw.to_u64())
         b.push_str(",\"relKey\":")
         inspect_push_json_str(mut b, rkey)
         b.push_str(",\"dstRaw\":")
-        inspect_push_u64_str(mut b, edge.dst.raw)
+        inspect_push_u64_str(mut b, edge.target.raw)
         b.push_str(",\"dstIndex\":")
-        b.push_u64(edge.dst.index().to_u64())
+        b.push_u64(edge.target.index().to_u64())
         b.push_str(",\"dstGen\":")
-        b.push_u64(edge.dst.gen().to_u64())
+        b.push_u64(edge.target.gen().to_u64())
         b.push_byte(125u8)
     }
     b.push_str("]}")

@@ -51,15 +51,15 @@ pub enum Op {
     Spawn,
     SpawnWith { components: Vec<cells.SnapshotComponent> },
     Despawn { entity: cells.EntityId },
-    AddTag { entity: cells.EntityId, comp: cells.ComponentId },
-    SetWord { entity: cells.EntityId, comp: cells.ComponentId, value: u64 },
-    SetBytes { entity: cells.EntityId, comp: cells.ComponentId, data: Vec<u8> },
-    SetBlob { entity: cells.EntityId, comp: cells.ComponentId, data: Vec<u8> },
-    SetFloats { entity: cells.EntityId, comp: cells.ComponentId, data: Vec<f32> },
-    RemoveComponent { entity: cells.EntityId, comp: cells.ComponentId },
-    SetEnabled { entity: cells.EntityId, comp: cells.ComponentId, enabled: bool },
-    Link { src: cells.EntityId, rel: cells.RelationId, dst: cells.EntityId },
-    Unlink { src: cells.EntityId, rel: cells.RelationId, dst: cells.EntityId },
+    AddTag { entity: cells.EntityId, component: cells.ComponentId },
+    SetWord { entity: cells.EntityId, component: cells.ComponentId, value: u64 },
+    SetBytes { entity: cells.EntityId, component: cells.ComponentId, data: Vec<u8> },
+    SetBlob { entity: cells.EntityId, component: cells.ComponentId, data: Vec<u8> },
+    SetFloats { entity: cells.EntityId, component: cells.ComponentId, data: Vec<f32> },
+    RemoveComponent { entity: cells.EntityId, component: cells.ComponentId },
+    SetEnabled { entity: cells.EntityId, component: cells.ComponentId, enabled: bool },
+    Link { source: cells.EntityId, relation: cells.RelationId, target: cells.EntityId },
+    Unlink { source: cells.EntityId, relation: cells.RelationId, target: cells.EntityId },
     SetResource { key: str, data: Vec<u8> },
     RemoveResource { key: str },
 }
@@ -68,11 +68,11 @@ pub enum Op {
 pub enum InverseOp {
     Despawn { entity: cells.EntityId },
     RestoreEntity { entity: cells.EntityId, components: Vec<cells.SnapshotComponent> },
-    RestoreComponent { entity: cells.EntityId, comp: cells.ComponentId, payload: cells.SnapshotPayload, enabled: bool },
-    RemoveComponent { entity: cells.EntityId, comp: cells.ComponentId },
-    SetEnabled { entity: cells.EntityId, comp: cells.ComponentId, enabled: bool },
-    Link { src: cells.EntityId, rel: cells.RelationId, dst: cells.EntityId },
-    Unlink { src: cells.EntityId, rel: cells.RelationId, dst: cells.EntityId },
+    RestoreComponent { entity: cells.EntityId, component: cells.ComponentId, payload: cells.SnapshotPayload, enabled: bool },
+    RemoveComponent { entity: cells.EntityId, component: cells.ComponentId },
+    SetEnabled { entity: cells.EntityId, component: cells.ComponentId, enabled: bool },
+    Link { source: cells.EntityId, relation: cells.RelationId, target: cells.EntityId },
+    Unlink { source: cells.EntityId, relation: cells.RelationId, target: cells.EntityId },
     SetResource { key: str, data: Vec<u8> },
     RemoveResource { key: str },
 }
@@ -101,19 +101,19 @@ pub struct Result {
 @derive(Copy, Eq, Hash)
 pub struct ComponentChange {
     pub entity: cells.EntityId
-    pub comp: cells.ComponentId
+    pub component: cells.ComponentId
 }
 
 /// Deduplicated summary of world mutations performed by `Journal.undo` / `Journal.redo`.
-pub struct TxDiff {
+pub struct Diff {
     pub spawned: Vec<cells.EntityId>
     pub removed: Vec<cells.EntityId>
     pub restored: Vec<cells.EntityId>
     pub modified_components: Vec<ComponentChange>
 }
 
-pub fn TxDiff.empty() -> TxDiff {
-    TxDiff {
+pub fn Diff.empty() -> Diff {
+    Diff {
         spawned: [],
         removed: [],
         restored: [],
@@ -131,7 +131,7 @@ priv fn push_unique_entity(mut list: Vec<cells.EntityId>, eid: cells.EntityId) {
 }
 
 priv fn push_unique_comp_change(mut list: Vec<ComponentChange>, entity: cells.EntityId, comp: cells.ComponentId) {
-    let ch = ComponentChange { entity, comp }
+    let ch = ComponentChange { entity, component: comp }
     for cur in list {
         if (cur == ch) {
             return
@@ -141,7 +141,7 @@ priv fn push_unique_comp_change(mut list: Vec<ComponentChange>, entity: cells.En
 }
 
 /// Default permissive transaction guard.
-pub fn noop_tx_guard(w: cells.World, actor: ActorId) -> Option<str> {
+pub fn noop_guard(w: cells.World, actor: ActorId) -> Option<str> {
     let _ = w
     let _ = actor
     .None
@@ -197,7 +197,7 @@ priv fn comp_scope(w: cells.World, comp: cells.ComponentId) -> Scope {
 
 priv fn capture_component_inverse(w: cells.World, entity: cells.EntityId, comp: cells.ComponentId) -> InverseOp fails { cells.Error } {
     if (!w.has_component(entity, comp)) {
-        return InverseOp.RemoveComponent { entity, comp }
+        return InverseOp.RemoveComponent { entity, component: comp }
     }
     let enabled = w.is_enabled(entity, comp)?
     let payload = match w.registry.component(comp) {
@@ -210,7 +210,7 @@ priv fn capture_component_inverse(w: cells.World, entity: cells.EntityId, comp: 
         },
         .None => fail cells.Error.ComponentNotFound { id: comp },
     }
-    InverseOp.RestoreComponent { entity, comp, payload, enabled }
+    InverseOp.RestoreComponent { entity, component: comp, payload, enabled }
 }
 
 priv fn capture_resource_inverse(w: cells.World, key: str) -> InverseOp {
@@ -245,7 +245,7 @@ priv fn apply_inverse_step(
     mut w: cells.World,
     step: InverseOp,
     mut counter: Vec<InverseOp>,
-    mut diff: TxDiff,
+    mut diff: Diff,
 ) fails { cells.Error } {
     match step {
         InverseOp.Despawn { entity } => {
@@ -263,7 +263,7 @@ priv fn apply_inverse_step(
                     }
                 }
                 for ed in edges_to_restore {
-                    counter.push(InverseOp.Link { src: ed.src, rel: ed.rel, dst: ed.dst })
+                    counter.push(InverseOp.Link { source: ed.source, relation: ed.relation, target: ed.target })
                 }
                 for ce in closure {
                     counter.push(InverseOp.RestoreEntity {
@@ -284,31 +284,31 @@ priv fn apply_inverse_step(
                 push_unique_entity(mut diff.restored, entity)
             }
         },
-        InverseOp.RestoreComponent { entity, comp, payload, enabled } => {
+        InverseOp.RestoreComponent { entity, component: comp, payload, enabled } => {
             counter.push(capture_component_inverse(w, entity, comp)?)
             apply_snapshot_payload(mut w, entity, comp, payload, enabled)?
             push_unique_comp_change(mut diff.modified_components, entity, comp)
         },
-        InverseOp.RemoveComponent { entity, comp } => {
+        InverseOp.RemoveComponent { entity, component: comp } => {
             counter.push(capture_component_inverse(w, entity, comp)?)
             if (w.remove_component(entity, comp)?) {
                 push_unique_comp_change(mut diff.modified_components, entity, comp)
             }
         },
-        InverseOp.SetEnabled { entity, comp, enabled } => {
+        InverseOp.SetEnabled { entity, component: comp, enabled } => {
             let prev = w.is_enabled(entity, comp)?
-            counter.push(InverseOp.SetEnabled { entity, comp, enabled: prev })
+            counter.push(InverseOp.SetEnabled { entity, component: comp, enabled: prev })
             w.set_enabled(entity, comp, enabled)?
             push_unique_comp_change(mut diff.modified_components, entity, comp)
         },
-        InverseOp.Link { src, rel, dst } => {
+        InverseOp.Link { source: src, relation: rel, target: dst } => {
             if (w.link(src, rel, dst)?) {
-                counter.push(InverseOp.Unlink { src, rel, dst })
+                counter.push(InverseOp.Unlink { source: src, relation: rel, target: dst })
             }
         },
-        InverseOp.Unlink { src, rel, dst } => {
+        InverseOp.Unlink { source: src, relation: rel, target: dst } => {
             if (w.unlink(src, rel, dst)?) {
-                counter.push(InverseOp.Link { src, rel, dst })
+                counter.push(InverseOp.Link { source: src, relation: rel, target: dst })
             }
         },
         InverseOp.SetResource { key, data } => {
@@ -324,7 +324,7 @@ priv fn apply_inverse_step(
 
 priv fn rollback_steps(mut w: cells.World, steps: Vec<InverseOp>) {
     let dummy: Vec<InverseOp> = []
-    let dummy_diff = TxDiff.empty()
+    let dummy_diff = Diff.empty()
     let i = steps.len()
     while (i > 0u64) {
         i -= 1u64
@@ -444,7 +444,7 @@ priv fn apply_forward_op(
             let local_inv: Vec<InverseOp> = []
             // Push Link first so after reversal RestoreEntity runs before Link.
             for ed in edges_to_restore {
-                local_inv.push(InverseOp.Link { src: ed.src, rel: ed.rel, dst: ed.dst })
+                local_inv.push(InverseOp.Link { source: ed.source, relation: ed.relation, target: ed.target })
             }
             for ce in closure {
                 local_inv.push(InverseOp.RestoreEntity {
@@ -458,7 +458,7 @@ priv fn apply_forward_op(
                 undo.push(inv.clone())
             }
         },
-        Op.AddTag { entity, comp } => {
+        Op.AddTag { entity, component: comp } => {
             let inv = capture_component_inverse(w, entity, comp)?
             let is_undo = comp_scope(w, comp).is_undoable()
             w.add_tag(entity, comp)?
@@ -467,7 +467,7 @@ priv fn apply_forward_op(
                 undo.push(inv)
             }
         },
-        Op.SetWord { entity, comp, value } => {
+        Op.SetWord { entity, component: comp, value } => {
             let inv = capture_component_inverse(w, entity, comp)?
             let is_undo = comp_scope(w, comp).is_undoable()
             w.set_word(entity, comp, value)?
@@ -476,7 +476,7 @@ priv fn apply_forward_op(
                 undo.push(inv)
             }
         },
-        Op.SetBytes { entity, comp, data } => {
+        Op.SetBytes { entity, component: comp, data } => {
             let inv = capture_component_inverse(w, entity, comp)?
             let is_undo = comp_scope(w, comp).is_undoable()
             w.set_bytes(entity, comp, data.view_of())?
@@ -485,7 +485,7 @@ priv fn apply_forward_op(
                 undo.push(inv)
             }
         },
-        Op.SetBlob { entity, comp, data } => {
+        Op.SetBlob { entity, component: comp, data } => {
             let inv = capture_component_inverse(w, entity, comp)?
             let is_undo = comp_scope(w, comp).is_undoable()
             w.set_blob(entity, comp, data.view_of())?
@@ -494,7 +494,7 @@ priv fn apply_forward_op(
                 undo.push(inv)
             }
         },
-        Op.SetFloats { entity, comp, data } => {
+        Op.SetFloats { entity, component: comp, data } => {
             let inv = capture_component_inverse(w, entity, comp)?
             let is_undo = comp_scope(w, comp).is_undoable()
             w.set_floats(entity, comp, data.view_of())?
@@ -503,7 +503,7 @@ priv fn apply_forward_op(
                 undo.push(inv)
             }
         },
-        Op.RemoveComponent { entity, comp } => {
+        Op.RemoveComponent { entity, component: comp } => {
             let had = w.has_component(entity, comp)
             let inv = capture_component_inverse(w, entity, comp)?
             let is_undo = comp_scope(w, comp).is_undoable()
@@ -515,17 +515,17 @@ priv fn apply_forward_op(
                 }
             }
         },
-        Op.SetEnabled { entity, comp, enabled } => {
+        Op.SetEnabled { entity, component: comp, enabled } => {
             let prev = w.is_enabled(entity, comp)?
             let is_undo = comp_scope(w, comp).is_undoable()
             w.set_enabled(entity, comp, enabled)?
-            let inv = InverseOp.SetEnabled { entity, comp, enabled: prev }
+            let inv = InverseOp.SetEnabled { entity, component: comp, enabled: prev }
             rollback.push(inv.clone())
             if (is_undo) {
                 undo.push(inv)
             }
         },
-        Op.Link { src, rel, dst } => {
+        Op.Link { source: src, relation: rel, target: dst } => {
             let prev_excl: Option<cells.EntityId> = match w.registry.relation(rel) {
                 .Some(d) => {
                     if (d.exclusive && !d.symmetric) {
@@ -540,19 +540,19 @@ priv fn apply_forward_op(
             if (w.link(src, rel, dst)?) {
                 if (prev_excl is .Some(old_dst)) {
                     if (old_dst != dst) {
-                        let restore_prev = InverseOp.Link { src, rel, dst: old_dst }
+                        let restore_prev = InverseOp.Link { source: src, relation: rel, target: old_dst }
                         rollback.push(restore_prev.clone())
                         undo.push(restore_prev)
                     }
                 }
-                let inv = InverseOp.Unlink { src, rel, dst }
+                let inv = InverseOp.Unlink { source: src, relation: rel, target: dst }
                 rollback.push(inv.clone())
                 undo.push(inv)
             }
         },
-        Op.Unlink { src, rel, dst } => {
+        Op.Unlink { source: src, relation: rel, target: dst } => {
             if (w.unlink(src, rel, dst)?) {
-                let inv = InverseOp.Link { src, rel, dst }
+                let inv = InverseOp.Link { source: src, relation: rel, target: dst }
                 rollback.push(inv.clone())
                 undo.push(inv)
             }
@@ -620,7 +620,7 @@ pub fn Journal.apply_guarded(
 }
 
 pub fn Journal.apply(mut j: Journal, mut w: cells.World, req: Request) -> Result fails { Error } {
-    j.apply_guarded(mut w, req, noop_tx_guard)?
+    j.apply_guarded(mut w, req, noop_guard)?
 }
 
 priv fn execute_stack_transfer(
@@ -630,7 +630,7 @@ priv fn execute_stack_transfer(
     actor: ActorId,
     guard: fn(cells.World, ActorId) -> Option<str>,
     is_undo: bool,
-) -> TxDiff fails { Error } {
+) -> Diff fails { Error } {
     if (guard(w, actor) is .Some(reason)) {
         fail Error.GuardRejected { reason }
     }
@@ -645,7 +645,7 @@ priv fn execute_stack_transfer(
     let old_tick = w.tick
     w.tick += 1u64
     let counter_steps: Vec<InverseOp> = []
-    let diff = TxDiff.empty()
+    let diff = Diff.empty()
     let err_opt: Option<cells.Error> = try {
         for s in entry.steps {
             apply_inverse_step(mut w, s, mut counter_steps, mut diff)?
@@ -671,12 +671,12 @@ pub fn Journal.undo_guarded(
     mut w: cells.World,
     actor: ActorId,
     guard: fn(cells.World, ActorId) -> Option<str>,
-) -> TxDiff fails { Error } {
+) -> Diff fails { Error } {
     execute_stack_transfer(mut w, mut j.undo_stacks, mut j.redo_stacks, actor, guard, true)?
 }
 
-pub fn Journal.undo(mut j: Journal, mut w: cells.World, actor: ActorId) -> TxDiff fails { Error } {
-    j.undo_guarded(mut w, actor, noop_tx_guard)?
+pub fn Journal.undo(mut j: Journal, mut w: cells.World, actor: ActorId) -> Diff fails { Error } {
+    j.undo_guarded(mut w, actor, noop_guard)?
 }
 
 pub fn Journal.redo_guarded(
@@ -684,10 +684,10 @@ pub fn Journal.redo_guarded(
     mut w: cells.World,
     actor: ActorId,
     guard: fn(cells.World, ActorId) -> Option<str>,
-) -> TxDiff fails { Error } {
+) -> Diff fails { Error } {
     execute_stack_transfer(mut w, mut j.redo_stacks, mut j.undo_stacks, actor, guard, false)?
 }
 
-pub fn Journal.redo(mut j: Journal, mut w: cells.World, actor: ActorId) -> TxDiff fails { Error } {
-    j.redo_guarded(mut w, actor, noop_tx_guard)?
+pub fn Journal.redo(mut j: Journal, mut w: cells.World, actor: ActorId) -> Diff fails { Error } {
+    j.redo_guarded(mut w, actor, noop_guard)?
 }

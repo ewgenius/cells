@@ -27,16 +27,16 @@ test "query: cached incremental updates, filters, mixed sparse, and ad-hoc parit
 
     // Register query BEFORE any matching archetypes exist.
     let q_all = w.register_query(QueryFilter {
-        with_comps: [c_a],
-        without_comps: [c_b],
+        with_components: [c_a],
+        without_components: [c_b],
     })?
     let q_enabled = w.register_query(QueryFilter {
-        with_comps: [c_a],
-        without_comps: [c_b],
+        with_components: [c_a],
+        without_components: [c_b],
         enabled_only: true,
     })?
     let q_mixed = w.register_query(QueryFilter {
-        with_comps: [c_a, c_s],
+        with_components: [c_a, c_s],
         enabled_only: true,
     })?
 
@@ -63,8 +63,8 @@ test "query: cached incremental updates, filters, mixed sparse, and ad-hoc parit
 
     // Cached vs ad-hoc parity.
     let adhoc = w.query_adhoc_entities(QueryFilter {
-        with_comps: [c_a],
-        without_comps: [c_b],
+        with_components: [c_a],
+        without_components: [c_b],
         enabled_only: true,
     })?
     assert adhoc.len() == 1u64
@@ -92,7 +92,7 @@ test "query: changed_since skips unchanged blocks and SIMD mutates block bytes" 
     let t_init = w.tick
     let _ = w.advance_tick()
     let q_changed = w.register_query(QueryFilter {
-        with_comps: [c_pos],
+        with_components: [c_pos],
         changed_since: .Some(t_init),
     })?
     assert w.query_count(q_changed)? == 0u64
@@ -202,7 +202,7 @@ test "query: relation exact and wildcard filters with cached/ad-hoc parity" {
 
     let bad_rel = try {
         let _ = w.register_query(QueryFilter {
-            with_relations: [RelationFilter { rel: r_unregistered }],
+            with_relations: [RelationFilter { relation: r_unregistered }],
         })?
         false
     } catch {
@@ -223,21 +223,21 @@ test "query: relation exact and wildcard filters with cached/ad-hoc parity" {
     let _ = w.link(c1, r_like, p2)?
 
     let q_p1 = w.register_query(QueryFilter {
-        with_comps: [c_a],
-        with_relations: [RelationFilter { rel: r_parent, target: .Some(p1) }],
+        with_components: [c_a],
+        with_relations: [RelationFilter { relation: r_parent, target: .Some(p1) }],
     })?
     let q_any_parent = w.register_query(QueryFilter {
-        with_comps: [c_a],
-        with_relations: [RelationFilter { rel: r_parent }],
+        with_components: [c_a],
+        with_relations: [RelationFilter { relation: r_parent }],
     })?
     let q_roots_no_like = w.register_query(QueryFilter {
-        with_comps: [c_a],
-        without_relations: [RelationFilter { rel: r_parent }],
+        with_components: [c_a],
+        without_relations: [RelationFilter { relation: r_parent }],
     })?
     let q_p1_not_like = w.register_query(QueryFilter {
-        with_comps: [c_a],
-        with_relations: [RelationFilter { rel: r_parent, target: .Some(p1) }],
-        without_relations: [RelationFilter { rel: r_like }],
+        with_components: [c_a],
+        with_relations: [RelationFilter { relation: r_parent, target: .Some(p1) }],
+        without_relations: [RelationFilter { relation: r_like }],
     })?
 
     assert count_rel_query_zero_alloc(w, q_p1)? == 2u64
@@ -246,8 +246,8 @@ test "query: relation exact and wildcard filters with cached/ad-hoc parity" {
     assert w.query_count(q_p1_not_like)? == 1u64
 
     let adhoc_p1 = w.query_adhoc_entities(QueryFilter {
-        with_comps: [c_a],
-        with_relations: [RelationFilter { rel: r_parent, target: .Some(p1) }],
+        with_components: [c_a],
+        with_relations: [RelationFilter { relation: r_parent, target: .Some(p1) }],
     })?
     assert adhoc_p1.len() == 2u64
     assert adhoc_p1[0] == c1
@@ -301,15 +301,15 @@ test "query: any_of across table, sparse, mixed, and enabled_only" {
     // Register before matching archetypes exist (tests incremental matching & multi-anchor registration).
     let q_tbl = w.register_query(QueryFilter {
         any_of: [c_t1, c_t2],
-        without_comps: [c_ban],
+        without_components: [c_ban],
     })?
     let q_tbl_en = w.register_query(QueryFilter {
         any_of: [c_t1, c_t2],
-        without_comps: [c_ban],
+        without_components: [c_ban],
         enabled_only: true,
     })?
     let q_sparse = w.register_query(QueryFilter {
-        with_comps: [c_base],
+        with_components: [c_base],
         any_of: [c_s1, c_s2],
     })?
     let q_mixed = w.register_query(QueryFilter {
@@ -338,7 +338,7 @@ test "query: any_of across table, sparse, mixed, and enabled_only" {
 
     let adhoc_tbl = w.query_adhoc_entities(QueryFilter {
         any_of: [c_t1, c_t2],
-        without_comps: [c_ban],
+        without_components: [c_ban],
     })?
     assert adhoc_tbl.len() == 3u64
 
@@ -398,7 +398,7 @@ test "query: multi-column disjoint RW2, RWW, and optional read iterators" {
     w.set_bytes_batch(es.view_of(), c_a, va)?
     w.set_bytes_batch(es.view_of(), c_b, vb)?
 
-    let q_abc = w.register_query(QueryFilter { with_comps: [c_a, c_b, c_c] })?
+    let q_abc = w.register_query(QueryFilter { with_components: [c_a, c_b, c_c] })?
     assert rw2_bytes_zero_alloc(mut w, q_abc, c_a, c_b, c_c)? == 8u64
     assert std.f32.from_bits(std.bytes.load_u32_le(w.get_bytes(es[0], c_c)?, 0u64)) == 7.0f32
 
@@ -408,7 +408,7 @@ test "query: multi-column disjoint RW2, RWW, and optional read iterators" {
 
     // Optional read: archetype with c_a adds 2.0, archetype without c_a adds 10.0.
     let es_no_a = w.spawn_batch_with([c_c], 4u64)?
-    let q_c = w.register_query(QueryFilter { with_comps: [c_c] })?
+    let q_c = w.register_query(QueryFilter { with_components: [c_c] })?
     assert opt_rw_bytes_zero_alloc(mut w, q_c, c_a, c_c)? == 12u64
     assert std.f32.from_bits(std.bytes.load_u32_le(w.get_bytes(es[0], c_c)?, 0u64)) == 8.0f32
     assert std.f32.from_bits(std.bytes.load_u32_le(w.get_bytes(es_no_a[0], c_c)?, 0u64)) == 10.0f32
@@ -418,7 +418,7 @@ test "query: multi-column disjoint RW2, RWW, and optional read iterators" {
     let wes2 = w.spawn_batch_with([c_wc], 2u64)?
     w.set_word_batch(wes1.view_of(), c_wa, 3u64)?
     w.set_word_batch(wes1.view_of(), c_wb, 4u64)?
-    let q_wabc = w.register_query(QueryFilter { with_comps: [c_wa, c_wb, c_wc] })?
+    let q_wabc = w.register_query(QueryFilter { with_components: [c_wa, c_wb, c_wc] })?
     w.for_each_archetype_words_rw2(q_wabc, c_wa, c_wb, c_wc) { n, ra, rb, mut wc =>
         for i in 0..n {
             wc[i] = ra[i] + rb[i]
@@ -426,7 +426,7 @@ test "query: multi-column disjoint RW2, RWW, and optional read iterators" {
     }?
     assert w.get_word(wes1[3], c_wc)? == 7u64
 
-    let q_wc = w.register_query(QueryFilter { with_comps: [c_wc] })?
+    let q_wc = w.register_query(QueryFilter { with_components: [c_wc] })?
     w.for_each_archetype_words_opt_rw(q_wc, c_wa, c_wc) { n, maybe_r, mut wc =>
         for i in 0..n {
             let bonus = match maybe_r {
@@ -465,9 +465,9 @@ test "query: try_query_adhoc_entities returns Option cleanly" {
         key: "qa", storage: StorageMode.Tag, layout: ColumnKind.Tag,
     })?
     let e = w.spawn_with([c_a])?
-    assert w.try_query_adhoc_entities(QueryFilter { with_comps: [c_a] }) is .Some(es) && es.len() == 1u64 && es[0] == e
+    assert w.try_query_adhoc_entities(QueryFilter { with_components: [c_a] }) is .Some(es) && es.len() == 1u64 && es[0] == e
     let bogus = ComponentId.new(9999u32)
-    assert w.try_query_adhoc_entities(QueryFilter { with_comps: [bogus] }) is .None
+    assert w.try_query_adhoc_entities(QueryFilter { with_components: [bogus] }) is .None
     let bogus_rel = RelationId.new(9999u32)
-    assert w.try_query_adhoc_entities(QueryFilter { with_relations: [RelationFilter { rel: bogus_rel, target: .None }] }) is .None
+    assert w.try_query_adhoc_entities(QueryFilter { with_relations: [RelationFilter { relation: bogus_rel, target: .None }] }) is .None
 }

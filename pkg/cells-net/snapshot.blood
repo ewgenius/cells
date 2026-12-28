@@ -1,16 +1,16 @@
 namespace cells.net
 
 /// Captured `ROLLBACK`-flagged components for a single entity.
-pub struct EntitySnap {
+pub struct EntitySnapshot {
     pub entity: cells.EntityId
-    pub comps: Vec<cells.SnapshotComponent>
+    pub components: Vec<cells.SnapshotComponent>
 }
 
 /// Selective rollback snapshot for one simulation tick.
 pub struct FrameSnapshot {
     pub tick: u64
     pub occupied: bool
-    pub entities: Vec<EntitySnap>
+    pub entities: Vec<EntitySnapshot>
 }
 
 /// Ring buffer capturing only `COMP_FLAG_ROLLBACK` components per tick.
@@ -32,7 +32,7 @@ pub fn RollbackRing.new(capacity: u64) -> RollbackRing fails { cells.Error } {
 
 pub fn RollbackRing.capture(mut r: RollbackRing, w: cells.World) fails { cells.Error } {
     let slot_idx = w.tick % r.capacity
-    let snapped: Vec<EntitySnap> = []
+    let snapped: Vec<EntitySnapshot> = []
     let live = w.all_live_entities()
     for eid in live {
         let all_comps = w.entity_components(eid)?
@@ -45,7 +45,7 @@ pub fn RollbackRing.capture(mut r: RollbackRing, w: cells.World) fails { cells.E
             }
         }
         if (!rb_comps.is_empty()) {
-            snapped.push(EntitySnap { entity: eid, comps: rb_comps })
+            snapped.push(EntitySnapshot { entity: eid, components: rb_comps })
         }
     }
     r.slots[slot_idx] = FrameSnapshot {
@@ -91,9 +91,9 @@ pub fn RollbackRing.restore(r: RollbackRing, mut w: cells.World, target_tick: u6
         if (!w.is_alive(es.entity)) {
             w.restore_entity(es.entity)?
         }
-        let cn = es.comps.len()
+        let cn = es.components.len()
         for ci in 0..cn {
-            apply_snapshot_comp(mut w, es.entity, es.comps[ci])?
+            apply_snapshot_comp(mut w, es.entity, es.components[ci])?
         }
     }
     w.tick = target_tick

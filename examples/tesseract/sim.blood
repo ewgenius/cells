@@ -746,7 +746,7 @@ pub fn TesseractSim.new(seed: u64) -> TesseractSim fails { cells.Error } {
     ])?
 
     let scripts = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
-    scripts.register_comp_name("tess_body", c_tess_body_tag)
+    scripts.register_component_name("tess_body", c_tess_body_tag)
     scripts.bind_float_lane("tess.preset", c_tess_ctrl, 0u64)
     scripts.bind_float_lane("tess.grav_y", c_tess_ctrl, 1u64)
     scripts.bind_float_lane("tess.grav_w", c_tess_ctrl, 2u64)

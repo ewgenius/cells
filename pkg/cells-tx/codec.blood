@@ -148,31 +148,31 @@ priv fn encode_inverse_op(mut out: buf<u8>, op: InverseOp) {
                 encode_payload(mut out, sc.payload)
             }
         },
-        InverseOp.RestoreComponent { entity, comp, payload, enabled } => {
+        InverseOp.RestoreComponent { entity, component: comp, payload, enabled } => {
             push_u8(mut out, 2u8)
             push_u64(mut out, entity.raw)
             push_u32(mut out, comp.raw)
             push_u8(mut out, if (enabled) { 1u8 } else { 0u8 })
             encode_payload(mut out, payload)
         },
-        InverseOp.RemoveComponent { entity, comp } => {
+        InverseOp.RemoveComponent { entity, component: comp } => {
             push_u8(mut out, 3u8)
             push_u64(mut out, entity.raw)
             push_u32(mut out, comp.raw)
         },
-        InverseOp.SetEnabled { entity, comp, enabled } => {
+        InverseOp.SetEnabled { entity, component: comp, enabled } => {
             push_u8(mut out, 4u8)
             push_u64(mut out, entity.raw)
             push_u32(mut out, comp.raw)
             push_u8(mut out, if (enabled) { 1u8 } else { 0u8 })
         },
-        InverseOp.Link { src, rel, dst } => {
+        InverseOp.Link { source: src, relation: rel, target: dst } => {
             push_u8(mut out, 5u8)
             push_u64(mut out, src.raw)
             push_u32(mut out, rel.raw)
             push_u64(mut out, dst.raw)
         },
-        InverseOp.Unlink { src, rel, dst } => {
+        InverseOp.Unlink { source: src, relation: rel, target: dst } => {
             push_u8(mut out, 6u8)
             push_u64(mut out, src.raw)
             push_u32(mut out, rel.raw)
@@ -211,26 +211,26 @@ priv fn decode_inverse_op(bytes: [u8], mut at: u64) -> InverseOp fails { Error }
             let comp = cells.ComponentId.new(read_u32(bytes, mut at)?)
             let enabled = read_bool(bytes, mut at)?
             let payload = decode_payload(bytes, mut at)?
-            InverseOp.RestoreComponent { entity, comp, payload, enabled }
+            InverseOp.RestoreComponent { entity, component: comp, payload, enabled }
         },
         3u8 => InverseOp.RemoveComponent {
             entity: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
-            comp: cells.ComponentId.new(read_u32(bytes, mut at)?),
+            component: cells.ComponentId.new(read_u32(bytes, mut at)?),
         },
         4u8 => InverseOp.SetEnabled {
             entity: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
-            comp: cells.ComponentId.new(read_u32(bytes, mut at)?),
+            component: cells.ComponentId.new(read_u32(bytes, mut at)?),
             enabled: read_bool(bytes, mut at)?,
         },
         5u8 => InverseOp.Link {
-            src: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
-            rel: cells.RelationId.new(read_u32(bytes, mut at)?),
-            dst: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
+            source: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
+            relation: cells.RelationId.new(read_u32(bytes, mut at)?),
+            target: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
         },
         6u8 => InverseOp.Unlink {
-            src: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
-            rel: cells.RelationId.new(read_u32(bytes, mut at)?),
-            dst: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
+            source: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
+            relation: cells.RelationId.new(read_u32(bytes, mut at)?),
+            target: cells.EntityId.from_raw(read_u64(bytes, mut at)?),
         },
         7u8 => InverseOp.SetResource {
             key: read_str_lp(bytes, mut at)?,

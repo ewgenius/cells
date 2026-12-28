@@ -25,8 +25,8 @@ pub enum Error {
 
 /// Declared component and resource access set used for automatic conflict detection.
 pub struct Access {
-    pub read_comps: Vec<cells.ComponentId> = []
-    pub write_comps: Vec<cells.ComponentId> = []
+    pub read_components: Vec<cells.ComponentId> = []
+    pub write_components: Vec<cells.ComponentId> = []
     pub read_resources: Vec<str> = []
     pub write_resources: Vec<str> = []
     pub exclusive: bool = false
@@ -57,13 +57,13 @@ pub fn Access.conflicts(a: Access, b: Access) -> bool {
     if (a.exclusive || b.exclusive) {
         return true
     }
-    for wc in a.write_comps {
-        if (contains_comp(b.read_comps, wc) || contains_comp(b.write_comps, wc)) {
+    for wc in a.write_components {
+        if (contains_comp(b.read_components, wc) || contains_comp(b.write_components, wc)) {
             return true
         }
     }
-    for wc in b.write_comps {
-        if (contains_comp(a.read_comps, wc) || contains_comp(a.write_comps, wc)) {
+    for wc in b.write_components {
+        if (contains_comp(a.read_components, wc) || contains_comp(a.write_components, wc)) {
             return true
         }
     }
@@ -90,8 +90,8 @@ pub struct ParallelTask {
 
 /// Pure-data extracted archetype column job dispatched zero-copy via `std.tasks.par_for_chunks_mut`.
 pub struct ColumnJob {
-    pub arch: cells.ArchetypeId
-    pub comp: cells.ComponentId
+    pub archetype: cells.ArchetypeId
+    pub component: cells.ComponentId
     pub tag: u64
     pub is_words: bool
     pub words: buf<u64>
@@ -124,8 +124,8 @@ pub fn noop_column_dispatch(job_idx: u64, mut jobs: [ColumnJob]) {
 pub enum SystemBody {
     WorldFn { run: fn(mut cells.World, mut cells.CommandBuffer) -> Option<cells.Error> },
     Task { tag: u64 },
-    ColumnWords { query: cells.QueryHandle, comp: cells.ComponentId, tag: u64 },
-    ColumnBytes { query: cells.QueryHandle, comp: cells.ComponentId, tag: u64 },
+    ColumnWords { query: cells.QueryHandle, component: cells.ComponentId, tag: u64 },
+    ColumnBytes { query: cells.QueryHandle, component: cells.ComponentId, tag: u64 },
 }
 
 /// Registration descriptor for a system in a `Schedule`.
@@ -228,14 +228,14 @@ pub fn Schedule.add_system(mut s: Schedule, move spec: SystemSpec) -> SystemId f
     }
     // Guarantee column systems targeting the same component never land in the same wave.
     match spec.body {
-        SystemBody.ColumnWords { comp, .. } => {
-            if (!contains_comp(spec.access.write_comps, comp)) {
-                spec.access.write_comps.push(comp)
+        SystemBody.ColumnWords { component: comp, .. } => {
+            if (!contains_comp(spec.access.write_components, comp)) {
+                spec.access.write_components.push(comp)
             }
         },
-        SystemBody.ColumnBytes { comp, .. } => {
-            if (!contains_comp(spec.access.write_comps, comp)) {
-                spec.access.write_comps.push(comp)
+        SystemBody.ColumnBytes { component: comp, .. } => {
+            if (!contains_comp(spec.access.write_components, comp)) {
+                spec.access.write_components.push(comp)
             }
         },
         _ => {},
@@ -458,7 +458,7 @@ priv fn extract_column_jobs(
     for sid in col_sys_ids {
         let entry = s.systems[sid.index()]
         match entry.body {
-            SystemBody.ColumnWords { query, comp, tag } => {
+            SystemBody.ColumnWords { query, component: comp, tag } => {
                 let archs: Vec<cells.ArchetypeId> = []
                 let matched = w.query_matched_archetypes(query) catch {
                     err => fail Error.Core { err },
@@ -471,8 +471,8 @@ priv fn extract_column_jobs(
                         err => fail Error.Core { err },
                     }
                     col_jobs.push(ColumnJob {
-                        arch: aid,
-                        comp,
+                        archetype: aid,
+                        component: comp,
                         tag,
                         is_words: true,
                         words: data,
@@ -482,7 +482,7 @@ priv fn extract_column_jobs(
                     })
                 }
             },
-            SystemBody.ColumnBytes { query, comp, tag } => {
+            SystemBody.ColumnBytes { query, component: comp, tag } => {
                 let archs: Vec<cells.ArchetypeId> = []
                 let matched = w.query_matched_archetypes(query) catch {
                     err => fail Error.Core { err },
@@ -495,8 +495,8 @@ priv fn extract_column_jobs(
                         err => fail Error.Core { err },
                     }
                     col_jobs.push(ColumnJob {
-                        arch: aid,
-                        comp,
+                        archetype: aid,
+                        component: comp,
                         tag,
                         is_words: false,
                         words: std.buf.new(),
@@ -514,8 +514,8 @@ priv fn extract_column_jobs(
 priv fn restore_column_jobs(mut w: cells.World, mut jobs: Vec<ColumnJob>) fails { Error } {
     let nj = jobs.len()
     for ji in 0..nj {
-        let arch = jobs[ji].arch
-        let comp = jobs[ji].comp
+        let arch = jobs[ji].archetype
+        let comp = jobs[ji].component
         let len = jobs[ji].len
         if (jobs[ji].is_words) {
             let buf_owned = std.mem.replace(mut jobs[ji].words, std.buf.new())
@@ -534,7 +534,7 @@ priv fn restore_column_jobs(mut w: cells.World, mut jobs: Vec<ColumnJob>) fails 
 priv fn flush_wave_buffers(
     mut w: cells.World,
     bufs: Vec<cells.CommandBuffer>,
-    validator: fn(cells.World, cells.CmdHeader, [u8]) -> Option<cells.Error>,
+    validator: fn(cells.World, cells.CommandHeader, [u8]) -> Option<cells.Error>,
     mut stats: RunStats,
 ) fails { Error } {
     if (bufs.is_empty()) {
@@ -596,7 +596,7 @@ pub fn Schedule.run_with(
     mut w: cells.World,
     dispatch_task: ParallelTask -> cells.CommandBuffer from {},
     dispatch_col: (u64, mut [ColumnJob]) -> () from {},
-    validator: fn(cells.World, cells.CmdHeader, [u8]) -> Option<cells.Error>,
+    validator: fn(cells.World, cells.CommandHeader, [u8]) -> Option<cells.Error>,
 ) -> RunStats fails { Error } {
     let plan = ensure_plan(mut s)?
     let stats = RunStats {
@@ -675,7 +675,7 @@ pub fn Schedule.run_parallel_guarded(
     mut w: cells.World,
     dispatch_task: ParallelTask -> cells.CommandBuffer from {},
     dispatch_col: (u64, mut [ColumnJob]) -> () from {},
-    validator: fn(cells.World, cells.CmdHeader, [u8]) -> Option<cells.Error>,
+    validator: fn(cells.World, cells.CommandHeader, [u8]) -> Option<cells.Error>,
 ) -> RunStats needs { std.tasks.Tasks } fails { Error } {
     let plan = ensure_plan(mut s)?
     let stats = RunStats {

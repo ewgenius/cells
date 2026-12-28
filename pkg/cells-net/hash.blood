@@ -136,9 +136,9 @@ pub fn full_checksum(w: cells.World) -> u64 fails { cells.Error } {
         let edges = w.entity_edges(eid)?
         h = mix_u64(h, edges.len())
         for ed in edges {
-            h = mix_u64(h, ed.src.raw)
-            h = mix_u64(h, ed.rel.raw.to_u64())
-            h = mix_u64(h, ed.dst.raw)
+            h = mix_u64(h, ed.source.raw)
+            h = mix_u64(h, ed.relation.raw.to_u64())
+            h = mix_u64(h, ed.target.raw)
         }
     }
     h

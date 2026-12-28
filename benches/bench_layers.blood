@@ -37,7 +37,7 @@ pub fn bench_spatial_aoi_10k(mut b: std.perf.Bencher) -> u64 {
         storage: cells.StorageMode.Tag,
         layout: cells.ColumnKind.Tag,
     }) catch { err => { let _ = err; return 0u64 } }
-    let q_active = w.register_query(cells.QueryFilter { without_comps: [c_dormant] }) catch { err => { let _ = err; return 0u64 } }
+    let q_active = w.register_query(cells.QueryFilter { without_components: [c_dormant] }) catch { err => { let _ = err; return 0u64 } }
     let grid = cells.spatial.Grid2D.new(16.0f32) catch { err => { let _ = err; return 0u64 } }
     let es = w.spawn_batch(10_000u64)
     for i in 0..10_000 {
@@ -99,8 +99,8 @@ pub fn bench_tx_turn_undo_redo(mut b: std.perf.Bencher) -> u64 {
                 actor,
                 turn: .Some(cells.tx.TurnId.new(next_op - 1u64)),
                 ops: [
-                    cells.tx.Op.SetWord { entity: e, comp: c_val, value: next_op },
-                    cells.tx.Op.Link { src: e, rel: child_of, dst: root },
+                    cells.tx.Op.SetWord { entity: e, component: c_val, value: next_op },
+                    cells.tx.Op.Link { source: e, relation: child_of, target: root },
                 ],
             })?
             next_op += 1u64

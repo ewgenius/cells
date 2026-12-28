@@ -529,16 +529,16 @@ pub fn Sim.new(seed: u64) -> Sim fails { cells.Error } {
         key: "hunting", exclusive: true,
     })?
 
-    let q_prey = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_prey] })?
-    let q_predators = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_predator] })?
-    let q_food = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_food] })?
-    let q_beacons = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel, c_beacon] })?
-    let q_movers = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_vel] })?
+    let q_prey = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel, c_prey] })?
+    let q_predators = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel, c_predator] })?
+    let q_food = w.register_query(cells.QueryFilter { with_components: [c_pos, c_food] })?
+    let q_beacons = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel, c_beacon] })?
+    let q_movers = w.register_query(cells.QueryFilter { with_components: [c_pos, c_vel] })?
     let q_hunting = w.register_query(cells.QueryFilter {
-        with_comps: [c_predator],
-        with_relations: [cells.RelationFilter { rel: r_hunting }],
+        with_components: [c_predator],
+        with_relations: [cells.RelationFilter { relation: r_hunting }],
     })?
-    let q_alerted = w.register_query(cells.QueryFilter { with_comps: [c_pos, c_alert] })?
+    let q_alerted = w.register_query(cells.QueryFilter { with_components: [c_pos, c_alert] })?
     let q_living = w.register_query(cells.QueryFilter { any_of: [c_prey, c_predator] })?
 
     let _ = w.observe(cells.ObserverSpec { kind: cells.HookKind.OnAdd, component: .Some(c_prey), tag: 1u64 })?
@@ -1042,8 +1042,8 @@ pub fn Sim.rewind(mut s: Sim) -> bool fails { cells.Error } {
     let _ = s.w.drain_observer_triggers()
     s.rollback.restore(mut s.w, target_tick)?
     for ed in s.saved_edges[idx] {
-        if (s.w.is_alive(ed.src) && s.w.is_alive(ed.dst)) {
-            let _ = s.w.link(ed.src, ed.rel, ed.dst)?
+        if (s.w.is_alive(ed.source) && s.w.is_alive(ed.target)) {
+            let _ = s.w.link(ed.source, ed.relation, ed.target)?
         }
     }
     s.w.tick = target_tick

@@ -10,7 +10,7 @@ priv fn block_actor_2(w: cells.World, actor: ActorId) -> Option<str> {
 }
 
 test "tx package links core" {
-    assert core_version() == "0.0.1"
+    assert core_version() == "0.0.5"
 }
 
 test "tx: strict Scope parsing and flag mapping" {
@@ -79,9 +79,9 @@ test "tx: multi-op turn undo/redo, redo-step reversal, and changed_tick" {
         actor,
         turn: .Some(turn),
         ops: [
-            Op.SetWord { entity: e, comp: c_val, value: 42u64 },
-            Op.SetBytes { entity: e, comp: c_bytes, data: b4 },
-            Op.Link { src: e, rel: child_of, dst: root },
+            Op.SetWord { entity: e, component: c_val, value: 42u64 },
+            Op.SetBytes { entity: e, component: c_bytes, data: b4 },
+            Op.Link { source: e, relation: child_of, target: root },
         ],
     })?
     assert j.undo_depth(actor) == 1u64
@@ -147,14 +147,14 @@ test "tx: multi-actor isolation, 3-scope atomicity, and symmetric guard" {
         op_id: OpId.new(10u64),
         actor: a1,
         turn: .None,
-        ops: [Op.SetWord { entity: e, comp: c_rep, value: 100u64 }],
+        ops: [Op.SetWord { entity: e, component: c_rep, value: 100u64 }],
     })?
     // Presence op is not recorded on undo stack.
     let _ = j.apply(mut w, Request {
         op_id: OpId.new(11u64),
         actor: a1,
         turn: .None,
-        ops: [Op.SetWord { entity: e, comp: c_pres, value: 777u64 }],
+        ops: [Op.SetWord { entity: e, component: c_pres, value: 777u64 }],
     })?
     assert j.undo_depth(a1) == 1u64
 
@@ -166,8 +166,8 @@ test "tx: multi-actor isolation, 3-scope atomicity, and symmetric guard" {
             actor: a1,
             turn: .None,
             ops: [
-                Op.SetWord { entity: e, comp: c_pres, value: 888u64 },
-                Op.SetWord { entity: dead, comp: c_rep, value: 1u64 },
+                Op.SetWord { entity: e, component: c_pres, value: 888u64 },
+                Op.SetWord { entity: dead, component: c_rep, value: 1u64 },
             ],
         })?
         false
@@ -185,7 +185,7 @@ test "tx: multi-actor isolation, 3-scope atomicity, and symmetric guard" {
             op_id: OpId.new(13u64),
             actor: a2,
             turn: .None,
-            ops: [Op.SetWord { entity: e, comp: c_rep, value: 200u64 }],
+            ops: [Op.SetWord { entity: e, component: c_rep, value: 200u64 }],
         }, block_actor_2)?
         false
     } catch {
@@ -198,7 +198,7 @@ test "tx: multi-actor isolation, 3-scope atomicity, and symmetric guard" {
         op_id: OpId.new(14u64),
         actor: a2,
         turn: .None,
-        ops: [Op.SetWord { entity: e, comp: c_rep, value: 200u64 }],
+        ops: [Op.SetWord { entity: e, component: c_rep, value: 200u64 }],
     })?
     let g_undo = try {
         let _ = j.undo_guarded(mut w, a2, block_actor_2)?
@@ -247,7 +247,7 @@ test "tx: overlay fallback and deterministic journal codec" {
         op_id: OpId.new(42u64),
         actor: ActorId.new(7u64),
         turn: .Some(TurnId.new(3u64)),
-        ops: [Op.SetWord { entity: e1, comp: c_w2, value: 123u64 }],
+        ops: [Op.SetWord { entity: e1, component: c_w2, value: 123u64 }],
     })?
     let enc1 = encode_journal(j)
     let dec = decode_journal(enc1.view_of())?
@@ -259,7 +259,7 @@ test "tx: overlay fallback and deterministic journal codec" {
     assert active.get_word(e1, c_w2)? == 99u64
 }
 
-test "tx: Op.SpawnWith, Op.SetFloats, atomic rollback, and TxDiff modified_components" {
+test "tx: Op.SpawnWith, Op.SetFloats, atomic rollback, and Diff modified_components" {
     let w = cells.World.new()
     let c_tag = w.register_component(cells.ComponentSpec {
         key: "tag", storage: cells.StorageMode.Tag, layout: cells.ColumnKind.Tag,
@@ -315,23 +315,23 @@ test "tx: Op.SpawnWith, Op.SetFloats, atomic rollback, and TxDiff modified_compo
     assert w.live_count() == live_before
     assert !j.has_seen_op(OpId.new(101u64))
 
-    // SetFloats records modified_components in TxDiff on undo/redo.
+    // SetFloats records modified_components in Diff on undo/redo.
     let _ = j.apply(mut w, Request {
         op_id: OpId.new(102u64),
         actor,
         turn: .None,
-        ops: [Op.SetFloats { entity: e, comp: c_flt, data: [10.0f32, 20.0f32] }],
+        ops: [Op.SetFloats { entity: e, component: c_flt, data: [10.0f32, 20.0f32] }],
     })?
     assert w.get_float_lane(e, c_flt, 0u64)? == 10.0f32
     let u_flt = j.undo(mut w, actor)?
     assert u_flt.removed.is_empty() && u_flt.restored.is_empty()
     assert u_flt.modified_components.len() == 1u64
-    assert u_flt.modified_components[0] == ComponentChange { entity: e, comp: c_flt }
+    assert u_flt.modified_components[0] == ComponentChange { entity: e, component: c_flt }
     assert w.get_float_lane(e, c_flt, 0u64)? == 1.5f32
 
     let r_flt = j.redo(mut w, actor)?
     assert r_flt.modified_components.len() == 1u64
-    assert r_flt.modified_components[0] == ComponentChange { entity: e, comp: c_flt }
+    assert r_flt.modified_components[0] == ComponentChange { entity: e, component: c_flt }
     assert w.get_float_lane(e, c_flt, 0u64)? == 10.0f32
 
     // Undo SetFloats then undo SpawnWith reports removed entity.

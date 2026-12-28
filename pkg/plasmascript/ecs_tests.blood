@@ -26,9 +26,9 @@ priv fn setup_test_world_and_engine() -> (cells.World, ScriptEngine, cells.Compo
     engine.bind_float_lane("x", c_pos, 0u64)
     engine.bind_float_lane("y", c_pos, 1u64)
     engine.bind_tag("marked", c_tag)
-    engine.register_comp_name("hp", c_hp)
-    engine.register_comp_name("pos", c_pos)
-    engine.register_comp_name("marked", c_tag)
+    engine.register_component_name("hp", c_hp)
+    engine.register_component_name("pos", c_pos)
+    engine.register_component_name("marked", c_tag)
     (w, engine, c_hp, c_pos, c_tag)
 }
 

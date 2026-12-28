@@ -35,7 +35,7 @@ priv fn run_tx_trial(mut tape: std.Tape) -> bool fails { Error } {
                 op_id: oid,
                 actor,
                 turn: .None,
-                ops: [Op.SetWord { entity: target, comp: c_val, value: val }],
+                ops: [Op.SetWord { entity: target, component: c_val, value: val }],
             })?
             if (!res.applied) {
                 return false
@@ -45,7 +45,7 @@ priv fn run_tx_trial(mut tape: std.Tape) -> bool fails { Error } {
                 op_id: oid,
                 actor,
                 turn: .None,
-                ops: [Op.SetWord { entity: target, comp: c_val, value: val + 999u64 }],
+                ops: [Op.SetWord { entity: target, component: c_val, value: val + 999u64 }],
             })?
             if (replay.applied) {
                 return false

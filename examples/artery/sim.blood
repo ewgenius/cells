@@ -92,13 +92,13 @@ priv fn setup_scripts(
     ctrl_entity: cells.EntityId,
 ) -> plasmascript.ScriptEngine fails { cells.Error } {
     let scripts = plasmascript.ScriptEngine.new(mut w, plasmascript.Limits.default())?
-    scripts.register_comp_name("artery.ctrl", comps.c_ctrl)
-    scripts.register_comp_name("artery.heart", comps.c_heart)
-    scripts.register_comp_name("artery.erythrocyte", comps.c_ery)
-    scripts.register_comp_name("artery.platelet", comps.c_plt)
-    scripts.register_comp_name("artery.leukocyte", comps.c_leu)
-    scripts.register_comp_name("artery.virus", comps.c_virus)
-    scripts.register_comp_name("artery.bacteria", comps.c_bacteria)
+    scripts.register_component_name("artery.ctrl", comps.c_ctrl)
+    scripts.register_component_name("artery.heart", comps.c_heart)
+    scripts.register_component_name("artery.erythrocyte", comps.c_ery)
+    scripts.register_component_name("artery.platelet", comps.c_plt)
+    scripts.register_component_name("artery.leukocyte", comps.c_leu)
+    scripts.register_component_name("artery.virus", comps.c_virus)
+    scripts.register_component_name("artery.bacteria", comps.c_bacteria)
 
     scripts.bind_float_lane("artery.bpm", comps.c_ctrl, 0u64)
     scripts.bind_float_lane("artery.pulse_strength", comps.c_ctrl, 1u64)

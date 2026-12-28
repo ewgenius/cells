@@ -1,9 +1,9 @@
 namespace examples.commands_events
 
-priv fn block_despawn(w: cells.World, h: cells.CmdHeader, payload: [u8]) -> Option<cells.Error> {
+priv fn block_despawn(w: cells.World, h: cells.CommandHeader, payload: [u8]) -> Option<cells.Error> {
     let _ = w
     let _ = payload
-    if (h.kind is cells.CmdKind.Despawn) {
+    if (h.kind is cells.CommandKind.Despawn) {
         .Some(cells.Error.ValidationRejected { reason: "despawn disabled" })
     } else {
         .None

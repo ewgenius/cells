@@ -166,7 +166,7 @@ pub fn CellId.wildcard_target(rel: RelationId) -> CellId {
     CellId.pair(rel, ID_WILDCARD, FLAG_IS_WILDCARD)
 }
 
-pub fn CellId.wildcard_rel(target_index: u32) -> CellId {
+pub fn CellId.wildcard_relation(target_index: u32) -> CellId {
     CellId.pair(RelationId.new(ID_WILDCARD), target_index, FLAG_IS_WILDCARD)
 }
 
@@ -182,7 +182,7 @@ pub fn CellId.flags(id: CellId) -> u8 {
     ((id.raw >> FLAGS_SHIFT).to_u8()) & FLAGS_MASK
 }
 
-pub fn CellId.rel_id(id: CellId) -> u32 {
+pub fn CellId.relation_id(id: CellId) -> u32 {
     ((id.raw >> GEN_SHIFT).to_u32()) & GEN_MASK
 }
 

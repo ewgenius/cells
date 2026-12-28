@@ -75,7 +75,7 @@ priv fn add_two_bytes_chunk(chunk_idx: u64, mut chunk: [u8]) {
     }
 }
 
-priv fn reject_spawn_validator(w: cells.World, h: cells.CmdHeader, payload: [u8]) -> Option<cells.Error> {
+priv fn reject_spawn_validator(w: cells.World, h: cells.CommandHeader, payload: [u8]) -> Option<cells.Error> {
     let _ = w
     let _ = h
     let _ = payload
@@ -90,17 +90,17 @@ test "sched.dag: conflict-free systems share one wave; conflicts serialize deter
     let s_free = Schedule.new()
     let r1 = s_free.add_system(SystemSpec {
         name: "read_pos_1",
-        access: Access { read_comps: [c_pos], read_resources: ["cfg"] },
+        access: Access { read_components: [c_pos], read_resources: ["cfg"] },
         body: SystemBody.WorldFn { run: noop_world_sys },
     })?
     let r2 = s_free.add_system(SystemSpec {
         name: "read_pos_2",
-        access: Access { read_comps: [c_pos], read_resources: ["cfg"] },
+        access: Access { read_components: [c_pos], read_resources: ["cfg"] },
         body: SystemBody.WorldFn { run: noop_world_sys },
     })?
     let w_hp = s_free.add_system(SystemSpec {
         name: "write_hp",
-        access: Access { write_comps: [c_hp], write_resources: ["hud"] },
+        access: Access { write_components: [c_hp], write_resources: ["hud"] },
         body: SystemBody.WorldFn { run: noop_world_sys },
     })?
     assert !s_free.check_conflicts(r1, r2)?
@@ -112,17 +112,17 @@ test "sched.dag: conflict-free systems share one wave; conflicts serialize deter
     let s_conf = Schedule.new()
     let a = s_conf.add_system(SystemSpec {
         name: "a_write_pos",
-        access: Access { write_comps: [c_pos] },
+        access: Access { write_components: [c_pos] },
         body: SystemBody.WorldFn { run: noop_world_sys },
     })?
     let b = s_conf.add_system(SystemSpec {
         name: "b_read_pos",
-        access: Access { read_comps: [c_pos] },
+        access: Access { read_components: [c_pos] },
         body: SystemBody.WorldFn { run: noop_world_sys },
     })?
     let c = s_conf.add_system(SystemSpec {
         name: "c_write_res",
-        access: Access { write_resources: ["clock"], write_comps: [c_vel] },
+        access: Access { write_resources: ["clock"], write_components: [c_vel] },
         body: SystemBody.WorldFn { run: noop_world_sys },
     })?
     let d = s_conf.add_system(SystemSpec {
@@ -158,12 +158,12 @@ test "sched.dag: explicit deps, multi-stage order, and error validation" {
     let s = Schedule.new()
     let first = s.add_system(SystemSpec {
         name: "first",
-        access: Access { write_comps: [c_pos] },
+        access: Access { write_components: [c_pos] },
         body: SystemBody.WorldFn { run: noop_world_sys },
     })?
     let second = s.add_system(SystemSpec {
         name: "second",
-        access: Access { write_comps: [c_pos] },
+        access: Access { write_components: [c_pos] },
         before: [first],
         body: SystemBody.WorldFn { run: noop_world_sys },
     })?
@@ -291,7 +291,7 @@ test "sched.dag: zero-copy parallel column waves, query helpers, and guarded rol
         storage: cells.StorageMode.Table,
         layout: cells.ColumnKind.Bytes { stride: 4u32, align: 4u32 },
     })?
-    let q = w.register_query(cells.QueryFilter { with_comps: [c_w, c_b] })?
+    let q = w.register_query(cells.QueryFilter { with_components: [c_w, c_b] })?
     let es = w.spawn_batch_with([c_w, c_b], 64u64)?
     let t0 = w.tick
     let _ = w.advance_tick()
@@ -299,16 +299,16 @@ test "sched.dag: zero-copy parallel column waves, query helpers, and guarded rol
     let s = Schedule.new()
     let _ = s.add_system(SystemSpec {
         name: "words_par",
-        body: SystemBody.ColumnWords { query: q, comp: c_w, tag: TAG_WORDS_ADD10 },
+        body: SystemBody.ColumnWords { query: q, component: c_w, tag: TAG_WORDS_ADD10 },
     })?
     let _ = s.add_system(SystemSpec {
         name: "bytes_par",
-        body: SystemBody.ColumnBytes { query: q, comp: c_b, tag: TAG_BYTES_ADD1 },
+        body: SystemBody.ColumnBytes { query: q, component: c_b, tag: TAG_BYTES_ADD1 },
     })?
     // Adding a second ColumnWords on the same component auto-serializes into wave 2.
     let _ = s.add_system(SystemSpec {
         name: "words_par_2",
-        body: SystemBody.ColumnWords { query: q, comp: c_w, tag: TAG_WORDS_ADD10 },
+        body: SystemBody.ColumnWords { query: q, component: c_w, tag: TAG_WORDS_ADD10 },
     })?
 
     let p = s.compile()?

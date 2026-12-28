@@ -94,7 +94,7 @@ priv fn check_model_invariants(
     if (w.query_count(q_tw_enabled)? != expected_tw_en) {
         return false
     }
-    let adhoc = w.query_adhoc_entities(QueryFilter { with_comps: [c_tw], enabled_only: true })?
+    let adhoc = w.query_adhoc_entities(QueryFilter { with_components: [c_tw], enabled_only: true })?
     adhoc.len() == expected_tw_en
 }
 
@@ -118,8 +118,8 @@ priv fn run_model_trial(mut tape: std.Tape) -> bool fails { Error } {
         layout: ColumnKind.Words,
     })?
 
-    let q_tw = w.register_query(QueryFilter { with_comps: [c_tw] })?
-    let q_tw_en = w.register_query(QueryFilter { with_comps: [c_tw], enabled_only: true })?
+    let q_tw = w.register_query(QueryFilter { with_components: [c_tw] })?
+    let q_tw_en = w.register_query(QueryFilter { with_components: [c_tw], enabled_only: true })?
 
     let model: Vec<ModelSlot> = []
     let stale: Vec<EntityId> = []
@@ -364,7 +364,7 @@ priv fn run_relation_trial(mut tape: std.Tape) -> bool fails { Error } {
                             if (rel == r_sym && e.raw > dst.raw) {
                                 continue
                             }
-                            edges.push(SnapshotEdge { src: e, rel, dst })
+                            edges.push(SnapshotEdge { source: e, relation: rel, target: dst })
                         }
                     }
                 }
