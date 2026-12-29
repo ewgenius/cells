@@ -36,3 +36,4 @@ workspace.blood
 - Run tests: `blood test --release` (or `blood test --engine vm` for logic-only tests).
 - Run the full check before finishing: `blood check && blood test --release && blood lint`.
 - Inspect workspace symbols: `blood map --sig ...`, `blood show <sym>`.
+- Cut and publish releases with `node scripts/release.mjs` (see [.agents/skills/release/SKILL.md](.agents/skills/release/SKILL.md) for drafting the changelog).
