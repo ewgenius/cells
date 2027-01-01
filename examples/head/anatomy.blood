@@ -435,12 +435,12 @@ pub fn bone_seed(idx: u64) -> BoneSeed {
         3u64 => BoneSeed { kind: 3u32, parent: 2i32,  rest_pos: v3(0.0f32,  0.000f32,  0.000f32), extents: v3(0.0775f32, 0.095f32, 0.097f32) }, // Cranium C0
         4u64 => BoneSeed { kind: 4u32, parent: 3i32,  rest_pos: v3(0.0f32, -0.016f32,  0.000f32), extents: v3(0.052f32, 0.050f32, 0.048f32) }, // Mandible (pivot at TMJ line)
         5u64 => BoneSeed { kind: 5u32, parent: 3i32,  rest_pos: v3(0.0f32, -0.095f32,  0.030f32), extents: v3(0.022f32, 0.006f32, 0.014f32) }, // Hyoid
-        6u64 => BoneSeed { kind: 6u32, parent: 3i32,  rest_pos: v3( 0.032f32, 0.004f32, 0.068f32), extents: v3(0.012f32, 0.012f32, 0.012f32) }, // Eye L
-        7u64 => BoneSeed { kind: 6u32, parent: 3i32,  rest_pos: v3(-0.032f32, 0.004f32, 0.068f32), extents: v3(0.012f32, 0.012f32, 0.012f32) }, // Eye R
-        8u64 => BoneSeed { kind: 7u32, parent: 3i32,  rest_pos: v3( 0.032f32, 0.004f32, 0.068f32), extents: v3(0.013f32, 0.008f32, 0.013f32) }, // Upper lid L
-        9u64 => BoneSeed { kind: 7u32, parent: 3i32,  rest_pos: v3(-0.032f32, 0.004f32, 0.068f32), extents: v3(0.013f32, 0.008f32, 0.013f32) }, // Upper lid R
-        10u64 => BoneSeed { kind: 8u32, parent: 3i32, rest_pos: v3( 0.032f32, 0.004f32, 0.068f32), extents: v3(0.0128f32, 0.006f32, 0.0128f32) }, // Lower lid L
-        _ => BoneSeed { kind: 8u32, parent: 3i32,     rest_pos: v3(-0.032f32, 0.004f32, 0.068f32), extents: v3(0.0128f32, 0.006f32, 0.0128f32) }, // Lower lid R
+        6u64 => BoneSeed { kind: 6u32, parent: 3i32,  rest_pos: v3( 0.0295f32, 0.005f32, 0.061f32), extents: v3(0.011f32, 0.011f32, 0.011f32) }, // Eye L
+        7u64 => BoneSeed { kind: 6u32, parent: 3i32,  rest_pos: v3(-0.0295f32, 0.005f32, 0.061f32), extents: v3(0.011f32, 0.011f32, 0.011f32) }, // Eye R
+        8u64 => BoneSeed { kind: 7u32, parent: 3i32,  rest_pos: v3( 0.0295f32, 0.005f32, 0.061f32), extents: v3(0.012f32, 0.008f32, 0.012f32) }, // Upper lid L
+        9u64 => BoneSeed { kind: 7u32, parent: 3i32,  rest_pos: v3(-0.0295f32, 0.005f32, 0.061f32), extents: v3(0.012f32, 0.008f32, 0.012f32) }, // Upper lid R
+        10u64 => BoneSeed { kind: 8u32, parent: 3i32, rest_pos: v3( 0.0295f32, 0.005f32, 0.061f32), extents: v3(0.012f32, 0.006f32, 0.012f32) }, // Lower lid L
+        _ => BoneSeed { kind: 8u32, parent: 3i32,     rest_pos: v3(-0.0295f32, 0.005f32, 0.061f32), extents: v3(0.012f32, 0.006f32, 0.012f32) }, // Lower lid R
     }
 }
 
@@ -451,12 +451,12 @@ pub fn joint_seed(idx: u64) -> JointSeed {
         2u64 => JointSeed { kind: 2u32, parent_bone: BONE_ATLAS,    child_bone: BONE_CRANIUM,  local_pivot: v3(0.0f32, -0.040f32, -0.016f32), min_x: -20.0f32 * DEG_TO_RAD, max_x: 15.0f32 * DEG_TO_RAD, min_y: -2.0f32 * DEG_TO_RAD,  max_y: 2.0f32 * DEG_TO_RAD,  min_z: -6.0f32 * DEG_TO_RAD,  max_z: 6.0f32 * DEG_TO_RAD },
         3u64 => JointSeed { kind: 3u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_MANDIBLE, local_pivot: v3( 0.052f32, -0.016f32, 0.000f32), min_x: 0.0f32, max_x: 35.0f32 * DEG_TO_RAD, min_y: -6.0f32 * DEG_TO_RAD, max_y: 6.0f32 * DEG_TO_RAD, min_z: -4.0f32 * DEG_TO_RAD, max_z: 4.0f32 * DEG_TO_RAD },
         4u64 => JointSeed { kind: 3u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_MANDIBLE, local_pivot: v3(-0.052f32, -0.016f32, 0.000f32), min_x: 0.0f32, max_x: 35.0f32 * DEG_TO_RAD, min_y: -6.0f32 * DEG_TO_RAD, max_y: 6.0f32 * DEG_TO_RAD, min_z: -4.0f32 * DEG_TO_RAD, max_z: 4.0f32 * DEG_TO_RAD },
-        5u64 => JointSeed { kind: 4u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_EYE_L,    local_pivot: v3( 0.032f32,  0.004f32, 0.068f32), min_x: -25.0f32 * DEG_TO_RAD, max_x: 25.0f32 * DEG_TO_RAD, min_y: -35.0f32 * DEG_TO_RAD, max_y: 35.0f32 * DEG_TO_RAD, min_z: -6.0f32 * DEG_TO_RAD, max_z: 6.0f32 * DEG_TO_RAD },
-        6u64 => JointSeed { kind: 4u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_EYE_R,    local_pivot: v3(-0.032f32,  0.004f32, 0.068f32), min_x: -25.0f32 * DEG_TO_RAD, max_x: 25.0f32 * DEG_TO_RAD, min_y: -35.0f32 * DEG_TO_RAD, max_y: 35.0f32 * DEG_TO_RAD, min_z: -6.0f32 * DEG_TO_RAD, max_z: 6.0f32 * DEG_TO_RAD },
-        7u64 => JointSeed { kind: 5u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_LID_UP_L, local_pivot: v3( 0.032f32,  0.004f32, 0.068f32), min_x: -44.0f32 * DEG_TO_RAD, max_x: 12.0f32 * DEG_TO_RAD, min_y: 0.0f32, max_y: 0.0f32, min_z: 0.0f32, max_z: 0.0f32 },
-        8u64 => JointSeed { kind: 5u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_LID_UP_R, local_pivot: v3(-0.032f32,  0.004f32, 0.068f32), min_x: -44.0f32 * DEG_TO_RAD, max_x: 12.0f32 * DEG_TO_RAD, min_y: 0.0f32, max_y: 0.0f32, min_z: 0.0f32, max_z: 0.0f32 },
-        9u64 => JointSeed { kind: 6u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_LID_LO_L, local_pivot: v3( 0.032f32,  0.004f32, 0.068f32), min_x: 8.0f32 * DEG_TO_RAD,   max_x: 26.0f32 * DEG_TO_RAD, min_y: 0.0f32, max_y: 0.0f32, min_z: 0.0f32, max_z: 0.0f32 },
-        _ => JointSeed { kind: 6u32, parent_bone: BONE_CRANIUM,     child_bone: BONE_LID_LO_R, local_pivot: v3(-0.032f32,  0.004f32, 0.068f32), min_x: 8.0f32 * DEG_TO_RAD,   max_x: 26.0f32 * DEG_TO_RAD, min_y: 0.0f32, max_y: 0.0f32, min_z: 0.0f32, max_z: 0.0f32 },
+        5u64 => JointSeed { kind: 4u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_EYE_L,    local_pivot: v3( 0.0295f32,  0.005f32, 0.061f32), min_x: -25.0f32 * DEG_TO_RAD, max_x: 25.0f32 * DEG_TO_RAD, min_y: -35.0f32 * DEG_TO_RAD, max_y: 35.0f32 * DEG_TO_RAD, min_z: -6.0f32 * DEG_TO_RAD, max_z: 6.0f32 * DEG_TO_RAD },
+        6u64 => JointSeed { kind: 4u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_EYE_R,    local_pivot: v3(-0.0295f32,  0.005f32, 0.061f32), min_x: -25.0f32 * DEG_TO_RAD, max_x: 25.0f32 * DEG_TO_RAD, min_y: -35.0f32 * DEG_TO_RAD, max_y: 35.0f32 * DEG_TO_RAD, min_z: -6.0f32 * DEG_TO_RAD, max_z: 6.0f32 * DEG_TO_RAD },
+        7u64 => JointSeed { kind: 5u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_LID_UP_L, local_pivot: v3( 0.0295f32,  0.005f32, 0.061f32), min_x: -44.0f32 * DEG_TO_RAD, max_x: 12.0f32 * DEG_TO_RAD, min_y: 0.0f32, max_y: 0.0f32, min_z: 0.0f32, max_z: 0.0f32 },
+        8u64 => JointSeed { kind: 5u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_LID_UP_R, local_pivot: v3(-0.0295f32,  0.005f32, 0.061f32), min_x: -44.0f32 * DEG_TO_RAD, max_x: 12.0f32 * DEG_TO_RAD, min_y: 0.0f32, max_y: 0.0f32, min_z: 0.0f32, max_z: 0.0f32 },
+        9u64 => JointSeed { kind: 6u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_LID_LO_L, local_pivot: v3( 0.0295f32,  0.005f32, 0.061f32), min_x: 8.0f32 * DEG_TO_RAD,   max_x: 26.0f32 * DEG_TO_RAD, min_y: 0.0f32, max_y: 0.0f32, min_z: 0.0f32, max_z: 0.0f32 },
+        _ => JointSeed { kind: 6u32, parent_bone: BONE_CRANIUM,     child_bone: BONE_LID_LO_R, local_pivot: v3(-0.0295f32,  0.005f32, 0.061f32), min_x: 8.0f32 * DEG_TO_RAD,   max_x: 26.0f32 * DEG_TO_RAD, min_y: 0.0f32, max_y: 0.0f32, min_z: 0.0f32, max_z: 0.0f32 },
     }
 }
 

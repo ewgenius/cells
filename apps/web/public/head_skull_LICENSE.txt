@@ -1,0 +1,10 @@
+Human skull mesh ("ScatteringSkull") used in /head (apps/web/public/head_skull.glb):
+
+Model by: Vladimir Petkovic (Copyright 2025 Adobe Inc.)
+Source: https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/ScatteringSkull
+License: CC0 1.0 Universal (Public Domain Dedication)
+https://creativecommons.org/publicdomain/zero/1.0/
+
+Modifications: Pitched to Frankfort horizontal, scaled/registered inside the head coordinate frame,
+split into articulated cranium and mandible meshes, and decimated via scripts/build_head_skull.mjs
+with textures stripped for compact real-time WebGPU/WebGL2 delivery.

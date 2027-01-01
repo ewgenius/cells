@@ -15,7 +15,7 @@ import {
   ANCHOR_NAMES,
   JOINT_NAMES,
 } from './head_constants.js';
-import { buildStaticAnatomy, loadHeadScanGlb } from './head_geometry.js';
+import { buildStaticAnatomy, buildSkinEnvelope, loadHeadScanGlb, loadHeadSkullGlb } from './head_geometry.js';
 import { HeadWebGPURenderer } from './head_webgpu.js';
 import { HeadWebGLRenderer } from './head_webgl.js';
 import { HeadAudioEngine } from './head_audio.js';
@@ -187,19 +187,29 @@ async function boot() {
   let renderer = null;
   let staticGeo = null;
   let scanData = null;
+  let skullData = null;
+  let skinEnvelope = null;
   const audio = new HeadAudioEngine();
   try {
     sim = await HeadWasm.load('/head.wasm');
-    staticGeo = buildStaticAnatomy();
+    try {
+      skullData = await loadHeadSkullGlb('/head_skull.glb');
+    } catch (skErr) {
+      console.warn('[head/skull] falling back to procedural skull:', skErr);
+      skullData = null;
+    }
+    staticGeo = buildStaticAnatomy(skullData);
     try {
       scanData = await loadHeadScanGlb('/head_scan.glb');
       if (scanData && scanData.positions && scanData.indices) {
         sim.loadCustomSkinMesh(scanData.positions, scanData.indices);
+        skinEnvelope = buildSkinEnvelope(scanData.positions, scanData.indices);
       }
     } catch (scanErr) {
       console.warn('[head/scan] falling back to procedural mesh:', scanErr);
       scanData = null;
     }
+    if (!skinEnvelope) skinEnvelope = buildSkinEnvelope(null, null);
     try {
       const gpu = new HeadWebGPURenderer(canvas);
       if (await gpu.init()) renderer = gpu;
@@ -211,6 +221,7 @@ async function boot() {
       if (!(await gl.init())) throw new Error('Neither WebGPU nor WebGL2 is available.');
       renderer = gl;
     }
+    renderer.setSkinEnvelope(skinEnvelope);
     renderer.setStaticGeometry(sim.skinIndices, staticGeo);
     badge.textContent = renderer.kind === 'webgpu' ? 'WebGPU' : 'WebGL2';
     badge.classList.add(renderer.kind);

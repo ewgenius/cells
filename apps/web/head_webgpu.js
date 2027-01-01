@@ -83,84 +83,77 @@ fn hash21(p: vec2<f32>) -> f32 {
 fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
   let N = normalize(i.wNorm);
   let V = normalize(u.eyePos.xyz - i.wPos);
-  let z = i.zone;
   let strain = i.strain;
 
   // Translucent Fresnel Ghost mode
   if (u.params.x > 0.5 && u.params.x < 1.5) {
     let fres = pow(clamp(1.0 - abs(dot(N, V)), 0.0, 1.0), 2.2);
     let ghostCol = mix(vec3<f32>(0.55, 0.34, 0.34), vec3<f32>(0.98, 0.88, 0.84), fres);
-    let alpha = clamp(0.08 + fres * u.params.w, 0.05, 0.52);
+    let alpha = clamp(0.08 + fres * u.params.w, 0.05, 0.50);
     return vec4<f32>(ghostCol, alpha);
   }
 
-  // Natural warm anatomical skin tone + zone pigmentation
-  var base = vec3<f32>(0.78, 0.59, 0.50);
-  let grain = (hash21(i.wPos.xy * 420.0) - 0.5) * 0.025;
-  base += vec3<f32>(grain, grain * 0.7, grain * 0.6);
+  // Smooth anatomical warm skin tone (ZERO blocky per-vertex zone edges!)
+  let ax = abs(i.wPos.x);
+  let front = smoothstep(0.015, 0.072, i.wPos.z);
+  var base = vec3<f32>(0.76, 0.56, 0.46);
+  let grain = (hash21(i.wPos.xy * 520.0 + i.wPos.z * 210.0) - 0.5) * 0.022;
+  base += vec3<f32>(grain, grain * 0.72, grain * 0.58);
 
   var specPow = 28.0;
   var specStr = 0.14;
-  var sss = 0.42;
+  var sss = 0.44;
 
-  if (abs(z - 9.0) < 0.4) { // Vermilion lips
-    base = vec3<f32>(0.68, 0.25, 0.26);
-    specPow = 54.0;
-    specStr = 0.36;
-    sss = 0.55;
-  } else if (abs(z - 0.0) < 0.4) { // Scalp subtle dark tone
-    base = mix(vec3<f32>(0.38, 0.27, 0.24), base, smoothstep(0.09, 0.04, i.wPos.y) * smoothstep(-0.02, 0.04, i.wPos.z));
-    specPow = 18.0;
-    specStr = 0.08;
-  } else if (abs(z - 6.0) < 0.4 || abs(z - 7.0) < 0.4) { // Cheek blush warmth
-    base = mix(base, vec3<f32>(0.80, 0.50, 0.44), 0.28);
-  } else if (abs(z - 4.0) < 0.4) { // Eyelids slightly warmer/thinner
-    base = mix(base, vec3<f32>(0.70, 0.46, 0.40), 0.32);
-    sss = 0.52;
-  }
+  // Soft natural cheek, nose tip & ear warmth
+  let cheekW = exp(-0.5 * (pow((ax - 0.036) / 0.022, 2.0) + pow((i.wPos.y + 0.024) / 0.020, 2.0))) * front;
+  let noseW = exp(-0.5 * (pow(ax / 0.014, 2.0) + pow((i.wPos.y + 0.028) / 0.016, 2.0))) * front;
+  base = mix(base, vec3<f32>(0.78, 0.44, 0.38), cheekW * 0.24 + noseW * 0.18);
 
-  // Subtle eyebrow tint along brow ridge
-  let ax = abs(i.wPos.x);
-  let browY = 0.024 + 0.004 * exp(-0.5 * pow((ax - 0.032) / 0.015, 2.0));
-  let browMask = exp(-0.5 * pow((i.wPos.y - browY) / 0.0040, 2.0))
-               * smoothstep(0.010, 0.016, ax)
-               * smoothstep(0.056, 0.045, ax)
-               * smoothstep(0.055, 0.072, i.wPos.z);
-  base = mix(base, vec3<f32>(0.22, 0.14, 0.11), browMask * 0.72);
+  // Smooth per-fragment Cupid's-bow vermilion lip mask (no jagged vertex triangles!)
+  let lipSpan = smoothstep(0.028, 0.015, ax);
+  let cupids = 0.0020 * exp(-0.5 * pow((ax - 0.0055) / 0.0040, 2.0)) - 0.0012 * exp(-0.5 * pow(ax / 0.0032, 2.0));
+  let uLip = exp(-0.5 * pow((i.wPos.y + 0.0565 - cupids) / 0.0044, 2.0)) * lipSpan * smoothstep(0.068, 0.088, i.wPos.z);
+  let lLip = exp(-0.5 * pow((i.wPos.y + 0.0685) / 0.0048, 2.0)) * lipSpan * smoothstep(0.068, 0.088, i.wPos.z);
+  let lipMask = clamp((uLip + lLip) * 1.15, 0.0, 1.0);
+  let lipLine = exp(-0.5 * pow((i.wPos.y + 0.0622) / 0.0012, 2.0)) * smoothstep(0.025, 0.012, ax) * smoothstep(0.072, 0.090, i.wPos.z);
+  base = mix(base, vec3<f32>(0.62, 0.25, 0.24), lipMask * 0.85);
+  base *= (1.0 - lipLine * 0.42);
+  specPow = mix(specPow, 52.0, lipMask);
+  specStr = mix(specStr, 0.34, lipMask);
 
-  // Dynamic wrinkle crease shading driven by Blood ECS regional strain
+  // Soft brow shadow along superciliary arch (no hard cutoffs)
+  let browY = 0.022 + 0.004 * exp(-0.5 * pow((ax - 0.030) / 0.014, 2.0));
+  let browMask = exp(-0.5 * pow((i.wPos.y - browY) / 0.0042, 2.0))
+               * smoothstep(0.008, 0.016, ax)
+               * smoothstep(0.054, 0.042, ax)
+               * smoothstep(0.058, 0.076, i.wPos.z);
+  base = mix(base, vec3<f32>(0.24, 0.16, 0.12), browMask * 0.58);
+
+  // Soft eyelid shadow crease
+  let lidMask = exp(-0.5 * (pow((ax - 0.0295) / 0.014, 2.0) + pow((i.wPos.y - 0.005) / 0.0085, 2.0))) * front;
+  base = mix(base, vec3<f32>(0.64, 0.43, 0.37), lidMask * 0.28);
+
+  // Smooth dynamic wrinkle crease shading driven by Blood ECS regional strain
   let comp = clamp(-strain, 0.0, 1.0);
-  var wCrease = 0.0;
-  if (abs(z - 1.0) < 0.4) { // Forehead horizontal
-    wCrease = pow(max(sin(i.wPos.y * 580.0), 0.0), 4.0) * comp;
-  } else if (abs(z - 2.0) < 0.4) { // Glabella vertical "11"s
-    wCrease = pow(max(cos(i.wPos.x * 760.0), 0.0), 4.0) * comp;
-  } else if (abs(z - 3.0) < 0.4) { // Periorbital crow's feet radial
-    let ang = atan2(i.wPos.y - 0.004, max(0.002, ax - 0.032));
-    wCrease = pow(max(sin(ang * 14.0), 0.0), 4.0) * comp;
-  } else if (abs(z - 5.0) < 0.4) { // Nasal bunny lines
-    wCrease = pow(max(sin((i.wPos.y + ax * 0.5) * 650.0), 0.0), 4.0) * comp;
-  } else if (abs(z - 7.0) < 0.4) { // Nasolabial fold groove
-    let foldD = abs((ax - 0.020) + (i.wPos.y + 0.036) * 0.45);
-    wCrease = exp(-0.5 * pow(foldD / 0.004, 2.0)) * comp * 1.15;
-  } else if (abs(z - 11.0) < 0.4) { // Chin peau d'orange
-    wCrease = (0.5 + 0.5 * sin(i.wPos.x * 1100.0) * sin(i.wPos.y * 1100.0)) * comp * 0.55;
-  } else {
-    wCrease = pow(max(sin((i.wPos.x + i.wPos.y) * 520.0), 0.0), 4.0) * comp * 0.4;
-  }
-  base *= (1.0 - wCrease * 0.34);
+  let fhW = smoothstep(0.026, 0.038, i.wPos.y) * smoothstep(0.068, 0.054, i.wPos.y) * front;
+  let glW = exp(-0.5 * (pow(ax / 0.014, 2.0) + pow((i.wPos.y - 0.022) / 0.010, 2.0))) * front;
+  let foldD = abs((ax - 0.020) + (i.wPos.y + 0.036) * 0.45);
+  let nlW = exp(-0.5 * pow(foldD / 0.0042, 2.0)) * smoothstep(-0.072, -0.050, i.wPos.y) * smoothstep(-0.024, -0.038, i.wPos.y) * front;
+  var wCrease = pow(max(sin(i.wPos.y * 580.0), 0.0), 4.0) * fhW
+              + pow(max(cos(i.wPos.x * 760.0), 0.0), 4.0) * glW
+              + nlW * 1.1;
+  base *= (1.0 - clamp(wCrease * comp, 0.0, 1.0) * 0.28);
 
   var col = studioLight(i.wPos, N, base, specPow, specStr, sss);
 
   // Optional FACS Strain Heatmap overlay
   if (u.params.y > 0.5) {
     let stretch = clamp(strain, 0.0, 1.0);
-    let heatCol = mix(
+    col = mix(
       mix(col, vec3<f32>(0.15, 0.55, 1.0), stretch * 0.72),
       mix(vec3<f32>(1.0, 0.78, 0.12), vec3<f32>(1.0, 0.18, 0.12), comp),
       smoothstep(0.05, 0.85, comp) * 0.78,
     );
-    col = heatCol;
   }
 
   return vec4<f32>(pow(max(col, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
@@ -274,21 +267,41 @@ fn vs_main(
 
 @fragment
 fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
-  let isSel = i.flags > 2.5;
-  let isDeep = (i.flags - select(0.0, 4.0, isSel)) > 0.5;
+  let isLowTendon = i.flags >= 15.5;
+  let fBase = i.flags - select(0.0, 16.0, isLowTendon);
+  let isGalea = fBase > 7.5 && fBase < 12.0;
+
+  // Galea Aponeurotica (ivory fibrous cranial cap, bit 8)
+  if (isGalea) {
+    let grain = 0.90 + 0.06 * sin(i.uv.x * 110.0 + sin(i.uv.y * 18.0) * 1.4) + 0.04 * sin(i.uv.y * 85.0);
+    let albG = vec3<f32>(0.84, 0.74, 0.64) * grain;
+    let colG = studioLight(i.wPos, i.wNorm, albG, 24.0, 0.16, 0.22);
+    return vec4<f32>(pow(max(colG, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
+  }
+
+  let isSel = fBase > 2.5;
+  let isDeep = (fBase - select(0.0, 4.0, isSel)) > 0.5;
   let a = clamp(i.act, 0.0, 1.0);
 
-  // Longitudinal myofibril striations + pearlescent tendon ends
-  let striation = 0.80 + 0.20 * sin(i.uv.y * 62.83 + sin(i.uv.x * 12.0) * 0.4);
-  let tendon = smoothstep(0.14, 0.01, i.uv.x) + smoothstep(0.86, 0.99, i.uv.x);
-  let restCol = select(vec3<f32>(0.58, 0.14, 0.15), vec3<f32>(0.40, 0.11, 0.18), isDeep);
-  let hotCol  = select(vec3<f32>(1.00, 0.36, 0.18), vec3<f32>(1.00, 0.72, 0.08), isDeep);
-  var alb = mix(restCol, hotCol, a) * striation;
-  alb = mix(alb, vec3<f32>(0.88, 0.82, 0.74), clamp(tendon, 0.0, 1.0) * 0.78);
+  // Fine multi-frequency longitudinal myofibril striations matching studio anatomical écorché
+  let f1 = 0.5 + 0.5 * sin(i.uv.y * 108.0 + sin(i.uv.x * 10.0) * 0.45);
+  let f2 = 0.5 + 0.5 * sin(i.uv.y * 260.0 + cos(i.uv.x * 16.0) * 0.35);
+  let striation = 0.58 + 0.28 * f1 + 0.14 * f2;
+
+  // Subtle tapered edge darkening (endomysium groove between adjacent sheets)
+  let edgeAO = 0.66 + 0.34 * sin(clamp(i.uv.y, 0.0, 1.0) * 3.14159);
+  // Subtle natural pale tendon transition only near true origins/insertions
+  let tendonAmt = select(0.36, 0.14, isLowTendon);
+  let tendon = (smoothstep(0.08, 0.0, i.uv.x) + smoothstep(0.92, 1.0, i.uv.x)) * tendonAmt;
+
+  let restCol = select(vec3<f32>(0.44, 0.052, 0.046), vec3<f32>(0.30, 0.045, 0.075), isDeep);
+  let hotCol  = select(vec3<f32>(0.90, 0.22, 0.10), vec3<f32>(0.88, 0.48, 0.08), isDeep);
+  var alb = mix(restCol, hotCol, a) * striation * edgeAO;
+  alb = mix(alb, vec3<f32>(0.82, 0.72, 0.60), clamp(tendon, 0.0, 1.0));
   if (isSel) {
-    alb = mix(alb, vec3<f32>(0.35, 0.96, 1.0), 0.55);
+    alb = mix(alb, vec3<f32>(0.35, 0.96, 1.0), 0.52);
   }
-  let col = studioLight(i.wPos, i.wNorm, alb, 36.0, 0.26, 0.35);
+  let col = studioLight(i.wPos, i.wNorm, alb, 46.0, 0.28, 0.26);
   return vec4<f32>(pow(max(col, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
 }
 `;
@@ -324,6 +337,11 @@ export class HeadWebGPURenderer {
     this.ovIdxBuf = null;
     this.ovVertCap = 0;
     this.ovIdxCap = 0;
+    this.skinEnvelope = null;
+  }
+
+  setSkinEnvelope(env) {
+    this.skinEnvelope = env;
   }
 
   async init() {
@@ -525,7 +543,7 @@ export class HeadWebGPURenderer {
     this._uploadDynamic('skin', skinVerts, null);
     let mCount = 0;
     if (layers.superficial || layers.deep) {
-      const mGeo = buildDynamicMuscles(muscles, layers.superficial, layers.deep, hoveredMuscle, selectedMuscle);
+      const mGeo = buildDynamicMuscles(muscles, bones, layers.superficial, layers.deep, hoveredMuscle, selectedMuscle, this.skinEnvelope);
       mCount = this._uploadDynamic('muscle', mGeo.verts, mGeo.indices);
     }
     let ovCount = 0;

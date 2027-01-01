@@ -100,7 +100,7 @@ export const AU_DEFS = [
 export const VIEW_PRESETS = {
   ecorche: {
     label: 'Ecorche',
-    skinMode: 1, // 0=opaque, 1=ghost, 2=off
+    skinMode: 2, // pure studio écorché (matches anatomical reference!)
     superficial: true,
     deep: true,
     skeleton: true,

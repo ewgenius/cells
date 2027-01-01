@@ -60,28 +60,40 @@ void main() {
   if (uParams.x > 0.5 && uParams.x < 1.5) {
     float fres = pow(clamp(1.0 - abs(dot(N, V)), 0.0, 1.0), 2.2);
     vec3 gc = mix(vec3(0.55, 0.34, 0.34), vec3(0.98, 0.88, 0.84), fres);
-    fragColor = vec4(gc, clamp(0.08 + fres * uParams.w, 0.05, 0.52));
+    fragColor = vec4(gc, clamp(0.08 + fres * uParams.w, 0.05, 0.50));
     return;
   }
-  vec3 base = vec3(0.78, 0.59, 0.50);
-  float grain = (hash21(vPos.xy * 420.0) - 0.5) * 0.025;
-  base += vec3(grain, grain * 0.7, grain * 0.6);
-  float specPow = 28.0, specStr = 0.14, sss = 0.42;
-  float z = vZone;
-  if (abs(z - 9.0) < 0.4) { base = vec3(0.68, 0.25, 0.26); specPow = 54.0; specStr = 0.36; sss = 0.55; }
-  else if (abs(z - 0.0) < 0.4) { base = mix(vec3(0.38, 0.27, 0.24), base, smoothstep(0.09, 0.04, vPos.y) * smoothstep(-0.02, 0.04, vPos.z)); specPow = 18.0; specStr = 0.08; }
-  else if (abs(z - 6.0) < 0.4 || abs(z - 7.0) < 0.4) { base = mix(base, vec3(0.80, 0.50, 0.44), 0.28); }
-  else if (abs(z - 4.0) < 0.4) { base = mix(base, vec3(0.70, 0.46, 0.40), 0.32); sss = 0.52; }
   float ax = abs(vPos.x);
-  float browY = 0.024 + 0.004 * exp(-0.5 * pow((ax - 0.032) / 0.015, 2.0));
-  float bm = exp(-0.5 * pow((vPos.y - browY) / 0.0040, 2.0)) * smoothstep(0.010, 0.016, ax) * smoothstep(0.056, 0.045, ax) * smoothstep(0.055, 0.072, vPos.z);
-  base = mix(base, vec3(0.22, 0.14, 0.11), bm * 0.72);
+  float front = smoothstep(0.015, 0.072, vPos.z);
+  vec3 base = vec3(0.76, 0.56, 0.46);
+  float grain = (hash21(vPos.xy * 520.0 + vPos.z * 210.0) - 0.5) * 0.022;
+  base += vec3(grain, grain * 0.72, grain * 0.58);
+  float specPow = 28.0, specStr = 0.14, sss = 0.44;
+  float cheekW = exp(-0.5 * (pow((ax - 0.036) / 0.022, 2.0) + pow((vPos.y + 0.024) / 0.020, 2.0))) * front;
+  float noseW = exp(-0.5 * (pow(ax / 0.014, 2.0) + pow((vPos.y + 0.028) / 0.016, 2.0))) * front;
+  base = mix(base, vec3(0.78, 0.44, 0.38), cheekW * 0.24 + noseW * 0.18);
+  float lipSpan = smoothstep(0.028, 0.015, ax);
+  float cupids = 0.0020 * exp(-0.5 * pow((ax - 0.0055) / 0.0040, 2.0)) - 0.0012 * exp(-0.5 * pow(ax / 0.0032, 2.0));
+  float uLip = exp(-0.5 * pow((vPos.y + 0.0565 - cupids) / 0.0044, 2.0)) * lipSpan * smoothstep(0.068, 0.088, vPos.z);
+  float lLip = exp(-0.5 * pow((vPos.y + 0.0685) / 0.0048, 2.0)) * lipSpan * smoothstep(0.068, 0.088, vPos.z);
+  float lipMask = clamp((uLip + lLip) * 1.15, 0.0, 1.0);
+  float lipLine = exp(-0.5 * pow((vPos.y + 0.0622) / 0.0012, 2.0)) * smoothstep(0.025, 0.012, ax) * smoothstep(0.072, 0.090, vPos.z);
+  base = mix(base, vec3(0.62, 0.25, 0.24), lipMask * 0.85);
+  base *= (1.0 - lipLine * 0.42);
+  specPow = mix(specPow, 52.0, lipMask);
+  specStr = mix(specStr, 0.34, lipMask);
+  float browY = 0.022 + 0.004 * exp(-0.5 * pow((ax - 0.030) / 0.014, 2.0));
+  float bm = exp(-0.5 * pow((vPos.y - browY) / 0.0042, 2.0)) * smoothstep(0.008, 0.016, ax) * smoothstep(0.054, 0.042, ax) * smoothstep(0.058, 0.076, vPos.z);
+  base = mix(base, vec3(0.24, 0.16, 0.12), bm * 0.58);
+  float lidMask = exp(-0.5 * (pow((ax - 0.0295) / 0.014, 2.0) + pow((vPos.y - 0.005) / 0.0085, 2.0))) * front;
+  base = mix(base, vec3(0.64, 0.43, 0.37), lidMask * 0.28);
   float comp = clamp(-vStrain, 0.0, 1.0);
-  float wc = 0.0;
-  if (abs(z - 1.0) < 0.4) wc = pow(max(sin(vPos.y * 580.0), 0.0), 4.0) * comp;
-  else if (abs(z - 2.0) < 0.4) wc = pow(max(cos(vPos.x * 760.0), 0.0), 4.0) * comp;
-  else if (abs(z - 7.0) < 0.4) { float fd = abs((ax - 0.020) + (vPos.y + 0.036) * 0.45); wc = exp(-0.5 * pow(fd / 0.004, 2.0)) * comp * 1.15; }
-  base *= (1.0 - wc * 0.34);
+  float fhW = smoothstep(0.026, 0.038, vPos.y) * smoothstep(0.068, 0.054, vPos.y) * front;
+  float glW = exp(-0.5 * (pow(ax / 0.014, 2.0) + pow((vPos.y - 0.022) / 0.010, 2.0))) * front;
+  float foldD = abs((ax - 0.020) + (vPos.y + 0.036) * 0.45);
+  float nlW = exp(-0.5 * pow(foldD / 0.0042, 2.0)) * smoothstep(-0.072, -0.050, vPos.y) * smoothstep(-0.024, -0.038, vPos.y) * front;
+  float wc = pow(max(sin(vPos.y * 580.0), 0.0), 4.0) * fhW + pow(max(cos(vPos.x * 760.0), 0.0), 4.0) * glW + nlW * 1.1;
+  base *= (1.0 - clamp(wc * comp, 0.0, 1.0) * 0.28);
   vec3 col = studioLight(vPos, N, base, specPow, specStr, sss);
   if (uParams.y > 0.5) {
     float st = clamp(vStrain, 0.0, 1.0);
@@ -158,16 +170,29 @@ uniform vec3 uEyePos;
 out vec4 fragColor;
 ${GLSL_LIGHT}
 void main() {
-  bool sel = vMeta > 2.5;
-  bool deep = (vMeta - (sel ? 4.0 : 0.0)) > 0.5;
+  bool isLowTendon = vMeta >= 15.5;
+  float fBase = vMeta - (isLowTendon ? 16.0 : 0.0);
+  bool isGalea = fBase > 7.5 && fBase < 12.0;
+  if (isGalea) {
+    float grain = 0.90 + 0.06 * sin(vUV.x * 110.0 + sin(vUV.y * 18.0) * 1.4) + 0.04 * sin(vUV.y * 85.0);
+    vec3 colG = studioLight(vPos, vNorm, vec3(0.84, 0.74, 0.64) * grain, 24.0, 0.16, 0.22);
+    fragColor = vec4(pow(max(colG, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+    return;
+  }
+  bool sel = fBase > 2.5;
+  bool deep = (fBase - (sel ? 4.0 : 0.0)) > 0.5;
   float a = clamp(vAct, 0.0, 1.0);
-  float str = 0.80 + 0.20 * sin(vUV.y * 62.83 + sin(vUV.x * 12.0) * 0.4);
-  float td = smoothstep(0.14, 0.01, vUV.x) + smoothstep(0.86, 0.99, vUV.x);
-  vec3 rC = deep ? vec3(0.40, 0.11, 0.18) : vec3(0.58, 0.14, 0.15);
-  vec3 hC = deep ? vec3(1.00, 0.72, 0.08) : vec3(1.00, 0.36, 0.18);
-  vec3 alb = mix(mix(rC, hC, a) * str, vec3(0.88, 0.82, 0.74), clamp(td, 0.0, 1.0) * 0.78);
-  if (sel) alb = mix(alb, vec3(0.35, 0.96, 1.0), 0.55);
-  vec3 col = studioLight(vPos, vNorm, alb, 36.0, 0.26, 0.35);
+  float f1 = 0.5 + 0.5 * sin(vUV.y * 108.0 + sin(vUV.x * 10.0) * 0.45);
+  float f2 = 0.5 + 0.5 * sin(vUV.y * 260.0 + cos(vUV.x * 16.0) * 0.35);
+  float str = 0.58 + 0.28 * f1 + 0.14 * f2;
+  float edgeAO = 0.66 + 0.34 * sin(clamp(vUV.y, 0.0, 1.0) * 3.14159);
+  float tdAmt = isLowTendon ? 0.14 : 0.36;
+  float td = (smoothstep(0.08, 0.0, vUV.x) + smoothstep(0.92, 1.0, vUV.x)) * tdAmt;
+  vec3 rC = deep ? vec3(0.30, 0.045, 0.075) : vec3(0.44, 0.052, 0.046);
+  vec3 hC = deep ? vec3(0.88, 0.48, 0.08) : vec3(0.90, 0.22, 0.10);
+  vec3 alb = mix(mix(rC, hC, a) * str * edgeAO, vec3(0.82, 0.72, 0.60), clamp(td, 0.0, 1.0));
+  if (sel) alb = mix(alb, vec3(0.35, 0.96, 1.0), 0.52);
+  vec3 col = studioLight(vPos, vNorm, alb, 46.0, 0.28, 0.26);
   fragColor = vec4(pow(max(col, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
 }`;
 
@@ -193,6 +218,11 @@ export class HeadWebGLRenderer {
     this.kind = 'webgl2';
     this.gl = null;
     this.boneMats = new Float32Array(12 * 16);
+    this.skinEnvelope = null;
+  }
+
+  setSkinEnvelope(env) {
+    this.skinEnvelope = env;
   }
 
   async init() {
@@ -275,7 +305,7 @@ export class HeadWebGLRenderer {
     gl.disable(gl.CULL_FACE);
 
     if (layers.superficial || layers.deep) {
-      const mGeo = buildDynamicMuscles(muscles, layers.superficial, layers.deep, hoveredMuscle, selectedMuscle);
+      const mGeo = buildDynamicMuscles(muscles, bones, layers.superficial, layers.deep, hoveredMuscle, selectedMuscle, this.skinEnvelope);
       if (mGeo.indices.length > 0) {
         gl.useProgram(this.pMuscle);
         gl.uniformMatrix4fv(this.uMus.vp, false, viewProj);

@@ -508,8 +508,8 @@ pub fn SkinMesh.from_custom(positions: [f32], src_indices: [u32]) -> SkinMesh {
 
         let ax = abs_f32(p.x)
         let front_mask = smoothstep_f32(0.005f32, 0.048f32, p.z)
-        let odx = ax - 0.032f32
-        let ody = p.y - 0.004f32
+        let odx = ax - 0.0295f32
+        let ody = p.y - 0.005f32
 
         let zone = if (p.y > 0.062f32 || (p.z < -0.015f32 && p.y > -0.075f32)) {
             ZONE_SCALP
@@ -564,15 +564,28 @@ pub fn SkinMesh.from_custom(positions: [f32], src_indices: [u32]) -> SkinMesh {
         }
         eyelid_side.push(lid_s)
 
-        // Carve compact cornea aperture discs so live Blood ECS eyeballs show through sculpted lids
+        // Smoothly recess inner corneal aperture vertices behind the live glossy 3D eyeballs
+        // instead of deleting coarse triangles (zero jagged sawtooth holes around the eyes!).
         let ex = odx / 0.0115f32
-        let ey = ody / 0.0048f32
-        let in_eye: u8 = if (p.z > 0.062f32 && (ex * ex + ey * ey) < 0.85f32) { 1u8 } else { 0u8 }
+        let ey = ody / 0.0050f32
+        let er2 = ex * ex + ey * ey
+        let eye_recess = if (p.z > 0.062f32 && er2 < 1.25f32) {
+            1.0f32 - smoothstep_f32(0.22f32, 1.25f32, er2)
+        } else {
+            0.0f32
+        }
+        p.z -= eye_recess * 0.0145f32
+        let in_eye: u8 = 0u8
         eye_hole.push(in_eye)
 
-        // Carve narrow oral slit separating upper and lower lips so jaw drop reveals teeth
-        let in_mouth: u8 = if (p.z > 0.072f32 && ax < 0.023f32 && abs_f32(p.y + 0.0615f32) < 0.0025f32) { 1u8 } else { 0u8 }
+        // Keep oral slit watertight (zero jagged sawtooth holes around the lips!)
+        let in_mouth: u8 = 0u8
         mouth_hole.push(in_mouth)
+
+        // Update saved rest_pos after smooth corneal recess
+        rest_pos[k] = p.x
+        rest_pos[k + 1u64] = p.y
+        rest_pos[k + 2u64] = p.z
 
         let is_medge: u8 = if (p.z > 0.062f32 && ax < 0.028f32 && abs_f32(p.y + 0.0615f32) < 0.0072f32) { 1u8 } else { 0u8 }
         mouth_edge.push(is_medge)

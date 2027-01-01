@@ -1,15 +1,37 @@
-// Head 3D — Shared Procedural Anatomical Meshes (Cranium, Mandible, 32 Teeth,
-// C1-C7 Spine, Hyoid, Ears, Eyeballs, Dynamic Striated 3D Muscles, Joint Pivots & Force Vectors)
+// Head 3D — Unified Conformal Anatomy Geometry Builder
+// Loads registered LeePerrySmith scan + CC0 ScatteringSkull (articulated cranium & mandible),
+// builds a high-resolution Skin Envelope Sampler so every bone & muscle sits strictly inside
+// the skin surface, and sculpts broad surface-conforming anatomical muscle sheets, fans,
+// continuous perioral/periorbital sphincters, and the ivory Galea Aponeurotica cap.
 
 import { BONE_STRIDE, MUSCLE_STRIDE, JOINT_STRIDE } from './head_constants.js';
 
-// Shared geometry format for solid anatomical parts:
-// 10 floats / vertex: px, py, pz, nx, ny, nz, u, v, matId, extra
-// matId: 0=bone, 1=cartilage, 2=enamel(teeth), 3=sclera/eye, 4=ear_skin, 5=oral_dark, 6=joint_pivot, 7=tmj_rail, 8=force_vec
+// Shared registration matching scripts/build_head_skull.mjs
+export const HEAD_SCAN_ALIGN = {
+  scale: 0.0465,
+  yaw: 0.042,
+  offsetX: 0.0022,
+  offsetY: -0.0825,
+  offsetZ: -0.008,
+};
+
+// Mandible rest pivot in head-space meters (matches BONE_MANDIBLE in anatomy.blood)
+const MANDIBLE_PIVOT_Y = -0.016;
+
+// Eye rest centers in head-space meters (aligned deep inside both skull orbits & scan eyelids)
+export const EYE_CENTER_X = 0.0295;
+export const EYE_CENTER_Y = 0.005;
+export const EYE_CENTER_Z = 0.061;
+
+// Solid geometry vertex format: 10 floats
+// px, py, pz, nx, ny, nz, u, v, matId, boneIdx
+// matId: 0=bone, 1=cartilage(subtle), 2=enamel, 3=eye, 4=ear, 5=cavity_dark,
+//        6=joint_pivot, 7=tmj_rail, 8=force_vec, 9=modiolus, 10=ligament, 11=landmark
 export const SOLID_STRIDE = 10;
 
-// Dynamic muscle vertex format:
-// 10 floats / vertex: px, py, pz, nx, ny, nz, u(along fiber 0..1), v(across), act, layer_and_sel
+// Dynamic muscle vertex format: 10 floats
+// px, py, pz, nx, ny, nz, u(along fiber 0..1), v(across 0..1), act, flags
+// flags: bit0=isDeep(1), +4=isSelected, +8=isGalea(aponeurosis), +16=isTendonBand
 export const MUSCLE_VERT_STRIDE = 10;
 
 function v3Norm(x, y, z) {
@@ -25,15 +47,231 @@ function v3Cross(a, b) {
   ];
 }
 
-export function quatRotate(qx, qy, qz, qw, x, y, z) {
-  const tx = 2 * (qy * z - qz * y);
-  const ty = 2 * (qz * x - qx * z);
-  const tz = 2 * (qx * y - qy * x);
-  return [
-    x + qw * tx + (qy * tz - qz * ty),
-    y + qw * ty + (qz * tx - qx * tz),
-    z + qw * tz + (qx * ty - qy * tx),
-  ];
+function clamp(v, lo, hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+function smoothstep(e0, e1, x) {
+  const t = clamp((x - e0) / (e1 - e0 || 1e-6), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function parseGlb(buf) {
+  const dv = new DataView(buf);
+  if (dv.getUint32(0, true) !== 0x46546C67) throw new Error('Invalid GLB header');
+  let off = 12;
+  let gltf = null;
+  let bin = null;
+  while (off + 8 <= buf.byteLength) {
+    const chunkLen = dv.getUint32(off, true);
+    const chunkType = dv.getUint32(off + 4, true);
+    off += 8;
+    if (chunkType === 0x4E4F534A) {
+      gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, off, chunkLen)));
+    } else if (chunkType === 0x004E4942) {
+      bin = new Uint8Array(buf, off, chunkLen);
+    }
+    off += chunkLen;
+  }
+  if (!gltf || !bin) throw new Error('Incomplete GLB chunks');
+  return { gltf, bin };
+}
+
+function readAccessorVec3(gltf, binDv, accIdx) {
+  const acc = gltf.accessors[accIdx];
+  const bv = gltf.bufferViews[acc.bufferView];
+  const off = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+  const stride = bv.byteStride || 12;
+  const out = new Float32Array(acc.count * 3);
+  for (let i = 0; i < acc.count; i++) {
+    const r = off + i * stride;
+    out[i * 3] = binDv.getFloat32(r, true);
+    out[i * 3 + 1] = binDv.getFloat32(r + 4, true);
+    out[i * 3 + 2] = binDv.getFloat32(r + 8, true);
+  }
+  return out;
+}
+
+function readAccessorIndices(gltf, binDv, accIdx) {
+  const acc = gltf.accessors[accIdx];
+  const bv = gltf.bufferViews[acc.bufferView];
+  const off = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+  const out = new Uint32Array(acc.count);
+  for (let i = 0; i < acc.count; i++) {
+    if (acc.componentType === 5125) out[i] = binDv.getUint32(off + i * 4, true);
+    else if (acc.componentType === 5123) out[i] = binDv.getUint16(off + i * 2, true);
+    else out[i] = binDv.getUint8(off + i);
+  }
+  return out;
+}
+
+export async function loadHeadScanGlb(url = '/head_scan.glb') {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
+  const { gltf, bin } = parseGlb(await res.arrayBuffer());
+  const binDv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+  const prim = gltf.meshes[0].primitives[0];
+  const raw = readAccessorVec3(gltf, binDv, prim.attributes.POSITION);
+  const indices = readAccessorIndices(gltf, binDv, prim.indices);
+  const vertCount = raw.length / 3;
+  const positions = new Float32Array(raw.length);
+
+  const { scale, yaw, offsetX, offsetY, offsetZ } = HEAD_SCAN_ALIGN;
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
+  for (let i = 0; i < vertCount; i++) {
+    const rx = raw[i * 3];
+    const ry = raw[i * 3 + 1];
+    const rz = raw[i * 3 + 2];
+    positions[i * 3] = (rx * cy + rz * sy) * scale + offsetX;
+    positions[i * 3 + 1] = ry * scale + offsetY;
+    positions[i * 3 + 2] = (-rx * sy + rz * cy) * scale + offsetZ;
+  }
+
+  return { positions, indices, vertCount, triCount: Math.floor(indices.length / 3) };
+}
+
+export async function loadHeadSkullGlb(url = '/head_skull.glb') {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
+  const { gltf, bin } = parseGlb(await res.arrayBuffer());
+  const binDv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+  const result = {};
+  for (const mesh of gltf.meshes) {
+    const prim = mesh.primitives[0];
+    result[mesh.name] = {
+      positions: readAccessorVec3(gltf, binDv, prim.attributes.POSITION),
+      normals: prim.attributes.NORMAL !== undefined ? readAccessorVec3(gltf, binDv, prim.attributes.NORMAL) : null,
+      indices: readAccessorIndices(gltf, binDv, prim.indices),
+    };
+  }
+  return result;
+}
+
+// ── Head Surface Envelope Sampler ───────────────────────────────────────────
+// Precomputes a smooth cylindrical outer-surface radius grid AND a high-res
+// anterior frontal depth map directly from the registered head_scan.glb mesh.
+// Guarantees every muscle sheet hugs the face flush and NEVER pokes outside skin.
+export function buildSkinEnvelope(positions, _indices) {
+  const NTH = 128;
+  const NY = 96;
+  const Y_MIN = -0.21;
+  const Y_MAX = 0.11;
+  const rGrid = new Float32Array(NTH * NY);
+  const nVerts = positions ? Math.floor(positions.length / 3) : 0;
+
+  if (nVerts > 0) {
+    for (let i = 0; i < nVerts; i++) {
+      const x = positions[i * 3];
+      const y = positions[i * 3 + 1];
+      const z = positions[i * 3 + 2];
+      if (y < Y_MIN || y > Y_MAX) continue;
+      // Exclude wide ear pinnae outer tips from distorting temporal/cheek envelope
+      const ax = Math.abs(x);
+      if (ax > 0.072 && y > -0.045 && y < 0.032 && z < 0.015 && z > -0.048) continue;
+      const r = Math.hypot(x, z);
+      const th = Math.atan2(x, z);
+      const u = clamp(Math.floor((th / (Math.PI * 2) + 0.5) * NTH), 0, NTH - 1);
+      const v = clamp(Math.floor(((y - Y_MIN) / (Y_MAX - Y_MIN)) * (NY - 1)), 0, NY - 1);
+      const k = v * NTH + u;
+      if (r > rGrid[k]) rGrid[k] = r;
+    }
+
+    // Fill missing cells from neighbors & apply gentle 2-pass smoothing
+    for (let pass = 0; pass < 4; pass++) {
+      const src = new Float32Array(rGrid);
+      for (let v = 0; v < NY; v++) {
+        for (let u = 0; u < NTH; u++) {
+          const k = v * NTH + u;
+          if (src[k] < 0.008) {
+            const up = Math.max(0, v - 1), dn = Math.min(NY - 1, v + 1);
+            const l = (u + NTH - 1) % NTH, r = (u + 1) % NTH;
+            rGrid[k] = Math.max(src[up * NTH + u], src[dn * NTH + u], src[v * NTH + l], src[v * NTH + r]);
+          }
+        }
+      }
+    }
+    for (let pass = 0; pass < 2; pass++) {
+      const src = new Float32Array(rGrid);
+      for (let v = 1; v < NY - 1; v++) {
+        for (let u = 0; u < NTH; u++) {
+          const l = (u + NTH - 1) % NTH, r = (u + 1) % NTH;
+          const k = v * NTH + u;
+          const avg = (src[k] * 2 + src[k - NTH] + src[k + NTH] + src[v * NTH + l] + src[v * NTH + r]) / 6;
+          rGrid[k] = avg;
+        }
+      }
+    }
+  } else {
+    // Analytic fallback matching procedural bust
+    for (let v = 0; v < NY; v++) {
+      const y = Y_MIN + (v / (NY - 1)) * (Y_MAX - Y_MIN);
+      for (let u = 0; u < NTH; u++) {
+        const th = ((u / NTH) - 0.5) * Math.PI * 2;
+        const yr = (y - 0.015) / 0.095;
+        const vr = Math.sqrt(Math.max(0.02, 1 - clamp(yr * yr, 0, 0.98)));
+        const headR = (0.072 + 0.018 * Math.max(0, Math.cos(th))) * vr;
+        const neckR = 0.056 + Math.max(0, (-0.11 - y) * 0.45);
+        rGrid[v * NTH + u] = y > -0.10 ? Math.max(headR, 0.02) : neckR;
+      }
+    }
+  }
+
+  // Bilinear sample cylindrical skin radius at (theta, y)
+  function sampleR(x, y, z) {
+    const th = Math.atan2(x, z);
+    const uf = (th / (Math.PI * 2) + 0.5) * NTH - 0.5;
+    const vf = clamp(((y - Y_MIN) / (Y_MAX - Y_MIN)) * (NY - 1), 0, NY - 1);
+    const u0 = ((Math.floor(uf) % NTH) + NTH) % NTH;
+    const u1 = (u0 + 1) % NTH;
+    const tu = uf - Math.floor(uf);
+    const v0 = Math.min(NY - 2, Math.floor(vf));
+    const v1 = v0 + 1;
+    const tv = vf - v0;
+    const r00 = rGrid[v0 * NTH + u0];
+    const r10 = rGrid[v0 * NTH + u1];
+    const r01 = rGrid[v1 * NTH + u0];
+    const r11 = rGrid[v1 * NTH + u1];
+    const a = r00 * (1 - tu) + r10 * tu;
+    const b = r01 * (1 - tu) + r11 * tu;
+    return a * (1 - tv) + b * tv;
+  }
+
+    // Project point strictly onto (skinRadius - depth) along head radial axis
+  // Note: uses minimum clearance across a tiny neighbor band so muscles NEVER poke out
+  // near steep concave valleys (eyes, nose crease, jawline, clavicle slope).
+  function sampleMinR(x, y, z) {
+    const r0 = sampleR(x, y, z);
+    const r1 = sampleR(x, Math.min(Y_MAX, y + 0.006), z);
+    const r2 = sampleR(x, Math.max(Y_MIN, y - 0.006), z);
+    const r3 = sampleR(x + 0.005, y, z);
+    const r4 = sampleR(x - 0.005, y, z);
+    return Math.min(r0, r1, r2, r3, r4);
+  }
+
+  function projectAtDepth(x, y, z, depth) {
+    const rad = Math.hypot(x, z);
+    if (rad < 1e-5) return [x, y, z];
+    const neckExtra = y < -0.105 ? Math.min(0.012, (-0.105 - y) * 0.10) : 0.0;
+    const baseR = sampleMinR(x, y, z);
+    const sr = Math.max(0.014, baseR - (depth + neckExtra));
+    const s = sr / rad;
+    return [x * s, y, z * s];
+  }
+
+  // Clamp point strictly inside (skinRadius - minDepth) so nothing ever pokes through skin
+  function clampInside(x, y, z, minDepth) {
+    const rad = Math.hypot(x, z);
+    if (rad < 1e-5) return [x, y, z];
+    const maxR = Math.max(0.012, sampleR(x, y, z) - minDepth);
+    if (rad > maxR) {
+      const s = maxR / rad;
+      return [x * s, y, z * s];
+    }
+    return [x, y, z];
+  }
+
+  return { sampleR, projectAtDepth, clampInside };
 }
 
 class MeshBuilder {
@@ -53,7 +291,22 @@ class MeshBuilder {
     this.i.push(a, b, c);
   }
 
-  addEllipsoid(cx, cy, cz, rx, ry, rz, segU, segV, matId, boneIdx, deformFn = null) {
+  addRawMesh(positions, normals, indices, matId, boneIdx, offsetY = 0) {
+    const base = this.v.length / SOLID_STRIDE;
+    const nV = positions.length / 3;
+    for (let i = 0; i < nV; i++) {
+      const k = i * 3;
+      const nx = normals ? normals[k] : 0;
+      const ny = normals ? normals[k + 1] : 0;
+      const nz = normals ? normals[k + 2] : 1;
+      this.vert(positions[k], positions[k + 1] + offsetY, positions[k + 2], nx, ny, nz, 0.5, 0.5, matId, boneIdx);
+    }
+    for (let t = 0; t < indices.length; t += 3) {
+      this.tri(base + indices[t], base + indices[t + 1], base + indices[t + 2]);
+    }
+  }
+
+  addEllipsoid(cx, cy, cz, rx, ry, rz, segU, segV, matId, boneIdx) {
     const base = this.v.length / SOLID_STRIDE;
     for (let iv = 0; iv <= segV; iv++) {
       const vf = iv / segV;
@@ -65,17 +318,15 @@ class MeshBuilder {
         const theta = (uf - 0.5) * Math.PI * 2;
         const st = Math.sin(theta);
         const ct = Math.cos(theta);
-        let px = cx + st * sp * rx;
-        let py = cy + cp * ry;
-        let pz = cz + ct * sp * rz;
-        if (deformFn) {
-          const out = deformFn(px, py, pz, st, cp, ct, sp);
-          px = out[0]; py = out[1]; pz = out[2];
-        }
-        const nx = st * sp / (rx || 1);
-        const ny = cp / (ry || 1);
-        const nz = ct * sp / (rz || 1);
-        this.vert(px, py, pz, nx, ny, nz, uf, vf, matId, boneIdx);
+        this.vert(
+          cx + st * sp * rx,
+          cy + cp * ry,
+          cz + ct * sp * rz,
+          st * sp / (rx || 1),
+          cp / (ry || 1),
+          ct * sp / (rz || 1),
+          uf, vf, matId, boneIdx,
+        );
       }
     }
     const row = segU + 1;
@@ -110,14 +361,14 @@ class MeshBuilder {
         const ang = (s / segs) * Math.PI * 2;
         const ca = Math.cos(ang);
         const sa = Math.sin(ang);
-        const nx = side[0] * ca + up[0] * sa;
-        const ny = side[1] * ca + up[1] * sa;
-        const nz = side[2] * ca + up[2] * sa;
         this.vert(
           p[0] + side[0] * ca * rx + up[0] * sa * ry,
           p[1] + side[1] * ca * rx + up[1] * sa * ry,
           p[2] + side[2] * ca * rx + up[2] * sa * ry,
-          nx, ny, nz, uf, s / segs, matId, boneIdx,
+          side[0] * ca + up[0] * sa,
+          side[1] * ca + up[1] * sa,
+          side[2] * ca + up[2] * sa,
+          uf, s / segs, matId, boneIdx,
         );
       }
     }
@@ -153,11 +404,8 @@ class MeshBuilder {
     for (const [n, u, v] of faces) {
       const base = this.v.length / SOLID_STRIDE;
       const ext = (ax) => ax[0] * hx + ax[1] * hy + ax[2] * hz;
-      const en = Math.abs(ext(n));
-      const eu = Math.abs(ext(u));
-      const ev = Math.abs(ext(v));
-      const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
-      for (const [su, sv] of corners) {
+      const en = Math.abs(ext(n)), eu = Math.abs(ext(u)), ev = Math.abs(ext(v));
+      for (const [su, sv] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
         this.vert(
           cx + n[0] * en + u[0] * su * eu + v[0] * sv * ev,
           cy + n[1] * en + u[1] * su * eu + v[1] * sv * ev,
@@ -178,244 +426,102 @@ class MeshBuilder {
   }
 }
 
-function buildToothArch(mb, isUpper, boneIdx) {
-  // Full 16-tooth adult arch (32 total: incisors, canines, premolars, molars)
-  const numTeeth = 16;
-  const rx = isUpper ? 0.0265 : 0.0245;
-  const rz = isUpper ? 0.0375 : 0.0355;
-  const yBase = isUpper ? -0.056 : (-0.064 - (-0.016)); // relative to bone rest pivot
-  const zBack = isUpper ? 0.043 : 0.042;
-  const h = isUpper ? 0.0094 : 0.0086;
-
-  for (let i = 0; i < numTeeth; i++) {
-    const t = (i / (numTeeth - 1)) * 2 - 1; // -1..1
-    const absT = Math.abs(t);
-    const ang = t * 1.48;
-    const cx = Math.sin(ang) * rx;
-    const cz = zBack + Math.cos(ang) * rz;
-    // Distinct tooth anatomy sizing: central incisor / canine / premolar / molar
-    let sx = 0.0034, sz = 0.0022, hh = h * 0.56;
-    if (absT < 0.14) { sx = 0.0037; sz = 0.0022; hh = h * 0.60; }      // central incisor
-    else if (absT < 0.28) { sx = 0.0030; sz = 0.0022; hh = h * 0.55; } // lateral incisor
-    else if (absT < 0.42) { sx = 0.0032; sz = 0.0028; hh = h * 0.64; } // canine
-    else if (absT < 0.68) { sx = 0.0035; sz = 0.0034; hh = h * 0.52; } // premolars
-    else { sx = 0.0042; sz = 0.0041; hh = h * 0.48; }                  // molars
-    mb.addEllipsoid(cx, yBase, cz, sx, hh, sz, 7, 5, 2, boneIdx);
-  }
-}
-
-export async function loadHeadScanGlb(url = '/head_scan.glb') {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
-  const buf = await res.arrayBuffer();
-  const dv = new DataView(buf);
-  const magic = dv.getUint32(0, true);
-  if (magic !== 0x46546C67) throw new Error('Invalid GLB header');
-
-  let off = 12;
-  let gltf = null;
-  let bin = null;
-  while (off + 8 <= buf.byteLength) {
-    const chunkLen = dv.getUint32(off, true);
-    const chunkType = dv.getUint32(off + 4, true);
-    off += 8;
-    if (chunkType === 0x4E4F534A) {
-      const txt = new TextDecoder().decode(new Uint8Array(buf, off, chunkLen));
-      gltf = JSON.parse(txt);
-    } else if (chunkType === 0x004E4942) {
-      bin = new Uint8Array(buf, off, chunkLen);
-    }
-    off += chunkLen;
-  }
-  if (!gltf || !bin) throw new Error('Incomplete GLB chunks');
-
-  const prim = gltf.meshes[0].primitives[0];
-  const posAcc = gltf.accessors[prim.attributes.POSITION];
-  const posBv = gltf.bufferViews[posAcc.bufferView];
-  const posOff = (posBv.byteOffset || 0) + (posAcc.byteOffset || 0);
-  const posStride = posBv.byteStride || 12;
-  const vertCount = posAcc.count;
-  const positions = new Float32Array(vertCount * 3);
-  const binDv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
-
-  // Align LeePerrySmith scan to Blood ECS head-centered meter frame:
-  // Crown ~+0.102m, eyes ~y=+0.004 z=+0.068, nose ~z=+0.112, mouth ~y=-0.062, chin ~y=-0.108
-  const scale = 0.046;
-  const yOff = -0.0806;
-  const zOff = -0.007;
-  for (let i = 0; i < vertCount; i++) {
-    const r = posOff + i * posStride;
-    positions[i * 3] = binDv.getFloat32(r, true) * scale;
-    positions[i * 3 + 1] = binDv.getFloat32(r + 4, true) * scale + yOff;
-    positions[i * 3 + 2] = binDv.getFloat32(r + 8, true) * scale + zOff;
-  }
-
-  const idxAcc = gltf.accessors[prim.indices];
-  const idxBv = gltf.bufferViews[idxAcc.bufferView];
-  const idxOff = (idxBv.byteOffset || 0) + (idxAcc.byteOffset || 0);
-  const indices = new Uint32Array(idxAcc.count);
-  for (let i = 0; i < idxAcc.count; i++) {
-    if (idxAcc.componentType === 5125) indices[i] = binDv.getUint32(idxOff + i * 4, true);
-    else if (idxAcc.componentType === 5123) indices[i] = binDv.getUint16(idxOff + i * 2, true);
-    else indices[i] = binDv.getUint8(idxOff + i);
-  }
-
-  return { positions, indices, vertCount, triCount: Math.floor(indices.length / 3) };
-}
-
-export function buildStaticAnatomy() {
+export function buildStaticAnatomy(skullGlb = null) {
   // Bone indices: 0=C3-C7, 1=C2, 2=C1, 3=Cranium, 4=Mandible, 5=Hyoid, 6=EyeL, 7=EyeR
   const skel = new MeshBuilder();
+  const hasRealSkull = Boolean(skullGlb && skullGlb.cranium && skullGlb.mandible);
 
-  // ── Cranium (bone 3, local rest = (0,0,0)) ──
-  skel.addEllipsoid(0, 0.025, -0.008, 0.0725, 0.082, 0.092, 28, 20, 0, 3, (px, py, pz, st, cp, ct) => {
-    // Flatten temples slightly & sculpt occipital roundness + brow ridge + orbital hollows
-    const ax = Math.abs(px);
-    const orbit = Math.exp(-0.5 * (((ax - 0.031) / 0.017) ** 2 + ((py - 0.004) / 0.014) ** 2)) * Math.max(0, ct);
-    const brow = Math.exp(-0.5 * ((py - 0.023) / 0.007) ** 2) * (1 - Math.min(1, ax / 0.062)) * Math.max(0, ct);
-    const temple = Math.exp(-0.5 * (((ax - 0.064) / 0.012) ** 2 + ((py - 0.026) / 0.022) ** 2));
-    return [
-      px - Math.sign(px) * temple * 0.004,
-      py,
-      pz - orbit * 0.020 + brow * 0.006,
-    ];
-  });
-  // Maxilla & upper face block + dark piriform nasal aperture
-  skel.addEllipsoid(0, -0.034, 0.056, 0.038, 0.024, 0.026, 16, 12, 0, 3);
-  skel.addEllipsoid(0, -0.028, 0.080, 0.010, 0.014, 0.009, 10, 8, 5, 3);
-  // Dark oral cavity interior backplate (visible when mouth opens!)
-  skel.addEllipsoid(0, -0.058, 0.048, 0.028, 0.022, 0.022, 12, 10, 5, 3);
-  // Left & Right orbital socket dark cavities + sculpted supra/infraorbital rims
-  for (const s of [1, -1]) {
-    skel.addEllipsoid(s * 0.032, 0.004, 0.056, 0.0175, 0.0155, 0.016, 14, 10, 5, 3);
-    // Supraorbital & infraorbital bony rim rings
-    const rim = [];
-    const rimR = [];
-    for (let k = 0; k <= 12; k++) {
-      const a = (k / 12) * Math.PI * 2;
-      rim.push([s * 0.032 + Math.cos(a) * 0.019, 0.004 + Math.sin(a) * 0.0165, 0.068 - Math.abs(Math.cos(a)) * 0.006]);
-      rimR.push(0.0034);
+  if (hasRealSkull) {
+    // Museum-grade CC0 ScatteringSkull cranium (bone 3) & articulated mandible (bone 4 local!)
+    skel.addRawMesh(skullGlb.cranium.positions, skullGlb.cranium.normals, skullGlb.cranium.indices, 0, 3, 0);
+    skel.addRawMesh(skullGlb.mandible.positions, skullGlb.mandible.normals, skullGlb.mandible.indices, 0, 4, -MANDIBLE_PIVOT_Y);
+    // Dark recessed interior backplates behind piriform nasal aperture & oral cavity for dramatic depth
+    skel.addEllipsoid(0, -0.025, 0.056, 0.014, 0.018, 0.018, 12, 10, 5, 3);
+    skel.addEllipsoid(0, -0.062, 0.044, 0.025, 0.018, 0.018, 12, 10, 5, 3);
+    for (const s of [1, -1]) {
+      skel.addEllipsoid(s * EYE_CENTER_X, EYE_CENTER_Y, EYE_CENTER_Z - 0.011, 0.015, 0.014, 0.014, 12, 10, 5, 3);
     }
-    skel.addTube(rim, rimR, rimR, 6, 0, 3, false);
-    // Zygomatic bone, malar buttress & arch
-    skel.addEllipsoid(s * 0.046, -0.018, 0.056, 0.016, 0.017, 0.015, 12, 10, 0, 3);
-    skel.addTube(
-      [[s * 0.052, -0.016, 0.052], [s * 0.064, -0.014, 0.030], [s * 0.060, -0.013, 0.002]],
-      [0.0055, 0.0052, 0.0055],
-      [0.0085, 0.0072, 0.0080],
-      8, 0, 3,
-    );
-    // Mastoid process behind ear
-    skel.addEllipsoid(s * 0.054, -0.034, -0.026, 0.010, 0.014, 0.011, 10, 8, 0, 3);
-    // Subtle nasal wing cartilage (matId 1)
-    skel.addEllipsoid(s * 0.012, -0.030, 0.095, 0.007, 0.0075, 0.011, 10, 8, 1, 3);
-  }
-  // Nasal bone bridge + septal cartilage
-  skel.addTube([[0, 0.012, 0.082], [0, -0.008, 0.096], [0, -0.026, 0.106]], [0.008, 0.007, 0.0055], [0.006, 0.006, 0.005], 8, 0, 3);
-  skel.addEllipsoid(0, -0.023, 0.094, 0.0022, 0.014, 0.013, 8, 8, 1, 3);
-  // Subtle auricle (ear cartilage) shells on cranium (matId 1, soft cyan-ivory)
-  for (const s of [1, -1]) {
-    skel.addEllipsoid(s * 0.075, -0.009, -0.012, 0.0065, 0.029, 0.016, 10, 10, 1, 3);
+  } else {
+    // Clean procedural fallback skull (no protruding blue ear/nose blobs)
+    skel.addEllipsoid(0, 0.020, -0.008, 0.062, 0.072, 0.080, 24, 18, 0, 3);
+    skel.addEllipsoid(0, -0.036, 0.046, 0.034, 0.022, 0.024, 16, 12, 0, 3);
+    skel.addEllipsoid(0, -0.026, 0.062, 0.010, 0.014, 0.010, 10, 8, 5, 3);
+    for (const s of [1, -1]) {
+      skel.addEllipsoid(s * EYE_CENTER_X, EYE_CENTER_Y, EYE_CENTER_Z - 0.012, 0.016, 0.014, 0.014, 12, 10, 5, 3);
+      skel.addEllipsoid(s * 0.044, -0.018, 0.048, 0.014, 0.015, 0.014, 10, 8, 0, 3);
+    }
+    const jawPts = [], jawRx = [], jawRy = [];
+    for (let k = 0; k <= 12; k++) {
+      const t = (k / 12) * 2 - 1;
+      const a = t * 1.45;
+      jawPts.push([Math.sin(a) * 0.044, -0.066 - 0.012 * Math.cos(t * 1.2), 0.012 + Math.cos(a) * 0.056]);
+      jawRx.push(0.007 + 0.003 * (1 - Math.abs(t)));
+      jawRy.push(0.012 + 0.003 * (1 - Math.abs(t)));
+    }
+    skel.addTube(jawPts, jawRx, jawRy, 10, 0, 4);
   }
 
-  // ── Mandible (bone 4, relative to rest pivot (0, -0.016, 0)) ──
-  const jawPts = [];
-  const jawRx = [];
-  const jawRy = [];
-  for (let k = 0; k <= 12; k++) {
-    const t = (k / 12) * 2 - 1; // -1 (R gonion) -> 0 (chin) -> +1 (L gonion)
-    const ang = t * 1.48;
-    const x = Math.sin(ang) * 0.049;
-    const z = 0.014 + Math.cos(ang) * 0.064;
-    const y = -0.064 - 0.015 * Math.cos(t * 1.2);
-    jawPts.push([x, y, z]);
-    const thick = 0.0085 + 0.0038 * (1 - Math.abs(t));
-    jawRx.push(thick);
-    jawRy.push(0.0135 + 0.004 * (1 - Math.abs(t)));
-  }
-  skel.addTube(jawPts, jawRx, jawRy, 10, 0, 4);
-  for (const s of [1, -1]) {
-    // Ascending ramus -> condyle head
-    skel.addTube(
-      [[s * 0.049, -0.064, 0.012], [s * 0.050, -0.032, 0.006], [s * 0.052, 0.000, 0.000]],
-      [0.007, 0.006, 0.0055],
-      [0.016, 0.013, 0.0055],
-      8, 0, 4,
-    );
-    // TMJ condylar head (ellipsoid 20x10x10 mm)
-    skel.addEllipsoid(s * 0.052, 0.000, 0.000, 0.010, 0.0052, 0.0052, 10, 8, 0, 4);
-    // Coronoid process (temporalis insertion)
-    skel.addTube(
-      [[s * 0.046, -0.024, 0.024], [s * 0.044, 0.002, 0.032]],
-      [0.0045, 0.0035],
-      [0.010, 0.0055],
-      8, 0, 4,
-    );
-  }
-
-  // ── Hyoid bone (bone 5, local rest = (0,0,0)) ──
-  const hyPts = [];
-  const hyR = [];
+  // ── Subtle Hyoid bone (bone 5) ──
+  const hyPts = [], hyR = [];
   for (let k = 0; k <= 8; k++) {
     const t = (k / 8) * 2 - 1;
-    const ang = t * 1.45;
-    hyPts.push([Math.sin(ang) * 0.022, 0.002 * Math.abs(t), Math.cos(ang) * 0.016 - 0.008]);
-    hyR.push(0.0042);
+    const ang = t * 1.42;
+    hyPts.push([Math.sin(ang) * 0.018, 0.001 * Math.abs(t), Math.cos(ang) * 0.014 - 0.006]);
+    hyR.push(0.0032);
   }
   skel.addTube(hyPts, hyR, hyR, 8, 0, 5);
 
-  // ── C1 Atlas (bone 2) ──
-  const c1Pts = [];
-  const c1R = [];
+  // ── Refined C1 Atlas (bone 2), C2 Axis (bone 1) & C3-C7 Cervical Spine (bone 0) ──
+  const c1Pts = [], c1R = [];
   for (let k = 0; k <= 12; k++) {
     const ang = (k / 12) * Math.PI * 2;
-    c1Pts.push([Math.sin(ang) * 0.024, 0, Math.cos(ang) * 0.020]);
-    c1R.push(0.0055);
+    c1Pts.push([Math.sin(ang) * 0.020, 0, Math.cos(ang) * 0.016]);
+    c1R.push(0.0045);
   }
   skel.addTube(c1Pts, c1R, c1R, 8, 0, 2, false);
-  skel.addBox(-0.030, 0, 0, 0.009, 0.004, 0.005, 0, 2);
-  skel.addBox(0.030, 0, 0, 0.009, 0.004, 0.005, 0, 2);
-
-  // ── C2 Axis (bone 1) ──
-  skel.addEllipsoid(0, 0, 0, 0.017, 0.009, 0.014, 12, 8, 0, 1);
-  skel.addTube([[0, 0.006, 0.009], [0, 0.024, 0.009]], [0.005, 0.0042], [0.005, 0.0042], 8, 0, 1);
-  skel.addBox(0, -0.006, -0.022, 0.006, 0.005, 0.015, 0, 1);
-
-  // ── C3-C7 Cervical Base (bone 0, rest=(0, -0.156, -0.023)) ──
+  skel.addEllipsoid(0, 0, 0, 0.014, 0.008, 0.012, 10, 8, 0, 1);
+  skel.addTube([[0, 0.004, 0.007], [0, 0.020, 0.007]], [0.0042, 0.0036], [0.0042, 0.0036], 8, 0, 1);
   for (let v = 0; v < 5; v++) {
     const y = (4 - v) * 0.018;
     const z = 0.006 - Math.abs(v - 2) * 0.002;
-    skel.addEllipsoid(0, y, z, 0.021, 0.0068, 0.015, 12, 6, 0, 0);
-    // Spinous process
-    skel.addBox(0, y - 0.003, z - 0.024, 0.0045, 0.004, 0.014, 0, 0);
-    // Intervertebral cartilage disc
-    if (v < 4) {
-      skel.addEllipsoid(0, y - 0.009, z, 0.019, 0.0032, 0.014, 10, 4, 1, 0);
+    skel.addEllipsoid(0, y, z, 0.018, 0.0062, 0.013, 10, 6, 0, 0);
+    skel.addBox(0, y - 0.002, z - 0.020, 0.004, 0.0035, 0.011, 0, 0);
+    if (v < 4) skel.addEllipsoid(0, y - 0.009, z, 0.016, 0.0028, 0.012, 8, 4, 1, 0);
+  }
+  // Subtle recessed tracheal cartilage rings & thyroid cartilage strictly inside neck
+  skel.addEllipsoid(0, 0.034, 0.028, 0.010, 0.010, 0.007, 10, 8, 1, 0);
+  for (let r = 0; r < 5; r++) {
+    skel.addEllipsoid(0, 0.015 - r * 0.0085, 0.026, 0.0075, 0.0026, 0.0065, 10, 5, 1, 0);
+  }
+
+  // ── Eyes (and fallback teeth only when real skull GLB absent) ──
+  const eyesTeeth = new MeshBuilder();
+  if (!hasRealSkull) {
+    for (const isUpper of [true, false]) {
+      const rx = isUpper ? 0.024 : 0.022;
+      const rz = isUpper ? 0.032 : 0.030;
+      const yBase = isUpper ? -0.062 : (-0.070 - MANDIBLE_PIVOT_Y);
+      const bIdx = isUpper ? 3 : 4;
+      for (let i = 0; i < 16; i++) {
+        const ang = ((i / 15) * 2 - 1) * 1.44;
+        eyesTeeth.addEllipsoid(Math.sin(ang) * rx, yBase, 0.040 + Math.cos(ang) * rz, 0.0030, 0.0044, 0.0024, 6, 5, 2, bIdx);
+      }
     }
   }
-  // Subtle thyroid cartilage shield below hyoid
-  skel.addEllipsoid(0, 0.032, 0.055, 0.015, 0.014, 0.010, 12, 8, 1, 0);
-
-  // ── Separate Eyes & Teeth mesh (always toggleable independently!) ──
-  const eyesTeeth = new MeshBuilder();
-  buildToothArch(eyesTeeth, true, 3);
-  buildToothArch(eyesTeeth, false, 4);
-  // Left & Right Eyeballs (bones 6 & 7, cornea faces +Z so UV encodes iris/pupil!)
-  for (const [b, s] of [[6, 1], [7, -1]]) {
-    eyesTeeth.addEllipsoid(0, 0, 0, 0.0120, 0.0120, 0.0120, 20, 16, 3, b);
+  // Detailed eyeballs nestled naturally inside skull orbits & behind scan eyelids
+  for (const b of [6, 7]) {
+    eyesTeeth.addEllipsoid(0, 0, 0, 0.0110, 0.0110, 0.0110, 24, 18, 3, b);
   }
 
-  // ── Joint pivot & TMJ eminence rail markers (built in joint/bone-local space) ──
+  // ── Joint TMJ eminence guide rails ──
   const jointGeo = new MeshBuilder();
-  // Bone 3 local: TMJ eminence guide rails
   for (const s of [1, -1]) {
-    const rail = [];
-    const r = [];
+    const rail = [], r = [];
     for (let k = 0; k <= 8; k++) {
-      const dz = -0.002 + (k / 8) * 0.014;
-      const ey = dz <= 0 ? 0 : -0.35 * dz - 0.002 * Math.sin(Math.PI * dz / 0.016);
-      rail.push([s * 0.052, -0.016 + ey, dz]);
-      r.push(0.0018);
+      const dz = -0.002 + (k / 8) * 0.012;
+      const ey = dz <= 0 ? 0 : -0.35 * dz - 0.002 * Math.sin(Math.PI * dz / 0.014);
+      rail.push([s * 0.048, MANDIBLE_PIVOT_Y + ey, dz]);
+      r.push(0.0014);
     }
     jointGeo.addTube(rail, r, r, 6, 7, 3);
   }
@@ -427,14 +533,246 @@ export function buildStaticAnatomy() {
   };
 }
 
-// ── Dynamic 3D Striated Muscle Ribbon / Spindle / Fan Builder ───────────────
-// Rebuilds smooth curved 3D meshes from Blood's packed `muscles` plane.
-export function buildDynamicMuscles(muscles, showSup, showDeep, hoveredMuscle, selectedMuscle) {
-  const count = Math.floor(muscles.length / MUSCLE_STRIDE);
-  const segsU = 8;
+// ── Anatomical Conformal Muscle Sheet / Fan / Sphincter Builder ─────────────
+// Cervical rest pivot in head-space meters (matches anatomy.blood)
+const CERVICAL_REST = [0.0, -0.156, -0.023];
+
+// Applies column-major 4x4 bone transform to a head-rest point relative to bone rest pivot
+function boneDeltaPoint(m, p, restX, restY, restZ) {
+  const lx = p[0] - restX;
+  const ly = p[1] - restY;
+  const lz = p[2] - restZ;
+  return [
+    m[0] * lx + m[4] * ly + m[8] * lz + m[12],
+    m[1] * lx + m[5] * ly + m[9] * lz + m[13],
+    m[2] * lx + m[6] * ly + m[10] * lz + m[14],
+  ];
+}
+
+function boneDeltaNormal(m, n) {
+  return v3Norm(
+    m[0] * n[0] + m[4] * n[1] + m[8] * n[2],
+    m[1] * n[0] + m[5] * n[1] + m[9] * n[2],
+    m[2] * n[0] + m[6] * n[1] + m[10] * n[2],
+  );
+}
+
+// Helper: appends a smooth curved, flat-backed anatomical muscle ribbon/sheet/fan
+// whose vertices are projected onto the skin envelope at `depth` meters inward in
+// head-rest space, then transformed by a live bone blend (`boneXform(p, u, v)`).
+function pushPatch(v, idx, segsU, segsV, evalFn, act, flags, xformPt = null, xformNrm = null) {
+  const base = v.length / MUSCLE_VERT_STRIDE;
+  const row = segsV + 1;
+  const grid = new Array((segsU + 1) * row);
+  const restGrid = new Array((segsU + 1) * row);
+  for (let iu = 0; iu <= segsU; iu++) {
+    const u = iu / segsU;
+    for (let iv = 0; iv <= segsV; iv++) {
+      const vv = iv / segsV;
+      const rp = evalFn(u, vv);
+      restGrid[iu * row + iv] = rp;
+      grid[iu * row + iv] = xformPt ? xformPt(rp, u, vv) : rp;
+    }
+  }
+  // Recompute smooth grid normals pointing strictly outward from head center (0, y*0.25, -0.008)
+  for (let iu = 0; iu <= segsU; iu++) {
+    const u = iu / segsU;
+    for (let iv = 0; iv <= segsV; iv++) {
+      const vv = iv / segsV;
+      const rp = restGrid[iu * row + iv];
+      const p = grid[iu * row + iv];
+      const pu0 = restGrid[Math.max(0, iu - 1) * row + iv];
+      const pu1 = restGrid[Math.min(segsU, iu + 1) * row + iv];
+      const pv0 = restGrid[iu * row + Math.max(0, iv - 1)];
+      const pv1 = restGrid[iu * row + Math.min(segsV, iv + 1)];
+      const du = [pu1[0] - pu0[0], pu1[1] - pu0[1], pu1[2] - pu0[2]];
+      const dv = [pv1[0] - pv0[0], pv1[1] - pv0[1], pv1[2] - pv0[2]];
+      let n = v3Cross(du, dv);
+      // Use full 3D outward vector so crown (+Y) & occiput (-Z) normals orient cleanly!
+      const refY = rp[1] > 0.04 ? (rp[1] - 0.015) : (rp[1] * 0.15);
+      const refZ = rp[2] + 0.008;
+      if (n[0] * rp[0] + n[1] * refY + n[2] * refZ < 0) n = [-n[0], -n[1], -n[2]];
+      const nl = Math.hypot(n[0], n[1], n[2]);
+      if (nl < 1e-6) n = v3Norm(rp[0], refY, refZ);
+      else n = [n[0] / nl, n[1] / nl, n[2] / nl];
+      if (xformNrm) n = xformNrm(n, u, vv);
+      v.push(p[0], p[1], p[2], n[0], n[1], n[2], u, vv, act, flags);
+    }
+  }
+  for (let iu = 0; iu < segsU; iu++) {
+    for (let iv = 0; iv < segsV; iv++) {
+      const a = base + iu * row + iv;
+      const b = a + 1;
+      const c = base + (iu + 1) * row + iv;
+      const d = c + 1;
+      idx.push(a, c, b, b, c, d);
+    }
+  }
+}
+
+// Builds a broad, surface-conforming muscle strap/sheet/fan along quadratic curve p0 -> pm -> p1
+function addConformalBand(v, idx, env, p0, pm, p1, w0, wm, w1, depth, bulgeAmt, segsU, segsV, act, flags, isFan = false, xformPt = null, xformNrm = null) {
+  pushPatch(v, idx, segsU, segsV, (u, vv) => {
+    const omt = 1 - u;
+    const cx = omt * omt * p0[0] + 2 * omt * u * pm[0] + u * u * p1[0];
+    const cy = omt * omt * p0[1] + 2 * omt * u * pm[1] + u * u * p1[1];
+    const cz = omt * omt * p0[2] + 2 * omt * u * pm[2] + u * u * p1[2];
+
+    const tx = 2 * omt * (pm[0] - p0[0]) + 2 * u * (p1[0] - pm[0]);
+    const ty = 2 * omt * (pm[1] - p0[1]) + 2 * u * (p1[1] - pm[1]);
+    const tz = 2 * omt * (pm[2] - p0[2]) + 2 * u * (p1[2] - pm[2]);
+    const tang = v3Norm(tx, ty, tz);
+
+    let out = v3Norm(cx, cy * 0.25, cz);
+    let side = v3Cross(tang, out);
+    if (Math.hypot(side[0], side[1], side[2]) < 1e-4) side = [1, 0, 0];
+    else side = v3Norm(side[0], side[1], side[2]);
+
+    const w = omt * omt * w0 + 2 * omt * u * wm + u * u * w1;
+    const sv = (vv - 0.5) * 2;
+    const px = cx + side[0] * sv * w * 0.5;
+    const py = cy + side[1] * sv * w * 0.5;
+    const pz = cz + side[2] * sv * w * 0.5;
+
+    const edgeRound = Math.sqrt(Math.max(0.0, 1 - sv * sv * 0.96));
+    const belly = Math.sin(u * Math.PI);
+    const localBulge = (bulgeAmt * (isFan ? (0.45 + 0.55 * (1 - u)) : (0.35 + 0.65 * belly))) * edgeRound * (1 + act * 0.28 * belly);
+
+    const targetDepth = Math.max(flags >= 1 && (flags & 1) === 1 ? 0.0078 : 0.0058, depth - localBulge);
+    return env.projectAtDepth(px, py, pz, targetDepth);
+  }, act, flags, xformPt, xformNrm);
+}
+
+// Builds the iconic ivory Galea Aponeurotica (epicranial aponeurosis) cap wrapping
+// the upper cranium and meeting Frontalis along the curved M-scallop edge (Refs 3 & 4).
+function addGaleaCap(v, idx, env, xformPt, xformNrm) {
+  const segsU = 36;
+  const segsV = 18;
+  pushPatch(v, idx, segsU, segsV, (u, vv) => {
+    const theta = (u - 0.5) * Math.PI * 2;
+    const ct = Math.cos(theta);
+    const st = Math.sin(theta);
+    const frontDip = Math.max(0, ct);
+    const mDip = 0.014 * Math.exp(-0.5 * (Math.abs(theta) / 0.22) ** 2)
+               - 0.010 * Math.exp(-0.5 * ((Math.abs(theta) - 0.52) / 0.28) ** 2);
+    const yEdge = 0.056 - 0.026 * (1 - frontDip) - mDip * frontDip;
+    const yTop = 0.095;
+    const phi = vv * Math.PI * 0.5;
+    const y = yEdge + (yTop - yEdge) * Math.sin(phi);
+    const rFrac = Math.cos(phi);
+    const px = st * 0.068 * rFrac;
+    const pz = ct * 0.088 * rFrac - 0.008;
+    return env.projectAtDepth(px, y, pz, 0.0068);
+  }, 0.0, 8.0, xformPt, xformNrm);
+}
+
+// Builds broad, flat, concentric Orbicularis Oculi apron (orbital + palpebral) hugging the eye contour
+function addOrbicularisOculi(v, idx, env, side, isOrbital, act, flags, shiftY, xformPt, xformNrm) {
+  const cx = side * EYE_CENTER_X;
+  const cy = EYE_CENTER_Y + shiftY * 0.12;
+  const ringU = 34;
+  const ringV = 6;
+  const rInX = isOrbital ? 0.0138 : 0.0094;
+  const rInY = isOrbital ? 0.0070 : 0.0040;
+  const rOutX = isOrbital ? 0.0285 : 0.0156;
+  const rOutY = isOrbital ? 0.0215 : 0.0088;
+  pushPatch(v, idx, ringU, ringV, (u, vv) => {
+    const ang = u * Math.PI * 2;
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    const almond = 1.0 - 0.18 * Math.abs(ca) * (1 - vv);
+    const rx = rInX + (rOutX - rInX) * vv;
+    const ry = (rInY + (rOutY - rInY) * vv) * almond;
+    const lift = isOrbital && sa > 0 ? 0.003 * sa * vv : 0;
+    const px = cx + ca * rx;
+    const py = cy + sa * ry + lift;
+    const pz = EYE_CENTER_Z + 0.020;
+    const edgeRound = Math.sin(vv * Math.PI);
+    const depth = (isOrbital ? 0.0066 : 0.0062) - edgeRound * 0.0008;
+    const p = env.projectAtDepth(px, py, pz, Math.max(0.0058, depth));
+    // Ensure outer lateral orbital apron never dips behind the bony orbit wall (Ref B!)
+    const minFrontZ = EYE_CENTER_Z + 0.004 + (1.0 - Math.min(1.0, Math.abs(px - cx) / 0.030)) * 0.009;
+    if (p[2] < minFrontZ) p[2] = minFrontZ;
+    // Clamp strictly inside skin envelope so ZERO orbital muscle pokes through Surprise skin!
+    const clamped = env.clampInside(p[0], p[1], p[2], 0.0068);
+    return clamped;
+  }, act, flags + 16.0, xformPt, xformNrm);
+}
+
+// Builds a single quadrant of the sculpted, thick continuous Orbicularis Oris pillow
+// wrapping seamlessly around upper/lower lips into the oral commissures (matches Ref 4!).
+function addOrbicularisOrisQuad(v, idx, env, side, isUpper, isMarginal, act, flags, xformPt, xformNrm) {
+  const segsU = 14;
   const segsV = 6;
+  const mouthY = isUpper ? -0.0608 : -0.0620;
+  const cxMod = side * 0.0295;
+  const yStart = isUpper ? (isMarginal ? -0.0550 : -0.0430) : (isMarginal ? -0.0685 : -0.0805);
+  const yEnd = isUpper ? (isMarginal ? -0.0616 : -0.0548) : (isMarginal ? -0.0618 : -0.0682);
+
+  pushPatch(v, idx, segsU, segsV, (u, vv) => {
+    const x = cxMod * (1 - u);
+    const arch = Math.sin(u * Math.PI * 0.5);
+    const cupids = isUpper ? (0.0018 * Math.exp(-0.5 * ((u - 0.82) / 0.14) ** 2) - 0.0010 * Math.exp(-0.5 * ((1 - u) / 0.09) ** 2)) : 0;
+    const yLo = mouthY + (yStart - mouthY) * (0.26 + 0.74 * arch);
+    const yHi = mouthY + (yEnd - mouthY) * (0.22 + 0.78 * arch);
+    const y = yLo + (yHi - yLo) * vv + cupids * (1 - vv);
+    const pz = 0.095;
+    const pillow = Math.sin(vv * Math.PI) * (0.35 + 0.65 * arch) * (1 + act * 0.22);
+    const depth = (isMarginal ? 0.0064 : 0.0068) - pillow * 0.0009;
+    return env.projectAtDepth(x, y, pz, Math.max(0.0056, depth));
+  }, act, flags + 16.0, xformPt, xformNrm);
+}
+
+export function buildDynamicMuscles(muscles, bones, showSup, showDeep, hoveredMuscle, selectedMuscle, envelope = null) {
+  const env = envelope || buildSkinEnvelope(null, null);
+  const count = Math.floor(muscles.length / MUSCLE_STRIDE);
   const v = [];
   const idx = [];
+
+  // Live ECS bone transforms so EVERY conformal muscle sheet tracks head turn, jaw drop & neck bend!
+  const hasBones = bones && bones.length >= BONE_STRIDE * 5;
+  const mCran = hasBones ? buildBoneMatrix(bones, 3) : null;
+  const mMand = hasBones ? buildBoneMatrix(bones, 4) : null;
+  const mCerv = hasBones ? buildBoneMatrix(bones, 0) : null;
+
+  const cranPt = mCran ? (p) => boneDeltaPoint(mCran, p, 0, 0, 0) : null;
+  const cranNm = mCran ? (n) => boneDeltaNormal(mCran, n) : null;
+  const mandPt = mMand ? (p) => boneDeltaPoint(mMand, p, 0, MANDIBLE_PIVOT_Y, 0) : null;
+  const mandNm = mMand ? (n) => boneDeltaNormal(mMand, n) : null;
+  const blendPt = (mA, rA, mB, rB) => (mA && mB) ? (p, u) => {
+    const a = boneDeltaPoint(mA, p, rA[0], rA[1], rA[2]);
+    const b = boneDeltaPoint(mB, p, rB[0], rB[1], rB[2]);
+    return [a[0] * (1 - u) + b[0] * u, a[1] * (1 - u) + b[1] * u, a[2] * (1 - u) + b[2] * u];
+  } : null;
+  const blendNm = (mA, mB) => (mA && mB) ? (n, u) => {
+    const a = boneDeltaNormal(mA, n);
+    const b = boneDeltaNormal(mB, n);
+    return v3Norm(a[0] * (1 - u) + b[0] * u, a[1] * (1 - u) + b[1] * u, a[2] * (1 - u) + b[2] * u);
+  } : null;
+
+  const c2mPt = blendPt(mCran, [0, 0, 0], mMand, [0, MANDIBLE_PIVOT_Y, 0]);
+  const c2mNm = blendNm(mCran, mMand);
+  const v2mPt = blendPt(mCerv, CERVICAL_REST, mMand, [0, MANDIBLE_PIVOT_Y, 0]);
+  const v2mNm = blendNm(mCerv, mMand);
+  const v2cPt = blendPt(mCerv, CERVICAL_REST, mCran, [0, 0, 0]);
+  const v2cNm = blendNm(mCerv, mCran);
+  const daoPt = (mMand && mCran) ? (p, u) => {
+    const wm = 1.0 - 0.55 * u;
+    const a = boneDeltaPoint(mMand, p, 0, MANDIBLE_PIVOT_Y, 0);
+    const b = boneDeltaPoint(mCran, p, 0, 0, 0);
+    return [a[0] * wm + b[0] * (1 - wm), a[1] * wm + b[1] * (1 - wm), a[2] * wm + b[2] * (1 - wm)];
+  } : null;
+  const daoNm = (mMand && mCran) ? (n, u) => {
+    const wm = 1.0 - 0.55 * u;
+    const a = boneDeltaNormal(mMand, n);
+    const b = boneDeltaNormal(mCran, n);
+    return v3Norm(a[0] * wm + b[0] * (1 - wm), a[1] * wm + b[1] * (1 - wm), a[2] * wm + b[2] * (1 - wm));
+  } : null;
+
+  // Always show the ivory Galea Aponeurotica cap when superficial muscles are enabled
+  if (showSup) {
+    addGaleaCap(v, idx, env, cranPt, cranNm);
+  }
 
   for (let i = 0; i < count; i++) {
     const o = i * MUSCLE_STRIDE;
@@ -445,134 +783,198 @@ export function buildDynamicMuscles(muscles, showSup, showDeep, hoveredMuscle, s
     const p0 = [muscles[o], muscles[o + 1], muscles[o + 2]];
     const pm = [muscles[o + 3], muscles[o + 4], muscles[o + 5]];
     const p1 = [muscles[o + 6], muscles[o + 7], muscles[o + 8]];
-    const width = Math.max(0.003, muscles[o + 9]);
-    const thick = Math.max(0.0018, muscles[o + 10]);
     const act = muscles[o + 11];
-    const mtype = muscles[o + 17];
-    const isSel = (i === selectedMuscle || i === hoveredMuscle) ? 1.0 : 0.0;
-    const metaPack = layer + isSel * 4.0;
+    const side = muscles[o + 18] === 1 ? -1 : 1;
+    const isSel = (i === selectedMuscle || i === hoveredMuscle) ? 4.0 : 0.0;
+    const flags = (layer >= 0.5 ? 1.0 : 0.0) + isSel;
+    const baseDepth = layer >= 0.5 ? 0.0090 : 0.0068;
 
-    // Special elliptical ring for Orbicularis oculi sphincters (indices 11..14)
-    if (mtype === 3 && (i >= 11 && i <= 14)) {
-      const side = muscles[o + 18] === 1 ? -1 : 1;
-      const isOrb = (i === 11 || i === 12);
-      const cx = side * 0.032;
-      const cy = 0.004;
-      const cz = 0.0755;
-      // Follow cranium transform via midpoint offset approx
-      const rx = isOrb ? 0.0205 : 0.0155;
-      const ry = isOrb ? 0.0155 : 0.0102;
-      const rShiftX = pm[0] - (side * 0.034);
-      const rShiftY = pm[1] - 0.004;
-      const rShiftZ = pm[2] - cz;
-      const ringU = 18;
-      const ringV = 5;
-      const base = v.length / MUSCLE_VERT_STRIDE;
-      for (let iu = 0; iu <= ringU; iu++) {
-        const ang = (iu / ringU) * Math.PI * 2;
-        const ca = Math.cos(ang);
-        const sa = Math.sin(ang);
-        const px = cx + rShiftX * 0.15 + ca * rx;
-        const py = cy + rShiftY * 0.15 + sa * ry;
-        const pz = cz + rShiftZ * 0.05 - Math.abs(ca) * 0.004;
-        const radX = ca;
-        const radY = sa;
-        const radZ = 0.18;
-        const [ox, oy, oz] = v3Norm(radX, radY, radZ);
-        for (let iv = 0; iv <= ringV; iv++) {
-          const beta = (iv / ringV) * Math.PI * 2;
-          const cb = Math.cos(beta);
-          const sb = Math.sin(beta);
-          const wR = width * (0.48 + act * 0.10);
-          const tR = thick * 0.65;
-          const nx = ox * cb;
-          const ny = oy * cb;
-          const nz = oz * cb + sb;
-          const nn = v3Norm(nx, ny, nz);
-          v.push(
-            px + ox * cb * wR,
-            py + oy * cb * wR,
-            pz + oz * cb * wR + sb * tR,
-            nn[0], nn[1], nn[2],
-            iu / ringU, iv / ringV, act, metaPack,
-          );
-        }
-      }
-      const row = ringV + 1;
-      for (let iu = 0; iu < ringU; iu++) {
-        for (let iv = 0; iv < ringV; iv++) {
-          const a = base + iu * row + iv;
-          const b = a + 1;
-          const c = base + (iu + 1) * row + iv;
-          const d = c + 1;
-          idx.push(a, b, c, b, d, c);
-        }
-      }
+    // ── Upper Face: Broad Frontalis Sheets (0..3) & Occipitalis (4..5) ──
+    if (i >= 0 && i <= 3) {
+      const isMed = i <= 1;
+      const topY = isMed ? 0.066 : 0.060;
+      const botY = 0.017;
+      const xMed = isMed ? side * 0.013 : side * 0.036;
+      const xLat = isMed ? side * 0.015 : side * 0.043;
+      const liftY = act * 0.0020;
+      addConformalBand(
+        v, idx, env,
+        [xLat, topY, 0.062],
+        [(xMed + xLat) * 0.5, (topY + botY) * 0.5 + liftY * 0.5, 0.088],
+        [xMed, botY + liftY, 0.089],
+        isMed ? 0.030 : 0.030, isMed ? 0.031 : 0.030, isMed ? 0.028 : 0.025,
+        0.0074, 0.0010, 10, 8, act, flags + 16.0, false, cranPt, cranNm,
+      );
+      continue;
+    }
+    if (i === 4 || i === 5) {
+      addConformalBand(
+        v, idx, env,
+        [side * 0.028, -0.024, -0.085],
+        [side * 0.030, 0.008, -0.092],
+        [side * 0.028, 0.040, -0.084],
+        0.036, 0.038, 0.036,
+        0.0076, 0.0010, 8, 6, act, flags, false, cranPt, cranNm,
+      );
       continue;
     }
 
-    // Quadratic Bezier curve along fiber axis p0 -> pm -> p1
-    const base = v.length / MUSCLE_VERT_STRIDE;
-    for (let iu = 0; iu <= segsU; iu++) {
-      const t = iu / segsU;
-      const omt = 1 - t;
-      const px = omt * omt * p0[0] + 2 * omt * t * pm[0] + t * t * p1[0];
-      const py = omt * omt * p0[1] + 2 * omt * t * pm[1] + t * t * p1[1];
-      const pz = omt * omt * p0[2] + 2 * omt * t * pm[2] + t * t * p1[2];
-
-      const tx = 2 * omt * (pm[0] - p0[0]) + 2 * t * (p1[0] - pm[0]);
-      const ty = 2 * omt * (pm[1] - p0[1]) + 2 * t * (p1[1] - pm[1]);
-      const tz = 2 * omt * (pm[2] - p0[2]) + 2 * t * (p1[2] - pm[2]);
-      const tang = v3Norm(tx, ty, tz);
-
-      // Outward normal away from origin approx
-      let out = v3Norm(px, py * 0.6, pz);
-      let side = v3Cross(tang, out);
-      if (Math.hypot(side[0], side[1], side[2]) < 1e-4) side = [1, 0, 0];
-      else side = v3Norm(side[0], side[1], side[2]);
-      out = v3Cross(side, tang);
-      out = v3Norm(out[0], out[1], out[2]);
-
-      // Spindle / fan taper profile
-      let profileW = 0.25 + 0.75 * Math.sin(t * Math.PI);
-      if (mtype === 2) {
-        // Fan widens toward origin (t=0)
-        profileW = (1.15 - 0.75 * t) * (0.45 + 0.55 * Math.sin(Math.min(1, t * 2.2) * Math.PI * 0.5));
-      } else if (mtype === 1) {
-        // Sheet stays broader
-        profileW = 0.65 + 0.35 * Math.sin(t * Math.PI);
-      }
-      const bulge = 1.0 + act * 0.28 * Math.sin(t * Math.PI);
-      const hw = width * 0.5 * profileW * (mtype === 1 ? 1.0 : bulge);
-      const ht = thick * 0.55 * (0.35 + 0.65 * Math.sin(t * Math.PI)) * bulge;
-
-      for (let iv = 0; iv <= segsV; iv++) {
-        const ang = (iv / segsV) * Math.PI * 2;
-        const ca = Math.cos(ang);
-        const sa = Math.sin(ang);
-        const nx = side[0] * ca + out[0] * sa;
-        const ny = side[1] * ca + out[1] * sa;
-        const nz = side[2] * ca + out[2] * sa;
-        const nn = v3Norm(nx, ny, nz);
-        v.push(
-          px + side[0] * ca * hw + out[0] * sa * ht,
-          py + side[1] * ca * hw + out[1] * sa * ht,
-          pz + side[2] * ca * hw + out[2] * sa * ht,
-          nn[0], nn[1], nn[2],
-          t, iv / segsV, act, metaPack,
-        );
-      }
+    // ── Corrugator / Depressor Supercilii / Procerus (6..10) ──
+    if (i === 6 || i === 7) {
+      addConformalBand(v, idx, env, [side * 0.006, 0.014, 0.092], [side * 0.018, 0.021, 0.090], [side * 0.034, 0.024, 0.084], 0.009, 0.009, 0.006, 0.0082, 0.0010, 6, 4, act, flags, false, cranPt, cranNm);
+      continue;
     }
-    const row = segsV + 1;
-    for (let iu = 0; iu < segsU; iu++) {
-      for (let iv = 0; iv < segsV; iv++) {
-        const a = base + iu * row + iv;
-        const b = a + 1;
-        const c = base + (iu + 1) * row + iv;
-        const d = c + 1;
-        idx.push(a, b, c, b, d, c);
-      }
+    if (i === 8 || i === 9) {
+      addConformalBand(v, idx, env, [side * 0.007, 0.006, 0.092], [side * 0.010, 0.014, 0.092], [side * 0.014, 0.021, 0.090], 0.007, 0.008, 0.007, 0.0080, 0.0009, 5, 4, act, flags, false, cranPt, cranNm);
+      continue;
     }
+    if (i === 10) {
+      addConformalBand(v, idx, env, [0, -0.006, 0.098], [0, 0.009, 0.095], [0, 0.026, 0.092], 0.010, 0.012, 0.016, 0.0070, 0.0009, 6, 5, act, flags + 16.0, false, cranPt, cranNm);
+      continue;
+    }
+
+    // ── Orbicularis Oculi concentric aprons (11..14) ──
+    if (i >= 11 && i <= 14) {
+      const isOrb = (i === 11 || i === 12);
+      addOrbicularisOculi(v, idx, env, side, isOrb, act, flags, act * 0.0015, cranPt, cranNm);
+      continue;
+    }
+    if (i === 15 || i === 16) continue;
+
+    // ── Nasal sheets (17..24) — slimmed slightly to expose dark piriform cavity! ──
+    if (i === 17 || i === 18) {
+      addConformalBand(v, idx, env, [side * 0.017, -0.024, 0.091], [side * 0.010, -0.016, 0.100], [0, -0.010, 0.104], 0.008, 0.010, 0.009, 0.0068, 0.0009, 6, 4, act, flags + 16.0, false, cranPt, cranNm);
+      continue;
+    }
+    if (i === 19 || i === 20) {
+      addConformalBand(v, idx, env, [side * 0.017, -0.036, 0.091], [side * 0.017, -0.030, 0.095], [side * 0.013, -0.024, 0.098], 0.006, 0.007, 0.006, 0.0066, 0.0008, 5, 4, act, flags + 16.0, false, cranPt, cranNm);
+      continue;
+    }
+    if (i === 23 || i === 24) {
+      addConformalBand(v, idx, env, [side * 0.013, 0.004, 0.090], [side * 0.016, -0.020, 0.093], [side * 0.017, -0.044, 0.090], 0.0075, 0.0085, 0.010, 0.0068, 0.0009, 8, 5, act, flags + 16.0, false, cranPt, cranNm);
+      continue;
+    }
+
+    // ── Continuous Sculpted Orbicularis Oris pillow (25..32) ──
+    if (i >= 25 && i <= 32) {
+      const isUpper = (i === 25 || i === 26 || i === 29 || i === 30);
+      const isMarg = (i >= 25 && i <= 28);
+      addOrbicularisOrisQuad(v, idx, env, side, isUpper, isMarg, act, flags, isUpper ? cranPt : mandPt, isUpper ? cranNm : mandNm);
+      continue;
+    }
+
+    // ── Midface broad flat ribbons & fans (33..44) ──
+    if (i === 33 || i === 34) {
+      addConformalBand(v, idx, env, [side * 0.052, -0.015, 0.056], [side * 0.042, -0.040, 0.074], [side * 0.029, -0.062, 0.084], 0.012, 0.012, 0.009, 0.0068, 0.0010, 8, 5, act, flags + 16.0, false, cranPt, cranNm);
+      continue;
+    }
+    if (i === 35 || i === 36) {
+      addConformalBand(v, idx, env, [side * 0.039, -0.017, 0.070], [side * 0.030, -0.036, 0.082], [side * 0.020, -0.050, 0.089], 0.010, 0.010, 0.009, 0.0068, 0.0010, 7, 4, act, flags + 16.0, false, cranPt, cranNm);
+      continue;
+    }
+    if (i === 37 || i === 38) {
+      addConformalBand(v, idx, env, [side * 0.026, -0.014, 0.082], [side * 0.022, -0.034, 0.087], [side * 0.016, -0.050, 0.090], 0.016, 0.015, 0.014, 0.0070, 0.0009, 7, 5, act, flags + 16.0, false, cranPt, cranNm);
+      continue;
+    }
+    if (i === 39 || i === 40) {
+      addConformalBand(v, idx, env, [side * 0.028, -0.032, 0.078], [side * 0.029, -0.048, 0.081], [side * 0.029, -0.061, 0.083], 0.011, 0.010, 0.009, 0.0086, 0.0010, 6, 4, act, flags, false, cranPt, cranNm);
+      continue;
+    }
+    if (i === 41 || i === 42) {
+      addConformalBand(v, idx, env, [side * 0.062, -0.052, 0.036], [side * 0.046, -0.058, 0.064], [side * 0.030, -0.062, 0.083], 0.013, 0.010, 0.007, 0.0068, 0.0008, 7, 4, act, flags + 16.0, false, cranPt, cranNm);
+      continue;
+    }
+    if (i === 43 || i === 44) {
+      addConformalBand(v, idx, env, [side * 0.052, -0.054, 0.028], [side * 0.044, -0.059, 0.058], [side * 0.030, -0.062, 0.080], 0.028, 0.024, 0.014, 0.0090, 0.0009, 8, 5, act, flags, true, cranPt, cranNm);
+      continue;
+    }
+
+    // ── Lower Face: DAO (mandible->modiolus), DLI & Mentalis (mandible) ──
+    if (i === 45 || i === 46) {
+      addConformalBand(v, idx, env, [side * 0.036, -0.095, 0.060], [side * 0.033, -0.079, 0.072], [side * 0.028, -0.062, 0.082], 0.030, 0.022, 0.012, 0.0072, 0.0010, 8, 6, act, flags + 16.0, true, daoPt, daoNm);
+      continue;
+    }
+    if (i === 47 || i === 48) {
+      addConformalBand(v, idx, env, [side * 0.022, -0.094, 0.074], [side * 0.017, -0.081, 0.082], [side * 0.012, -0.069, 0.087], 0.024, 0.021, 0.019, 0.0074, 0.0009, 7, 5, act, flags + 16.0, false, mandPt, mandNm);
+      continue;
+    }
+    if (i === 49 || i === 50) {
+      addConformalBand(v, idx, env, [side * 0.007, -0.077, 0.085], [side * 0.007, -0.088, 0.087], [side * 0.005, -0.097, 0.084], 0.011, 0.012, 0.009, 0.0074, 0.0012, 6, 5, act, flags + 16.0, false, mandPt, mandNm);
+      continue;
+    }
+
+    // ── Platysma broad neck sheet (strictly inside neck/clavicle slope!) ──
+    if (i === 51 || i === 52) {
+      addConformalBand(
+        v, idx, env,
+        [side * 0.048, -0.158, 0.032],
+        [side * 0.042, -0.124, 0.040],
+        [side * 0.040, -0.090, 0.054],
+        0.052, 0.048, 0.044,
+        0.0105, 0.0008, 12, 8, act, flags + 16.0, false, v2mPt, v2mNm,
+      );
+      continue;
+    }
+
+    // ── Subtle tucked Auricular slips (53..58) ──
+    if (i >= 53 && i <= 58) {
+      addConformalBand(v, idx, env, p0, pm, p1, 0.007, 0.008, 0.005, 0.0088, 0.0006, 4, 3, act, flags, false, cranPt, cranNm);
+      continue;
+    }
+
+    // ── Masseter (cranium -> mandible) ──
+    if (i === 59 || i === 60) {
+      addConformalBand(v, idx, env, [side * 0.060, -0.018, 0.036], [side * 0.058, -0.048, 0.022], [side * 0.054, -0.082, 0.018], 0.032, 0.036, 0.034, 0.0074, 0.0012, 8, 6, act, flags + 16.0, false, c2mPt, c2mNm);
+      continue;
+    }
+    if (i === 61 || i === 62) {
+      addConformalBand(v, idx, env, [side * 0.058, -0.018, 0.022], [side * 0.056, -0.040, 0.016], [side * 0.054, -0.060, 0.016], 0.022, 0.024, 0.020, 0.0092, 0.0010, 6, 5, act, flags, false, c2mPt, c2mNm);
+      continue;
+    }
+
+    // ── Broad Cohesive Temporalis Fan (seamless overlap behind orbital rim!) ──
+    if (i === 63 || i === 64) {
+      addConformalBand(v, idx, env, [side * 0.058, 0.044, 0.036], [side * 0.060, 0.016, 0.032], [side * 0.054, -0.012, 0.030], 0.036, 0.028, 0.016, 0.0076, 0.0010, 8, 5, act, flags + 16.0, true, c2mPt, c2mNm);
+      continue;
+    }
+    if (i === 65 || i === 66) {
+      addConformalBand(v, idx, env, [side * 0.068, 0.048, 0.002], [side * 0.065, 0.018, 0.012], [side * 0.054, -0.012, 0.022], 0.042, 0.030, 0.016, 0.0076, 0.0010, 8, 5, act, flags + 16.0, true, c2mPt, c2mNm);
+      continue;
+    }
+    if (i === 67 || i === 68) {
+      addConformalBand(v, idx, env, [side * 0.066, 0.034, -0.028], [side * 0.063, 0.010, -0.010], [side * 0.054, -0.012, 0.014], 0.034, 0.024, 0.014, 0.0076, 0.0009, 8, 5, act, flags + 16.0, true, c2mPt, c2mNm);
+      continue;
+    }
+
+    // ── Sternocleidomastoid (cervical -> cranium mastoid) ──
+    if (i === 83 || i === 84) {
+      addConformalBand(
+        v, idx, env,
+        [side * 0.018, -0.175, 0.034],
+        [side * 0.040, -0.125, 0.014],
+        [side * 0.052, -0.056, -0.022],
+        0.026, 0.024, 0.022,
+        0.0092, 0.0012, 10, 6, act, flags + 16.0, false, v2cPt, v2cNm,
+      );
+      continue;
+    }
+
+    // ── Upper Trapezius (cervical -> cranium occiput, inside bust slope!) ──
+    if (i === 87 || i === 88) {
+      addConformalBand(
+        v, idx, env,
+        [side * 0.062, -0.156, -0.012],
+        [side * 0.048, -0.114, -0.030],
+        [side * 0.028, -0.054, -0.066],
+        0.032, 0.030, 0.026,
+        0.0115, 0.0010, 10, 6, act, flags + 16.0, true, v2cPt, v2cNm,
+      );
+      continue;
+    }
+
+    // ── Remaining deep masticatory, supra/infrahyoid & deep cervical muscles ──
+    const w = Math.max(0.007, muscles[o + 9] * 1.15);
+    addConformalBand(v, idx, env, p0, pm, p1, w, w * 1.15, w * 0.85, Math.max(0.0090, baseDepth), 0.0009, 6, 4, act, flags, false, null, null);
   }
 
   return { verts: new Float32Array(v), indices: new Uint32Array(idx) };
@@ -587,10 +989,9 @@ export function buildOverlays(joints, muscles, anchors, showJoints, showLandmark
       const o = i * JOINT_STRIDE;
       const px = joints[o], py = joints[o + 1], pz = joints[o + 2];
       const kind = joints[o + 10];
-      const r = kind === 3 ? 0.0055 : (kind <= 2 ? 0.0058 : 0.0032);
+      const r = kind === 3 ? 0.0046 : (kind <= 2 ? 0.0048 : 0.0028);
       mb.addEllipsoid(px, py, pz, r, r, r, 8, 6, 6, 0);
     }
-    // Active muscle force vectors (scaled log(1+F))
     const mc = Math.floor(muscles.length / MUSCLE_STRIDE);
     for (let i = 0; i < mc; i++) {
       const o = i * MUSCLE_STRIDE;
@@ -599,9 +1000,9 @@ export function buildOverlays(joints, muscles, anchors, showJoints, showLandmark
       const p0 = [muscles[o], muscles[o + 1], muscles[o + 2]];
       const p1 = [muscles[o + 6], muscles[o + 7], muscles[o + 8]];
       const d = v3Norm(p0[0] - p1[0], p0[1] - p1[1], p0[2] - p1[2]);
-      const len = Math.min(0.055, 0.008 + Math.log(1 + fn) * 0.0068);
+      const len = Math.min(0.048, 0.007 + Math.log(1 + fn) * 0.006);
       const tip = [p1[0] + d[0] * len, p1[1] + d[1] * len, p1[2] + d[2] * len];
-      mb.addTube([p1, tip], [0.0014, 0.0005], [0.0014, 0.0005], 5, 8, 0);
+      mb.addTube([p1, tip], [0.0012, 0.0004], [0.0012, 0.0004], 5, 8, 0);
     }
   }
   if (showLandmarks) {
@@ -610,9 +1011,8 @@ export function buildOverlays(joints, muscles, anchors, showJoints, showLandmark
       const o = i * 12;
       const px = anchors[o], py = anchors[o + 1], pz = anchors[o + 2];
       const kind = anchors[o + 10];
-      // Modiolus hubs = bright magenta (matId 9), Ligaments = gold (10), others = soft white (11)
       const mat = kind === 0 ? 9 : (kind === 6 ? 10 : 11);
-      const r = kind === 0 ? 0.0048 : (kind === 6 ? 0.0032 : 0.0026);
+      const r = kind === 0 ? 0.0042 : (kind === 6 ? 0.0028 : 0.0022);
       mb.addEllipsoid(px, py, pz, r, r, r, 8, 6, mat, 0);
     }
   }
