@@ -1,6 +1,9 @@
 // Tornado 3D — Shared ABI strides, EF presets, camera presets & mesh kinds
 
 export const BODY_PACK_STRIDE = 16;   // px,py,pz, qx,qy,qz,qw, mesh_kind, sx,sy,sz, r,g,b, intact, flags
+export const BODY_DEBUG_STRIDE = 12;  // entity_idx, vx,vy,vz, wind_x,wind_y,wind_z, mass, aero_class, fail_speed, group_id, stress
+export const AUDIO_EVENT_MAX = 16;
+export const AUDIO_EVENT_STRIDE = 8;  // x,y,z, intensity, mat_kind, evt_type, body_idx, speed
 export const PARTICLE_STRIDE = 10;    // px,py,pz, vx,vy,vz, size, kind, spin, age
 export const VORTEX_OUT_LEN = 32;
 export const SCOUR_MAX = 64;
@@ -48,6 +51,47 @@ export const EF_PRESETS = [
   { id: 4, label: 'EF4', name: 'Wedge', vMax: 82, rc: 20, vt: 12, swirl: 0.92, subs: 3, updraft: 1.10, desc: 'Violent multi-vortex wedge (166–200 mph)' },
   { id: 5, label: 'EF5', name: 'Monster', vMax: 104, rc: 25, vt: 15, swirl: 1.22, subs: 4, updraft: 1.22, desc: 'Extreme multi-vortex super-wedge (>200 mph)' },
 ];
+
+export const AERO_CLASS_NAMES = [
+  'Compact',
+  'Sheet',
+  'Rod',
+  'Tree',
+  'Ragdoll',
+  'Foundation',
+];
+
+export const MESH_KIND_NAMES = [
+  'Box / Wall',
+  'Roof Panel',
+  'Tree Trunk',
+  'Pine Tree',
+  'Grain Silo',
+  'Steel Barrel',
+  'Hay Bale',
+  'Pickup Truck',
+  'Pitchfork',
+  'Shovel',
+  'Torso',
+  'Head',
+  'Limb',
+  'Fence Panel',
+  'Plank',
+  'Ladder',
+  'Wheelbarrow',
+  'Window Wall',
+];
+
+export function describeBody(idx, meshKind, groupId) {
+  const mk = Math.round(meshKind);
+  const g = Math.round(groupId);
+  const part = MESH_KIND_NAMES[mk] || `Part #${idx}`;
+  if (g >= 1 && g <= 4) return `House #${g} · ${part}`;
+  if (g === 5) return `Red Barn · ${part}`;
+  if (g === 6) return `Grain Silo · ${part}`;
+  if (g >= 200 && g <= 203) return `Person #${g - 199} · ${part}`;
+  return `${part} #${idx}`;
+}
 
 export const CAMERA_PRESETS = {
   aerial: {

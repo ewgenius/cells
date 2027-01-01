@@ -9,22 +9,41 @@ pub const TELEMETRY_LEN: u64 = 24u64
 pub const SNAP_HEADER_F32: u64 = 16u64
 pub const SNAP_BODY_F32: u64 = 16u64 // px,py,pz, qx,qy,qz,qw, vx,vy,vz, wx,wy,wz, body_kind, intact, inv_mass
 
+pub const BODY_DEBUG_STRIDE: u64 = 12u64 // entity_index, vx,vy,vz, wind_x,wind_y,wind_z, mass, aero_class, fail_speed, group_id, stress
+pub const AUDIO_EVENT_MAX: u64 = 16u64
+pub const AUDIO_EVENT_STRIDE: u64 = 8u64 // x, y, z, intensity, mat_kind, evt_type, body_idx, speed
+
+pub const MAT_WOOD: f32 = 0.0f32
+pub const MAT_METAL: f32 = 1.0f32
+pub const MAT_SOFT: f32 = 2.0f32
+
+pub const EVT_COLLIDE: f32 = 0.0f32
+pub const EVT_BREAKUP: f32 = 1.0f32
+
 pub struct TornadoPlanes {
     pub body_count: u64
-    pub bodies: Vec<f32>     // body_count * BODY_PACK_STRIDE (16)
-    pub particles: Vec<f32>  // PARTICLE_COUNT * PARTICLE_STRIDE (10)
-    pub vortex: Vec<f32>     // VORTEX_OUT_LEN (32)
-    pub scour: Vec<f32>      // SCOUR_MAX * 3 (x, z, radius)
-    pub telemetry: Vec<f32>  // TELEMETRY_LEN (24)
+    pub bodies: Vec<f32>      // body_count * BODY_PACK_STRIDE (16)
+    pub body_debug: Vec<f32>  // body_count * BODY_DEBUG_STRIDE (12)
+    pub particles: Vec<f32>   // PARTICLE_COUNT * PARTICLE_STRIDE (10)
+    pub vortex: Vec<f32>      // VORTEX_OUT_LEN (32)
+    pub scour: Vec<f32>       // SCOUR_MAX * 3 (x, z, radius)
+    pub telemetry: Vec<f32>   // TELEMETRY_LEN (24)
+    pub audio_events: Vec<f32> // AUDIO_EVENT_MAX * AUDIO_EVENT_STRIDE (8)
+    pub audio_event_count: u64
 }
 
 pub fn TornadoPlanes.new(body_count: u64) -> TornadoPlanes {
     let bodies = zeros_f32(body_count * BODY_PACK_STRIDE)
+    let body_debug = zeros_f32(body_count * BODY_DEBUG_STRIDE)
     let particles = zeros_f32(PARTICLE_COUNT * PARTICLE_STRIDE)
     let vortex = zeros_f32(VORTEX_OUT_LEN)
     let scour = zeros_f32(SCOUR_MAX * 3u64)
     let telemetry = zeros_f32(TELEMETRY_LEN)
-    TornadoPlanes { body_count, bodies, particles, vortex, scour, telemetry }
+    let audio_events = zeros_f32(AUDIO_EVENT_MAX * AUDIO_EVENT_STRIDE)
+    TornadoPlanes {
+        body_count, bodies, body_debug, particles, vortex, scour, telemetry,
+        audio_events, audio_event_count: 0u64,
+    }
 }
 
 pub struct TornadoSim {
@@ -61,6 +80,12 @@ pub struct TornadoSim {
     pub airborne_count: u32
     pub peak_gust_ms: f32
     pub core_dp_hpa: f32
+
+    // Spatialized collision & breakup audio event tracking
+    pub prev_vel: Vec<f32>     // 3 * body_count
+    pub audio_cd: Vec<f32>     // body_count cooldown seconds
+    pub audio_events: Vec<f32> // AUDIO_EVENT_MAX * AUDIO_EVENT_STRIDE
+    pub audio_event_count: u64
 
     // Rewind ring (cells.net.ColumnRing)
     pub rewind_ring: cells.net.ColumnRing
@@ -285,6 +310,10 @@ pub fn TornadoSim.new(seed: u64, ef_preset: u32) -> TornadoSim fails { cells.Err
         airborne_count: 0u32,
         peak_gust_ms: init_gust,
         core_dp_hpa: init_dp,
+        prev_vel: zeros_f32(n_b * 3u64),
+        audio_cd: zeros_f32(n_b),
+        audio_events: zeros_f32(AUDIO_EVENT_MAX * AUDIO_EVENT_STRIDE),
+        audio_event_count: 0u64,
         rewind_ring,
         snap_buf,
         snap_bytes,
@@ -545,8 +574,47 @@ pub fn TornadoSim.seek_history(mut s: TornadoSim, frame_idx: u64) -> bool fails 
     s.restore_snapshot(target)?
 }
 
+priv fn material_of_mesh(mesh_kind: f32) -> f32 {
+    if (mesh_kind == MK_VEHICLE || mesh_kind == MK_SILO || mesh_kind == MK_BARREL
+        || mesh_kind == MK_TOOL_FORK || mesh_kind == MK_TOOL_SHOVEL || mesh_kind == MK_WHEELBARROW) {
+        MAT_METAL
+    } else if (mesh_kind == MK_RAGDOLL_TORSO || mesh_kind == MK_RAGDOLL_HEAD
+        || mesh_kind == MK_RAGDOLL_LIMB || mesh_kind == MK_HAY_BALE) {
+        MAT_SOFT
+    } else {
+        MAT_WOOD
+    }
+}
+
+priv fn emit_audio_event(
+    mut s: TornadoSim,
+    x: f32,
+    y: f32,
+    z: f32,
+    intensity: f32,
+    mat_kind: f32,
+    evt_type: f32,
+    body_idx: f32,
+    speed: f32,
+) {
+    if (s.audio_event_count >= AUDIO_EVENT_MAX) {
+        return
+    }
+    let o = s.audio_event_count * AUDIO_EVENT_STRIDE
+    s.audio_events[o] = x
+    s.audio_events[o + 1u64] = y
+    s.audio_events[o + 2u64] = z
+    s.audio_events[o + 3u64] = clamp_f32(intensity, 0.0f32, 1.0f32)
+    s.audio_events[o + 4u64] = mat_kind
+    s.audio_events[o + 5u64] = evt_type
+    s.audio_events[o + 6u64] = body_idx
+    s.audio_events[o + 7u64] = speed
+    s.audio_event_count += 1u64
+}
+
 pub fn TornadoSim.step(mut s: TornadoSim, dt_in: f32) fails { cells.Error } {
     let dt = clamp_f32(dt_in, 0.001f32, 0.05f32) * s.time_scale
+    s.audio_event_count = 0u64
     if (s.playback_mode == PLAY_PAUSE) {
         return
     }
@@ -580,11 +648,18 @@ pub fn TornadoSim.step(mut s: TornadoSim, dt_in: f32) fails { cells.Error } {
 
     let n_b = s.body_ids.len()
     for i in 0..n_b {
+        if (s.audio_cd[i] > 0.0f32) {
+            s.audio_cd[i] = max_f32(0.0f32, s.audio_cd[i] - dt)
+        }
         let e = s.body_ids[i]
         let tr = s.w.get_floats(e, s.pc.c_transform)?
         let vel = s.w.get_floats(e, s.pc.c_velocity)?
         let rb = s.w.get_floats(e, s.pc.c_rigid_body)?
         let aero = s.w.get_floats(e, s.c_aero)?
+        let pv_o = i * 3u64
+        s.prev_vel[pv_o] = vel[0]
+        s.prev_vel[pv_o + 1u64] = vel[1]
+        s.prev_vel[pv_o + 2u64] = vel[2]
 
         let pos = cells.physics.Vec3.new(tr[0], tr[1], tr[2])
         let rot = cells.physics.Quat.norm(cells.physics.Quat.new(tr[3], tr[4], tr[5], tr[6]))
@@ -632,6 +707,16 @@ pub fn TornadoSim.step(mut s: TornadoSim, dt_in: f32) fails { cells.Error } {
                     wind.vel.z * 0.14f32,
                 )
                 s.w.set_floats(e, s.pc.c_velocity, [kick.x, kick.y, kick.z, (rand_01(mut s) - 0.5f32) * 1.6f32, (rand_01(mut s) - 0.5f32) * 1.6f32, (rand_01(mut s) - 0.5f32) * 1.6f32])?
+                let vis_b = s.w.get_floats(e, s.c_vis)?
+                emit_audio_event(
+                    mut s, pos.x, pos.y, pos.z,
+                    clamp_f32(wind.speed / 70.0f32, 0.45f32, 1.0f32),
+                    material_of_mesh(vis_b[0]),
+                    EVT_BREAKUP,
+                    i.to_f32(),
+                    wind.speed,
+                )
+                s.audio_cd[i] = 0.22f32
                 destroyed += 1u32
             } else {
                 continue
@@ -685,6 +770,38 @@ pub fn TornadoSim.step(mut s: TornadoSim, dt_in: f32) fails { cells.Error } {
         ang_compliance: 0.0004f32,
     }
     let _ = cells.physics.step_physics(mut s.w, s.pc, phys_cfg, dt)?
+
+    // Detect sharp post-step velocity impulses as 3D-spatialized collision audio events
+    for i in 0..n_b {
+        if (s.audio_cd[i] > 0.0f32) {
+            continue
+        }
+        let e = s.body_ids[i]
+        let rb = s.w.get_floats(e, s.pc.c_rigid_body)?
+        if (rb[7] != cells.physics.BODY_DYNAMIC) {
+            continue
+        }
+        let tr = s.w.get_floats(e, s.pc.c_transform)?
+        let vel = s.w.get_floats(e, s.pc.c_velocity)?
+        let pv_o = i * 3u64
+        let dvx = vel[0] - s.prev_vel[pv_o]
+        let dvy = vel[1] - s.prev_vel[pv_o + 1u64]
+        let dvz = vel[2] - s.prev_vel[pv_o + 2u64]
+        let dv = std.f32.sqrt(dvx * dvx + dvy * dvy + dvz * dvz)
+        if (dv > 5.5f32 || (dv > 3.2f32 && tr[1] < 3.0f32)) {
+            let vis_c = s.w.get_floats(e, s.c_vis)?
+            let spd = std.f32.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
+            emit_audio_event(
+                mut s, tr[0], tr[1], tr[2],
+                clamp_f32((dv - 2.5f32) / 18.0f32, 0.15f32, 1.0f32),
+                material_of_mesh(vis_c[0]),
+                EVT_COLLIDE,
+                i.to_f32(),
+                spd,
+            )
+            s.audio_cd[i] = 0.16f32
+        }
+    }
 
     // Advect 1,600 swirling dust/leaf/straw/rain particles directly in vortex velocity field
     s.step_particles(dt)
@@ -768,6 +885,7 @@ pub fn TornadoSim.pack_planes(s: TornadoSim, mut p: TornadoPlanes) fails { cells
     for i in 0..n_b {
         let e = s.body_ids[i]
         let tr = s.w.get_floats(e, s.pc.c_transform)?
+        let vel = s.w.get_floats(e, s.pc.c_velocity)?
         let vis = s.w.get_floats(e, s.c_vis)?
         let aero = s.w.get_floats(e, s.c_aero)?
         let o = i * BODY_PACK_STRIDE
@@ -787,6 +905,29 @@ pub fn TornadoSim.pack_planes(s: TornadoSim, mut p: TornadoPlanes) fails { cells
         p.bodies[o + 13u64] = vis[3] // b
         p.bodies[o + 14u64] = aero[5] // intact
         p.bodies[o + 15u64] = vis[7] // flags
+
+        let wind = sample_wind(s.cfg, cells.physics.Vec3.new(tr[0], tr[1], tr[2]))
+        let fail_spd = aero[6]
+        let stress = if (fail_spd > 0.0f32) { wind.speed / fail_spd } else { 0.0f32 }
+        let doff = i * BODY_DEBUG_STRIDE
+        p.body_debug[doff] = e.index().to_f32()
+        p.body_debug[doff + 1u64] = vel[0]
+        p.body_debug[doff + 2u64] = vel[1]
+        p.body_debug[doff + 3u64] = vel[2]
+        p.body_debug[doff + 4u64] = wind.vel.x
+        p.body_debug[doff + 5u64] = wind.vel.y
+        p.body_debug[doff + 6u64] = wind.vel.z
+        p.body_debug[doff + 7u64] = s.body_mass[i]
+        p.body_debug[doff + 8u64] = aero[0]
+        p.body_debug[doff + 9u64] = fail_spd
+        p.body_debug[doff + 10u64] = aero[7]
+        p.body_debug[doff + 11u64] = stress
+    }
+
+    p.audio_event_count = s.audio_event_count
+    let a_len = s.audio_event_count * AUDIO_EVENT_STRIDE
+    for i in 0..a_len {
+        p.audio_events[i] = s.audio_events[i]
     }
 
     for i in 0..PARTICLE_COUNT {

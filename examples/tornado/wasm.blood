@@ -182,7 +182,13 @@ pub fn torn_counts(handle: u64, mut out: [u32]) -> u32 {
     out[3] = SCOUR_MAX.to_u32()
     out[4] = TELEMETRY_LEN.to_u32()
     out[5] = ABI_VERSION
-    6u32
+    if (out.len() >= 8u64) {
+        out[6] = BODY_DEBUG_STRIDE.to_u32()
+        out[7] = AUDIO_EVENT_MAX.to_u32()
+        8u32
+    } else {
+        6u32
+    }
 }
 
 @export("torn_read_bodies")
@@ -223,6 +229,33 @@ pub fn torn_read_telemetry(handle: u64, mut out: [f32]) -> u32 {
     let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
     defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
     copy_f32(app.planes.telemetry.view_of(), mut out)
+}
+
+@export("torn_read_body_debug")
+pub fn torn_read_body_debug(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    copy_f32(app.planes.body_debug.view_of(), mut out)
+}
+
+@export("torn_read_audio_events")
+pub fn torn_read_audio_events(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    let need = app.planes.audio_event_count * AUDIO_EVENT_STRIDE
+    if (need == 0u64) {
+        return 0u32
+    }
+    if (out.len() == 0u64) {
+        return need.to_u32()
+    }
+    let n = if (need < out.len()) { need } else { out.len() }
+    for i in 0..n {
+        out[i] = app.planes.audio_events[i]
+    }
+    n.to_u32()
 }
 
 // ECS Tree Explorer JSON inspection exports

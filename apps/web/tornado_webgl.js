@@ -44,7 +44,11 @@ vec3 stormFog(vec3 col, vec3 wPos) {
 float cloudShadow(vec2 xz) {
   float d = length(xz - uSpine0.xz);
   float rC = uSpine0.w;
-  return mix(0.46, 1.0, smoothstep(rC * 1.4, rC * 6.8 + 45.0, d));
+  return mix(0.42, 1.0, smoothstep(rC * 1.4, rC * 6.8 + 48.0, d));
+}
+
+vec3 acesFilm(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 `;
 
@@ -81,43 +85,72 @@ float vnoise(vec2 p) {
 void main() {
   vec2 xz = vWPos.xz;
   vec2 cell = floor((xz + vec2(20.0, 14.0)) / vec2(62.0, 56.0));
+  vec2 cellUv = fract((xz + vec2(20.0, 14.0)) / vec2(62.0, 56.0));
+  float hedgerow = 1.0 - smoothstep(0.0, 0.032, min(min(cellUv.x, 1.0 - cellUv.x), min(cellUv.y, 1.0 - cellUv.y)));
+
   float cid = hash21(cell);
-  float n1 = vnoise(xz * 0.06);
+  float n1 = vnoise(xz * 0.055);
   float n2 = vnoise(xz * 0.24);
-  float furrow = 0.5 + 0.5 * sin((xz.x + xz.y * 0.35) * 1.15);
-  vec3 alb = vec3(0.18, 0.29, 0.12);
-  if (cid < 0.28) alb = mix(vec3(0.36, 0.27, 0.16), vec3(0.44, 0.33, 0.20), furrow * 0.45);
-  else if (cid < 0.52) alb = mix(vec3(0.46, 0.39, 0.19), vec3(0.54, 0.46, 0.22), n1);
-  else if (cid < 0.72) alb = mix(vec3(0.14, 0.24, 0.11), vec3(0.21, 0.32, 0.14), n2);
-  else alb = mix(vec3(0.23, 0.33, 0.15), vec3(0.28, 0.37, 0.18), n1);
-  alb *= (0.86 + 0.24 * n2);
+  float n3 = vnoise(xz * 0.65);
+  float furrow = 0.5 + 0.5 * sin((xz.x + xz.y * 0.35) * 1.35);
+  float furrowSlope = cos((xz.x + xz.y * 0.35) * 1.35);
+
+  vec3 alb = vec3(0.15, 0.26, 0.10);
+  float wet = 0.18;
+  if (cid < 0.28) { alb = mix(vec3(0.30, 0.22, 0.13), vec3(0.38, 0.28, 0.17), furrow * 0.55); wet = 0.28; }
+  else if (cid < 0.52) { alb = mix(vec3(0.42, 0.35, 0.16), vec3(0.50, 0.42, 0.19), n1); wet = 0.10; }
+  else if (cid < 0.72) { alb = mix(vec3(0.11, 0.21, 0.09), vec3(0.18, 0.29, 0.12), n2); wet = 0.20; }
+  else { alb = mix(vec3(0.19, 0.29, 0.12), vec3(0.25, 0.34, 0.15), n1); }
+  alb *= (0.82 + 0.26 * n2) * (0.94 + 0.12 * n3);
+  alb = mix(alb, vec3(0.08, 0.13, 0.06), hedgerow * 0.55);
 
   float rCurve = abs(xz.x + sin(xz.y * 0.014) * 10.0);
   float zRoad = abs(xz.y + cos(xz.x * 0.012) * 5.0);
-  float onRoad = 1.0 - smoothstep(2.6, 3.8, min(rCurve, zRoad));
-  alb = mix(alb, mix(vec3(0.36, 0.35, 0.33), vec3(0.48, 0.46, 0.42), n2), onRoad);
-  float yardMask = (1.0 - smoothstep(14.0, 34.0, length(xz))) * 0.28;
-  alb = mix(alb, vec3(0.34, 0.32, 0.24), yardMask * (1.0 - onRoad));
+  float roadW = min(rCurve, zRoad);
+  float onRoad = 1.0 - smoothstep(2.4, 3.6, roadW);
+  float onShoulder = (1.0 - smoothstep(3.4, 4.5, roadW)) * (1.0 - onRoad);
+  vec3 roadCol = mix(vec3(0.22, 0.22, 0.21), vec3(0.34, 0.33, 0.30), n2);
+  float dashX = step(0.42, fract(xz.y * 0.14)) * (1.0 - smoothstep(0.08, 0.20, rCurve));
+  float dashZ = step(0.42, fract(xz.x * 0.14)) * (1.0 - smoothstep(0.08, 0.20, zRoad));
+  float centerLine = max(dashX, dashZ) * (1.0 - smoothstep(2.0, 2.5, max(rCurve, zRoad) * 0.2));
+  alb = mix(alb, vec3(0.28, 0.25, 0.20), onShoulder * 0.72);
+  alb = mix(alb, roadCol, onRoad);
+  alb = mix(alb, vec3(0.76, 0.66, 0.32), centerLine * onRoad * 0.75);
+  wet = mix(wet, 0.68, onRoad);
+
+  float yardMask = (1.0 - smoothstep(14.0, 34.0, length(xz))) * 0.26;
+  alb = mix(alb, vec3(0.30, 0.28, 0.21), yardMask * (1.0 - onRoad));
   float onRing = 1.0 - smoothstep(1.8, 3.2, abs(length(xz - vec2(0.0, -4.0)) - 96.0));
-  alb = mix(alb, vec3(0.44, 0.43, 0.40), onRing * 0.88);
+  alb = mix(alb, vec3(0.36, 0.35, 0.32), onRing * 0.88);
 
   int scCount = int(clamp(uResInfo.w, 0.0, 64.0));
   float scourAmt = 0.0;
+  float scourRim = 0.0;
   for (int s = 0; s < 64; s++) {
     if (s >= scCount) break;
     vec4 pt = uScour[s];
-    scourAmt = max(scourAmt, 1.0 - smoothstep(pt.z * 0.35, pt.z * 1.15, length(xz - pt.xy)));
+    float d = length(xz - pt.xy);
+    scourAmt = max(scourAmt, 1.0 - smoothstep(pt.z * 0.30, pt.z * 1.08, d));
+    scourRim = max(scourRim, smoothstep(pt.z * 0.70, pt.z * 1.05, d) * (1.0 - smoothstep(pt.z * 1.05, pt.z * 1.48, d)));
   }
-  alb = mix(alb, mix(vec3(0.18, 0.14, 0.10), vec3(0.26, 0.20, 0.14), n2), scourAmt * 0.82);
+  alb = mix(alb, vec3(0.33, 0.26, 0.18), scourRim * 0.45);
+  alb = mix(alb, mix(vec3(0.13, 0.09, 0.06), vec3(0.22, 0.16, 0.10), n2), scourAmt * 0.86);
+  wet = max(wet, scourAmt * 0.72);
 
   float dustFoot = exp(-pow(max(length(xz - uSpine0.xz) / max(uSpine0.w * 2.1, 8.0), 0.0), 2.0));
-  alb = mix(alb, vec3(0.40, 0.34, 0.28), dustFoot * 0.58);
+  alb = mix(alb, vec3(0.38, 0.31, 0.24), dustFoot * 0.56);
 
+  float puddle = smoothstep(0.62, 0.78, vnoise(xz * 0.09 + vec2(3.7, 9.1))) * (1.0 - onRoad * 0.3);
+  vec3 N = normalize(vec3(furrowSlope * 0.14 * (1.0 - onRoad) + (n2 - 0.5) * 0.10, 1.0, (n3 - 0.5) * 0.08));
   float shadow = cloudShadow(xz);
-  float ndl = max(normalize(uSunDir.xyz).y, 0.15);
-  vec3 col = alb * (vec3(0.26, 0.30, 0.30) + vec3(0.85, 0.80, 0.72) * ndl * shadow);
-  col += vec3(0.14, 0.17, 0.22) * uSunDir.w * (1.0 - shadow) * 0.9;
+  vec3 L = normalize(uSunDir.xyz);
+  vec3 V = normalize(uEyePos.xyz - vWPos);
+  float ndl = max(dot(N, L), 0.12);
+  float spec = pow(max(dot(N, normalize(L + V)), 0.0), 34.0) * (wet * 0.28 + puddle * 0.38) * shadow;
+  vec3 col = alb * (vec3(0.20, 0.24, 0.26) + vec3(0.92, 0.86, 0.76) * ndl * shadow) + vec3(0.72, 0.76, 0.80) * spec;
+  col += vec3(0.16, 0.20, 0.28) * uSunDir.w * (1.0 - shadow * 0.5) * 0.9;
   col = stormFog(col, vWPos);
+  col = acesFilm(col * 1.15);
   fragColor = vec4(pow(max(col, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
 }`;
 
@@ -172,13 +205,42 @@ void main() {
   vec3 V = normalize(uEyePos.xyz - vWPos);
   float ndl = max(dot(N, L), 0.0);
   float hemi = 0.5 + 0.5 * N.y;
-  float spec = pow(max(dot(N, normalize(L + V)), 0.0), 28.0) * 0.18;
+  float fres = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+  float spec = pow(max(dot(N, normalize(L + V)), 0.0), 36.0) * 0.30 + fres * 0.12;
   float sh = cloudShadow(vWPos.xz);
-  vec3 amb = mix(vec3(0.18, 0.16, 0.13), vec3(0.36, 0.42, 0.44), hemi);
-  vec3 col = vCol * (amb + vec3(0.98, 0.93, 0.85) * ndl * (0.35 + 0.65 * sh)) + vec3(spec * sh);
-  col += vCol * vec3(0.18, 0.22, 0.30) * uSunDir.w * hemi * 0.6;
+  vec3 amb = mix(vec3(0.14, 0.13, 0.11), vec3(0.34, 0.40, 0.44), hemi);
+  float isGlow = step(0.85, vCol.r) * step(0.60, vCol.g) * (1.0 - step(0.50, vCol.b));
+  vec3 col = vCol * (amb + vec3(1.02, 0.96, 0.86) * ndl * (0.32 + 0.68 * sh)) + vec3(spec * sh);
+  col += vCol * isGlow * 0.85;
+  col += vCol * vec3(0.20, 0.25, 0.36) * uSunDir.w * hemi * 0.7;
   col = stormFog(col, vWPos);
+  col = acesFilm(col * 1.15);
   fragColor = vec4(pow(max(col, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+}`;
+
+const WIRE_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aLP;
+uniform mat4 uViewProj;
+uniform vec4 uPosQ;
+uniform vec4 uRotS;
+uniform vec4 uScaleC;
+vec3 qRot(vec4 q, vec3 v) {
+  vec3 t = 2.0 * cross(q.xyz, v);
+  return v + q.w * t + cross(q.xyz, t);
+}
+void main() {
+  vec4 q = vec4(uPosQ.w, uRotS.xyz);
+  vec3 sc = vec3(uRotS.w, uScaleC.xy) * 1.012;
+  gl_Position = uViewProj * vec4(uPosQ.xyz + qRot(q, aLP * sc), 1.0);
+}`;
+
+const WIRE_FS = `#version 300 es
+precision highp float;
+uniform vec4 uWireCol;
+out vec4 fragColor;
+void main() {
+  fragColor = uWireCol;
 }`;
 
 const PART_VS = `#version 300 es
@@ -276,14 +338,29 @@ vec3 sampleTornado(vec3 p, float t) {
   vec3 uvw0 = vec3(cos(tw) * r * 0.015, p.y * 0.013 - ph0 * 0.55, sin(tw) * r * 0.015);
   vec3 uvw1 = vec3(cos(tw + 1.15) * r * 0.015, p.y * 0.013 - ph1 * 0.55, sin(tw + 1.15) * r * 0.015);
   vec4 n = mix(textureLod(uCloudTex, uvw1, 0.0), textureLod(uCloudTex, uvw0, 0.0), wb);
-  float shapeN = n.r * 0.62 + n.g * 0.26 + n.b * 0.12;
+  vec4 nHi = textureLod(uCloudTex, uvw0 * 2.15 + vec3(0.31, -t * 0.18, 0.17), 0.0);
+  float shapeN = n.r * 0.52 + n.g * 0.24 + n.b * 0.12 + nHi.g * 0.12;
 
   float nSub = uVParam.w;
-  float lobe = nSub >= 0.5 ? sin(nSub * (theta - t * 1.05) + hFrac * 3.2) * smoothstep(0.55, 1.15, swirl) * 0.16 * rFunnel : 0.0;
+  float lobe = 0.0;
+  float subD = 0.0;
+  if (nSub >= 0.5) {
+    lobe = sin(nSub * (theta - t * 1.05) + hFrac * 3.2) * smoothstep(0.55, 1.15, swirl) * 0.17 * rFunnel;
+    float subCount = min(nSub, 4.0);
+    float subRing = rCore * 0.88;
+    float sRad = max(rCore * 0.22, 2.2);
+    for (int sv = 0; sv < 4; sv++) {
+      if (float(sv) >= subCount) break;
+      float sa = float(sv) * (6.2831853 / subCount) + t * 1.35 - hFrac * 2.4;
+      vec2 sp = vec2(cos(sa), sin(sa)) * subRing;
+      float sd = length(d - sp);
+      subD += exp(-(sd * sd) / (sRad * sRad)) * smoothstep(hTop * 0.65, 2.0, p.y) * smoothstep(-0.2, 2.2, p.y) * (0.65 + 0.35 * nHi.b) * 0.075;
+    }
+  }
   float dispR = rFunnel + lobe + (shapeN - 0.46) * rCore * 0.72;
   float inFunnel = 1.0 - smoothstep(dispR * 0.58, dispR * 1.16, r);
   float funnelMask = inFunnel * smoothstep(-0.2, 3.6, p.y) * smoothstep(hTop + 16.0, hTop - 8.0, p.y);
-  float funnelD = funnelMask * smoothstep(0.18, 0.72, shapeN + inFunnel * 0.34) * 0.135;
+  float funnelD = funnelMask * smoothstep(0.18, 0.72, shapeN + inFunnel * 0.34) * 0.138 + subD;
 
   float hSkirt = 22.0 + rC0 * 0.55;
   float rSkirt = rC0 * 2.25 + (n.g - 0.4) * rC0 * 0.85;
@@ -323,8 +400,16 @@ void main() {
     vec3 sky = mix(vec3(0.68, 0.70, 0.71), vec3(0.22, 0.25, 0.28), smoothstep(0.0, 0.24, up));
     sky = mix(sky, vec3(0.09, 0.12, 0.14), smoothstep(0.18, 0.65, up));
     float sunAmt = max(dot(rd, normalize(uSunDir.xyz)), 0.0);
-    sky += vec3(0.38, 0.34, 0.26) * pow(sunAmt, 5.0) * (1.0 - smoothstep(0.04, 0.42, up));
-    sky += vec3(0.28, 0.33, 0.44) * uSunDir.w * smoothstep(0.08, 0.6, up);
+    sky += vec3(0.42, 0.36, 0.26) * pow(sunAmt, 5.0) * (1.0 - smoothstep(0.04, 0.42, up));
+    sky += vec3(0.34, 0.40, 0.54) * uSunDir.w * smoothstep(0.06, 0.6, up);
+    if (uSunDir.w > 0.18 && rd.y > -0.02 && rd.y < 0.62) {
+      float jag = sin(rd.y * 42.0 + floor(uEyePos.w * 2.0) * 3.7) * 0.024
+                + sin(rd.y * 108.0 + uEyePos.w * 5.0) * 0.009;
+      float boltX = 0.26 + sin(floor(uEyePos.w * 0.5) * 1.9) * 0.18 + jag;
+      float bx = abs(vUV.x - boltX);
+      sky += vec3(0.85, 0.92, 1.0) * (exp(-bx * bx * 26000.0) * 4.5 + exp(-bx * 24.0) * 0.45) * uSunDir.w;
+    }
+    sky = acesFilm(sky * 1.12);
     sceneCol = pow(max(sky, vec3(0.0)), vec3(1.0 / 2.2));
   }
 
@@ -379,8 +464,9 @@ void main() {
     tCur += ds;
   }
 
-  vec3 volGamma = pow(max(accum, vec3(0.0)), vec3(1.0 / 2.2));
-  fragColor = vec4(volGamma + sceneCol * trans, 1.0);
+  float vig = 1.0 - smoothstep(0.65, 1.55, length(vUV)) * 0.22;
+  vec3 volGamma = pow(max(acesFilm(accum * 1.18), vec3(0.0)), vec3(1.0 / 2.2));
+  fragColor = vec4((volGamma + sceneCol * trans) * vig, 1.0);
 }`;
 
 function compile(gl, vsSrc, fsSrc) {
@@ -416,6 +502,7 @@ export class TornadoWebGLRenderer {
 
     this.pTerr = compile(gl, TERR_VS, TERR_FS);
     this.pProp = compile(gl, PROP_VS, PROP_FS);
+    this.pWire = compile(gl, WIRE_VS, WIRE_FS);
     this.pPart = compile(gl, PART_VS, PART_FS);
     this.pVol = compile(gl, VOL_VS, VOL_FS);
 
@@ -439,6 +526,13 @@ export class TornadoWebGLRenderer {
       rotS: gl.getUniformLocation(this.pProp, 'uRotS'),
       scaleC: gl.getUniformLocation(this.pProp, 'uScaleC'),
       extra: gl.getUniformLocation(this.pProp, 'uExtra'),
+    };
+    this.uWire = {
+      vp: gl.getUniformLocation(this.pWire, 'uViewProj'),
+      posQ: gl.getUniformLocation(this.pWire, 'uPosQ'),
+      rotS: gl.getUniformLocation(this.pWire, 'uRotS'),
+      scaleC: gl.getUniformLocation(this.pWire, 'uScaleC'),
+      col: gl.getUniformLocation(this.pWire, 'uWireCol'),
     };
     this.uPart = grabCommon(this.pPart);
     this.uVol = {
@@ -474,6 +568,15 @@ export class TornadoWebGLRenderer {
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, MESH_STRIDE * 4, 0);
     gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, MESH_STRIDE * 4, 12);
     gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, MESH_STRIDE * 4, 24);
+
+    // Wireframe VAO (shares prop vertex buffer, uses clean edge index buffer)
+    this.wireVao = gl.createVertexArray();
+    gl.bindVertexArray(this.wireVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, pvb);
+    const wib = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, this.atlas.wireIndices, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, MESH_STRIDE * 4, 0);
 
     // Particle VAO (instanced)
     this.partVao = gl.createVertexArray();
@@ -558,7 +661,10 @@ export class TornadoWebGLRenderer {
   render(frame) {
     const gl = this.gl;
     if (!gl || !this.fbo) return;
-    const { bodies, particles, scour } = frame;
+    const {
+      viewProj, bodies, particles, scour,
+      debugMode = false, xrayWireframe = false, hoveredIdx = -1, povIdx = -1, skipBodyIdx = -1,
+    } = frame;
     for (let s = 0; s < SCOUR_MAX; s++) {
       this.scour4[s * 4] = scour[s * 3];
       this.scour4[s * 4 + 1] = scour[s * 3 + 1];
@@ -569,7 +675,7 @@ export class TornadoWebGLRenderer {
     // Pass 1: Opaque terrain + village + particles into FBO (color + DEPTH_COMPONENT24)
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
     gl.viewport(0, 0, this.width, this.height);
-    gl.clearColor(0.14, 0.16, 0.17, 1.0);
+    gl.clearColor(0.10, 0.12, 0.14, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(true);
@@ -581,20 +687,23 @@ export class TornadoWebGLRenderer {
     gl.bindVertexArray(this.terrVao);
     gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_INT, 0);
 
-    gl.enable(gl.CULL_FACE);
-    gl.useProgram(this.pProp);
-    this._uploadCommon(this.uProp, frame);
-    gl.bindVertexArray(this.propVao);
     const nBodies = Math.floor(bodies.length / BODY_PACK_STRIDE);
-    for (let i = 0; i < nBodies; i++) {
-      const o = i * BODY_PACK_STRIDE;
-      const mk = Math.round(bodies[o + 7]);
-      const rng = this.atlas.ranges[mk] || this.atlas.ranges[0];
-      gl.uniform4f(this.uProp.posQ, bodies[o], bodies[o + 1], bodies[o + 2], bodies[o + 3]);
-      gl.uniform4f(this.uProp.rotS, bodies[o + 4], bodies[o + 5], bodies[o + 6], bodies[o + 8]);
-      gl.uniform4f(this.uProp.scaleC, bodies[o + 9], bodies[o + 10], bodies[o + 11], bodies[o + 12]);
-      gl.uniform4f(this.uProp.extra, bodies[o + 13], bodies[o + 14], bodies[o + 15], mk);
-      gl.drawElements(gl.TRIANGLES, rng.idxCount, gl.UNSIGNED_INT, rng.firstIdx * 4);
+    if (!(debugMode && xrayWireframe)) {
+      gl.enable(gl.CULL_FACE);
+      gl.useProgram(this.pProp);
+      this._uploadCommon(this.uProp, frame);
+      gl.bindVertexArray(this.propVao);
+      for (let i = 0; i < nBodies; i++) {
+        if (i === skipBodyIdx) continue;
+        const o = i * BODY_PACK_STRIDE;
+        const mk = Math.round(bodies[o + 7]);
+        const rng = this.atlas.ranges[mk] || this.atlas.ranges[0];
+        gl.uniform4f(this.uProp.posQ, bodies[o], bodies[o + 1], bodies[o + 2], bodies[o + 3]);
+        gl.uniform4f(this.uProp.rotS, bodies[o + 4], bodies[o + 5], bodies[o + 6], bodies[o + 8]);
+        gl.uniform4f(this.uProp.scaleC, bodies[o + 9], bodies[o + 10], bodies[o + 11], bodies[o + 12]);
+        gl.uniform4f(this.uProp.extra, bodies[o + 13], bodies[o + 14], bodies[o + 15], mk);
+        gl.drawElements(gl.TRIANGLES, rng.idxCount, gl.UNSIGNED_INT, rng.firstIdx * 4);
+      }
     }
 
     gl.disable(gl.CULL_FACE);
@@ -621,6 +730,36 @@ export class TornadoWebGLRenderer {
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.sceneDepthTex); gl.uniform1i(this.uVol.sceneDepth, 2);
     gl.bindVertexArray(this.volVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Pass 3: Debug 3D wireframe overlay (drawn cleanly on top so every outline & hovered object stays crisp)
+    if (debugMode) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.disable(gl.DEPTH_TEST);
+      gl.useProgram(this.pWire);
+      gl.uniformMatrix4fv(this.uWire.vp, false, viewProj);
+      gl.bindVertexArray(this.wireVao);
+      for (let i = 0; i < nBodies; i++) {
+        if (i === skipBodyIdx) continue;
+        const o = i * BODY_PACK_STRIDE;
+        const mk = Math.round(bodies[o + 7]);
+        const wr = this.atlas.wireRanges[mk] || this.atlas.wireRanges[0];
+        if (!wr || !wr.idxCount) continue;
+        const posY = bodies[o + 1];
+        const intact = bodies[o + 14];
+        if (i === povIdx) gl.uniform4f(this.uWire.col, 1.0, 0.86, 0.24, 1.0);
+        else if (i === hoveredIdx) gl.uniform4f(this.uWire.col, 0.30, 0.96, 1.0, 1.0);
+        else if (mk >= 9.5 && mk <= 12.5) gl.uniform4f(this.uWire.col, 1.0, 0.34, 0.72, 0.95);
+        else if (posY > 4.2 && intact < 0.5) gl.uniform4f(this.uWire.col, 1.0, 0.56, 0.18, 0.92);
+        else if (intact > 0.5) gl.uniform4f(this.uWire.col, 0.24, 0.92, 0.76, 0.62);
+        else gl.uniform4f(this.uWire.col, 0.96, 0.74, 0.28, 0.80);
+        gl.uniform4f(this.uWire.posQ, bodies[o], posY, bodies[o + 2], bodies[o + 3]);
+        gl.uniform4f(this.uWire.rotS, bodies[o + 4], bodies[o + 5], bodies[o + 6], bodies[o + 8]);
+        gl.uniform4f(this.uWire.scaleC, bodies[o + 9], bodies[o + 10], bodies[o + 11], bodies[o + 12]);
+        gl.drawElements(gl.LINES, wr.idxCount, gl.UNSIGNED_INT, wr.firstIdx * 4);
+      }
+      gl.disable(gl.BLEND);
+    }
     gl.enable(gl.DEPTH_TEST);
   }
 

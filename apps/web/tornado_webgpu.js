@@ -52,7 +52,25 @@ fn cloudShadow(xz: vec2<f32>) -> f32 {
   let c = u.spine0.xz;
   let d = length(xz - c);
   let rC = u.spine0.w;
-  return mix(0.46, 1.0, smoothstep(rC * 1.4, rC * 6.8 + 45.0, d));
+  return mix(0.42, 1.0, smoothstep(rC * 1.4, rC * 6.8 + 48.0, d));
+}
+
+fn acesFilm(x: vec3<f32>) -> vec3<f32> {
+  let a = 2.51;
+  let b = 0.03;
+  let c = 2.43;
+  let d = 0.59;
+  let e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn wireColorForBody(idx: f32, mk: f32, posY: f32, intact: f32, hovIdx: f32, povIdx: f32) -> vec4<f32> {
+  if (abs(idx - povIdx) < 0.5 && povIdx >= 0.0) { return vec4<f32>(1.0, 0.86, 0.24, 1.0); }
+  if (abs(idx - hovIdx) < 0.5 && hovIdx >= 0.0) { return vec4<f32>(0.30, 0.96, 1.0, 1.0); }
+  if (mk >= 9.5 && mk <= 12.5) { return vec4<f32>(1.0, 0.34, 0.72, 0.95); }
+  if (posY > 4.2 && intact < 0.5) { return vec4<f32>(1.0, 0.56, 0.18, 0.95); }
+  if (intact > 0.5) { return vec4<f32>(0.24, 0.92, 0.76, 0.65); }
+  return vec4<f32>(0.96, 0.74, 0.28, 0.82);
 }
 `;
 
@@ -92,64 +110,95 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
   let xz = i.wPos.xz;
   // Farmland patchwork grid matching Great Plains aerial photography
   let cell = floor((xz + vec2<f32>(20.0, 14.0)) / vec2<f32>(62.0, 56.0));
+  let cellUv = fract((xz + vec2<f32>(20.0, 14.0)) / vec2<f32>(62.0, 56.0));
+  let edgeD = min(min(cellUv.x, 1.0 - cellUv.x), min(cellUv.y, 1.0 - cellUv.y));
+  let hedgerow = 1.0 - smoothstep(0.0, 0.032, edgeD);
+
   let cid = hash21(cell);
-  let n1 = vnoise(xz * 0.06);
+  let n1 = vnoise(xz * 0.055);
   let n2 = vnoise(xz * 0.24);
-  let furrow = 0.5 + 0.5 * sin((xz.x + xz.y * 0.35) * 1.15);
+  let n3 = vnoise(xz * 0.65);
+  let furrow = 0.5 + 0.5 * sin((xz.x + xz.y * 0.35) * 1.35);
+  let furrowSlope = cos((xz.x + xz.y * 0.35) * 1.35);
 
-  var alb = vec3<f32>(0.18, 0.29, 0.12); // rich green pasture
+  var alb = vec3<f32>(0.15, 0.26, 0.10); // rich green pasture
+  var wet = 0.18;
   if (cid < 0.28) {
-    alb = mix(vec3<f32>(0.36, 0.27, 0.16), vec3<f32>(0.44, 0.33, 0.20), furrow * 0.45); // plowed soil
+    alb = mix(vec3<f32>(0.30, 0.22, 0.13), vec3<f32>(0.38, 0.28, 0.17), furrow * 0.55); // plowed soil
+    wet = 0.28;
   } else if (cid < 0.52) {
-    alb = mix(vec3<f32>(0.46, 0.39, 0.19), vec3<f32>(0.54, 0.46, 0.22), n1); // golden wheat
+    alb = mix(vec3<f32>(0.42, 0.35, 0.16), vec3<f32>(0.50, 0.42, 0.19), n1); // golden wheat
+    wet = 0.10;
   } else if (cid < 0.72) {
-    alb = mix(vec3<f32>(0.14, 0.24, 0.11), vec3<f32>(0.21, 0.32, 0.14), n2); // dark crop rows
+    alb = mix(vec3<f32>(0.11, 0.21, 0.09), vec3<f32>(0.18, 0.29, 0.12), n2); // dark crop rows
+    wet = 0.20;
   } else {
-    alb = mix(vec3<f32>(0.23, 0.33, 0.15), vec3<f32>(0.28, 0.37, 0.18), n1);
+    alb = mix(vec3<f32>(0.19, 0.29, 0.12), vec3<f32>(0.25, 0.34, 0.15), n1);
   }
-  alb *= (0.86 + 0.24 * n2);
+  alb *= (0.82 + 0.26 * n2) * (0.94 + 0.12 * n3);
+  alb = mix(alb, vec3<f32>(0.08, 0.13, 0.06), hedgerow * 0.55);
 
-  // Curved village country crossroads around (0, 0)
+  // Curved village country crossroads around (0, 0) with gravel shoulders & dashed centerline
   let rCurve = abs(xz.x + sin(xz.y * 0.014) * 10.0);
   let zRoad = abs(xz.y + cos(xz.x * 0.012) * 5.0);
   let roadW = min(rCurve, zRoad);
-  let onRoad = 1.0 - smoothstep(2.6, 3.8, roadW);
-  let roadCol = mix(vec3<f32>(0.36, 0.35, 0.33), vec3<f32>(0.48, 0.46, 0.42), n2);
+  let onRoad = 1.0 - smoothstep(2.4, 3.6, roadW);
+  let onShoulder = (1.0 - smoothstep(3.4, 4.5, roadW)) * (1.0 - onRoad);
+  let roadCol = mix(vec3<f32>(0.22, 0.22, 0.21), vec3<f32>(0.34, 0.33, 0.30), n2);
+  let dashX = step(0.42, fract(xz.y * 0.14)) * (1.0 - smoothstep(0.08, 0.20, rCurve));
+  let dashZ = step(0.42, fract(xz.x * 0.14)) * (1.0 - smoothstep(0.08, 0.20, zRoad));
+  let centerLine = max(dashX, dashZ) * (1.0 - smoothstep(2.0, 2.5, max(rCurve, zRoad) * 0.2));
+  alb = mix(alb, vec3<f32>(0.28, 0.25, 0.20), onShoulder * 0.72);
   alb = mix(alb, roadCol, onRoad);
-  // Gravel village courtyard around crossroads
-  let yardDist = length(xz);
-  let yardMask = (1.0 - smoothstep(14.0, 34.0, yardDist)) * 0.28;
-  alb = mix(alb, vec3<f32>(0.34, 0.32, 0.24), yardMask * (1.0 - onRoad));
+  alb = mix(alb, vec3<f32>(0.76, 0.66, 0.32), centerLine * onRoad * 0.75);
+  wet = mix(wet, 0.68, onRoad);
 
-  // Subtle curved outer ring road (echoing reference photo!)
+  // Gravel village courtyard + subtle grounded village AO
+  let yardDist = length(xz);
+  let yardMask = (1.0 - smoothstep(14.0, 34.0, yardDist)) * 0.26;
+  alb = mix(alb, vec3<f32>(0.30, 0.28, 0.21), yardMask * (1.0 - onRoad));
+
+  // Curved outer ring road
   let ringR = abs(length(xz - vec2<f32>(0.0, -4.0)) - 96.0);
   let onRing = 1.0 - smoothstep(1.8, 3.2, ringR);
-  alb = mix(alb, vec3<f32>(0.44, 0.43, 0.40), onRing * 0.88);
+  alb = mix(alb, vec3<f32>(0.36, 0.35, 0.32), onRing * 0.88);
 
-  // Dynamic torn-earth scour track from Blood WASM
+  // Dynamic churned-mud scour track with lighter scraped soil outer rim
   let scCount = i32(clamp(u.resInfo.w, 0.0, 64.0));
   var scourAmt = 0.0;
+  var scourRim = 0.0;
   for (var s: i32 = 0; s < 64; s = s + 1) {
     if (s >= scCount) { break; }
     let pt = u.scour[s];
     let d = length(xz - pt.xy);
-    let m = 1.0 - smoothstep(pt.z * 0.35, pt.z * 1.15, d);
+    let m = 1.0 - smoothstep(pt.z * 0.30, pt.z * 1.08, d);
+    let rim = smoothstep(pt.z * 0.70, pt.z * 1.05, d) * (1.0 - smoothstep(pt.z * 1.05, pt.z * 1.48, d));
     scourAmt = max(scourAmt, m);
+    scourRim = max(scourRim, rim);
   }
-  let mudCol = mix(vec3<f32>(0.18, 0.14, 0.10), vec3<f32>(0.26, 0.20, 0.14), n2);
-  alb = mix(alb, mudCol, scourAmt * 0.82);
+  let mudCol = mix(vec3<f32>(0.13, 0.09, 0.06), vec3<f32>(0.22, 0.16, 0.10), n2);
+  alb = mix(alb, vec3<f32>(0.33, 0.26, 0.18), scourRim * 0.45);
+  alb = mix(alb, mudCol, scourAmt * 0.86);
+  wet = max(wet, scourAmt * 0.72);
 
   // Soft swirling dust haze clinging to ground directly under tornado base
   let baseD = length(xz - u.spine0.xz);
   let dustFoot = exp(-pow(baseD / max(u.spine0.w * 2.1, 8.0), 2.0));
-  alb = mix(alb, vec3<f32>(0.40, 0.34, 0.28), dustFoot * 0.58);
+  alb = mix(alb, vec3<f32>(0.38, 0.31, 0.24), dustFoot * 0.56);
 
+  // Subtle wet storm puddles & furrow bump normal lighting
+  let puddle = smoothstep(0.62, 0.78, vnoise(xz * 0.09 + vec2<f32>(3.7, 9.1))) * (1.0 - onRoad * 0.3);
+  let N = normalize(vec3<f32>(furrowSlope * 0.14 * (1.0 - onRoad) + (n2 - 0.5) * 0.10, 1.0, (n3 - 0.5) * 0.08));
   let shadow = cloudShadow(xz);
   let L = normalize(u.sunDir.xyz);
-  let ndl = max(L.y, 0.15);
-  var col = alb * (vec3<f32>(0.26, 0.30, 0.30) + vec3<f32>(0.85, 0.80, 0.72) * ndl * shadow);
-  col += vec3<f32>(0.14, 0.17, 0.22) * u.sunDir.w * (1.0 - shadow) * 0.9;
+  let V = normalize(u.eyePos.xyz - i.wPos);
+  let H = normalize(L + V);
+  let ndl = max(dot(N, L), 0.12);
+  let spec = pow(max(dot(N, H), 0.0), 34.0) * (wet * 0.28 + puddle * 0.38) * shadow;
+  var col = alb * (vec3<f32>(0.20, 0.24, 0.26) + vec3<f32>(0.92, 0.86, 0.76) * ndl * shadow) + vec3<f32>(0.72, 0.76, 0.80) * spec;
+  col += vec3<f32>(0.16, 0.20, 0.28) * u.sunDir.w * (1.0 - shadow * 0.5) * 0.9;
   col = stormFog(col, i.wPos);
+  col = acesFilm(col * 1.15);
   return vec4<f32>(pow(max(col, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
 }
 `;
@@ -209,13 +258,50 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
   let ndl = max(dot(N, L), 0.0);
   let hemi = 0.5 + 0.5 * N.y;
   let H = normalize(L + V);
-  let spec = pow(max(dot(N, H), 0.0), 28.0) * 0.18;
+  let fres = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+  let spec = pow(max(dot(N, H), 0.0), 36.0) * 0.30 + fres * 0.12;
   let sh = cloudShadow(i.wPos.xz);
-  let amb = mix(vec3<f32>(0.18, 0.16, 0.13), vec3<f32>(0.36, 0.42, 0.44), hemi);
-  var col = i.col * (amb + vec3<f32>(0.98, 0.93, 0.85) * ndl * (0.35 + 0.65 * sh)) + vec3<f32>(spec * sh);
-  col += i.col * vec3<f32>(0.18, 0.22, 0.30) * u.sunDir.w * hemi * 0.6;
+  let amb = mix(vec3<f32>(0.14, 0.13, 0.11), vec3<f32>(0.34, 0.40, 0.44), hemi);
+  // Subtle warm emissive glow for lit amber house windows & headlights
+  let isWindowGlow = step(0.85, i.col.r) * step(0.60, i.col.g) * (1.0 - step(0.50, i.col.b));
+  var col = i.col * (amb + vec3<f32>(1.02, 0.96, 0.86) * ndl * (0.32 + 0.68 * sh)) + vec3<f32>(spec * sh);
+  col += i.col * isWindowGlow * 0.85;
+  col += i.col * vec3<f32>(0.20, 0.25, 0.36) * u.sunDir.w * hemi * 0.7;
   col = stormFog(col, i.wPos);
+  col = acesFilm(col * 1.15);
   return vec4<f32>(pow(max(col, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
+}
+`;
+
+const WGSL_WIRE = WGSL_COMMON + /* wgsl */ `
+struct Inst {
+  posQ   : vec4<f32>,
+  rotS   : vec4<f32>,
+  scaleC : vec4<f32>,
+  extra  : vec4<f32>,
+  wireC  : vec4<f32>,
+};
+@group(0) @binding(1) var<uniform> inst : Inst;
+
+struct VSOut {
+  @builtin(position) pos : vec4<f32>,
+  @location(0) col : vec4<f32>,
+};
+
+@vertex
+fn vs_main(@location(0) lp : vec3<f32>) -> VSOut {
+  let q = vec4<f32>(inst.posQ.w, inst.rotS.x, inst.rotS.y, inst.rotS.z);
+  let sc = vec3<f32>(inst.rotS.w, inst.scaleC.x, inst.scaleC.y) * 1.012;
+  let wp = inst.posQ.xyz + qRot(q, lp * sc);
+  var o : VSOut;
+  o.pos = u.viewProj * vec4<f32>(wp, 1.0);
+  o.col = inst.wireC;
+  return o;
+}
+
+@fragment
+fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
+  return i.col;
 }
 `;
 
@@ -357,21 +443,34 @@ fn sampleTornado(p: vec3<f32>, t: f32) -> DensityHit {
   let n0 = textureSampleLevel(cloudTex, cloudSamp, uvw0, 0.0);
   let n1 = textureSampleLevel(cloudTex, cloudSamp, uvw1, 0.0);
   let n = mix(n1, n0, wb);
-  let shapeN = n.r * 0.62 + n.g * 0.26 + n.b * 0.12;
+  let nHi = textureSampleLevel(cloudTex, cloudSamp, uvw0 * 2.15 + vec3<f32>(0.31, -t * 0.18, 0.17), 0.0);
+  let shapeN = n.r * 0.52 + n.g * 0.24 + n.b * 0.12 + nHi.g * 0.12;
 
-  // Multi-vortex cauliflower lobes orbiting around core for EF3-EF5
+  // Multi-vortex cauliflower lobes + distinct orbiting suction sub-vortex tendrils
   let nSub = u.vParam.w;
   var lobe = 0.0;
+  var subD = 0.0;
   if (nSub >= 0.5) {
-    let lAmp = smoothstep(0.55, 1.15, swirl) * 0.16;
+    let lAmp = smoothstep(0.55, 1.15, swirl) * 0.17;
     lobe = sin(nSub * (theta - t * 1.05) + hFrac * 3.2) * lAmp * rFunnel;
+    let subAng = theta - t * 1.35 + hFrac * 2.4;
+    let subRing = rCore * 0.88;
+    let subCount = min(nSub, 4.0);
+    for (var sv: i32 = 0; sv < 4; sv = sv + 1) {
+      if (f32(sv) >= subCount) { break; }
+      let sa = f32(sv) * (6.2831853 / subCount) + t * 1.35 - hFrac * 2.4;
+      let sp = vec2<f32>(cos(sa), sin(sa)) * subRing;
+      let sd = length(d - sp);
+      let sRad = max(rCore * 0.22, 2.2);
+      subD += exp(-(sd * sd) / (sRad * sRad)) * smoothstep(hTop * 0.65, 2.0, p.y) * smoothstep(-0.2, 2.2, p.y) * (0.65 + 0.35 * nHi.b) * 0.075;
+    }
   }
 
   // 1. Main turbulent condensation funnel with bold billowing folds
   let dispR = rFunnel + lobe + (shapeN - 0.46) * rCore * 0.72;
   let inFunnel = 1.0 - smoothstep(dispR * 0.58, dispR * 1.16, r);
   let funnelMask = inFunnel * smoothstep(-0.2, 3.6, p.y) * smoothstep(hTop + 16.0, hTop - 8.0, p.y);
-  let funnelD = funnelMask * smoothstep(0.18, 0.72, shapeN + inFunnel * 0.34) * 0.135;
+  let funnelD = funnelMask * smoothstep(0.18, 0.72, shapeN + inFunnel * 0.34) * 0.138 + subD;
 
   // 2. Dense swirling ground debris skirt (warm ochre-brown soil foot)
   let hSkirt = 22.0 + rC0 * 0.55;
@@ -426,8 +525,19 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
     skyRGB = mix(skyRGB, zenithCol, smoothstep(0.18, 0.65, up));
     // Warm sunlit break along horizon behind storm
     let sunAmt = max(dot(rd, normalize(u.sunDir.xyz)), 0.0);
-    skyRGB += vec3<f32>(0.38, 0.34, 0.26) * pow(sunAmt, 5.0) * (1.0 - smoothstep(0.04, 0.42, up));
-    skyRGB += vec3<f32>(0.28, 0.33, 0.44) * u.sunDir.w * smoothstep(0.08, 0.6, up);
+    skyRGB += vec3<f32>(0.42, 0.36, 0.26) * pow(sunAmt, 5.0) * (1.0 - smoothstep(0.04, 0.42, up));
+    skyRGB += vec3<f32>(0.34, 0.40, 0.54) * u.sunDir.w * smoothstep(0.06, 0.6, up);
+    // Procedural jagged cloud-to-ground lightning bolt during flash
+    if (u.sunDir.w > 0.18 && rd.y > -0.02 && rd.y < 0.62) {
+      let jag = sin(rd.y * 42.0 + floor(u.eyePos.w * 2.0) * 3.7) * 0.024
+              + sin(rd.y * 108.0 + u.eyePos.w * 5.0) * 0.009;
+      let boltX = 0.26 + sin(floor(u.eyePos.w * 0.5) * 1.9) * 0.18 + jag;
+      let bx = abs(i.uv.x - boltX);
+      let coreBolt = exp(-bx * bx * 26000.0) * u.sunDir.w;
+      let glowBolt = exp(-bx * 24.0) * u.sunDir.w * 0.45;
+      skyRGB += vec3<f32>(0.85, 0.92, 1.0) * (coreBolt * 4.5 + glowBolt);
+    }
+    skyRGB = acesFilm(skyRGB * 1.12);
     skyRGB = pow(max(skyRGB, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
   }
 
@@ -507,9 +617,11 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
     tCur += ds;
   }
 
-  let volGamma = pow(max(accum, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+  let vig = 1.0 - smoothstep(0.65, 1.55, length(i.uv)) * 0.22;
+  let volCol = acesFilm(accum * 1.18) * vig;
+  let volGamma = pow(max(volCol, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
   if (dRaw >= 0.99995) {
-    return vec4<f32>(volGamma + skyRGB * trans, 1.0);
+    return vec4<f32>(volGamma + skyRGB * vig * trans, 1.0);
   }
   return vec4<f32>(volGamma, 1.0 - trans);
 }
@@ -555,12 +667,14 @@ export class TornadoWebGPURenderer {
     dev.queue.writeBuffer(this.terrVb, 0, terrVerts);
     dev.queue.writeBuffer(this.terrIb, 0, terrIdx);
 
-    // Mesh atlas
+    // Mesh atlas + clean architectural wireframe index buffer
     this.atlas = buildMeshAtlas();
     this.propVb = dev.createBuffer({ size: this.atlas.verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     this.propIb = dev.createBuffer({ size: this.atlas.indices.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    this.wireIb = dev.createBuffer({ size: this.atlas.wireIndices.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
     dev.queue.writeBuffer(this.propVb, 0, this.atlas.verts);
     dev.queue.writeBuffer(this.propIb, 0, this.atlas.indices);
+    dev.queue.writeBuffer(this.wireIb, 0, this.atlas.wireIndices);
 
     // Particle billboard quad + dynamic instance buffer
     const qVerts = new Float32Array([-0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, -0.5, 0.5, 0.5, -0.5, 0.5]);
@@ -589,9 +703,10 @@ export class TornadoWebGPURenderer {
 
     const terrMod = dev.createShaderModule({ label: 'torn-terr', code: WGSL_TERRAIN });
     const propMod = dev.createShaderModule({ label: 'torn-prop', code: WGSL_PROP });
+    const wireMod = dev.createShaderModule({ label: 'torn-wire', code: WGSL_WIRE });
     const partMod = dev.createShaderModule({ label: 'torn-part', code: WGSL_PARTICLE });
     const volMod = dev.createShaderModule({ label: 'torn-vol', code: WGSL_VOLUME });
-    for (const [label, mod] of [['terr', terrMod], ['prop', propMod], ['part', partMod], ['vol', volMod]]) {
+    for (const [label, mod] of [['terr', terrMod], ['prop', propMod], ['wire', wireMod], ['part', partMod], ['vol', volMod]]) {
       if (typeof mod.getCompilationInfo === 'function') {
         const info = await mod.getCompilationInfo();
         const errs = info.messages.filter((m) => m.type === 'error');
@@ -620,7 +735,7 @@ export class TornadoWebGPURenderer {
       layout: this.bglProp,
       entries: [
         { binding: 0, resource: { buffer: this.globalsBuf } },
-        { binding: 1, resource: { buffer: this.instBuf, size: 64 } },
+        { binding: 1, resource: { buffer: this.instBuf, size: 80 } },
       ],
     });
 
@@ -657,6 +772,29 @@ export class TornadoWebGPURenderer {
       fragment: { module: propMod, entryPoint: 'fs_main', targets: [{ format: this.format }] },
       primitive: { topology: 'triangle-list', cullMode: 'back' },
       depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
+    });
+
+    this.pipeWire = dev.createRenderPipeline({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this.bglProp] }),
+      vertex: {
+        module: wireMod, entryPoint: 'vs_main',
+        buffers: [{
+          arrayStride: MESH_STRIDE * 4,
+          attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+        }],
+      },
+      fragment: {
+        module: wireMod, entryPoint: 'fs_main',
+        targets: [{
+          format: this.format,
+          blend: {
+            color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+          },
+        }],
+      },
+      primitive: { topology: 'line-list', cullMode: 'none' },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'less-equal' },
     });
 
     this.pipePart = dev.createRenderPipeline({
@@ -732,14 +870,17 @@ export class TornadoWebGPURenderer {
 
   render(frame) {
     if (!this.device || !this.ctx || !this.bgVol) return;
-    const { viewProj, invViewProj, eyePos, time, lightning, bodies, particles, vortex, scour } = frame;
+    const {
+      viewProj, invViewProj, eyePos, time, lightning, bodies, particles, vortex, scour,
+      debugMode = false, xrayWireframe = false, hoveredIdx = -1, povIdx = -1, skipBodyIdx = -1,
+    } = frame;
 
     const g = this.globals;
     g.set(viewProj, 0);
     g.set(invViewProj, 16);
     g[32] = eyePos[0]; g[33] = eyePos[1]; g[34] = eyePos[2]; g[35] = time;
     g[36] = 0.58; g[37] = 0.42; g[38] = -0.68; g[39] = lightning;
-    g[40] = this.width; g[41] = this.height; g[42] = 0; g[43] = vortex[23] || 0;
+    g[40] = this.width; g[41] = this.height; g[42] = debugMode ? 1 : 0; g[43] = vortex[23] || 0;
     for (let k = 0; k < 20; k++) g[44 + k] = vortex[k];
     for (let s = 0; s < SCOUR_MAX; s++) {
       g[64 + s * 4] = scour[s * 3];
@@ -754,8 +895,11 @@ export class TornadoWebGPURenderer {
     for (let i = 0; i < nBodies; i++) {
       const sOff = i * BODY_PACK_STRIDE;
       const dOff = (i * this.instStride) / 4;
+      const mk = bodies[sOff + 7];
+      const posY = bodies[sOff + 1];
+      const intact = bodies[sOff + 14];
       st[dOff + 0] = bodies[sOff + 0];
-      st[dOff + 1] = bodies[sOff + 1];
+      st[dOff + 1] = posY;
       st[dOff + 2] = bodies[sOff + 2];
       st[dOff + 3] = bodies[sOff + 3];
       st[dOff + 4] = bodies[sOff + 4];
@@ -767,9 +911,22 @@ export class TornadoWebGPURenderer {
       st[dOff + 10] = bodies[sOff + 11];
       st[dOff + 11] = bodies[sOff + 12];
       st[dOff + 12] = bodies[sOff + 13];
-      st[dOff + 13] = bodies[sOff + 14];
+      st[dOff + 13] = intact;
       st[dOff + 14] = bodies[sOff + 15];
-      st[dOff + 15] = bodies[sOff + 7];
+      st[dOff + 15] = mk;
+      if (i === povIdx) {
+        st[dOff + 16] = 1.0; st[dOff + 17] = 0.86; st[dOff + 18] = 0.24; st[dOff + 19] = 1.0;
+      } else if (i === hoveredIdx) {
+        st[dOff + 16] = 0.30; st[dOff + 17] = 0.96; st[dOff + 18] = 1.0; st[dOff + 19] = 1.0;
+      } else if (mk >= 9.5 && mk <= 12.5) {
+        st[dOff + 16] = 1.0; st[dOff + 17] = 0.34; st[dOff + 18] = 0.72; st[dOff + 19] = 0.95;
+      } else if (posY > 4.2 && intact < 0.5) {
+        st[dOff + 16] = 1.0; st[dOff + 17] = 0.56; st[dOff + 18] = 0.18; st[dOff + 19] = 0.95;
+      } else if (intact > 0.5) {
+        st[dOff + 16] = 0.24; st[dOff + 17] = 0.92; st[dOff + 18] = 0.76; st[dOff + 19] = 0.65;
+      } else {
+        st[dOff + 16] = 0.96; st[dOff + 17] = 0.74; st[dOff + 18] = 0.28; st[dOff + 19] = 0.82;
+      }
     }
     if (nBodies > 0) {
       this.device.queue.writeBuffer(this.instBuf, 0, st.buffer, 0, nBodies * this.instStride);
@@ -783,7 +940,7 @@ export class TornadoWebGPURenderer {
     const p1 = enc.beginRenderPass({
       colorAttachments: [{
         view: outView,
-        clearValue: { r: 0.14, g: 0.16, b: 0.17, a: 1.0 },
+        clearValue: { r: 0.10, g: 0.12, b: 0.14, a: 1.0 },
         loadOp: 'clear',
         storeOp: 'store',
       }],
@@ -800,14 +957,17 @@ export class TornadoWebGPURenderer {
     p1.setIndexBuffer(this.terrIb, 'uint32');
     p1.drawIndexed(6);
 
-    p1.setPipeline(this.pipeProp);
-    p1.setVertexBuffer(0, this.propVb);
-    p1.setIndexBuffer(this.propIb, 'uint32');
-    for (let i = 0; i < nBodies; i++) {
-      const mk = Math.round(bodies[i * BODY_PACK_STRIDE + 7]);
-      const rng = this.atlas.ranges[mk] || this.atlas.ranges[0];
-      p1.setBindGroup(0, this.bgProp, [i * this.instStride]);
-      p1.drawIndexed(rng.idxCount, 1, rng.firstIdx, 0, 0);
+    if (!(debugMode && xrayWireframe)) {
+      p1.setPipeline(this.pipeProp);
+      p1.setVertexBuffer(0, this.propVb);
+      p1.setIndexBuffer(this.propIb, 'uint32');
+      for (let i = 0; i < nBodies; i++) {
+        if (i === skipBodyIdx) continue;
+        const mk = Math.round(bodies[i * BODY_PACK_STRIDE + 7]);
+        const rng = this.atlas.ranges[mk] || this.atlas.ranges[0];
+        p1.setBindGroup(0, this.bgProp, [i * this.instStride]);
+        p1.drawIndexed(rng.idxCount, 1, rng.firstIdx, 0, 0);
+      }
     }
 
     p1.setPipeline(this.pipePart);
@@ -829,6 +989,34 @@ export class TornadoWebGPURenderer {
     p2.setBindGroup(0, this.bgVol);
     p2.draw(3);
     p2.end();
+
+    // Debug 3D wireframe overlay (rendered cleanly after volumetrics so hovered/airborne outlines stay razor-sharp!)
+    if (debugMode) {
+      const p3 = enc.beginRenderPass({
+        colorAttachments: [{
+          view: outView,
+          loadOp: 'load',
+          storeOp: 'store',
+        }],
+        depthStencilAttachment: {
+          view: this.depthTex.createView(),
+          depthLoadOp: 'load',
+          depthStoreOp: 'store',
+        },
+      });
+      p3.setPipeline(this.pipeWire);
+      p3.setVertexBuffer(0, this.propVb);
+      p3.setIndexBuffer(this.wireIb, 'uint32');
+      for (let i = 0; i < nBodies; i++) {
+        if (i === skipBodyIdx) continue;
+        const mk = Math.round(bodies[i * BODY_PACK_STRIDE + 7]);
+        const wr = this.atlas.wireRanges[mk] || this.atlas.wireRanges[0];
+        if (!wr || !wr.idxCount) continue;
+        p3.setBindGroup(0, this.bgProp, [i * this.instStride]);
+        p3.drawIndexed(wr.idxCount, 1, wr.firstIdx, 0, 0);
+      }
+      p3.end();
+    }
 
     this.device.queue.submit([enc.finish()]);
   }

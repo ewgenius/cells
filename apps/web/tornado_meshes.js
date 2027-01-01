@@ -80,8 +80,8 @@ class AtlasBuilder {
     }
     for (let s = 0; s < segs; s++) {
       const k = b + s * 2;
-      this.tri(k, k + 2, k + 1);
-      this.tri(k + 1, k + 2, k + 3);
+      this.tri(k, k + 1, k + 2);
+      this.tri(k + 1, k + 3, k + 2);
     }
     if (cap) {
       const cb0 = this.vert(cx, cy - hy, cz, 0, -1, 0, cr, cg, cb);
@@ -119,17 +119,71 @@ class AtlasBuilder {
     for (let iv = 0; iv < segV; iv++) {
       for (let iu = 0; iu < segU; iu++) {
         const a = b + iv * row + iu;
-        this.tri(a, a + row, a + 1);
-        this.tri(a + 1, a + row, a + row + 1);
+        this.tri(a, a + 1, a + row);
+        this.tri(a + 1, a + row + 1, a + row);
       }
     }
   }
 
   build() {
+    // Extract clean architectural wireframe edges (drop coplanar quad diagonals)
+    const v = this.v;
+    const idx = this.i;
+    const wire = [];
+    const wireRanges = [];
+
+    const posKey = (vi) => {
+      const o = vi * MESH_STRIDE;
+      return `${Math.round(v[o] * 500)},${Math.round(v[o + 1] * 500)},${Math.round(v[o + 2] * 500)}`;
+    };
+    const triNorm = (a, b, c) => {
+      const oa = a * MESH_STRIDE, ob = b * MESH_STRIDE, oc = c * MESH_STRIDE;
+      const ux = v[ob] - v[oa], uy = v[ob + 1] - v[oa + 1], uz = v[ob + 2] - v[oa + 2];
+      const wx = v[oc] - v[oa], wy = v[oc + 1] - v[oa + 1], wz = v[oc + 2] - v[oa + 2];
+      const nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+      const l = Math.hypot(nx, ny, nz) || 1;
+      return [nx / l, ny / l, nz / l];
+    };
+
+    for (let kind = 0; kind < this.ranges.length; kind++) {
+      const rng = this.ranges[kind];
+      if (!rng) {
+        wireRanges[kind] = { firstIdx: 0, idxCount: 0 };
+        continue;
+      }
+      const wStart = wire.length;
+      const edgeMap = new Map();
+      const end = rng.firstIdx + rng.idxCount;
+      for (let t = rng.firstIdx; t < end; t += 3) {
+        const a = idx[t], b = idx[t + 1], c = idx[t + 2];
+        const n = triNorm(a, b, c);
+        const triEdges = [[a, b], [b, c], [c, a]];
+        for (const [p, q] of triEdges) {
+          const kp = posKey(p), kq = posKey(q);
+          if (kp === kq) continue;
+          const key = kp < kq ? `${kp}|${kq}` : `${kq}|${kp}`;
+          const prev = edgeMap.get(key);
+          if (!prev) {
+            edgeMap.set(key, { p, q, n, count: 1, keep: true });
+          } else {
+            prev.count++;
+            const dot = prev.n[0] * n[0] + prev.n[1] * n[1] + prev.n[2] * n[2];
+            if (prev.count === 2 && dot > 0.96) prev.keep = false;
+          }
+        }
+      }
+      for (const e of edgeMap.values()) {
+        if (e.keep) wire.push(e.p, e.q);
+      }
+      wireRanges[kind] = { firstIdx: wStart, idxCount: wire.length - wStart };
+    }
+
     return {
-      verts: new Float32Array(this.v),
-      indices: new Uint32Array(this.i),
+      verts: new Float32Array(v),
+      indices: new Uint32Array(idx),
       ranges: this.ranges,
+      wireIndices: new Uint32Array(wire),
+      wireRanges,
     };
   }
 }
@@ -143,10 +197,11 @@ export function buildMeshAtlas() {
   ab.box(0, 0, 0, 0.5, 0.5, 0.5);
   ab.endMesh();
 
-  // 1: Roof panel (with ridge edge bevel)
+  // 1: Roof panel (with ridge cap & trim eaves)
   ab.startMesh(MK_ROOF_PANEL);
   ab.box(0, 0, 0, 0.5, 0.5, 0.5);
-  ab.box(0, 0.58, 0, 0.49, 0.12, 0.49, 0.85, 0.85, 0.85);
+  ab.box(0, 0.56, 0, 0.495, 0.14, 0.495, 0.84, 0.84, 0.86);
+  ab.box(0, 0.68, 0, 0.505, 0.06, 0.08, 0.68, 0.68, 0.72);
   ab.endMesh();
 
   // 2: Tree trunk
@@ -182,14 +237,20 @@ export function buildMeshAtlas() {
   ab.sphere(0, 0, 0, 0.50, 0.48, 0.48, 12, 8);
   ab.endMesh();
 
-  // 7: Farm pickup truck (chassis + cab + dark windows + 4 wheels)
+  // 7: Farm pickup truck (chassis + recessed bed + cab + glass + lights + bumper + wheels)
   ab.startMesh(MK_VEHICLE);
   ab.box(0, -0.08, 0.0, 0.48, 0.24, 0.50);
-  ab.box(0, 0.22, 0.06, 0.43, 0.20, 0.22);
-  ab.box(0, 0.22, 0.06, 0.44, 0.13, 0.18, -0.16, 0.22, 0.28); // windshield/side glass
+  ab.box(0, 0.06, -0.27, 0.40, 0.10, 0.21, -0.18, 0.19, 0.20); // bed liner
+  ab.box(0, 0.22, 0.07, 0.43, 0.20, 0.21);
+  ab.box(0, 0.22, 0.07, 0.44, 0.13, 0.17, -0.14, 0.22, 0.30); // windshield/side glass
+  ab.box(0, -0.22, 0.52, 0.49, 0.06, 0.04, -0.78, 0.80, 0.82); // chrome front bumper
+  ab.box(-0.34, -0.08, 0.51, 0.10, 0.07, 0.03, -0.98, 0.94, 0.70); // headlight L
+  ab.box(0.34, -0.08, 0.51, 0.10, 0.07, 0.03, -0.98, 0.94, 0.70);  // headlight R
+  ab.box(-0.36, -0.04, -0.51, 0.08, 0.08, 0.03, -0.88, 0.14, 0.12); // taillight L
+  ab.box(0.36, -0.04, -0.51, 0.08, 0.08, 0.03, -0.88, 0.14, 0.12);  // taillight R
   for (const sx of [-0.46, 0.46]) {
     for (const sz of [-0.30, 0.30]) {
-      ab.box(sx, -0.34, sz, 0.10, 0.16, 0.10, -0.10, 0.10, 0.11);
+      ab.box(sx, -0.34, sz, 0.10, 0.16, 0.10, -0.09, 0.09, 0.10);
     }
   }
   ab.endMesh();
@@ -215,6 +276,10 @@ export function buildMeshAtlas() {
   ab.endMesh();
   ab.startMesh(MK_RAGDOLL_HEAD);
   ab.sphere(0, 0, 0, 0.50, 0.54, 0.50, 12, 10);
+  ab.sphere(0, 0.24, -0.04, 0.52, 0.30, 0.52, 10, 6, -0.26, 0.19, 0.13); // hair/hat cap
+  ab.box(0, 0.14, 0.38, 0.42, 0.05, 0.20, -0.22, 0.16, 0.11); // cap brim facing +Z
+  ab.box(-0.15, 0.02, 0.45, 0.07, 0.06, 0.05, -0.12, 0.12, 0.14); // left eye
+  ab.box(0.15, 0.02, 0.45, 0.07, 0.06, 0.05, -0.12, 0.12, 0.14);  // right eye
   ab.endMesh();
   ab.startMesh(MK_RAGDOLL_LIMB);
   ab.cyl(0, 0, 0, 0.44, 0.40, 0.96, 8);
@@ -252,13 +317,17 @@ export function buildMeshAtlas() {
   ab.box(0, -0.26, -0.36, 0.12, 0.22, 0.16, -0.12, 0.12, 0.14);
   ab.endMesh();
 
-  // 17: House wall with recessed dark windows & trim
+  // 17: House wall with warm glowing interior windows, muntins & crisp corner trim
   ab.startMesh(MK_WALL_WINDOW);
   ab.box(0, 0, 0, 0.5, 0.5, 0.5);
-  ab.box(-0.24, 0.06, 0, 0.10, 0.18, 0.54, -0.14, 0.19, 0.24);
-  ab.box(0.24, 0.06, 0, 0.10, 0.18, 0.54, -0.14, 0.19, 0.24);
-  ab.box(-0.24, 0.06, 0, 0.12, 0.02, 0.56, -0.92, 0.90, 0.86);
-  ab.box(0.24, 0.06, 0, 0.12, 0.02, 0.56, -0.92, 0.90, 0.86);
+  ab.box(-0.48, 0, 0, 0.03, 0.50, 0.53, -0.88, 0.87, 0.83); // corner trim L
+  ab.box(0.48, 0, 0, 0.03, 0.50, 0.53, -0.88, 0.87, 0.83);  // corner trim R
+  ab.box(-0.24, 0.07, 0, 0.10, 0.18, 0.54, -0.96, 0.74, 0.34); // glowing pane L
+  ab.box(0.24, 0.07, 0, 0.10, 0.18, 0.54, -0.96, 0.74, 0.34);  // glowing pane R
+  ab.box(-0.24, 0.07, 0, 0.12, 0.02, 0.56, -0.92, 0.90, 0.86); // muntin H L
+  ab.box(0.24, 0.07, 0, 0.12, 0.02, 0.56, -0.92, 0.90, 0.86);  // muntin H R
+  ab.box(-0.24, 0.07, 0, 0.018, 0.20, 0.56, -0.92, 0.90, 0.86); // muntin V L
+  ab.box(0.24, 0.07, 0, 0.018, 0.20, 0.56, -0.92, 0.90, 0.86);  // muntin V R
   ab.endMesh();
 
   return ab.build();

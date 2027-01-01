@@ -100,3 +100,35 @@ test "aero sheet and suction finite" {
     assert std.f32.is_finite(af.force.z)
     assert cells.physics.Vec3.len(af.force) > 100.0f32
 }
+
+test "debug plane and audio events populated on ef4" {
+    let sim = TornadoSim.new(DEFAULT_SEED, 4u32)?
+    sim.cfg.pos_x = -20.0f32
+    sim.cfg.pos_z = -10.0f32
+    let planes = TornadoPlanes.new(sim.body_ids.len())
+    let dt = 1.0f32 / 60.0f32
+    let total_events = 0u64
+    for _ in 0..240u32 {
+        sim.step(dt)?
+        total_events += sim.audio_event_count
+    }
+    sim.pack_planes(mut planes)?
+    assert total_events > 0u64
+    assert planes.body_debug.len() == sim.body_ids.len() * BODY_DEBUG_STRIDE
+
+    let nonzero_wind = false
+    let n_b = sim.body_ids.len()
+    for i in 0..n_b {
+        let o = i * BODY_DEBUG_STRIDE
+        let wx = planes.body_debug[o + 4u64]
+        let wy = planes.body_debug[o + 5u64]
+        let wz = planes.body_debug[o + 6u64]
+        assert std.f32.is_finite(wx)
+        assert std.f32.is_finite(wy)
+        assert std.f32.is_finite(wz)
+        if (std.f32.sqrt(wx * wx + wy * wy + wz * wz) > 1.0f32) {
+            nonzero_wind = true
+        }
+    }
+    assert nonzero_wind
+}
