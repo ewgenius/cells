@@ -1,0 +1,1156 @@
+namespace examples.head
+
+pub const DEFAULT_SEED: u64 = 0x4845_4144_2027u64
+
+pub const JCTRL_HEAD: u32 = 0u32
+pub const JCTRL_JAW: u32 = 1u32
+pub const JCTRL_GAZE: u32 = 2u32
+pub const JCTRL_LIDS: u32 = 3u32
+
+pub struct HeadPlanes {
+    pub skin_verts: Vec<f32>
+    pub bones: Vec<f32>
+    pub muscles: Vec<f32>
+    pub joints: Vec<f32>
+    pub anchors: Vec<f32>
+    pub telemetry: Vec<f32>
+}
+
+pub fn HeadPlanes.new(_index_count: u64) -> HeadPlanes {
+        let skin_verts = Vec.with_capacity<f32>(SKIN_VERT_COUNT * SKIN_VERT_STRIDE)
+        for _ in 0..(SKIN_VERT_COUNT * SKIN_VERT_STRIDE) {
+            skin_verts.push(0.0f32)
+        }
+        let bones = Vec.with_capacity<f32>(BONE_COUNT * BONE_STRIDE)
+        for _ in 0..(BONE_COUNT * BONE_STRIDE) {
+            bones.push(0.0f32)
+        }
+        let muscles = Vec.with_capacity<f32>(MUSCLE_COUNT * MUSCLE_STRIDE)
+        for _ in 0..(MUSCLE_COUNT * MUSCLE_STRIDE) {
+            muscles.push(0.0f32)
+        }
+        let joints = Vec.with_capacity<f32>(JOINT_COUNT * JOINT_STRIDE)
+        for _ in 0..(JOINT_COUNT * JOINT_STRIDE) {
+            joints.push(0.0f32)
+        }
+        let anchors = Vec.with_capacity<f32>(ANCHOR_COUNT * ANCHOR_STRIDE)
+        for _ in 0..(ANCHOR_COUNT * ANCHOR_STRIDE) {
+            anchors.push(0.0f32)
+        }
+        let telemetry = Vec.with_capacity<f32>(TELEMETRY_LEN)
+        for _ in 0..TELEMETRY_LEN {
+            telemetry.push(0.0f32)
+        }
+    HeadPlanes { skin_verts, bones, muscles, joints, anchors, telemetry }
+}
+
+pub struct HeadSim {
+    pub w: cells.World
+    // ECS Component IDs
+    pub c_bone_def: cells.ComponentId
+    pub c_bone_xform: cells.ComponentId
+    pub c_joint_def: cells.ComponentId
+    pub c_joint_state: cells.ComponentId
+    pub c_muscle_def: cells.ComponentId
+    pub c_muscle_state: cells.ComponentId
+    pub c_anchor_def: cells.ComponentId
+    pub c_anchor_state: cells.ComponentId
+    // ECS Relations
+    pub r_parent_bone: cells.RelationId
+    pub r_origin_bone: cells.RelationId
+    pub r_insert_bone: cells.RelationId
+    // Cached Queries
+    pub q_bones: cells.QueryHandle
+    pub q_joints: cells.QueryHandle
+    pub q_muscles: cells.QueryHandle
+    pub q_anchors: cells.QueryHandle
+    // Entity arrays (deterministic index order matching anatomy.blood)
+    pub bone_ids: Vec<cells.EntityId>
+    pub joint_ids: Vec<cells.EntityId>
+    pub muscle_ids: Vec<cells.EntityId>
+    pub anchor_ids: Vec<cells.EntityId>
+    // Preallocated simulation state mirrors synced with ECS every tick
+    pub bone_pos: Vec<f32>      // 3 * BONE_COUNT
+    pub bone_quat: Vec<f32>     // 4 * BONE_COUNT
+    pub joint_ang: Vec<f32>     // 5 * JOINT_COUNT (pitch, yaw, roll, glide_z, lat_x)
+    pub joint_vel: Vec<f32>     // 5 * JOINT_COUNT
+    pub muscle_u: Vec<f32>      // MUSCLE_COUNT (excitation target)
+    pub muscle_a: Vec<f32>      // MUSCLE_COUNT (activation ODE state)
+    pub muscle_len0: Vec<f32>   // MUSCLE_COUNT (rest fiber length)
+    pub muscle_len: Vec<f32>    // MUSCLE_COUNT (current fiber length)
+    pub muscle_force: Vec<f32>  // MUSCLE_COUNT (force in N)
+    pub muscle_strain: Vec<f32> // MUSCLE_COUNT (signed strain)
+    pub muscle_p0: Vec<f32>     // 3 * MUSCLE_COUNT
+    pub muscle_mid: Vec<f32>    // 3 * MUSCLE_COUNT
+    pub muscle_p1: Vec<f32>     // 3 * MUSCLE_COUNT
+    pub anchor_pos: Vec<f32>    // 3 * ANCHOR_COUNT (world)
+    pub anchor_rest_w: Vec<f32> // 3 * ANCHOR_COUNT (world rest w/ parent bone)
+    pub anchor_disp: Vec<f32>   // 3 * ANCHOR_COUNT (world disp = pos - rest_w)
+    pub anchor_vel: Vec<f32>    // 3 * ANCHOR_COUNT
+    pub anchor_force: Vec<f32>  // 3 * ANCHOR_COUNT
+    pub anchor_poke: Vec<f32>   // 3 * ANCHOR_COUNT (interactive mouse pull impulse)
+    // User overrides & physiological flags
+    pub preset_id: u32
+    pub au_override_l: Vec<f32>     // AU_COUNT
+    pub au_override_r: Vec<f32>     // AU_COUNT
+    pub muscle_override: Vec<f32>   // MUSCLE_COUNT (-1 = none)
+    pub head_target: Vec3
+    pub head_override: u32
+    pub jaw_target_pitch: f32
+    pub jaw_target_glide: f32
+    pub jaw_target_lat: f32
+    pub jaw_override: u32
+    pub gaze_yaw: f32
+    pub gaze_pitch: f32
+    pub gaze_vergence: f32
+    pub lid_override: f32           // -1 = auto
+    pub auto_blink: u32
+    pub auto_breathe: u32
+    pub gaze_follow: u32
+    // Timers & PRNG
+    pub sim_time: f32
+    pub tick: u32
+    pub blink_timer: f32
+    pub next_blink: f32
+    pub blink_phase: f32            // > 0 during blink pulse
+    pub rng_state: u64
+    // Hyoid floating spring state (head-space relative to cervical)
+    pub hyoid_pos: Vec3
+    pub hyoid_vel: Vec3
+    // Skin mesh
+    pub skin: SkinMesh
+    // Reusable scratch buffer for ECS component writes
+    pub scratch_f: Vec<f32>
+}
+
+@overflow(wrap)
+priv fn xorshift64(s_in: u64) -> u64 {
+    let s = if (s_in == 0u64) { 0x9E37_79B9_7F4A_7C15u64 } else { s_in }
+    let a = s ^ (s << 13u64)
+    let b = a ^ (a >> 7u64)
+    b ^ (b << 17u64)
+}
+
+priv fn next_rand_01(mut sim: HeadSim) -> f32 {
+    sim.rng_state = xorshift64(sim.rng_state)
+    ((sim.rng_state >> 40u64) & 0xFFFFFFu64).to_f32() / 16777215.0f32
+}
+
+priv fn zeros_f32(count: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(count)
+    for _ in 0..count {
+        v.push(0.0f32)
+    }
+    v
+}
+
+priv fn fill_f32(count: u64, val: f32) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(count)
+    for _ in 0..count {
+        v.push(val)
+    }
+    v
+}
+
+pub fn HeadSim.new(seed: u64) -> HeadSim fails { cells.Error } {
+        let w = cells.World.new()
+
+        // Register ECS Components
+        let c_bone_def = w.register_component(cells.ComponentSpec {
+            key: "head.bone_def",
+            storage: cells.StorageMode.Table,
+            layout: cells.ColumnKind.Floats { lanes: 8u32 }, // kind, parent, rest(3), ext(3)
+        })?
+        let c_bone_xform = w.register_component(cells.ComponentSpec {
+            key: "head.bone_xform",
+            storage: cells.StorageMode.Table,
+            layout: cells.ColumnKind.Floats { lanes: 7u32 }, // pos(3), quat(4)
+        })?
+        let c_joint_def = w.register_component(cells.ComponentSpec {
+            key: "head.joint_def",
+            storage: cells.StorageMode.Table,
+            layout: cells.ColumnKind.Floats { lanes: 12u32 }, // kind, parent, child, pivot(3), min(3), max(3)
+        })?
+        let c_joint_state = w.register_component(cells.ComponentSpec {
+            key: "head.joint_state",
+            storage: cells.StorageMode.Table,
+            layout: cells.ColumnKind.Floats { lanes: 8u32 }, // pitch, yaw, roll, glide, lat, vel_x, vel_y, vel_z
+        })?
+        let c_muscle_def = w.register_component(cells.ComponentSpec {
+            key: "head.muscle_def",
+            storage: cells.StorageMode.Table,
+            layout: cells.ColumnKind.Floats { lanes: 16u32 }, // id, group, layer, mtype, side, ob, ib, anc, o(3), ins(3), fmax, rest_len
+        })?
+        let c_muscle_state = w.register_component(cells.ComponentSpec {
+            key: "head.muscle_state",
+            storage: cells.StorageMode.Table,
+            layout: cells.ColumnKind.Floats { lanes: 8u32 }, // u, a, cur_len, strain, force_n, width, thick, au
+        })?
+        let c_anchor_def = w.register_component(cells.ComponentSpec {
+            key: "head.anchor_def",
+            storage: cells.StorageMode.Table,
+            layout: cells.ColumnKind.Floats { lanes: 8u32 }, // id, kind, parent, rest_local(3), stiffness, radius
+        })?
+        let c_anchor_state = w.register_component(cells.ComponentSpec {
+            key: "head.anchor_state",
+            storage: cells.StorageMode.Table,
+            layout: cells.ColumnKind.Floats { lanes: 9u32 }, // world(3), disp(3), force(3)
+        })?
+
+        // Register ECS Relations
+        let r_parent_bone = cells.RelationId.new(cells.REL_CHILD_OF)
+        let r_origin_bone = w.register_relation(cells.RelationSpec {
+            key: "head.origin_bone",
+            exclusive: true,
+        })?
+        let r_insert_bone = w.register_relation(cells.RelationSpec {
+            key: "head.insert_bone",
+            exclusive: true,
+        })?
+
+        // Spawn 12 Bone Entities
+        let bone_ids = Vec.with_capacity<cells.EntityId>(BONE_COUNT)
+        let bone_pos = zeros_f32(BONE_COUNT * 3u64)
+        let bone_quat = zeros_f32(BONE_COUNT * 4u64)
+        for i in 0..BONE_COUNT {
+            let bs = bone_seed(i)
+            let e = w.spawn()
+            w.set_floats(e, c_bone_def, [
+                bs.kind.to_f32(),
+                bs.parent.to_f32(),
+                bs.rest_pos.x, bs.rest_pos.y, bs.rest_pos.z,
+                bs.extents.x, bs.extents.y, bs.extents.z,
+            ])?
+            w.set_floats(e, c_bone_xform, [
+                bs.rest_pos.x, bs.rest_pos.y, bs.rest_pos.z,
+                0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            ])?
+            bone_pos[i * 3u64] = bs.rest_pos.x
+            bone_pos[i * 3u64 + 1u64] = bs.rest_pos.y
+            bone_pos[i * 3u64 + 2u64] = bs.rest_pos.z
+            bone_quat[i * 4u64 + 3u64] = 1.0f32
+            if (bs.parent >= 0i32) {
+                w.link(e, r_parent_bone, bone_ids[bs.parent.to_u64()])?
+            }
+            bone_ids.push(e)
+        }
+
+        // Spawn 11 Joint Entities
+        let joint_ids = Vec.with_capacity<cells.EntityId>(JOINT_COUNT)
+        for i in 0..JOINT_COUNT {
+            let js = joint_seed(i)
+            let e = w.spawn()
+            w.set_floats(e, c_joint_def, [
+                js.kind.to_f32(),
+                js.parent_bone.to_f32(),
+                js.child_bone.to_f32(),
+                js.local_pivot.x, js.local_pivot.y, js.local_pivot.z,
+                js.min_x, js.min_y, js.min_z,
+                js.max_x, js.max_y, js.max_z,
+            ])?
+            w.set_floats(e, c_joint_state, [
+                0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            ])?
+            w.link(e, r_origin_bone, bone_ids[js.parent_bone])?
+            w.link(e, r_insert_bone, bone_ids[js.child_bone])?
+            joint_ids.push(e)
+        }
+
+        // Spawn 26 Soft-Tissue Anchor / Ligament / Fat-Pad Entities
+        let anchor_ids = Vec.with_capacity<cells.EntityId>(ANCHOR_COUNT)
+        let anchor_pos = zeros_f32(ANCHOR_COUNT * 3u64)
+        let anchor_rest_w = zeros_f32(ANCHOR_COUNT * 3u64)
+        for i in 0..ANCHOR_COUNT {
+            let a = anchor_seed(i)
+            let bp = bone_seed(a.parent_bone).rest_pos
+            let wp = v3_add(bp, a.local_pos)
+            let e = w.spawn()
+            w.set_floats(e, c_anchor_def, [
+                i.to_f32(),
+                a.kind.to_f32(),
+                a.parent_bone.to_f32(),
+                a.local_pos.x, a.local_pos.y, a.local_pos.z,
+                a.stiffness, a.radius,
+            ])?
+            w.set_floats(e, c_anchor_state, [
+                wp.x, wp.y, wp.z, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            ])?
+            w.link(e, r_origin_bone, bone_ids[a.parent_bone])?
+            anchor_pos[i * 3u64] = wp.x
+            anchor_pos[i * 3u64 + 1u64] = wp.y
+            anchor_pos[i * 3u64 + 2u64] = wp.z
+            anchor_rest_w[i * 3u64] = wp.x
+            anchor_rest_w[i * 3u64 + 1u64] = wp.y
+            anchor_rest_w[i * 3u64 + 2u64] = wp.z
+            anchor_ids.push(e)
+        }
+
+        // Spawn 93 Muscle Entities
+        let muscle_ids = Vec.with_capacity<cells.EntityId>(MUSCLE_COUNT)
+        let muscle_len0 = zeros_f32(MUSCLE_COUNT)
+        let muscle_len = zeros_f32(MUSCLE_COUNT)
+        let muscle_p0 = zeros_f32(MUSCLE_COUNT * 3u64)
+        let muscle_mid = zeros_f32(MUSCLE_COUNT * 3u64)
+        let muscle_p1 = zeros_f32(MUSCLE_COUNT * 3u64)
+        for i in 0..MUSCLE_COUNT {
+            let m = muscle_seed(i)
+            let po = v3_add(bone_seed(m.origin_bone).rest_pos, m.local_origin)
+            let pi = v3_add(bone_seed(m.insert_bone).rest_pos, m.local_insert)
+            let l0 = max_f32(0.004f32, v3_len(v3_sub(pi, po)))
+            let mid = v3_scale(v3_add(po, pi), 0.5f32)
+            let e = w.spawn()
+            w.set_floats(e, c_muscle_def, [
+                i.to_f32(),
+                m.group.to_f32(),
+                m.layer.to_f32(),
+                m.mtype.to_f32(),
+                m.side.to_f32(),
+                m.origin_bone.to_f32(),
+                m.insert_bone.to_f32(),
+                m.anchor_idx.to_f32(),
+                m.local_origin.x, m.local_origin.y, m.local_origin.z,
+                m.local_insert.x, m.local_insert.y, m.local_insert.z,
+                m.peak_force_n,
+                l0,
+            ])?
+            w.set_floats(e, c_muscle_state, [
+                0.0f32, 0.0f32, l0, 0.0f32, 0.0f32, m.width, m.thickness, m.au_primary.to_f32(),
+            ])?
+            w.link(e, r_origin_bone, bone_ids[m.origin_bone])?
+            w.link(e, r_insert_bone, bone_ids[m.insert_bone])?
+            muscle_len0[i] = l0
+            muscle_len[i] = l0
+            muscle_p0[i * 3u64] = po.x; muscle_p0[i * 3u64 + 1u64] = po.y; muscle_p0[i * 3u64 + 2u64] = po.z
+            muscle_mid[i * 3u64] = mid.x; muscle_mid[i * 3u64 + 1u64] = mid.y; muscle_mid[i * 3u64 + 2u64] = mid.z
+            muscle_p1[i * 3u64] = pi.x; muscle_p1[i * 3u64 + 1u64] = pi.y; muscle_p1[i * 3u64 + 2u64] = pi.z
+            muscle_ids.push(e)
+        }
+
+        // Cached queries
+        let q_bones = w.register_query(cells.QueryFilter { with_components: [c_bone_def, c_bone_xform] })?
+        let q_joints = w.register_query(cells.QueryFilter { with_components: [c_joint_def, c_joint_state] })?
+        let q_muscles = w.register_query(cells.QueryFilter { with_components: [c_muscle_def, c_muscle_state] })?
+        let q_anchors = w.register_query(cells.QueryFilter { with_components: [c_anchor_def, c_anchor_state] })?
+
+        let skin = SkinMesh.build()
+        let joint_ang = zeros_f32(JOINT_COUNT * 5u64)
+        // Rest eyelid angles (upper -26 deg elevated, lower +20 deg depressed)
+        joint_ang[JOINT_LID_UP_L * 5u64] = -26.0f32 * DEG_TO_RAD
+        joint_ang[JOINT_LID_UP_R * 5u64] = -26.0f32 * DEG_TO_RAD
+        joint_ang[JOINT_LID_LO_L * 5u64] = 20.0f32 * DEG_TO_RAD
+        joint_ang[JOINT_LID_LO_R * 5u64] = 20.0f32 * DEG_TO_RAD
+
+        let sim = HeadSim {
+            w,
+            c_bone_def,
+            c_bone_xform,
+            c_joint_def,
+            c_joint_state,
+            c_muscle_def,
+            c_muscle_state,
+            c_anchor_def,
+            c_anchor_state,
+            r_parent_bone,
+            r_origin_bone,
+            r_insert_bone,
+            q_bones,
+            q_joints,
+            q_muscles,
+            q_anchors,
+            bone_ids,
+            joint_ids,
+            muscle_ids,
+            anchor_ids,
+            bone_pos,
+            bone_quat,
+            joint_ang,
+            joint_vel: zeros_f32(JOINT_COUNT * 5u64),
+            muscle_u: zeros_f32(MUSCLE_COUNT),
+            muscle_a: zeros_f32(MUSCLE_COUNT),
+            muscle_len0,
+            muscle_len,
+            muscle_force: zeros_f32(MUSCLE_COUNT),
+            muscle_strain: zeros_f32(MUSCLE_COUNT),
+            muscle_p0,
+            muscle_mid,
+            muscle_p1,
+            anchor_pos,
+            anchor_rest_w,
+            anchor_disp: zeros_f32(ANCHOR_COUNT * 3u64),
+            anchor_vel: zeros_f32(ANCHOR_COUNT * 3u64),
+            anchor_force: zeros_f32(ANCHOR_COUNT * 3u64),
+            anchor_poke: zeros_f32(ANCHOR_COUNT * 3u64),
+            preset_id: PRESET_NEUTRAL,
+            au_override_l: zeros_f32(AU_COUNT),
+            au_override_r: zeros_f32(AU_COUNT),
+            muscle_override: fill_f32(MUSCLE_COUNT, -1.0f32),
+            head_target: v3(0.0f32, 0.0f32, 0.0f32),
+            head_override: 0u32,
+            jaw_target_pitch: 0.0f32,
+            jaw_target_glide: 0.0f32,
+            jaw_target_lat: 0.0f32,
+            jaw_override: 0u32,
+            gaze_yaw: 0.0f32,
+            gaze_pitch: 0.0f32,
+            gaze_vergence: 0.0f32,
+            lid_override: -1.0f32,
+            auto_blink: 1u32,
+            auto_breathe: 1u32,
+            gaze_follow: 1u32,
+            sim_time: 0.0f32,
+            tick: 0u32,
+            blink_timer: 0.0f32,
+            next_blink: 3.4f32,
+            blink_phase: 0.0f32,
+            rng_state: seed ^ 0xA5A5_1234_5678_9ABCu64,
+            hyoid_pos: v3(0.0f32, -0.095f32, 0.030f32),
+            hyoid_vel: v3(0.0f32, 0.0f32, 0.0f32),
+            skin,
+            scratch_f: zeros_f32(16u64),
+        }
+        sim.step(1.0f32 / 60.0f32)?
+        sim
+    }
+
+pub fn HeadSim.reset(mut s: HeadSim, seed: u64) fails { cells.Error } {
+        s.preset_id = PRESET_NEUTRAL
+        s.clear_overrides()
+        s.auto_blink = 1u32
+        s.auto_breathe = 1u32
+        s.gaze_follow = 1u32
+        s.sim_time = 0.0f32
+        s.tick = 0u32
+        s.blink_timer = 0.0f32
+        s.next_blink = 3.4f32
+        s.blink_phase = 0.0f32
+        s.rng_state = seed ^ 0xA5A5_1234_5678_9ABCu64
+        s.hyoid_pos = v3(0.0f32, -0.095f32, 0.030f32)
+        s.hyoid_vel = v3(0.0f32, 0.0f32, 0.0f32)
+        for i in 0..MUSCLE_COUNT {
+            s.muscle_a[i] = 0.0f32
+            s.muscle_u[i] = 0.0f32
+        }
+        for i in 0..(JOINT_COUNT * 5u64) {
+            s.joint_ang[i] = 0.0f32
+            s.joint_vel[i] = 0.0f32
+        }
+        s.joint_ang[JOINT_LID_UP_L * 5u64] = -26.0f32 * DEG_TO_RAD
+        s.joint_ang[JOINT_LID_UP_R * 5u64] = -26.0f32 * DEG_TO_RAD
+        s.joint_ang[JOINT_LID_LO_L * 5u64] = 20.0f32 * DEG_TO_RAD
+        s.joint_ang[JOINT_LID_LO_R * 5u64] = 20.0f32 * DEG_TO_RAD
+        for i in 0..(ANCHOR_COUNT * 3u64) {
+            s.anchor_disp[i] = 0.0f32
+            s.anchor_vel[i] = 0.0f32
+            s.anchor_force[i] = 0.0f32
+            s.anchor_poke[i] = 0.0f32
+        }
+        s.step(1.0f32 / 60.0f32)?
+    }
+
+pub fn HeadSim.set_preset(mut s: HeadSim, preset_id: u32) {
+        s.preset_id = if (preset_id < PRESET_COUNT.to_u32()) { preset_id } else { PRESET_NEUTRAL }
+        // Clear per-AU & per-muscle overrides when selecting a preset so the expression reads cleanly
+        for i in 0..AU_COUNT {
+            s.au_override_l[i] = 0.0f32
+            s.au_override_r[i] = 0.0f32
+        }
+        for i in 0..MUSCLE_COUNT {
+            s.muscle_override[i] = -1.0f32
+        }
+        s.head_override = 0u32
+        s.jaw_override = 0u32
+        s.lid_override = -1.0f32
+    }
+
+pub fn HeadSim.set_au(mut s: HeadSim, au_idx: u32, value: f32, side_mask: u32) {
+        if (au_idx.to_u64() >= AU_COUNT) {
+            return
+        }
+        let c = clamp_f32(value, 0.0f32, 1.0f32)
+        if ((side_mask & 1u32) != 0u32) { s.au_override_l[au_idx.to_u64()] = c }
+        if ((side_mask & 2u32) != 0u32) { s.au_override_r[au_idx.to_u64()] = c }
+    }
+
+pub fn HeadSim.set_muscle(mut s: HeadSim, muscle_idx: u32, value: f32) {
+        if (muscle_idx.to_u64() >= MUSCLE_COUNT) {
+            return
+        }
+        s.muscle_override[muscle_idx.to_u64()] = if (value < 0.0f32) {
+            -1.0f32
+        } else {
+            clamp_f32(value, 0.0f32, 1.0f32)
+        }
+    }
+
+pub fn HeadSim.clear_overrides(mut s: HeadSim) {
+        for i in 0..AU_COUNT {
+            s.au_override_l[i] = 0.0f32
+            s.au_override_r[i] = 0.0f32
+        }
+        for i in 0..MUSCLE_COUNT {
+            s.muscle_override[i] = -1.0f32
+        }
+        s.head_override = 0u32
+        s.jaw_override = 0u32
+        s.head_target = v3(0.0f32, 0.0f32, 0.0f32)
+        s.jaw_target_pitch = 0.0f32
+        s.jaw_target_glide = 0.0f32
+        s.jaw_target_lat = 0.0f32
+        s.gaze_yaw = 0.0f32
+        s.gaze_pitch = 0.0f32
+        s.gaze_vergence = 0.0f32
+        s.lid_override = -1.0f32
+    }
+
+pub fn HeadSim.set_joint_target(mut s: HeadSim, kind: u32, x: f32, y: f32, z: f32) {
+        match kind {
+            JCTRL_HEAD => {
+                s.head_override = 1u32
+                s.head_target = v3(
+                    clamp_f32(x, -45.0f32 * DEG_TO_RAD, 40.0f32 * DEG_TO_RAD),
+                    clamp_f32(y, -70.0f32 * DEG_TO_RAD, 70.0f32 * DEG_TO_RAD),
+                    clamp_f32(z, -35.0f32 * DEG_TO_RAD, 35.0f32 * DEG_TO_RAD),
+                )
+            },
+            JCTRL_JAW => {
+                s.jaw_override = 1u32
+                s.jaw_target_pitch = clamp_f32(x, 0.0f32, 35.0f32 * DEG_TO_RAD)
+                s.jaw_target_glide = clamp_f32(y, -0.002f32, 0.012f32)
+                s.jaw_target_lat = clamp_f32(z, -0.009f32, 0.009f32)
+            },
+            JCTRL_GAZE => {
+                s.gaze_yaw = clamp_f32(y, -35.0f32 * DEG_TO_RAD, 35.0f32 * DEG_TO_RAD)
+                s.gaze_pitch = clamp_f32(x, -25.0f32 * DEG_TO_RAD, 25.0f32 * DEG_TO_RAD)
+                s.gaze_vergence = clamp_f32(z, 0.0f32, 18.0f32 * DEG_TO_RAD)
+            },
+            _ => {
+                s.lid_override = if (x < 0.0f32) { -1.0f32 } else { clamp_f32(x, 0.0f32, 1.0f32) }
+            },
+        }
+    }
+
+pub fn HeadSim.set_flags(mut s: HeadSim, auto_blink: u32, auto_breathe: u32, gaze_follow: u32) {
+        s.auto_blink = if (auto_blink != 0u32) { 1u32 } else { 0u32 }
+        s.auto_breathe = if (auto_breathe != 0u32) { 1u32 } else { 0u32 }
+        s.gaze_follow = if (gaze_follow != 0u32) { 1u32 } else { 0u32 }
+    }
+
+pub fn HeadSim.trigger_blink(mut s: HeadSim) {
+        s.blink_phase = 0.001f32
+    }
+
+pub fn HeadSim.poke(mut s: HeadSim, px: f32, py: f32, pz: f32, fx: f32, fy: f32, fz: f32) {
+        let hit = v3(px, py, pz)
+        for i in 0..ANCHOR_COUNT {
+            let k = i * 3u64
+            let ap = v3(s.anchor_pos[k], s.anchor_pos[k + 1u64], s.anchor_pos[k + 2u64])
+            let d = v3_len(v3_sub(ap, hit))
+            if (d < 0.045f32) {
+                let w = 1.0f32 - d / 0.045f32
+                s.anchor_poke[k] += fx * w
+                s.anchor_poke[k + 1u64] += fy * w
+                s.anchor_poke[k + 2u64] += fz * w
+            }
+        }
+    }
+
+pub fn HeadSim.jaw_pitch_deg(s: HeadSim) -> f32 {
+        s.joint_ang[JOINT_TMJ_L * 5u64] * RAD_TO_DEG
+    }
+
+pub fn HeadSim.total_force_n(s: HeadSim) -> f32 {
+        let sum = 0.0f32
+        for i in 0..MUSCLE_COUNT {
+            sum += s.muscle_force[i]
+        }
+        sum
+    }
+
+pub fn HeadSim.step(mut s: HeadSim, raw_dt: f32) fails { cells.Error } {
+        let dt = clamp_f32(raw_dt, 0.001f32, 0.05f32)
+        s.sim_time += dt
+        s.tick = s.tick.wrapping_add(1u32)
+
+        // 1. Evaluate expression preset excitations
+        let (p_pitch, p_yaw, p_roll, p_lat) = eval_preset(s.preset_id, s.sim_time, mut s.muscle_u)
+
+        // Layer manual FACS AU overrides on top
+        for au in 0..AU_COUNT {
+            if (s.au_override_l[au] > 0.001f32 || s.au_override_r[au] > 0.001f32) {
+                apply_au_weights(mut s.muscle_u, au, s.au_override_l[au], s.au_override_r[au])
+            }
+        }
+
+        // Autonomous AU45 blink pulse (60ms close, 140ms reopen)
+        if (s.auto_blink != 0u32 && s.preset_id != PRESET_WINK_SMIRK) {
+            s.blink_timer += dt
+            if (s.blink_phase <= 0.0f32 && s.blink_timer >= s.next_blink) {
+                s.blink_timer = 0.0f32
+                s.next_blink = 3.2f32 + next_rand_01(mut s) * 2.8f32
+                s.blink_phase = 0.001f32
+            }
+        }
+        if (s.blink_phase > 0.0f32) {
+            s.blink_phase += dt
+            let bw = if (s.blink_phase < 0.065f32) {
+                s.blink_phase / 0.065f32
+            } else if (s.blink_phase < 0.21f32) {
+                1.0f32 - (s.blink_phase - 0.065f32) / 0.145f32
+            } else {
+                s.blink_phase = 0.0f32
+                0.0f32
+            }
+            if (bw > 0.0f32) {
+                apply_au_weights(mut s.muscle_u, AU_45_BLINK, bw, bw)
+            }
+        }
+
+        // Manual eyelid closure slider override
+        if (s.lid_override >= 0.0f32) {
+            apply_au_weights(mut s.muscle_u, AU_43_EYES_CLOSED, s.lid_override, s.lid_override)
+        }
+
+        // Individual per-muscle overrides (highest priority)
+        for i in 0..MUSCLE_COUNT {
+            if (s.muscle_override[i] >= 0.0f32) {
+                s.muscle_u[i] = s.muscle_override[i]
+            }
+        }
+
+        // 2. First-order excitation-activation ODE & muscle force solve
+        for i in 0..MUSCLE_COUNT {
+            let m = muscle_seed(i)
+            let tau = max_f32(0.012f32, m.tau_act)
+            let alpha = clamp_f32(dt / tau, 0.0f32, 1.0f32)
+            let a = s.muscle_a[i] + (s.muscle_u[i] - s.muscle_a[i]) * alpha
+            s.muscle_a[i] = clamp_f32(a, 0.0f32, 1.0f32)
+
+            let l0 = max_f32(0.004f32, s.muscle_len0[i])
+            let norm_l = clamp_f32(s.muscle_len[i] / l0, 0.55f32, 1.55f32)
+            // Gaussian active length-tension curve centered at 1.0
+            let dl = (norm_l - 1.0f32) / 0.45f32
+            let fl = max_f32(0.22f32, std.f32.exp(-dl * dl))
+            let passive = if (norm_l > 1.02f32) { 0.18f32 * (norm_l - 1.02f32) * (norm_l - 1.02f32) } else { 0.0f32 }
+            let f = s.muscle_a[i] * m.peak_force_n * fl + m.peak_force_n * passive
+            s.muscle_force[i] = f
+            s.muscle_strain[i] = clamp_f32((norm_l - 1.0f32) - s.muscle_a[i] * 0.25f32, -1.0f32, 1.0f32)
+        }
+
+        // 3. Biomechanical joint solves (neck, TMJ bicondylar, oculomotor, eyelids, hyoid)
+        let breath_pitch = if (s.auto_breathe != 0u32) { 0.018f32 * std.f32.sin(s.sim_time * 1.45f32) } else { 0.0f32 }
+        let breath_yaw = if (s.auto_breathe != 0u32) { 0.014f32 * std.f32.sin(s.sim_time * 0.63f32) } else { 0.0f32 }
+
+        // Neck net posture target from SCM / Splenius / Trapezius / Longus capitis
+        let scm_l = s.muscle_a[M_SCM_L]
+        let scm_r = s.muscle_a[M_SCM_R]
+        let spl_l = s.muscle_a[M_SPLENIUS_L]
+        let spl_r = s.muscle_a[M_SPLENIUS_R]
+        let trap_l = s.muscle_a[M_TRAPEZIUS_L]
+        let trap_r = s.muscle_a[M_TRAPEZIUS_R]
+        let lc_avg = 0.5f32 * (s.muscle_a[M_LONGUS_CAP_L] + s.muscle_a[M_LONGUS_CAP_R])
+
+        let m_head_pitch = (0.5f32 * (scm_l + scm_r) * 0.35f32 + lc_avg * 0.30f32 - 0.5f32 * (spl_l + spl_r + trap_l + trap_r) * 0.28f32)
+        let m_head_yaw = ((scm_r - scm_l) * 0.55f32 + (spl_l - spl_r) * 0.48f32 + (trap_r - trap_l) * 0.25f32)
+        let m_head_roll = ((scm_r - scm_l) * 0.30f32 + (spl_r - spl_l) * 0.22f32 + (trap_r - trap_l) * 0.22f32)
+
+        let tgt_pitch = (if (s.head_override != 0u32) { s.head_target.x } else { p_pitch + m_head_pitch }) + breath_pitch
+        let tgt_yaw = (if (s.head_override != 0u32) { s.head_target.y } else { p_yaw + m_head_yaw }) + breath_yaw
+        let tgt_roll = if (s.head_override != 0u32) { s.head_target.z } else { p_roll + m_head_roll }
+
+        // Distribute head posture cleanly across C2-C7, C1-C2 (50% yaw!), and C0-C1 (nod!)
+        let j_blend = clamp_f32(dt * 8.0f32, 0.0f32, 1.0f32)
+        s.smooth_joint(JOINT_C2_C7, tgt_pitch * 0.45f32, tgt_yaw * 0.42f32, tgt_roll * 0.65f32, j_blend)
+        s.smooth_joint(JOINT_C1_C2, tgt_pitch * 0.15f32, tgt_yaw * 0.54f32, tgt_roll * 0.12f32, j_blend)
+        s.smooth_joint(JOINT_C0_C1, tgt_pitch * 0.40f32, tgt_yaw * 0.04f32, tgt_roll * 0.23f32, j_blend)
+
+        // Bicondylar TMJ solve: physical jaw opener torque vs elevator torque!
+        let f_open = 0.5f32 * (
+            s.muscle_force[M_LAT_PTERYG_INF_L] + s.muscle_force[M_LAT_PTERYG_INF_R]
+            + s.muscle_force[M_DIGASTRIC_L] + s.muscle_force[M_DIGASTRIC_R]
+            + s.muscle_force[M_MYLOHYOID_L] + s.muscle_force[M_MYLOHYOID_R]
+            + s.muscle_force[M_GENIOHYOID_L] + s.muscle_force[M_GENIOHYOID_R]
+        )
+        let f_close = 0.5f32 * (
+            s.muscle_force[M_MASSETER_SUP_L] + s.muscle_force[M_MASSETER_SUP_R]
+            + s.muscle_force[M_TEMP_ANT_L] + s.muscle_force[M_TEMP_ANT_R]
+            + s.muscle_force[M_MED_PTERYG_L] + s.muscle_force[M_MED_PTERYG_R]
+        )
+        let net_open = clamp_f32((f_open - f_close * 0.18f32) / 145.0f32, 0.0f32, 1.0f32)
+        let jaw_pitch_tgt = if (s.jaw_override != 0u32) {
+            s.jaw_target_pitch
+        } else {
+            net_open * 34.0f32 * DEG_TO_RAD
+        }
+        let jaw_glide_tgt = if (s.jaw_override != 0u32) {
+            s.jaw_target_glide
+        } else {
+            clamp_f32(net_open * 0.011f32, -0.002f32, 0.012f32)
+        }
+        let lat_muscle = clamp_f32((s.muscle_a[M_LAT_PTERYG_INF_R] - s.muscle_a[M_LAT_PTERYG_INF_L]) * 0.007f32, -0.009f32, 0.009f32)
+        let jaw_lat_tgt = if (s.jaw_override != 0u32) {
+            s.jaw_target_lat
+        } else {
+            clamp_f32(p_lat + lat_muscle, -0.009f32, 0.009f32)
+        }
+
+        let jaw_blend = clamp_f32(dt * 12.0f32, 0.0f32, 1.0f32)
+        let jp = clamp_f32(s.joint_ang[JOINT_TMJ_L * 5u64] + (jaw_pitch_tgt - s.joint_ang[JOINT_TMJ_L * 5u64]) * jaw_blend, 0.0f32, 35.0f32 * DEG_TO_RAD)
+        let jg = clamp_f32(s.joint_ang[JOINT_TMJ_L * 5u64 + 3u64] + (jaw_glide_tgt - s.joint_ang[JOINT_TMJ_L * 5u64 + 3u64]) * jaw_blend, -0.002f32, 0.012f32)
+        let jl = clamp_f32(s.joint_ang[JOINT_TMJ_L * 5u64 + 4u64] + (jaw_lat_tgt - s.joint_ang[JOINT_TMJ_L * 5u64 + 4u64]) * jaw_blend, -0.009f32, 0.009f32)
+        s.joint_ang[JOINT_TMJ_L * 5u64] = jp
+        s.joint_ang[JOINT_TMJ_R * 5u64] = jp
+        s.joint_ang[JOINT_TMJ_L * 5u64 + 3u64] = jg
+        s.joint_ang[JOINT_TMJ_R * 5u64 + 3u64] = jg
+        s.joint_ang[JOINT_TMJ_L * 5u64 + 4u64] = jl
+        s.joint_ang[JOINT_TMJ_R * 5u64 + 4u64] = jl
+
+        // Oculomotor conjugate gaze + vergence (Hering's Law)
+        let eye_pitch = clamp_f32(s.gaze_pitch + (if (s.preset_id == PRESET_SADNESS) { 10.0f32 * DEG_TO_RAD } else { 0.0f32 }), -25.0f32 * DEG_TO_RAD, 25.0f32 * DEG_TO_RAD)
+        let eye_yaw_l = clamp_f32(s.gaze_yaw - s.gaze_vergence * 0.5f32, -35.0f32 * DEG_TO_RAD, 35.0f32 * DEG_TO_RAD)
+        let eye_yaw_r = clamp_f32(s.gaze_yaw + s.gaze_vergence * 0.5f32, -35.0f32 * DEG_TO_RAD, 35.0f32 * DEG_TO_RAD)
+        s.smooth_joint(JOINT_EYE_L, eye_pitch, eye_yaw_l, 0.0f32, clamp_f32(dt * 18.0f32, 0.0f32, 1.0f32))
+        s.smooth_joint(JOINT_EYE_R, eye_pitch, eye_yaw_r, 0.0f32, clamp_f32(dt * 18.0f32, 0.0f32, 1.0f32))
+
+        // Upper & lower eyelids (coupled to eyeball pitch + reciprocal LPS vs OO palpebral)
+        let lid_follow = eye_pitch * 0.65f32
+        let ulid_l_tgt = clamp_f32((-44.0f32 * DEG_TO_RAD) * s.muscle_a[M_LPS_L] + (14.0f32 * DEG_TO_RAD) * s.muscle_a[M_OO_PALP_L] + lid_follow * (1.0f32 - s.muscle_a[M_OO_PALP_L]), -44.0f32 * DEG_TO_RAD, 12.0f32 * DEG_TO_RAD)
+        let ulid_r_tgt = clamp_f32((-44.0f32 * DEG_TO_RAD) * s.muscle_a[M_LPS_R] + (14.0f32 * DEG_TO_RAD) * s.muscle_a[M_OO_PALP_R] + lid_follow * (1.0f32 - s.muscle_a[M_OO_PALP_R]), -44.0f32 * DEG_TO_RAD, 12.0f32 * DEG_TO_RAD)
+        let llid_l_tgt = clamp_f32(20.0f32 * DEG_TO_RAD - (11.0f32 * DEG_TO_RAD) * max_f32(s.muscle_a[M_OO_ORB_L], s.muscle_a[M_OO_PALP_L]) + lid_follow * 0.25f32, 8.0f32 * DEG_TO_RAD, 26.0f32 * DEG_TO_RAD)
+        let llid_r_tgt = clamp_f32(20.0f32 * DEG_TO_RAD - (11.0f32 * DEG_TO_RAD) * max_f32(s.muscle_a[M_OO_ORB_R], s.muscle_a[M_OO_PALP_R]) + lid_follow * 0.25f32, 8.0f32 * DEG_TO_RAD, 26.0f32 * DEG_TO_RAD)
+        let lid_b = clamp_f32(dt * 22.0f32, 0.0f32, 1.0f32)
+        s.smooth_joint(JOINT_LID_UP_L, ulid_l_tgt, 0.0f32, 0.0f32, lid_b)
+        s.smooth_joint(JOINT_LID_UP_R, ulid_r_tgt, 0.0f32, 0.0f32, lid_b)
+        s.smooth_joint(JOINT_LID_LO_L, llid_l_tgt, 0.0f32, 0.0f32, lid_b)
+        s.smooth_joint(JOINT_LID_LO_R, llid_r_tgt, 0.0f32, 0.0f32, lid_b)
+
+        // 4. Forward kinematics pass for all 12 bone entities
+        s.solve_fk()
+
+        // Hyoid soft-constrained spring (suprahyoid pull vs infrahyoid brace)
+        let supra = 0.5f32 * (s.muscle_a[M_DIGASTRIC_L] + s.muscle_a[M_DIGASTRIC_R] + s.muscle_a[M_GENIOHYOID_L] + s.muscle_a[M_GENIOHYOID_R])
+        let infra = 0.5f32 * (s.muscle_a[M_INFRAHYOID_L] + s.muscle_a[M_INFRAHYOID_R])
+        let hy_tgt = v3(0.0f32, -0.095f32 + (supra * 0.010f32 - infra * 0.008f32) - jp * 0.006f32, 0.030f32 + supra * 0.005f32)
+        let hy_acc = v3_sub(v3_scale(v3_sub(hy_tgt, s.hyoid_pos), 140.0f32), v3_scale(s.hyoid_vel, 18.0f32))
+        s.hyoid_vel = v3_add(s.hyoid_vel, v3_scale(hy_acc, dt))
+        s.hyoid_pos = v3_add(s.hyoid_pos, v3_scale(s.hyoid_vel, dt))
+        let cran_p = s.get_bone_pos(BONE_CRANIUM)
+        let cran_q = s.get_bone_quat(BONE_CRANIUM)
+        let hy_w = transform_point(cran_p, cran_q, s.hyoid_pos)
+        s.set_bone_xform(BONE_HYOID, hy_w, cran_q)
+
+        // 5. Fibromuscular anchor equilibrium solve (Modiolus, lips, brows, alae, chin)
+        s.solve_anchors(dt)
+
+        // 6. Update world muscle endpoints & fiber lengths
+        s.update_muscle_geometry()
+
+        // 7. Sync updated ECS component state into cells.World
+        s.sync_world()?
+        let _ = s.w.advance_tick()
+    }
+
+priv fn HeadSim.smooth_joint(mut s: HeadSim, j: u64, tx: f32, ty: f32, tz: f32, blend: f32) {
+        let js = joint_seed(j)
+        let o = j * 5u64
+        let nx = clamp_f32(s.joint_ang[o] + (tx - s.joint_ang[o]) * blend, js.min_x, js.max_x)
+        let ny = clamp_f32(s.joint_ang[o + 1u64] + (ty - s.joint_ang[o + 1u64]) * blend, js.min_y, js.max_y)
+        let nz = clamp_f32(s.joint_ang[o + 2u64] + (tz - s.joint_ang[o + 2u64]) * blend, js.min_z, js.max_z)
+        s.joint_ang[o] = nx
+        s.joint_ang[o + 1u64] = ny
+        s.joint_ang[o + 2u64] = nz
+    }
+
+priv fn HeadSim.get_bone_pos(s: HeadSim, b: u64) -> Vec3 {
+        let o = b * 3u64
+        v3(s.bone_pos[o], s.bone_pos[o + 1u64], s.bone_pos[o + 2u64])
+    }
+
+priv fn HeadSim.get_bone_quat(s: HeadSim, b: u64) -> Quat {
+        let o = b * 4u64
+        Quat { x: s.bone_quat[o], y: s.bone_quat[o + 1u64], z: s.bone_quat[o + 2u64], w: s.bone_quat[o + 3u64] }
+    }
+
+priv fn HeadSim.set_bone_xform(mut s: HeadSim, b: u64, p: Vec3, q: Quat) {
+        let o = b * 3u64
+        s.bone_pos[o] = p.x
+        s.bone_pos[o + 1u64] = p.y
+        s.bone_pos[o + 2u64] = p.z
+        let qo = b * 4u64
+        s.bone_quat[qo] = q.x
+        s.bone_quat[qo + 1u64] = q.y
+        s.bone_quat[qo + 2u64] = q.z
+        s.bone_quat[qo + 3u64] = q.w
+    }
+
+priv fn HeadSim.solve_fk(mut s: HeadSim) {
+        // CervicalBase (fixed root)
+        let c7_pos = bone_seed(BONE_CERVICAL).rest_pos
+        let c7_q = quat_id()
+        s.set_bone_xform(BONE_CERVICAL, c7_pos, c7_q)
+
+        // C2-C7 -> Axis
+        let j0_piv = joint_seed(JOINT_C2_C7).local_pivot
+        let q0 = quat_from_euler(s.joint_ang[0], s.joint_ang[1], s.joint_ang[2])
+        let axis_q = quat_norm(quat_mul(c7_q, q0))
+        let axis_off = v3_sub(bone_seed(BONE_AXIS).rest_pos, j0_piv)
+        let axis_p = transform_point(v3_add(c7_pos, v3_sub(j0_piv, c7_pos)), axis_q, axis_off)
+        s.set_bone_xform(BONE_AXIS, axis_p, axis_q)
+
+        // C1-C2 -> Atlas
+        let j1_piv = joint_seed(JOINT_C1_C2).local_pivot
+        let q1 = quat_from_euler(s.joint_ang[5], s.joint_ang[6], s.joint_ang[7])
+        let atlas_q = quat_norm(quat_mul(axis_q, q1))
+        let j1_w = transform_point(axis_p, axis_q, v3_sub(j1_piv, bone_seed(BONE_AXIS).rest_pos))
+        let atlas_p = transform_point(j1_w, atlas_q, v3_sub(bone_seed(BONE_ATLAS).rest_pos, j1_piv))
+        s.set_bone_xform(BONE_ATLAS, atlas_p, atlas_q)
+
+        // C0-C1 -> Cranium
+        let j2_piv = joint_seed(JOINT_C0_C1).local_pivot
+        let q2 = quat_from_euler(s.joint_ang[10], s.joint_ang[11], s.joint_ang[12])
+        let cran_q = quat_norm(quat_mul(atlas_q, q2))
+        let j2_w = transform_point(atlas_p, atlas_q, v3_sub(j2_piv, bone_seed(BONE_ATLAS).rest_pos))
+        let cran_p = transform_point(j2_w, cran_q, v3_sub(bone_seed(BONE_CRANIUM).rest_pos, j2_piv))
+        s.set_bone_xform(BONE_CRANIUM, cran_p, cran_q)
+
+        // TMJ -> Mandible (hinge pitch + articular eminence glide + lateral excursion)
+        let jp = s.joint_ang[JOINT_TMJ_L * 5u64]
+        let jg = s.joint_ang[JOINT_TMJ_L * 5u64 + 3u64]
+        let jl = s.joint_ang[JOINT_TMJ_L * 5u64 + 4u64]
+        let ey = tmj_eminence_drop(jg)
+        let q_jaw = quat_from_euler(jp, jl * 2.5f32, 0.0f32)
+        let mand_q = quat_norm(quat_mul(cran_q, q_jaw))
+        let mand_local = v3(jl, -0.016f32 + ey, jg)
+        let mand_p = transform_point(cran_p, cran_q, mand_local)
+        s.set_bone_xform(BONE_MANDIBLE, mand_p, mand_q)
+
+        // Eyeballs L & R
+        s.solve_child_bone(BONE_CRANIUM, BONE_EYE_L, JOINT_EYE_L)
+        s.solve_child_bone(BONE_CRANIUM, BONE_EYE_R, JOINT_EYE_R)
+
+        // Eyelids L & R (upper & lower)
+        s.solve_child_bone(BONE_CRANIUM, BONE_LID_UP_L, JOINT_LID_UP_L)
+        s.solve_child_bone(BONE_CRANIUM, BONE_LID_UP_R, JOINT_LID_UP_R)
+        s.solve_child_bone(BONE_CRANIUM, BONE_LID_LO_L, JOINT_LID_LO_L)
+        s.solve_child_bone(BONE_CRANIUM, BONE_LID_LO_R, JOINT_LID_LO_R)
+    }
+
+priv fn HeadSim.solve_child_bone(mut s: HeadSim, parent: u64, child: u64, j: u64) {
+        let pp = s.get_bone_pos(parent)
+        let pq = s.get_bone_quat(parent)
+        let o = j * 5u64
+        let ql = quat_from_euler(s.joint_ang[o], s.joint_ang[o + 1u64], s.joint_ang[o + 2u64])
+        let cq = quat_norm(quat_mul(pq, ql))
+        let cp = transform_point(pp, pq, bone_seed(child).rest_pos)
+        s.set_bone_xform(child, cp, cq)
+    }
+
+priv fn HeadSim.solve_anchors(mut s: HeadSim, dt: f32) {
+        // Compute world rest positions for each anchor based on parent bone
+        for i in 0..ANCHOR_COUNT {
+            let a = anchor_seed(i)
+            let bp = s.get_bone_pos(a.parent_bone)
+            let bq = s.get_bone_quat(a.parent_bone)
+            let rw = transform_point(bp, bq, a.local_pos)
+            let k = i * 3u64
+            s.anchor_rest_w[k] = rw.x
+            s.anchor_rest_w[k + 1u64] = rw.y
+            s.anchor_rest_w[k + 2u64] = rw.z
+            s.anchor_force[k] = 0.0f32
+            s.anchor_force[k + 1u64] = 0.0f32
+            s.anchor_force[k + 2u64] = 0.0f32
+        }
+
+        // Accumulate physical muscle pull vectors onto their soft-tissue anchors
+        for i in 0..MUSCLE_COUNT {
+            let m = muscle_seed(i)
+            if (m.anchor_idx == ANC_NONE || m.anchor_idx >= ANCHOR_COUNT) {
+                continue
+            }
+            let obp = s.get_bone_pos(m.origin_bone)
+            let obq = s.get_bone_quat(m.origin_bone)
+            let po = transform_point(obp, obq, m.local_origin)
+            let ai = m.anchor_idx * 3u64
+            let pa = v3(s.anchor_rest_w[ai], s.anchor_rest_w[ai + 1u64], s.anchor_rest_w[ai + 2u64])
+            let dir = v3_norm(v3_sub(po, pa))
+            // Scale mimetic pull gently into spring displacement (stiffness ~150 N/m)
+            let f_scale = if (m.mtype == MTYPE_SPHINCTER) { 0.35f32 } else { 0.42f32 }
+            let f_vec = v3_scale(dir, s.muscle_force[i] * f_scale)
+            s.anchor_force[ai] += f_vec.x
+            s.anchor_force[ai + 1u64] += f_vec.y
+            s.anchor_force[ai + 2u64] += f_vec.z
+        }
+
+        // Add subtle coordinated brow lift, cheek raise & lip pucker displacement cues
+        let cran_q = s.get_bone_quat(BONE_CRANIUM)
+        // Marginal lip funnel pushes lips anteriorly (+Z)
+        let oor_m = 0.5f32 * (s.muscle_a[M_OOR_MARG_U_L] + s.muscle_a[M_OOR_MARG_U_R])
+        let pucker_w = quat_rotate(cran_q, v3(0.0f32, 0.0f32, oor_m * 0.95f32))
+        s.add_anchor_f(ANC_ULIP_MID, pucker_w)
+        s.add_anchor_f(ANC_LLIP_MID, pucker_w)
+        // Upper lip elevation (LLS + ZMi + LLSAN)
+        let ul_l = max_f32(s.muscle_a[M_LLS_L], s.muscle_a[M_LLSAN_L])
+        let ul_r = max_f32(s.muscle_a[M_LLS_R], s.muscle_a[M_LLSAN_R])
+        s.add_anchor_f(ANC_ULIP_L, quat_rotate(cran_q, v3(0.0f32, ul_l * 1.1f32, 0.0f32)))
+        s.add_anchor_f(ANC_ULIP_R, quat_rotate(cran_q, v3(0.0f32, ul_r * 1.1f32, 0.0f32)))
+        s.add_anchor_f(ANC_ULIP_MID, quat_rotate(cran_q, v3(0.0f32, 0.5f32 * (ul_l + ul_r) * 0.75f32, 0.0f32)))
+        // Lower lip depression (DLI)
+        s.add_anchor_f(ANC_LLIP_L, quat_rotate(cran_q, v3(0.0f32, -s.muscle_a[M_DLI_L] * 1.1f32, 0.0f32)))
+        s.add_anchor_f(ANC_LLIP_R, quat_rotate(cran_q, v3(0.0f32, -s.muscle_a[M_DLI_R] * 1.1f32, 0.0f32)))
+        s.add_anchor_f(ANC_LLIP_MID, quat_rotate(cran_q, v3(0.0f32, -0.5f32 * (s.muscle_a[M_DLI_L] + s.muscle_a[M_DLI_R]) * 0.9f32, 0.0f32)))
+        // Mentalis lifts chin pad up & slightly forward
+        let ment = 0.5f32 * (s.muscle_a[M_MENTALIS_L] + s.muscle_a[M_MENTALIS_R])
+        s.add_anchor_f(ANC_CHIN, quat_rotate(cran_q, v3(0.0f32, ment * 1.15f32, ment * 0.45f32)))
+        s.add_anchor_f(ANC_LLIP_MID, quat_rotate(cran_q, v3(0.0f32, ment * 0.85f32, ment * 0.35f32)))
+
+        // Integrate damped anchor positions toward force equilibrium (4 XPBD-style sub-steps)
+        let sub_dt = dt * 0.25f32
+        for i in 0..ANCHOR_COUNT {
+            let a = anchor_seed(i)
+            let k = i * 3u64
+            if (a.kind == AKIND_LIGAMENT) {
+                s.anchor_disp[k] = 0.0f32
+                s.anchor_disp[k + 1u64] = 0.0f32
+                s.anchor_disp[k + 2u64] = 0.0f32
+                s.anchor_pos[k] = s.anchor_rest_w[k]
+                s.anchor_pos[k + 1u64] = s.anchor_rest_w[k + 1u64]
+                s.anchor_pos[k + 2u64] = s.anchor_rest_w[k + 2u64]
+                continue
+            }
+            let f_net = v3(
+                s.anchor_force[k] + s.anchor_poke[k],
+                s.anchor_force[k + 1u64] + s.anchor_poke[k + 1u64],
+                s.anchor_force[k + 2u64] + s.anchor_poke[k + 2u64],
+            )
+            // Decay mouse poke impulse
+            s.anchor_poke[k] *= 0.82f32
+            s.anchor_poke[k + 1u64] *= 0.82f32
+            s.anchor_poke[k + 2u64] *= 0.82f32
+
+            let target_disp = v3_scale(f_net, 1.0f32 / max_f32(10.0f32, a.stiffness))
+            let dl = v3_len(target_disp)
+            let max_d = if (a.kind == AKIND_MODIOLUS) { 0.015f32 } else if (a.kind == AKIND_LIP) { 0.014f32 } else { 0.011f32 }
+            let clamped_disp = if (dl > max_d) { v3_scale(target_disp, max_d / dl) } else { target_disp }
+
+            let cur_d = v3(s.anchor_disp[k], s.anchor_disp[k + 1u64], s.anchor_disp[k + 2u64])
+            let vel = v3(s.anchor_vel[k], s.anchor_vel[k + 1u64], s.anchor_vel[k + 2u64])
+            for _ in 0..4u32 {
+                let acc = v3_sub(v3_scale(v3_sub(clamped_disp, cur_d), 320.0f32), v3_scale(vel, 28.0f32))
+                vel = v3_add(vel, v3_scale(acc, sub_dt))
+                cur_d = v3_add(cur_d, v3_scale(vel, sub_dt))
+            }
+            s.anchor_disp[k] = cur_d.x
+            s.anchor_disp[k + 1u64] = cur_d.y
+            s.anchor_disp[k + 2u64] = cur_d.z
+            s.anchor_vel[k] = vel.x
+            s.anchor_vel[k + 1u64] = vel.y
+            s.anchor_vel[k + 2u64] = vel.z
+            s.anchor_pos[k] = s.anchor_rest_w[k] + cur_d.x
+            s.anchor_pos[k + 1u64] = s.anchor_rest_w[k + 1u64] + cur_d.y
+            s.anchor_pos[k + 2u64] = s.anchor_rest_w[k + 2u64] + cur_d.z
+        }
+    }
+
+priv fn HeadSim.add_anchor_f(mut s: HeadSim, idx: u64, f: Vec3) {
+        let k = idx * 3u64
+        s.anchor_force[k] += f.x
+        s.anchor_force[k + 1u64] += f.y
+        s.anchor_force[k + 2u64] += f.z
+    }
+
+priv fn HeadSim.update_muscle_geometry(mut s: HeadSim) {
+        for i in 0..MUSCLE_COUNT {
+            let m = muscle_seed(i)
+            let obp = s.get_bone_pos(m.origin_bone)
+            let obq = s.get_bone_quat(m.origin_bone)
+            let p0 = transform_point(obp, obq, m.local_origin)
+
+            let p1 = if (m.anchor_idx != ANC_NONE && m.anchor_idx < ANCHOR_COUNT) {
+                let ak = m.anchor_idx * 3u64
+                v3(s.anchor_pos[ak], s.anchor_pos[ak + 1u64], s.anchor_pos[ak + 2u64])
+            } else {
+                let ibp = s.get_bone_pos(m.insert_bone)
+                let ibq = s.get_bone_quat(m.insert_bone)
+                transform_point(ibp, ibq, m.local_insert)
+            }
+
+            let cur_len = max_f32(0.004f32, v3_len(v3_sub(p1, p0)))
+            s.muscle_len[i] = cur_len
+
+            // Midpoint bows outward slightly away from cranium center to wrap cleanly over skull/jaw
+            let mid = v3_scale(v3_add(p0, p1), 0.5f32)
+            let cran_p = s.get_bone_pos(BONE_CRANIUM)
+            let out_dir = v3_norm(v3_sub(mid, cran_p))
+            let bulge = if (m.group == MGRP_MASTICATION) {
+                0.004f32 + s.muscle_a[i] * 0.0045f32
+            } else if (m.mtype == MTYPE_SPHINCTER) {
+                0.008f32
+            } else {
+                0.003f32 + s.muscle_a[i] * 0.0018f32
+            }
+            let mid_w = v3_add(mid, v3_scale(out_dir, bulge))
+
+            let k = i * 3u64
+            s.muscle_p0[k] = p0.x; s.muscle_p0[k + 1u64] = p0.y; s.muscle_p0[k + 2u64] = p0.z
+            s.muscle_mid[k] = mid_w.x; s.muscle_mid[k + 1u64] = mid_w.y; s.muscle_mid[k + 2u64] = mid_w.z
+            s.muscle_p1[k] = p1.x; s.muscle_p1[k + 1u64] = p1.y; s.muscle_p1[k + 2u64] = p1.z
+        }
+    }
+
+priv fn HeadSim.sync_world(mut s: HeadSim) fails { cells.Error } {
+        for i in 0..BONE_COUNT {
+            let p = s.get_bone_pos(i)
+            let q = s.get_bone_quat(i)
+            s.w.set_floats(s.bone_ids[i], s.c_bone_xform, [p.x, p.y, p.z, q.x, q.y, q.z, q.w])?
+        }
+        for i in 0..JOINT_COUNT {
+            let o = i * 5u64
+            s.w.set_floats(s.joint_ids[i], s.c_joint_state, [
+                s.joint_ang[o], s.joint_ang[o + 1u64], s.joint_ang[o + 2u64],
+                s.joint_ang[o + 3u64], s.joint_ang[o + 4u64],
+                0.0f32, 0.0f32, 0.0f32,
+            ])?
+        }
+        for i in 0..MUSCLE_COUNT {
+            let m = muscle_seed(i)
+            s.w.set_floats(s.muscle_ids[i], s.c_muscle_state, [
+                s.muscle_u[i], s.muscle_a[i], s.muscle_len[i],
+                s.muscle_strain[i], s.muscle_force[i], m.width, m.thickness, m.au_primary.to_f32(),
+            ])?
+        }
+        for i in 0..ANCHOR_COUNT {
+            let k = i * 3u64
+            s.w.set_floats(s.anchor_ids[i], s.c_anchor_state, [
+                s.anchor_pos[k], s.anchor_pos[k + 1u64], s.anchor_pos[k + 2u64],
+                s.anchor_disp[k], s.anchor_disp[k + 1u64], s.anchor_disp[k + 2u64],
+                s.anchor_force[k], s.anchor_force[k + 1u64], s.anchor_force[k + 2u64],
+            ])?
+        }
+    }
+
+pub fn HeadSim.pack_planes(mut s: HeadSim, mut out: HeadPlanes) {
+        // Deform sculpted skin mesh directly into out.skin_verts (zero alloc)
+        s.skin.deform(
+            s.bone_pos,
+            s.bone_quat,
+            s.anchor_disp,
+            s.muscle_a,
+            mut out.skin_verts,
+        )
+
+        // Bones plane
+        for i in 0..BONE_COUNT {
+            let bs = bone_seed(i)
+            let p = s.get_bone_pos(i)
+            let q = s.get_bone_quat(i)
+            let o = i * BONE_STRIDE
+            out.bones[o] = p.x
+            out.bones[o + 1u64] = p.y
+            out.bones[o + 2u64] = p.z
+            out.bones[o + 3u64] = q.x
+            out.bones[o + 4u64] = q.y
+            out.bones[o + 5u64] = q.z
+            out.bones[o + 6u64] = q.w
+            out.bones[o + 7u64] = bs.extents.x
+            out.bones[o + 8u64] = bs.extents.y
+            out.bones[o + 9u64] = bs.extents.z
+            out.bones[o + 10u64] = bs.kind.to_f32()
+            out.bones[o + 11u64] = bs.parent.to_f32()
+        }
+
+        // Muscles plane
+        let total_f = 0.0f32
+        let active_n = 0u32
+        let peak_f = 0.0f32
+        for i in 0..MUSCLE_COUNT {
+            let m = muscle_seed(i)
+            let pk = i * 3u64
+            let o = i * MUSCLE_STRIDE
+            let fn_v = s.muscle_force[i]
+            let fnorm = clamp_f32(fn_v / max_f32(0.1f32, m.peak_force_n), 0.0f32, 1.2f32)
+            total_f += fn_v
+            if (s.muscle_a[i] > 0.05f32) { active_n += 1u32 }
+            if (fn_v > peak_f) { peak_f = fn_v }
+            out.muscles[o] = s.muscle_p0[pk]
+            out.muscles[o + 1u64] = s.muscle_p0[pk + 1u64]
+            out.muscles[o + 2u64] = s.muscle_p0[pk + 2u64]
+            out.muscles[o + 3u64] = s.muscle_mid[pk]
+            out.muscles[o + 4u64] = s.muscle_mid[pk + 1u64]
+            out.muscles[o + 5u64] = s.muscle_mid[pk + 2u64]
+            out.muscles[o + 6u64] = s.muscle_p1[pk]
+            out.muscles[o + 7u64] = s.muscle_p1[pk + 1u64]
+            out.muscles[o + 8u64] = s.muscle_p1[pk + 2u64]
+            out.muscles[o + 9u64] = m.width
+            out.muscles[o + 10u64] = m.thickness
+            out.muscles[o + 11u64] = s.muscle_a[i]
+            out.muscles[o + 12u64] = fn_v
+            out.muscles[o + 13u64] = fnorm
+            out.muscles[o + 14u64] = s.muscle_strain[i]
+            out.muscles[o + 15u64] = m.group.to_f32()
+            out.muscles[o + 16u64] = m.layer.to_f32()
+            out.muscles[o + 17u64] = m.mtype.to_f32()
+            out.muscles[o + 18u64] = m.side.to_f32()
+            out.muscles[o + 19u64] = (s.muscle_ids[i].raw & 0xFFFFFFFFu64).to_f32()
+        }
+
+        // Joints plane
+        for i in 0..JOINT_COUNT {
+            let js = joint_seed(i)
+            let pp = s.get_bone_pos(js.parent_bone)
+            let pq = s.get_bone_quat(js.parent_bone)
+            let piv_w = transform_point(pp, pq, v3_sub(js.local_pivot, bone_seed(js.parent_bone).rest_pos))
+            let jo = i * 5u64
+            let o = i * JOINT_STRIDE
+            out.joints[o] = piv_w.x
+            out.joints[o + 1u64] = piv_w.y
+            out.joints[o + 2u64] = piv_w.z
+            out.joints[o + 3u64] = s.joint_ang[jo]
+            out.joints[o + 4u64] = s.joint_ang[jo + 1u64]
+            out.joints[o + 5u64] = s.joint_ang[jo + 2u64]
+            out.joints[o + 6u64] = s.joint_ang[jo + 3u64]
+            out.joints[o + 7u64] = s.joint_ang[jo + 4u64]
+            out.joints[o + 8u64] = js.min_x
+            out.joints[o + 9u64] = js.max_x
+            out.joints[o + 10u64] = js.kind.to_f32()
+            out.joints[o + 11u64] = (s.joint_ids[i].raw & 0xFFFFFFFFu64).to_f32()
+        }
+
+        // Anchors plane
+        for i in 0..ANCHOR_COUNT {
+            let a = anchor_seed(i)
+            let k = i * 3u64
+            let o = i * ANCHOR_STRIDE
+            out.anchors[o] = s.anchor_pos[k]
+            out.anchors[o + 1u64] = s.anchor_pos[k + 1u64]
+            out.anchors[o + 2u64] = s.anchor_pos[k + 2u64]
+            out.anchors[o + 3u64] = s.anchor_rest_w[k]
+            out.anchors[o + 4u64] = s.anchor_rest_w[k + 1u64]
+            out.anchors[o + 5u64] = s.anchor_rest_w[k + 2u64]
+            out.anchors[o + 6u64] = s.anchor_force[k]
+            out.anchors[o + 7u64] = s.anchor_force[k + 1u64]
+            out.anchors[o + 8u64] = s.anchor_force[k + 2u64]
+            out.anchors[o + 9u64] = a.radius
+            out.anchors[o + 10u64] = a.kind.to_f32()
+            out.anchors[o + 11u64] = (s.anchor_ids[i].raw & 0xFFFFFFFFu64).to_f32()
+        }
+
+        // Telemetry
+        out.telemetry[0] = s.tick.to_f32()
+        out.telemetry[1] = s.sim_time
+        out.telemetry[2] = s.preset_id.to_f32()
+        out.telemetry[3] = s.w.live_count().to_f32()
+        out.telemetry[4] = total_f
+        out.telemetry[5] = peak_f
+        out.telemetry[6] = active_n.to_f32()
+        out.telemetry[7] = s.joint_ang[JOINT_TMJ_L * 5u64] * RAD_TO_DEG
+        out.telemetry[8] = s.joint_ang[JOINT_TMJ_L * 5u64 + 3u64] * 1000.0f32 // glide mm
+        out.telemetry[9] = s.joint_ang[JOINT_TMJ_L * 5u64 + 4u64] * 1000.0f32 // lat mm
+        out.telemetry[10] = (s.joint_ang[0] + s.joint_ang[5] + s.joint_ang[10]) * RAD_TO_DEG
+        out.telemetry[11] = (s.joint_ang[1] + s.joint_ang[6] + s.joint_ang[11]) * RAD_TO_DEG
+        out.telemetry[12] = (s.joint_ang[2] + s.joint_ang[7] + s.joint_ang[12]) * RAD_TO_DEG
+        out.telemetry[13] = v3_len(v3(s.anchor_disp[0], s.anchor_disp[1], s.anchor_disp[2])) * 1000.0f32 // Modiolus L disp mm
+        out.telemetry[14] = v3_len(v3(s.anchor_disp[3], s.anchor_disp[4], s.anchor_disp[5])) * 1000.0f32 // Modiolus R disp mm
+        out.telemetry[15] = s.auto_blink.to_f32()
+        out.telemetry[16] = s.auto_breathe.to_f32()
+        out.telemetry[17] = s.gaze_follow.to_f32()
+    out.telemetry[18] = s.skin.indices.len().to_f32() / 3.0f32
+}

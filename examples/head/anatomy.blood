@@ -1,0 +1,648 @@
+namespace examples.head
+
+pub const ABI_VERSION: u32 = 1u32
+
+// Exact ECS entity counts mirrored in apps/web/head_constants.js
+pub const BONE_COUNT: u64 = 12u64
+pub const JOINT_COUNT: u64 = 11u64
+pub const MUSCLE_COUNT: u64 = 93u64
+pub const ANCHOR_COUNT: u64 = 26u64
+pub const AU_COUNT: u64 = 21u64
+pub const PRESET_COUNT: u64 = 10u64
+
+// Flat render plane strides (f32 elements per item)
+pub const SKIN_VERT_STRIDE: u64 = 8u64   // px, py, pz, nx, ny, nz, strain, zone
+pub const BONE_STRIDE: u64 = 12u64       // px, py, pz, qx, qy, qz, qw, sx, sy, sz, kind, parent
+pub const MUSCLE_STRIDE: u64 = 20u64     // p0(3), mid(3), p1(3), width, thickness, act, force_n, force_norm, strain, group, layer, mtype, side, ent_idx
+pub const JOINT_STRIDE: u64 = 12u64      // px, py, pz, pitch, yaw, roll, glide_z, lat_x, min_x, max_x, kind, ent_idx
+pub const ANCHOR_STRIDE: u64 = 12u64     // px, py, pz, rx, ry, rz, fx, fy, fz, radius, kind, ent_idx
+pub const TELEMETRY_LEN: u64 = 24u64
+
+// Skin mesh grid dimensions
+pub const SKIN_COLS: u64 = 64u64
+pub const SKIN_ROWS: u64 = 48u64
+pub const SKIN_VERT_COUNT: u64 = SKIN_COLS * SKIN_ROWS
+
+// Math constants
+pub const PI: f32 = 3.14159265f32
+pub const TWO_PI: f32 = 6.2831853f32
+pub const DEG_TO_RAD: f32 = 0.0174532925f32
+pub const RAD_TO_DEG: f32 = 57.2957795f32
+
+// Bone indices
+pub const BONE_CERVICAL: u64 = 0u64
+pub const BONE_AXIS: u64 = 1u64
+pub const BONE_ATLAS: u64 = 2u64
+pub const BONE_CRANIUM: u64 = 3u64
+pub const BONE_MANDIBLE: u64 = 4u64
+pub const BONE_HYOID: u64 = 5u64
+pub const BONE_EYE_L: u64 = 6u64
+pub const BONE_EYE_R: u64 = 7u64
+pub const BONE_LID_UP_L: u64 = 8u64
+pub const BONE_LID_UP_R: u64 = 9u64
+pub const BONE_LID_LO_L: u64 = 10u64
+pub const BONE_LID_LO_R: u64 = 11u64
+
+// Joint indices
+pub const JOINT_C2_C7: u64 = 0u64
+pub const JOINT_C1_C2: u64 = 1u64
+pub const JOINT_C0_C1: u64 = 2u64
+pub const JOINT_TMJ_L: u64 = 3u64
+pub const JOINT_TMJ_R: u64 = 4u64
+pub const JOINT_EYE_L: u64 = 5u64
+pub const JOINT_EYE_R: u64 = 6u64
+pub const JOINT_LID_UP_L: u64 = 7u64
+pub const JOINT_LID_UP_R: u64 = 8u64
+pub const JOINT_LID_LO_L: u64 = 9u64
+pub const JOINT_LID_LO_R: u64 = 10u64
+
+// Muscle groups
+pub const MGRP_UPPER: u32 = 0u32
+pub const MGRP_NASAL: u32 = 1u32
+pub const MGRP_PERIORAL: u32 = 2u32
+pub const MGRP_AURICULAR: u32 = 3u32
+pub const MGRP_MASTICATION: u32 = 4u32
+pub const MGRP_CERVICAL: u32 = 5u32
+
+// Muscle layer
+pub const MLAYER_SUPERFICIAL: u32 = 0u32
+pub const MLAYER_DEEP: u32 = 1u32
+
+// Muscle fiber type
+pub const MTYPE_STRAP: u32 = 0u32
+pub const MTYPE_SHEET: u32 = 1u32
+pub const MTYPE_FAN: u32 = 2u32
+pub const MTYPE_SPHINCTER: u32 = 3u32
+pub const MTYPE_PENNATE: u32 = 4u32
+
+// Side
+pub const SIDE_L: u32 = 0u32
+pub const SIDE_R: u32 = 1u32
+pub const SIDE_M: u32 = 2u32
+
+// Anchor kinds
+pub const AKIND_MODIOLUS: u32 = 0u32
+pub const AKIND_LIP: u32 = 1u32
+pub const AKIND_BROW: u32 = 2u32
+pub const AKIND_NASAL: u32 = 3u32
+pub const AKIND_CHIN: u32 = 4u32
+pub const AKIND_GALEA: u32 = 5u32
+pub const AKIND_LIGAMENT: u32 = 6u32
+pub const AKIND_FATPAD: u32 = 7u32
+
+// Anchor indices
+pub const ANC_MODIOLUS_L: u64 = 0u64
+pub const ANC_MODIOLUS_R: u64 = 1u64
+pub const ANC_ULIP_MID: u64 = 2u64
+pub const ANC_ULIP_L: u64 = 3u64
+pub const ANC_ULIP_R: u64 = 4u64
+pub const ANC_LLIP_MID: u64 = 5u64
+pub const ANC_LLIP_L: u64 = 6u64
+pub const ANC_LLIP_R: u64 = 7u64
+pub const ANC_BROW_MED_L: u64 = 8u64
+pub const ANC_BROW_MED_R: u64 = 9u64
+pub const ANC_BROW_LAT_L: u64 = 10u64
+pub const ANC_BROW_LAT_R: u64 = 11u64
+pub const ANC_CHEEK_L: u64 = 12u64
+pub const ANC_CHEEK_R: u64 = 13u64
+pub const ANC_ALA_L: u64 = 14u64
+pub const ANC_ALA_R: u64 = 15u64
+pub const ANC_CHIN: u64 = 16u64
+pub const ANC_GALEA: u64 = 17u64
+pub const ANC_ZYG_LIG_L: u64 = 18u64
+pub const ANC_ZYG_LIG_R: u64 = 19u64
+pub const ANC_ORB_LIG_L: u64 = 20u64
+pub const ANC_ORB_LIG_R: u64 = 21u64
+pub const ANC_MAND_LIG_L: u64 = 22u64
+pub const ANC_MAND_LIG_R: u64 = 23u64
+pub const ANC_BUCCAL_PAD_L: u64 = 24u64
+pub const ANC_BUCCAL_PAD_R: u64 = 25u64
+pub const ANC_NONE: u64 = 255u64
+
+// Anatomical skin zones (for dynamic wrinkles & pigmentation in shaders)
+pub const ZONE_SCALP: f32 = 0.0f32
+pub const ZONE_FOREHEAD: f32 = 1.0f32
+pub const ZONE_GLABELLA: f32 = 2.0f32
+pub const ZONE_PERIORBITAL: f32 = 3.0f32
+pub const ZONE_EYELID: f32 = 4.0f32
+pub const ZONE_NOSE: f32 = 5.0f32
+pub const ZONE_CHEEK: f32 = 6.0f32
+pub const ZONE_NASOLABIAL: f32 = 7.0f32
+pub const ZONE_UPPER_LIP: f32 = 8.0f32
+pub const ZONE_VERMILION: f32 = 9.0f32
+pub const ZONE_LOWER_LIP: f32 = 10.0f32
+pub const ZONE_CHIN: f32 = 11.0f32
+pub const ZONE_JAW: f32 = 12.0f32
+pub const ZONE_NECK: f32 = 13.0f32
+
+// Muscle IDs (0..92 = 93 muscles)
+pub const M_FRONT_MED_L: u64 = 0u64
+pub const M_FRONT_MED_R: u64 = 1u64
+pub const M_FRONT_LAT_L: u64 = 2u64
+pub const M_FRONT_LAT_R: u64 = 3u64
+pub const M_OCCIP_L: u64 = 4u64
+pub const M_OCCIP_R: u64 = 5u64
+pub const M_CORRUG_L: u64 = 6u64
+pub const M_CORRUG_R: u64 = 7u64
+pub const M_DEPSUP_L: u64 = 8u64
+pub const M_DEPSUP_R: u64 = 9u64
+pub const M_PROCERUS: u64 = 10u64
+pub const M_OO_ORB_L: u64 = 11u64
+pub const M_OO_ORB_R: u64 = 12u64
+pub const M_OO_PALP_L: u64 = 13u64
+pub const M_OO_PALP_R: u64 = 14u64
+pub const M_LPS_L: u64 = 15u64
+pub const M_LPS_R: u64 = 16u64
+
+pub const M_NASALIS_TR_L: u64 = 17u64
+pub const M_NASALIS_TR_R: u64 = 18u64
+pub const M_NASALIS_ALAR_L: u64 = 19u64
+pub const M_NASALIS_ALAR_R: u64 = 20u64
+pub const M_DEP_SEPTI_L: u64 = 21u64
+pub const M_DEP_SEPTI_R: u64 = 22u64
+pub const M_LLSAN_L: u64 = 23u64
+pub const M_LLSAN_R: u64 = 24u64
+
+pub const M_OOR_MARG_U_L: u64 = 25u64
+pub const M_OOR_MARG_U_R: u64 = 26u64
+pub const M_OOR_MARG_L_L: u64 = 27u64
+pub const M_OOR_MARG_L_R: u64 = 28u64
+pub const M_OOR_PER_U_L: u64 = 29u64
+pub const M_OOR_PER_U_R: u64 = 30u64
+pub const M_OOR_PER_L_L: u64 = 31u64
+pub const M_OOR_PER_L_R: u64 = 32u64
+pub const M_ZMJ_L: u64 = 33u64
+pub const M_ZMJ_R: u64 = 34u64
+pub const M_ZMI_L: u64 = 35u64
+pub const M_ZMI_R: u64 = 36u64
+pub const M_LLS_L: u64 = 37u64
+pub const M_LLS_R: u64 = 38u64
+pub const M_LAO_L: u64 = 39u64
+pub const M_LAO_R: u64 = 40u64
+pub const M_RISORIUS_L: u64 = 41u64
+pub const M_RISORIUS_R: u64 = 42u64
+pub const M_BUCC_L: u64 = 43u64
+pub const M_BUCC_R: u64 = 44u64
+pub const M_DAO_L: u64 = 45u64
+pub const M_DAO_R: u64 = 46u64
+pub const M_DLI_L: u64 = 47u64
+pub const M_DLI_R: u64 = 48u64
+pub const M_MENTALIS_L: u64 = 49u64
+pub const M_MENTALIS_R: u64 = 50u64
+pub const M_PLATYSMA_L: u64 = 51u64
+pub const M_PLATYSMA_R: u64 = 52u64
+
+pub const M_AURIC_ANT_L: u64 = 53u64
+pub const M_AURIC_ANT_R: u64 = 54u64
+pub const M_AURIC_SUP_L: u64 = 55u64
+pub const M_AURIC_SUP_R: u64 = 56u64
+pub const M_AURIC_POST_L: u64 = 57u64
+pub const M_AURIC_POST_R: u64 = 58u64
+
+pub const M_MASSETER_SUP_L: u64 = 59u64
+pub const M_MASSETER_SUP_R: u64 = 60u64
+pub const M_MASSETER_DEEP_L: u64 = 61u64
+pub const M_MASSETER_DEEP_R: u64 = 62u64
+pub const M_TEMP_ANT_L: u64 = 63u64
+pub const M_TEMP_ANT_R: u64 = 64u64
+pub const M_TEMP_MID_L: u64 = 65u64
+pub const M_TEMP_MID_R: u64 = 66u64
+pub const M_TEMP_POST_L: u64 = 67u64
+pub const M_TEMP_POST_R: u64 = 68u64
+pub const M_MED_PTERYG_L: u64 = 69u64
+pub const M_MED_PTERYG_R: u64 = 70u64
+pub const M_LAT_PTERYG_INF_L: u64 = 71u64
+pub const M_LAT_PTERYG_INF_R: u64 = 72u64
+pub const M_LAT_PTERYG_SUP_L: u64 = 73u64
+pub const M_LAT_PTERYG_SUP_R: u64 = 74u64
+pub const M_DIGASTRIC_L: u64 = 75u64
+pub const M_DIGASTRIC_R: u64 = 76u64
+pub const M_MYLOHYOID_L: u64 = 77u64
+pub const M_MYLOHYOID_R: u64 = 78u64
+pub const M_GENIOHYOID_L: u64 = 79u64
+pub const M_GENIOHYOID_R: u64 = 80u64
+pub const M_INFRAHYOID_L: u64 = 81u64
+pub const M_INFRAHYOID_R: u64 = 82u64
+
+pub const M_SCM_L: u64 = 83u64
+pub const M_SCM_R: u64 = 84u64
+pub const M_SPLENIUS_L: u64 = 85u64
+pub const M_SPLENIUS_R: u64 = 86u64
+pub const M_TRAPEZIUS_L: u64 = 87u64
+pub const M_TRAPEZIUS_R: u64 = 88u64
+pub const M_LONGUS_CAP_L: u64 = 89u64
+pub const M_LONGUS_CAP_R: u64 = 90u64
+pub const M_SCALENES_L: u64 = 91u64
+pub const M_SCALENES_R: u64 = 92u64
+
+// ── Scalar & Vector/Quaternion Math ─────────────────────────────────────────
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if (v < lo) { lo } else if (v > hi) { hi } else { v }
+}
+
+pub fn abs_f32(v: f32) -> f32 {
+    if (v < 0.0f32) { -v } else { v }
+}
+
+pub fn max_f32(a: f32, b: f32) -> f32 {
+    if (a > b) { a } else { b }
+}
+
+pub fn min_f32(a: f32, b: f32) -> f32 {
+    if (a < b) { a } else { b }
+}
+
+pub fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    let denom = e1 - e0
+    if (abs_f32(denom) < 1e-7f32) {
+        return 0.0f32
+    }
+    let t = clamp_f32((x - e0) / denom, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn v3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn v3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn v3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn v3_scale(a: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn v3_dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn v3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn v3_len(a: Vec3) -> f32 {
+    std.f32.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+pub fn v3_norm(a: Vec3) -> Vec3 {
+    let l = v3_len(a)
+    if (l < 1e-8f32) {
+        Vec3 { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    } else {
+        let inv = 1.0f32 / l
+        Vec3 { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+    }
+}
+
+@derive(Copy)
+pub struct Quat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+pub fn quat_id() -> Quat {
+    Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+}
+
+pub fn quat_mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+pub fn quat_norm(q: Quat) -> Quat {
+    let l = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if (l < 1e-8f32) {
+        quat_id()
+    } else {
+        let inv = 1.0f32 / l
+        Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+    }
+}
+
+/// Right-handed YXZ intrinsic (yaw around Y, pitch around X, roll around Z).
+pub fn quat_from_euler(pitch_x: f32, yaw_y: f32, roll_z: f32) -> Quat {
+    let hx = pitch_x * 0.5f32
+    let hy = yaw_y * 0.5f32
+    let hz = roll_z * 0.5f32
+    let sx = std.f32.sin(hx)
+    let cx = std.f32.cos(hx)
+    let sy = std.f32.sin(hy)
+    let cy = std.f32.cos(hy)
+    let sz = std.f32.sin(hz)
+    let cz = std.f32.cos(hz)
+    let qy = Quat { x: 0.0f32, y: sy, z: 0.0f32, w: cy }
+    let qx = Quat { x: sx, y: 0.0f32, z: 0.0f32, w: cx }
+    let qz = Quat { x: 0.0f32, y: 0.0f32, z: sz, w: cz }
+    quat_norm(quat_mul(quat_mul(qy, qx), qz))
+}
+
+pub fn quat_rotate(q: Quat, v: Vec3) -> Vec3 {
+    let qv = Vec3 { x: q.x, y: q.y, z: q.z }
+    let t = v3_scale(v3_cross(qv, v), 2.0f32)
+    v3_add(v, v3_add(v3_scale(t, q.w), v3_cross(qv, t)))
+}
+
+pub fn transform_point(pos: Vec3, rot: Quat, local: Vec3) -> Vec3 {
+    v3_add(pos, quat_rotate(rot, local))
+}
+
+pub fn tmj_eminence_drop(dz: f32) -> f32 {
+    let c = clamp_f32(dz, -0.002f32, 0.012f32)
+    if (c <= 0.0f32) {
+        return 0.0f32
+    }
+    -0.35f32 * c - 0.002f32 * std.f32.sin(PI * c / 0.016f32)
+}
+
+// ── Anatomical Catalog Definitions ──────────────────────────────────────────
+
+@derive(Copy)
+pub struct BoneSeed {
+    pub kind: u32
+    pub parent: i32
+    pub rest_pos: Vec3
+    pub extents: Vec3
+}
+
+@derive(Copy)
+pub struct JointSeed {
+    pub kind: u32
+    pub parent_bone: u64
+    pub child_bone: u64
+    pub local_pivot: Vec3
+    pub min_x: f32
+    pub max_x: f32
+    pub min_y: f32
+    pub max_y: f32
+    pub min_z: f32
+    pub max_z: f32
+}
+
+@derive(Copy)
+pub struct AnchorSeed {
+    pub kind: u32
+    pub parent_bone: u64
+    pub local_pos: Vec3
+    pub stiffness: f32
+    pub radius: f32
+}
+
+pub struct MuscleSeed {
+    pub group: u32
+    pub layer: u32
+    pub mtype: u32
+    pub side: u32
+    pub origin_bone: u64
+    pub insert_bone: u64
+    pub anchor_idx: u64
+    pub local_origin: Vec3
+    pub local_insert: Vec3
+    pub peak_force_n: f32
+    pub tau_act: f32
+    pub width: f32
+    pub thickness: f32
+    pub au_primary: u32
+}
+
+pub fn bone_seed(idx: u64) -> BoneSeed {
+    match idx {
+        0u64 => BoneSeed { kind: 0u32, parent: -1i32, rest_pos: v3(0.0f32, -0.156f32, -0.023f32), extents: v3(0.022f32, 0.040f32, 0.018f32) }, // C3-C7 base
+        1u64 => BoneSeed { kind: 1u32, parent: 0i32,  rest_pos: v3(0.0f32, -0.066f32, -0.018f32), extents: v3(0.018f32, 0.014f32, 0.016f32) }, // C2 Axis
+        2u64 => BoneSeed { kind: 2u32, parent: 1i32,  rest_pos: v3(0.0f32, -0.050f32, -0.018f32), extents: v3(0.038f32, 0.008f32, 0.023f32) }, // C1 Atlas
+        3u64 => BoneSeed { kind: 3u32, parent: 2i32,  rest_pos: v3(0.0f32,  0.000f32,  0.000f32), extents: v3(0.0775f32, 0.095f32, 0.097f32) }, // Cranium C0
+        4u64 => BoneSeed { kind: 4u32, parent: 3i32,  rest_pos: v3(0.0f32, -0.016f32,  0.000f32), extents: v3(0.052f32, 0.050f32, 0.048f32) }, // Mandible (pivot at TMJ line)
+        5u64 => BoneSeed { kind: 5u32, parent: 3i32,  rest_pos: v3(0.0f32, -0.095f32,  0.030f32), extents: v3(0.022f32, 0.006f32, 0.014f32) }, // Hyoid
+        6u64 => BoneSeed { kind: 6u32, parent: 3i32,  rest_pos: v3( 0.032f32, 0.004f32, 0.068f32), extents: v3(0.012f32, 0.012f32, 0.012f32) }, // Eye L
+        7u64 => BoneSeed { kind: 6u32, parent: 3i32,  rest_pos: v3(-0.032f32, 0.004f32, 0.068f32), extents: v3(0.012f32, 0.012f32, 0.012f32) }, // Eye R
+        8u64 => BoneSeed { kind: 7u32, parent: 3i32,  rest_pos: v3( 0.032f32, 0.004f32, 0.068f32), extents: v3(0.013f32, 0.008f32, 0.013f32) }, // Upper lid L
+        9u64 => BoneSeed { kind: 7u32, parent: 3i32,  rest_pos: v3(-0.032f32, 0.004f32, 0.068f32), extents: v3(0.013f32, 0.008f32, 0.013f32) }, // Upper lid R
+        10u64 => BoneSeed { kind: 8u32, parent: 3i32, rest_pos: v3( 0.032f32, 0.004f32, 0.068f32), extents: v3(0.0128f32, 0.006f32, 0.0128f32) }, // Lower lid L
+        _ => BoneSeed { kind: 8u32, parent: 3i32,     rest_pos: v3(-0.032f32, 0.004f32, 0.068f32), extents: v3(0.0128f32, 0.006f32, 0.0128f32) }, // Lower lid R
+    }
+}
+
+pub fn joint_seed(idx: u64) -> JointSeed {
+    match idx {
+        0u64 => JointSeed { kind: 0u32, parent_bone: BONE_CERVICAL, child_bone: BONE_AXIS,     local_pivot: v3(0.0f32, -0.118f32, -0.016f32), min_x: -45.0f32 * DEG_TO_RAD, max_x: 40.0f32 * DEG_TO_RAD, min_y: -36.0f32 * DEG_TO_RAD, max_y: 36.0f32 * DEG_TO_RAD, min_z: -36.0f32 * DEG_TO_RAD, max_z: 36.0f32 * DEG_TO_RAD },
+        1u64 => JointSeed { kind: 1u32, parent_bone: BONE_AXIS,     child_bone: BONE_ATLAS,    local_pivot: v3(0.0f32, -0.046f32, -0.009f32), min_x: -8.0f32 * DEG_TO_RAD,  max_x: 8.0f32 * DEG_TO_RAD,  min_y: -42.0f32 * DEG_TO_RAD, max_y: 42.0f32 * DEG_TO_RAD, min_z: -3.0f32 * DEG_TO_RAD,  max_z: 3.0f32 * DEG_TO_RAD },
+        2u64 => JointSeed { kind: 2u32, parent_bone: BONE_ATLAS,    child_bone: BONE_CRANIUM,  local_pivot: v3(0.0f32, -0.040f32, -0.016f32), min_x: -20.0f32 * DEG_TO_RAD, max_x: 15.0f32 * DEG_TO_RAD, min_y: -2.0f32 * DEG_TO_RAD,  max_y: 2.0f32 * DEG_TO_RAD,  min_z: -6.0f32 * DEG_TO_RAD,  max_z: 6.0f32 * DEG_TO_RAD },
+        3u64 => JointSeed { kind: 3u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_MANDIBLE, local_pivot: v3( 0.052f32, -0.016f32, 0.000f32), min_x: 0.0f32, max_x: 35.0f32 * DEG_TO_RAD, min_y: -6.0f32 * DEG_TO_RAD, max_y: 6.0f32 * DEG_TO_RAD, min_z: -4.0f32 * DEG_TO_RAD, max_z: 4.0f32 * DEG_TO_RAD },
+        4u64 => JointSeed { kind: 3u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_MANDIBLE, local_pivot: v3(-0.052f32, -0.016f32, 0.000f32), min_x: 0.0f32, max_x: 35.0f32 * DEG_TO_RAD, min_y: -6.0f32 * DEG_TO_RAD, max_y: 6.0f32 * DEG_TO_RAD, min_z: -4.0f32 * DEG_TO_RAD, max_z: 4.0f32 * DEG_TO_RAD },
+        5u64 => JointSeed { kind: 4u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_EYE_L,    local_pivot: v3( 0.032f32,  0.004f32, 0.068f32), min_x: -25.0f32 * DEG_TO_RAD, max_x: 25.0f32 * DEG_TO_RAD, min_y: -35.0f32 * DEG_TO_RAD, max_y: 35.0f32 * DEG_TO_RAD, min_z: -6.0f32 * DEG_TO_RAD, max_z: 6.0f32 * DEG_TO_RAD },
+        6u64 => JointSeed { kind: 4u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_EYE_R,    local_pivot: v3(-0.032f32,  0.004f32, 0.068f32), min_x: -25.0f32 * DEG_TO_RAD, max_x: 25.0f32 * DEG_TO_RAD, min_y: -35.0f32 * DEG_TO_RAD, max_y: 35.0f32 * DEG_TO_RAD, min_z: -6.0f32 * DEG_TO_RAD, max_z: 6.0f32 * DEG_TO_RAD },
+        7u64 => JointSeed { kind: 5u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_LID_UP_L, local_pivot: v3( 0.032f32,  0.004f32, 0.068f32), min_x: -44.0f32 * DEG_TO_RAD, max_x: 12.0f32 * DEG_TO_RAD, min_y: 0.0f32, max_y: 0.0f32, min_z: 0.0f32, max_z: 0.0f32 },
+        8u64 => JointSeed { kind: 5u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_LID_UP_R, local_pivot: v3(-0.032f32,  0.004f32, 0.068f32), min_x: -44.0f32 * DEG_TO_RAD, max_x: 12.0f32 * DEG_TO_RAD, min_y: 0.0f32, max_y: 0.0f32, min_z: 0.0f32, max_z: 0.0f32 },
+        9u64 => JointSeed { kind: 6u32, parent_bone: BONE_CRANIUM,  child_bone: BONE_LID_LO_L, local_pivot: v3( 0.032f32,  0.004f32, 0.068f32), min_x: 8.0f32 * DEG_TO_RAD,   max_x: 26.0f32 * DEG_TO_RAD, min_y: 0.0f32, max_y: 0.0f32, min_z: 0.0f32, max_z: 0.0f32 },
+        _ => JointSeed { kind: 6u32, parent_bone: BONE_CRANIUM,     child_bone: BONE_LID_LO_R, local_pivot: v3(-0.032f32,  0.004f32, 0.068f32), min_x: 8.0f32 * DEG_TO_RAD,   max_x: 26.0f32 * DEG_TO_RAD, min_y: 0.0f32, max_y: 0.0f32, min_z: 0.0f32, max_z: 0.0f32 },
+    }
+}
+
+pub fn anchor_seed(idx: u64) -> AnchorSeed {
+    match idx {
+        // Modiolus L/R (fibromuscular hubs lateral to oral commissures)
+        0u64 => AnchorSeed { kind: AKIND_MODIOLUS, parent_bone: BONE_CRANIUM,  local_pos: v3( 0.034f32, -0.063f32, 0.074f32), stiffness: 150.0f32, radius: 0.0055f32 },
+        1u64 => AnchorSeed { kind: AKIND_MODIOLUS, parent_bone: BONE_CRANIUM,  local_pos: v3(-0.034f32, -0.063f32, 0.074f32), stiffness: 150.0f32, radius: 0.0055f32 },
+        // Upper lip anchors
+        2u64 => AnchorSeed { kind: AKIND_LIP,      parent_bone: BONE_CRANIUM,  local_pos: v3( 0.000f32, -0.056f32, 0.093f32), stiffness: 130.0f32, radius: 0.0040f32 },
+        3u64 => AnchorSeed { kind: AKIND_LIP,      parent_bone: BONE_CRANIUM,  local_pos: v3( 0.016f32, -0.056f32, 0.088f32), stiffness: 130.0f32, radius: 0.0038f32 },
+        4u64 => AnchorSeed { kind: AKIND_LIP,      parent_bone: BONE_CRANIUM,  local_pos: v3(-0.016f32, -0.056f32, 0.088f32), stiffness: 130.0f32, radius: 0.0038f32 },
+        // Lower lip anchors (parented to mandible!)
+        5u64 => AnchorSeed { kind: AKIND_LIP,      parent_bone: BONE_MANDIBLE, local_pos: v3( 0.000f32, -0.056f32, 0.091f32), stiffness: 130.0f32, radius: 0.0040f32 },
+        6u64 => AnchorSeed { kind: AKIND_LIP,      parent_bone: BONE_MANDIBLE, local_pos: v3( 0.016f32, -0.055f32, 0.086f32), stiffness: 130.0f32, radius: 0.0038f32 },
+        7u64 => AnchorSeed { kind: AKIND_LIP,      parent_bone: BONE_MANDIBLE, local_pos: v3(-0.016f32, -0.055f32, 0.086f32), stiffness: 130.0f32, radius: 0.0038f32 },
+        // Brow medial & lateral L/R
+        8u64 => AnchorSeed { kind: AKIND_BROW,     parent_bone: BONE_CRANIUM,  local_pos: v3( 0.018f32,  0.026f32, 0.088f32), stiffness: 140.0f32, radius: 0.0040f32 },
+        9u64 => AnchorSeed { kind: AKIND_BROW,     parent_bone: BONE_CRANIUM,  local_pos: v3(-0.018f32,  0.026f32, 0.088f32), stiffness: 140.0f32, radius: 0.0040f32 },
+        10u64 => AnchorSeed { kind: AKIND_BROW,    parent_bone: BONE_CRANIUM,  local_pos: v3( 0.042f32,  0.026f32, 0.078f32), stiffness: 140.0f32, radius: 0.0040f32 },
+        11u64 => AnchorSeed { kind: AKIND_BROW,    parent_bone: BONE_CRANIUM,  local_pos: v3(-0.042f32,  0.026f32, 0.078f32), stiffness: 140.0f32, radius: 0.0040f32 },
+        // Cheek malar pads
+        12u64 => AnchorSeed { kind: AKIND_FATPAD,  parent_bone: BONE_CRANIUM,  local_pos: v3( 0.038f32, -0.026f32, 0.073f32), stiffness: 160.0f32, radius: 0.0080f32 },
+        13u64 => AnchorSeed { kind: AKIND_FATPAD,  parent_bone: BONE_CRANIUM,  local_pos: v3(-0.038f32, -0.026f32, 0.073f32), stiffness: 160.0f32, radius: 0.0080f32 },
+        // Nasal alae
+        14u64 => AnchorSeed { kind: AKIND_NASAL,   parent_bone: BONE_CRANIUM,  local_pos: v3( 0.018f32, -0.036f32, 0.091f32), stiffness: 180.0f32, radius: 0.0038f32 },
+        15u64 => AnchorSeed { kind: AKIND_NASAL,   parent_bone: BONE_CRANIUM,  local_pos: v3(-0.018f32, -0.036f32, 0.091f32), stiffness: 180.0f32, radius: 0.0038f32 },
+        // Chin pad (parented to mandible)
+        16u64 => AnchorSeed { kind: AKIND_CHIN,    parent_bone: BONE_MANDIBLE, local_pos: v3( 0.000f32, -0.088f32, 0.086f32), stiffness: 170.0f32, radius: 0.0065f32 },
+        // Galea aponeurotica
+        17u64 => AnchorSeed { kind: AKIND_GALEA,   parent_bone: BONE_CRANIUM,  local_pos: v3( 0.000f32,  0.072f32, 0.060f32), stiffness: 200.0f32, radius: 0.0050f32 },
+        // Retaining ligaments (fixed bony tethers)
+        18u64 => AnchorSeed { kind: AKIND_LIGAMENT, parent_bone: BONE_CRANIUM, local_pos: v3( 0.044f32, -0.028f32, 0.064f32), stiffness: 999.0f32, radius: 0.0032f32 },
+        19u64 => AnchorSeed { kind: AKIND_LIGAMENT, parent_bone: BONE_CRANIUM, local_pos: v3(-0.044f32, -0.028f32, 0.064f32), stiffness: 999.0f32, radius: 0.0032f32 },
+        20u64 => AnchorSeed { kind: AKIND_LIGAMENT, parent_bone: BONE_CRANIUM, local_pos: v3( 0.032f32, -0.014f32, 0.078f32), stiffness: 999.0f32, radius: 0.0030f32 },
+        21u64 => AnchorSeed { kind: AKIND_LIGAMENT, parent_bone: BONE_CRANIUM, local_pos: v3(-0.032f32, -0.014f32, 0.078f32), stiffness: 999.0f32, radius: 0.0030f32 },
+        22u64 => AnchorSeed { kind: AKIND_LIGAMENT, parent_bone: BONE_MANDIBLE, local_pos: v3( 0.030f32, -0.079f32, 0.072f32), stiffness: 999.0f32, radius: 0.0030f32 },
+        23u64 => AnchorSeed { kind: AKIND_LIGAMENT, parent_bone: BONE_MANDIBLE, local_pos: v3(-0.030f32, -0.079f32, 0.072f32), stiffness: 999.0f32, radius: 0.0030f32 },
+        // Buccal fat pads (Bichat)
+        24u64 => AnchorSeed { kind: AKIND_FATPAD,  parent_bone: BONE_CRANIUM,  local_pos: v3( 0.044f32, -0.056f32, 0.052f32), stiffness: 140.0f32, radius: 0.0090f32 },
+        _ => AnchorSeed { kind: AKIND_FATPAD,      parent_bone: BONE_CRANIUM,  local_pos: v3(-0.044f32, -0.056f32, 0.052f32), stiffness: 140.0f32, radius: 0.0090f32 },
+    }
+}
+
+priv fn ms(
+    group: u32,
+    layer: u32,
+    mtype: u32,
+    side: u32,
+    ob: u64,
+    ib: u64,
+    anc: u64,
+    o: Vec3,
+    ins: Vec3,
+    fmax: f32,
+    tau: f32,
+    w: f32,
+    t: f32,
+    au: u32,
+) -> MuscleSeed {
+    let sx = if (side == SIDE_R) { -1.0f32 } else { 1.0f32 }
+    MuscleSeed {
+        group,
+        layer,
+        mtype,
+        side,
+        origin_bone: ob,
+        insert_bone: ib,
+        anchor_idx: anc,
+        local_origin: v3(o.x * sx, o.y, o.z),
+        local_insert: v3(ins.x * sx, ins.y, ins.z),
+        peak_force_n: fmax,
+        tau_act: tau,
+        width: w,
+        thickness: t,
+        au_primary: au,
+    }
+}
+
+// Note: mandible-local points subtract rest mandible pivot (0, -0.016, 0) from head-space coords.
+pub fn muscle_seed(idx: u64) -> MuscleSeed {
+    match idx {
+        // ── Upper Face / Epicranial & Periorbital (0..16) ───────────────────
+        0u64 => ms(MGRP_UPPER, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_BROW_MED_L, v3(0.018f32, 0.072f32, 0.060f32), v3(0.018f32, 0.026f32, 0.088f32), 6.0f32, 0.045f32, 0.018f32, 0.0028f32, 1u32),
+        1u64 => ms(MGRP_UPPER, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_BROW_MED_R, v3(0.018f32, 0.072f32, 0.060f32), v3(0.018f32, 0.026f32, 0.088f32), 6.0f32, 0.045f32, 0.018f32, 0.0028f32, 1u32),
+        2u64 => ms(MGRP_UPPER, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_BROW_LAT_L, v3(0.046f32, 0.070f32, 0.056f32), v3(0.042f32, 0.026f32, 0.078f32), 5.5f32, 0.045f32, 0.020f32, 0.0026f32, 2u32),
+        3u64 => ms(MGRP_UPPER, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_BROW_LAT_R, v3(0.046f32, 0.070f32, 0.056f32), v3(0.042f32, 0.026f32, 0.078f32), 5.5f32, 0.045f32, 0.020f32, 0.0026f32, 2u32),
+        4u64 => ms(MGRP_UPPER, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_GALEA, v3(0.034f32, -0.022f32, -0.092f32), v3(0.034f32, 0.028f32, -0.094f32), 5.0f32, 0.050f32, 0.028f32, 0.0025f32, 0u32),
+        5u64 => ms(MGRP_UPPER, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_GALEA, v3(0.034f32, -0.022f32, -0.092f32), v3(0.034f32, 0.028f32, -0.094f32), 5.0f32, 0.050f32, 0.028f32, 0.0025f32, 0u32),
+        6u64 => ms(MGRP_UPPER, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_BROW_MED_L, v3(0.006f32, 0.027f32, 0.091f32), v3(0.030f32, 0.028f32, 0.084f32), 4.0f32, 0.040f32, 0.007f32, 0.0032f32, 4u32),
+        7u64 => ms(MGRP_UPPER, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_BROW_MED_R, v3(0.006f32, 0.027f32, 0.091f32), v3(0.030f32, 0.028f32, 0.084f32), 4.0f32, 0.040f32, 0.007f32, 0.0032f32, 4u32),
+        8u64 => ms(MGRP_UPPER, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_BROW_MED_L, v3(0.008f32, 0.014f32, 0.085f32), v3(0.014f32, 0.024f32, 0.088f32), 2.0f32, 0.040f32, 0.005f32, 0.0024f32, 4u32),
+        9u64 => ms(MGRP_UPPER, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_BROW_MED_R, v3(0.008f32, 0.014f32, 0.085f32), v3(0.014f32, 0.024f32, 0.088f32), 2.0f32, 0.040f32, 0.005f32, 0.0024f32, 4u32),
+        10u64 => ms(MGRP_UPPER, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_M, BONE_CRANIUM, BONE_CRANIUM, ANC_BROW_MED_L, v3(0.000f32, 0.002f32, 0.091f32), v3(0.000f32, 0.028f32, 0.093f32), 2.5f32, 0.040f32, 0.009f32, 0.0026f32, 4u32),
+        11u64 => ms(MGRP_UPPER, MLAYER_SUPERFICIAL, MTYPE_SPHINCTER, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_CHEEK_L, v3(0.016f32, 0.004f32, 0.082f32), v3(0.050f32, 0.004f32, 0.070f32), 5.0f32, 0.035f32, 0.012f32, 0.0025f32, 6u32),
+        12u64 => ms(MGRP_UPPER, MLAYER_SUPERFICIAL, MTYPE_SPHINCTER, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_CHEEK_R, v3(0.016f32, 0.004f32, 0.082f32), v3(0.050f32, 0.004f32, 0.070f32), 5.0f32, 0.035f32, 0.012f32, 0.0025f32, 6u32),
+        13u64 => ms(MGRP_UPPER, MLAYER_SUPERFICIAL, MTYPE_SPHINCTER, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_NONE, v3(0.016f32, 0.004f32, 0.082f32), v3(0.047f32, 0.004f32, 0.073f32), 2.0f32, 0.015f32, 0.007f32, 0.0020f32, 7u32),
+        14u64 => ms(MGRP_UPPER, MLAYER_SUPERFICIAL, MTYPE_SPHINCTER, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_NONE, v3(0.016f32, 0.004f32, 0.082f32), v3(0.047f32, 0.004f32, 0.073f32), 2.0f32, 0.015f32, 0.007f32, 0.0020f32, 7u32),
+        15u64 => ms(MGRP_UPPER, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_LID_UP_L, ANC_NONE, v3(0.014f32, 0.012f32, 0.028f32), v3(0.000f32, 0.010f32, 0.009f32), 1.5f32, 0.025f32, 0.008f32, 0.0020f32, 5u32),
+        16u64 => ms(MGRP_UPPER, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_LID_UP_R, ANC_NONE, v3(0.014f32, 0.012f32, 0.028f32), v3(0.000f32, 0.010f32, 0.009f32), 1.5f32, 0.025f32, 0.008f32, 0.0020f32, 5u32),
+
+        // ── Nasal (17..24) ──────────────────────────────────────────────────
+        17u64 => ms(MGRP_NASAL, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_ALA_L, v3(0.016f32, -0.028f32, 0.084f32), v3(0.000f32, -0.018f32, 0.100f32), 2.0f32, 0.038f32, 0.009f32, 0.0022f32, 9u32),
+        18u64 => ms(MGRP_NASAL, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_ALA_R, v3(0.016f32, -0.028f32, 0.084f32), v3(0.000f32, -0.018f32, 0.100f32), 2.0f32, 0.038f32, 0.009f32, 0.0022f32, 9u32),
+        19u64 => ms(MGRP_NASAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_ALA_L, v3(0.012f32, -0.040f32, 0.085f32), v3(0.018f32, -0.036f32, 0.091f32), 1.5f32, 0.038f32, 0.005f32, 0.0020f32, 9u32),
+        20u64 => ms(MGRP_NASAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_ALA_R, v3(0.012f32, -0.040f32, 0.085f32), v3(0.018f32, -0.036f32, 0.091f32), 1.5f32, 0.038f32, 0.005f32, 0.0020f32, 9u32),
+        21u64 => ms(MGRP_NASAL, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_ALA_L, v3(0.005f32, -0.048f32, 0.082f32), v3(0.002f32, -0.036f32, 0.098f32), 1.5f32, 0.038f32, 0.004f32, 0.0020f32, 9u32),
+        22u64 => ms(MGRP_NASAL, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_ALA_R, v3(0.005f32, -0.048f32, 0.082f32), v3(0.002f32, -0.036f32, 0.098f32), 1.5f32, 0.038f32, 0.004f32, 0.0020f32, 9u32),
+        23u64 => ms(MGRP_NASAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_ULIP_L, v3(0.014f32, 0.002f32, 0.083f32), v3(0.016f32, -0.051f32, 0.089f32), 3.5f32, 0.038f32, 0.0065f32, 0.0026f32, 9u32),
+        24u64 => ms(MGRP_NASAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_ULIP_R, v3(0.014f32, 0.002f32, 0.083f32), v3(0.016f32, -0.051f32, 0.089f32), 3.5f32, 0.038f32, 0.0065f32, 0.0026f32, 9u32),
+
+        // ── Midface & Perioral (25..52) ─────────────────────────────────────
+        25u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SPHINCTER, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_ULIP_MID, v3(0.034f32, -0.063f32, 0.074f32), v3(0.000f32, -0.056f32, 0.093f32), 4.0f32, 0.030f32, 0.007f32, 0.0032f32, 22u32),
+        26u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SPHINCTER, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_ULIP_MID, v3(0.034f32, -0.063f32, 0.074f32), v3(0.000f32, -0.056f32, 0.093f32), 4.0f32, 0.030f32, 0.007f32, 0.0032f32, 22u32),
+        27u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SPHINCTER, SIDE_L, BONE_CRANIUM, BONE_MANDIBLE, ANC_LLIP_MID, v3(0.034f32, -0.063f32, 0.074f32), v3(0.000f32, -0.056f32, 0.091f32), 4.0f32, 0.030f32, 0.007f32, 0.0032f32, 22u32),
+        28u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SPHINCTER, SIDE_R, BONE_CRANIUM, BONE_MANDIBLE, ANC_LLIP_MID, v3(0.034f32, -0.063f32, 0.074f32), v3(0.000f32, -0.056f32, 0.091f32), 4.0f32, 0.030f32, 0.007f32, 0.0032f32, 22u32),
+        29u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SPHINCTER, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_ULIP_L, v3(0.034f32, -0.063f32, 0.074f32), v3(0.000f32, -0.050f32, 0.089f32), 6.0f32, 0.032f32, 0.009f32, 0.0030f32, 23u32),
+        30u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SPHINCTER, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_ULIP_R, v3(0.034f32, -0.063f32, 0.074f32), v3(0.000f32, -0.050f32, 0.089f32), 6.0f32, 0.032f32, 0.009f32, 0.0030f32, 23u32),
+        31u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SPHINCTER, SIDE_L, BONE_CRANIUM, BONE_MANDIBLE, ANC_LLIP_L, v3(0.034f32, -0.063f32, 0.074f32), v3(0.000f32, -0.064f32, 0.089f32), 6.0f32, 0.032f32, 0.009f32, 0.0030f32, 23u32),
+        32u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SPHINCTER, SIDE_R, BONE_CRANIUM, BONE_MANDIBLE, ANC_LLIP_R, v3(0.034f32, -0.063f32, 0.074f32), v3(0.000f32, -0.064f32, 0.089f32), 6.0f32, 0.032f32, 0.009f32, 0.0030f32, 23u32),
+
+        33u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_MODIOLUS_L, v3(0.050f32, -0.018f32, 0.058f32), v3(0.034f32, -0.063f32, 0.074f32), 6.0f32, 0.038f32, 0.0085f32, 0.0036f32, 12u32),
+        34u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_MODIOLUS_R, v3(0.050f32, -0.018f32, 0.058f32), v3(0.034f32, -0.063f32, 0.074f32), 6.0f32, 0.038f32, 0.0085f32, 0.0036f32, 12u32),
+        35u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_ULIP_L, v3(0.039f32, -0.020f32, 0.068f32), v3(0.018f32, -0.053f32, 0.087f32), 3.0f32, 0.038f32, 0.0065f32, 0.0028f32, 10u32),
+        36u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_ULIP_R, v3(0.039f32, -0.020f32, 0.068f32), v3(0.018f32, -0.053f32, 0.087f32), 3.0f32, 0.038f32, 0.0065f32, 0.0028f32, 10u32),
+        37u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_ULIP_L, v3(0.027f32, -0.015f32, 0.078f32), v3(0.016f32, -0.054f32, 0.089f32), 4.0f32, 0.038f32, 0.010f32, 0.0028f32, 10u32),
+        38u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_ULIP_R, v3(0.027f32, -0.015f32, 0.078f32), v3(0.016f32, -0.054f32, 0.089f32), 4.0f32, 0.038f32, 0.010f32, 0.0028f32, 10u32),
+        39u64 => ms(MGRP_PERIORAL, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_MODIOLUS_L, v3(0.025f32, -0.032f32, 0.077f32), v3(0.034f32, -0.063f32, 0.074f32), 4.0f32, 0.038f32, 0.0075f32, 0.0032f32, 12u32),
+        40u64 => ms(MGRP_PERIORAL, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_MODIOLUS_R, v3(0.025f32, -0.032f32, 0.077f32), v3(0.034f32, -0.063f32, 0.074f32), 4.0f32, 0.038f32, 0.0075f32, 0.0032f32, 12u32),
+        41u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_MODIOLUS_L, v3(0.058f32, -0.052f32, 0.032f32), v3(0.034f32, -0.063f32, 0.074f32), 2.5f32, 0.035f32, 0.0060f32, 0.0022f32, 20u32),
+        42u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_MODIOLUS_R, v3(0.058f32, -0.052f32, 0.032f32), v3(0.034f32, -0.063f32, 0.074f32), 2.5f32, 0.035f32, 0.0060f32, 0.0022f32, 20u32),
+        43u64 => ms(MGRP_PERIORAL, MLAYER_DEEP, MTYPE_SHEET, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_MODIOLUS_L, v3(0.036f32, -0.058f32, 0.034f32), v3(0.034f32, -0.063f32, 0.074f32), 8.0f32, 0.042f32, 0.018f32, 0.0038f32, 14u32),
+        44u64 => ms(MGRP_PERIORAL, MLAYER_DEEP, MTYPE_SHEET, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_MODIOLUS_R, v3(0.036f32, -0.058f32, 0.034f32), v3(0.034f32, -0.063f32, 0.074f32), 8.0f32, 0.042f32, 0.018f32, 0.0038f32, 14u32),
+        45u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_FAN, SIDE_L, BONE_MANDIBLE, BONE_CRANIUM, ANC_MODIOLUS_L, v3(0.036f32, -0.079f32, 0.064f32), v3(0.034f32, -0.063f32, 0.074f32), 4.5f32, 0.038f32, 0.012f32, 0.0030f32, 15u32),
+        46u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_FAN, SIDE_R, BONE_MANDIBLE, BONE_CRANIUM, ANC_MODIOLUS_R, v3(0.036f32, -0.079f32, 0.064f32), v3(0.034f32, -0.063f32, 0.074f32), 4.5f32, 0.038f32, 0.012f32, 0.0030f32, 15u32),
+        47u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_L, BONE_MANDIBLE, BONE_MANDIBLE, ANC_LLIP_L, v3(0.020f32, -0.080f32, 0.076f32), v3(0.012f32, -0.056f32, 0.090f32), 3.5f32, 0.036f32, 0.011f32, 0.0028f32, 16u32),
+        48u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_R, BONE_MANDIBLE, BONE_MANDIBLE, ANC_LLIP_R, v3(0.020f32, -0.080f32, 0.076f32), v3(0.012f32, -0.056f32, 0.090f32), 3.5f32, 0.036f32, 0.011f32, 0.0028f32, 16u32),
+        49u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_L, BONE_MANDIBLE, BONE_MANDIBLE, ANC_CHIN, v3(0.008f32, -0.072f32, 0.078f32), v3(0.006f32, -0.089f32, 0.087f32), 4.0f32, 0.040f32, 0.008f32, 0.0040f32, 17u32),
+        50u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_R, BONE_MANDIBLE, BONE_MANDIBLE, ANC_CHIN, v3(0.008f32, -0.072f32, 0.078f32), v3(0.006f32, -0.089f32, 0.087f32), 4.0f32, 0.040f32, 0.008f32, 0.0040f32, 17u32),
+        51u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_L, BONE_CERVICAL, BONE_MANDIBLE, ANC_MODIOLUS_L, v3(0.068f32, -0.064f32, 0.046f32), v3(0.040f32, -0.080f32, 0.058f32), 7.0f32, 0.045f32, 0.026f32, 0.0022f32, 20u32),
+        52u64 => ms(MGRP_PERIORAL, MLAYER_SUPERFICIAL, MTYPE_SHEET, SIDE_R, BONE_CERVICAL, BONE_MANDIBLE, ANC_MODIOLUS_R, v3(0.068f32, -0.064f32, 0.046f32), v3(0.040f32, -0.080f32, 0.058f32), 7.0f32, 0.045f32, 0.026f32, 0.0022f32, 20u32),
+
+        // ── Auricular (53..58) ──────────────────────────────────────────────
+        53u64 => ms(MGRP_AURICULAR, MLAYER_SUPERFICIAL, MTYPE_FAN, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_NONE, v3(0.068f32, 0.014f32, 0.018f32), v3(0.074f32, 0.008f32, -0.002f32), 0.8f32, 0.045f32, 0.008f32, 0.0018f32, 0u32),
+        54u64 => ms(MGRP_AURICULAR, MLAYER_SUPERFICIAL, MTYPE_FAN, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_NONE, v3(0.068f32, 0.014f32, 0.018f32), v3(0.074f32, 0.008f32, -0.002f32), 0.8f32, 0.045f32, 0.008f32, 0.0018f32, 0u32),
+        55u64 => ms(MGRP_AURICULAR, MLAYER_SUPERFICIAL, MTYPE_FAN, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_NONE, v3(0.068f32, 0.044f32, -0.012f32), v3(0.075f32, 0.016f32, -0.012f32), 1.0f32, 0.045f32, 0.011f32, 0.0018f32, 0u32),
+        56u64 => ms(MGRP_AURICULAR, MLAYER_SUPERFICIAL, MTYPE_FAN, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_NONE, v3(0.068f32, 0.044f32, -0.012f32), v3(0.075f32, 0.016f32, -0.012f32), 1.0f32, 0.045f32, 0.011f32, 0.0018f32, 0u32),
+        57u64 => ms(MGRP_AURICULAR, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_CRANIUM, ANC_NONE, v3(0.056f32, -0.022f32, -0.036f32), v3(0.074f32, -0.012f32, -0.022f32), 0.8f32, 0.045f32, 0.006f32, 0.0018f32, 0u32),
+        58u64 => ms(MGRP_AURICULAR, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_CRANIUM, ANC_NONE, v3(0.056f32, -0.022f32, -0.036f32), v3(0.074f32, -0.012f32, -0.022f32), 0.8f32, 0.045f32, 0.006f32, 0.0018f32, 0u32),
+
+        // ── Mastication & Supra/Infrahyoid (59..82) ─────────────────────────
+        59u64 => ms(MGRP_MASTICATION, MLAYER_SUPERFICIAL, MTYPE_PENNATE, SIDE_L, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.058f32, -0.016f32, 0.042f32), v3(0.052f32, -0.060f32, 0.012f32), 380.0f32, 0.065f32, 0.018f32, 0.0095f32, 0u32),
+        60u64 => ms(MGRP_MASTICATION, MLAYER_SUPERFICIAL, MTYPE_PENNATE, SIDE_R, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.058f32, -0.016f32, 0.042f32), v3(0.052f32, -0.060f32, 0.012f32), 380.0f32, 0.065f32, 0.018f32, 0.0095f32, 0u32),
+        61u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_PENNATE, SIDE_L, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.060f32, -0.013f32, 0.015f32), v3(0.049f32, -0.026f32, 0.015f32), 160.0f32, 0.065f32, 0.014f32, 0.0075f32, 0u32),
+        62u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_PENNATE, SIDE_R, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.060f32, -0.013f32, 0.015f32), v3(0.049f32, -0.026f32, 0.015f32), 160.0f32, 0.065f32, 0.014f32, 0.0075f32, 0u32),
+        63u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_FAN, SIDE_L, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.060f32, 0.032f32, 0.034f32), v3(0.044f32, 0.002f32, 0.032f32), 200.0f32, 0.065f32, 0.020f32, 0.0065f32, 0u32),
+        64u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_FAN, SIDE_R, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.060f32, 0.032f32, 0.034f32), v3(0.044f32, 0.002f32, 0.032f32), 200.0f32, 0.065f32, 0.020f32, 0.0065f32, 0u32),
+        65u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_FAN, SIDE_L, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.069f32, 0.038f32, 0.004f32), v3(0.044f32, 0.002f32, 0.030f32), 150.0f32, 0.065f32, 0.022f32, 0.0060f32, 0u32),
+        66u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_FAN, SIDE_R, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.069f32, 0.038f32, 0.004f32), v3(0.044f32, 0.002f32, 0.030f32), 150.0f32, 0.065f32, 0.022f32, 0.0060f32, 0u32),
+        67u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_FAN, SIDE_L, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.066f32, 0.018f32, -0.032f32), v3(0.044f32, 0.000f32, 0.028f32), 100.0f32, 0.065f32, 0.018f32, 0.0052f32, 0u32),
+        68u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_FAN, SIDE_R, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.066f32, 0.018f32, -0.032f32), v3(0.044f32, 0.000f32, 0.028f32), 100.0f32, 0.065f32, 0.018f32, 0.0052f32, 0u32),
+        69u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_PENNATE, SIDE_L, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.018f32, -0.032f32, 0.026f32), v3(0.044f32, -0.058f32, 0.012f32), 280.0f32, 0.065f32, 0.015f32, 0.0080f32, 0u32),
+        70u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_PENNATE, SIDE_R, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.018f32, -0.032f32, 0.026f32), v3(0.044f32, -0.058f32, 0.012f32), 280.0f32, 0.065f32, 0.015f32, 0.0080f32, 0u32),
+        71u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.021f32, -0.036f32, 0.026f32), v3(0.049f32, -0.008f32, 0.004f32), 90.0f32, 0.055f32, 0.010f32, 0.0065f32, 26u32),
+        72u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.021f32, -0.036f32, 0.026f32), v3(0.049f32, -0.008f32, 0.004f32), 90.0f32, 0.055f32, 0.010f32, 0.0065f32, 26u32),
+        73u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.026f32, -0.017f32, 0.024f32), v3(0.051f32, 0.002f32, 0.004f32), 35.0f32, 0.055f32, 0.007f32, 0.0045f32, 0u32),
+        74u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_CRANIUM, BONE_MANDIBLE, ANC_NONE, v3(0.026f32, -0.017f32, 0.024f32), v3(0.051f32, 0.002f32, 0.004f32), 35.0f32, 0.055f32, 0.007f32, 0.0045f32, 0u32),
+        75u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_MANDIBLE, BONE_HYOID, ANC_NONE, v3(0.009f32, -0.091f32, 0.074f32), v3(0.013f32, 0.000f32, -0.004f32), 35.0f32, 0.050f32, 0.009f32, 0.0052f32, 26u32),
+        76u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_MANDIBLE, BONE_HYOID, ANC_NONE, v3(0.009f32, -0.091f32, 0.074f32), v3(0.013f32, 0.000f32, -0.004f32), 35.0f32, 0.050f32, 0.009f32, 0.0052f32, 26u32),
+        77u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_SHEET, SIDE_L, BONE_MANDIBLE, BONE_HYOID, ANC_NONE, v3(0.026f32, -0.078f32, 0.050f32), v3(0.000f32, -0.001f32, -0.002f32), 30.0f32, 0.050f32, 0.018f32, 0.0036f32, 26u32),
+        78u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_SHEET, SIDE_R, BONE_MANDIBLE, BONE_HYOID, ANC_NONE, v3(0.026f32, -0.078f32, 0.050f32), v3(0.000f32, -0.001f32, -0.002f32), 30.0f32, 0.050f32, 0.018f32, 0.0036f32, 26u32),
+        79u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_MANDIBLE, BONE_HYOID, ANC_NONE, v3(0.004f32, -0.085f32, 0.076f32), v3(0.005f32, 0.001f32, 0.000f32), 25.0f32, 0.050f32, 0.0065f32, 0.0045f32, 26u32),
+        80u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_MANDIBLE, BONE_HYOID, ANC_NONE, v3(0.004f32, -0.085f32, 0.076f32), v3(0.005f32, 0.001f32, 0.000f32), 25.0f32, 0.050f32, 0.0065f32, 0.0045f32, 26u32),
+        81u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_CERVICAL, BONE_HYOID, ANC_NONE, v3(0.014f32, -0.064f32, 0.045f32), v3(0.008f32, -0.001f32, -0.002f32), 28.0f32, 0.055f32, 0.009f32, 0.0038f32, 26u32),
+        82u64 => ms(MGRP_MASTICATION, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_CERVICAL, BONE_HYOID, ANC_NONE, v3(0.014f32, -0.064f32, 0.045f32), v3(0.008f32, -0.001f32, -0.002f32), 28.0f32, 0.055f32, 0.009f32, 0.0038f32, 26u32),
+
+        // ── Cervical / Head Posture (83..92) ────────────────────────────────
+        83u64 => ms(MGRP_CERVICAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_L, BONE_CERVICAL, BONE_CRANIUM, ANC_NONE, v3(0.022f32, -0.064f32, 0.048f32), v3(0.056f32, -0.034f32, -0.028f32), 180.0f32, 0.075f32, 0.016f32, 0.0085f32, 0u32),
+        84u64 => ms(MGRP_CERVICAL, MLAYER_SUPERFICIAL, MTYPE_STRAP, SIDE_R, BONE_CERVICAL, BONE_CRANIUM, ANC_NONE, v3(0.022f32, -0.064f32, 0.048f32), v3(0.056f32, -0.034f32, -0.028f32), 180.0f32, 0.075f32, 0.016f32, 0.0085f32, 0u32),
+        85u64 => ms(MGRP_CERVICAL, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_CERVICAL, BONE_CRANIUM, ANC_NONE, v3(0.004f32, -0.052f32, -0.044f32), v3(0.050f32, -0.030f32, -0.036f32), 160.0f32, 0.075f32, 0.016f32, 0.0072f32, 0u32),
+        86u64 => ms(MGRP_CERVICAL, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_CERVICAL, BONE_CRANIUM, ANC_NONE, v3(0.004f32, -0.052f32, -0.044f32), v3(0.050f32, -0.030f32, -0.036f32), 160.0f32, 0.075f32, 0.016f32, 0.0072f32, 0u32),
+        87u64 => ms(MGRP_CERVICAL, MLAYER_SUPERFICIAL, MTYPE_FAN, SIDE_L, BONE_CERVICAL, BONE_CRANIUM, ANC_NONE, v3(0.110f32, -0.052f32, 0.018f32), v3(0.024f32, -0.026f32, -0.090f32), 220.0f32, 0.080f32, 0.028f32, 0.0068f32, 0u32),
+        88u64 => ms(MGRP_CERVICAL, MLAYER_SUPERFICIAL, MTYPE_FAN, SIDE_R, BONE_CERVICAL, BONE_CRANIUM, ANC_NONE, v3(0.110f32, -0.052f32, 0.018f32), v3(0.024f32, -0.026f32, -0.090f32), 220.0f32, 0.080f32, 0.028f32, 0.0068f32, 0u32),
+        89u64 => ms(MGRP_CERVICAL, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_CERVICAL, BONE_CRANIUM, ANC_NONE, v3(0.024f32, 0.024f32, 0.010f32), v3(0.010f32, -0.038f32, 0.002f32), 65.0f32, 0.065f32, 0.010f32, 0.0050f32, 0u32),
+        90u64 => ms(MGRP_CERVICAL, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_CERVICAL, BONE_CRANIUM, ANC_NONE, v3(0.024f32, 0.024f32, 0.010f32), v3(0.010f32, -0.038f32, 0.002f32), 65.0f32, 0.065f32, 0.010f32, 0.0050f32, 0u32),
+        91u64 => ms(MGRP_CERVICAL, MLAYER_DEEP, MTYPE_STRAP, SIDE_L, BONE_CERVICAL, BONE_ATLAS, ANC_NONE, v3(0.082f32, -0.058f32, 0.012f32), v3(0.028f32, -0.020f32, 0.000f32), 140.0f32, 0.070f32, 0.014f32, 0.0062f32, 0u32),
+        _ => ms(MGRP_CERVICAL, MLAYER_DEEP, MTYPE_STRAP, SIDE_R, BONE_CERVICAL, BONE_ATLAS, ANC_NONE, v3(0.082f32, -0.058f32, 0.012f32), v3(0.028f32, -0.020f32, 0.000f32), 140.0f32, 0.070f32, 0.014f32, 0.0062f32, 0u32),
+    }
+}

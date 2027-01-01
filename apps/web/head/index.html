@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Head 3D | Cells ECS</title>
+  <meta name="description" content="Anatomical 3D human head and face biomechanical simulation with 93 muscles, 11 joints, 12 skeletal links, FACS Action Units, and WebGPU/WebGL2 rendering in pure Blood Cells ECS.">
+  <meta name="theme-color" content="#030001">
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <link rel="stylesheet" href="/fonts/fonts.css">
+  <style>
+    :root {
+      --bg: #050204;
+      --glass: rgba(14, 4, 7, 0.78);
+      --border: rgba(255, 84, 96, 0.24);
+      --border-hi: rgba(255, 110, 120, 0.6);
+      --ink: #fff1f2;
+      --ink-dim: rgba(255, 214, 218, 0.66);
+      --crimson: #ff3547;
+      --cyan: #4df0ff;
+      --mono: "OpenMono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100dvh; overflow: hidden;
+      background: var(--bg); color: var(--ink); font-family: var(--mono);
+      user-select: none; -webkit-user-select: none;
+    }
+    #head-canvas {
+      position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+      cursor: grab; touch-action: none;
+    }
+    #head-canvas:active { cursor: grabbing; }
+    #label-overlay {
+      position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 5;
+    }
+    #top-bar {
+      position: fixed; top: 0; left: 0; right: 0; z-index: 20;
+      padding: 12px 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      background: linear-gradient(to bottom, rgba(7, 1, 2, 0.78), rgba(7, 1, 2, 0));
+      pointer-events: none;
+    }
+    #top-bar > * { pointer-events: auto; }
+    .brand { display: flex; align-items: center; gap: 9px; text-decoration: none; color: var(--ink); }
+    .brand-title { font-weight: 700; font-size: 14px; letter-spacing: -0.02em; }
+    .brand-sub { font-size: 10px; color: var(--ink-dim); text-transform: uppercase; letter-spacing: 0.08em; }
+    .nav-links { display: flex; align-items: center; gap: 12px; font-size: 11px; flex-wrap: wrap; }
+    .nav-links a { color: var(--ink-dim); text-decoration: none; }
+    .nav-links a:hover, .nav-links a.active { color: var(--ink); }
+    .badge {
+      padding: 2px 7px; font-size: 9px; text-transform: uppercase; letter-spacing: 0.08em;
+      border: 1px solid var(--border); background: var(--glass);
+    }
+    .badge.webgpu { border-color: rgba(77, 240, 255, 0.5); color: var(--cyan); }
+    .badge.webgl2 { border-color: rgba(255, 184, 77, 0.5); color: #ffb84d; }
+
+    #hud-bottom {
+      position: fixed; left: 18px; bottom: 14px; z-index: 15;
+      display: flex; flex-direction: column; gap: 6px; pointer-events: none;
+    }
+    #hud-stats {
+      font-size: 10px; color: var(--ink-dim); background: var(--glass);
+      border: 1px solid var(--border); padding: 4px 8px;
+    }
+    .hud-hint { font-size: 9px; color: rgba(255, 200, 205, 0.45); }
+
+    #view-presets {
+      position: fixed; left: 18px; top: 58px; z-index: 18;
+      display: flex; gap: 6px; flex-wrap: wrap;
+    }
+    .pill-btn, .util-btn {
+      font-family: var(--mono); font-size: 10px; color: var(--ink-dim);
+      background: var(--glass); border: 1px solid var(--border);
+      padding: 5px 9px; cursor: pointer; backdrop-filter: blur(8px);
+    }
+    .pill-btn:hover, .util-btn:hover { color: var(--ink); border-color: var(--border-hi); }
+    .pill-btn.active { background: rgba(255, 53, 71, 0.24); color: var(--ink); border-color: var(--crimson); }
+
+    #inspector-card {
+      display: none; position: fixed; z-index: 19; width: 212px; pointer-events: none;
+      background: rgba(10, 3, 6, 0.90); border: 1px solid var(--cyan);
+      padding: 7px 9px; font-size: 10px; line-height: 1.4;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+    }
+    #ic-name { font-weight: 700; color: var(--ink); }
+    #ic-tag { font-size: 9px; color: var(--cyan); margin-bottom: 3px; }
+    #ic-oi { font-size: 9px; color: var(--ink-dim); margin-bottom: 3px; }
+    #ic-act { font-size: 9px; color: #ffb84d; }
+
+    #panel {
+      position: fixed; right: 14px; top: 58px; bottom: 14px; width: 292px; z-index: 20;
+      display: flex; flex-direction: column; overflow: hidden;
+      background: var(--glass); border: 1px solid var(--border); backdrop-filter: blur(12px);
+    }
+    .panel-tabs { display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--border); }
+    .tab-btn {
+      font-family: var(--mono); font-size: 9px; text-transform: uppercase; letter-spacing: 0.05em;
+      background: transparent; color: var(--ink-dim); border: 0; border-right: 1px solid var(--border);
+      padding: 8px 2px; cursor: pointer;
+    }
+    .tab-btn:last-child { border-right: 0; }
+    .tab-btn.active { background: rgba(255, 53, 71, 0.22); color: var(--ink); }
+    .tab-pane { display: none; flex: 1; overflow-y: auto; padding: 10px; gap: 8px; flex-direction: column; }
+    .tab-pane.active { display: flex; }
+
+    .sec-title { font-size: 9px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--ink-dim); margin: 4px 0 2px; }
+    .expr-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+    .expr-btn {
+      font-family: var(--mono); font-size: 10px; padding: 6px 6px; text-align: left;
+      background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border); color: var(--ink-dim); cursor: pointer;
+    }
+    .expr-btn:hover { color: var(--ink); border-color: var(--border-hi); }
+    .expr-btn.active { background: rgba(255, 53, 71, 0.26); color: var(--ink); border-color: var(--crimson); }
+
+    .chk-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; font-size: 10px; color: var(--ink-dim); }
+    .chk-grid label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+    .chk-grid input { accent-color: var(--crimson); }
+
+    .row-actions { display: flex; gap: 5px; }
+    .row-actions button { flex: 1; }
+    select, input[type="search"] {
+      width: 100%; font-family: var(--mono); font-size: 10px; padding: 4px 6px;
+      background: rgba(0, 0, 0, 0.45); color: var(--ink); border: 1px solid var(--border);
+    }
+    .slider-row { display: flex; flex-direction: column; gap: 2px; }
+    .sr-top { display: flex; justify-content: space-between; font-size: 10px; }
+    .sr-name { color: var(--ink-dim); }
+    .sr-name b { color: var(--ink); }
+    input[type="range"] { width: 100%; accent-color: var(--crimson); height: 14px; cursor: pointer; }
+
+    .side-bar { display: flex; gap: 4px; margin-bottom: 4px; }
+    .side-btn { flex: 1; font-family: var(--mono); font-size: 9px; padding: 4px; background: transparent; color: var(--ink-dim); border: 1px solid var(--border); cursor: pointer; }
+    .side-btn.active { background: rgba(255, 53, 71, 0.25); color: var(--ink); border-color: var(--crimson); }
+
+    .m-row { border: 1px solid rgba(255, 255, 255, 0.08); padding: 5px 6px; background: rgba(255, 255, 255, 0.02); cursor: pointer; }
+    .m-row.selected { border-color: var(--cyan); background: rgba(77, 240, 255, 0.08); }
+    .m-top { display: flex; justify-content: space-between; font-size: 9px; gap: 6px; }
+    .m-name { color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .m-meta { color: var(--ink-dim); white-space: nowrap; }
+    .m-bar-wrap { height: 3px; background: rgba(255, 255, 255, 0.08); margin: 3px 0; }
+    .m-bar { height: 100%; width: 0%; background: linear-gradient(90deg, #9e2a2b, #ff5a36, #ffb703); }
+
+    #ecs-drawer {
+      position: fixed; left: 0; right: 0; bottom: 0; height: 260px; z-index: 30;
+      display: none; border-top: 1px solid var(--border); background: #050204;
+    }
+    #ecs-drawer.open { display: block; }
+    #ecs-mount { width: 100%; height: 100%; }
+
+    #boot-error {
+      display: none; position: fixed; inset: 0; z-index: 50; background: #080204;
+      align-items: center; justify-content: center; flex-direction: column; gap: 8px; padding: 24px;
+    }
+    #boot-error.show { display: flex; }
+
+    @media (max-width: 780px) {
+      #panel { left: 10px; right: 10px; top: auto; bottom: 10px; width: auto; height: 42vh; }
+      #hud-bottom { display: none; }
+      .nav-links { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="head-canvas"></canvas>
+  <canvas id="label-overlay"></canvas>
+
+  <header id="top-bar">
+    <a class="brand" href="/">
+      <img src="/logo.svg" alt="" width="22" height="22">
+      <div>
+        <div class="brand-title">Cells · Head 3D</div>
+        <div class="brand-sub">93 Muscles · 11 Joints · Pure Blood ECS</div>
+      </div>
+    </a>
+    <div style="display:flex; align-items:center; gap:12px;">
+      <nav class="nav-links" aria-label="Demos">
+        <a href="/docs">Docs</a>
+        <a href="/bloodstream">Bloodstream</a>
+        <a href="/flock">Flock 3D</a>
+        <a href="/robot">Robot 3D</a>
+        <a href="/tesseract">Tesseract 4D</a>
+        <a href="/matrix">Matrix</a>
+        <a href="/head" class="active">Head 3D</a>
+      </nav>
+      <span id="renderer-badge" class="badge">Booting</span>
+      <button type="button" id="btn-ecs" class="util-btn">ECS Tree</button>
+    </div>
+  </header>
+
+  <div id="view-presets" aria-label="Anatomical view modes"></div>
+
+  <div id="inspector-card">
+    <div id="ic-name"></div>
+    <div id="ic-tag"></div>
+    <div id="ic-oi"></div>
+    <div id="ic-act"></div>
+  </div>
+
+  <aside id="panel" aria-label="Craniofacial controls">
+    <div class="panel-tabs">
+      <button type="button" class="tab-btn active" data-pane="pane-presets">Presets</button>
+      <button type="button" class="tab-btn" data-pane="pane-aus">FACS AUs</button>
+      <button type="button" class="tab-btn" data-pane="pane-joints">Joints</button>
+      <button type="button" class="tab-btn" data-pane="pane-muscles">Muscles</button>
+    </div>
+
+    <div id="pane-presets" class="tab-pane active">
+      <div class="sec-title">Expressions &amp; Cycles</div>
+      <div id="preset-grid" class="expr-grid"></div>
+      <div class="row-actions">
+        <button type="button" id="btn-blink" class="util-btn">Blink</button>
+        <button type="button" id="btn-pause" class="util-btn">Pause</button>
+        <button type="button" id="btn-reset" class="util-btn">Reset</button>
+      </div>
+
+      <div class="sec-title">Anatomical Layers</div>
+      <select id="sel-skin" aria-label="Skin mode">
+        <option value="0">Skin: Opaque SSS</option>
+        <option value="1">Skin: Translucent Ghost</option>
+        <option value="2">Skin: Hidden</option>
+      </select>
+      <div class="slider-row">
+        <div class="sr-top"><span class="sr-name">Ghost Opacity</span></div>
+        <input id="rng-ghost" type="range" min="0.08" max="0.65" step="0.02" value="0.30">
+      </div>
+      <div class="chk-grid">
+        <label><input type="checkbox" id="chk-sup">Superficial</label>
+        <label><input type="checkbox" id="chk-deep">Deep / Jaw</label>
+        <label><input type="checkbox" id="chk-skel">Skull / Spine</label>
+        <label><input type="checkbox" id="chk-eyes">Eyes &amp; Teeth</label>
+        <label><input type="checkbox" id="chk-joints">Joints / Vecs</label>
+        <label><input type="checkbox" id="chk-land">Modiolus / Lig</label>
+        <label><input type="checkbox" id="chk-heat">Strain Heat</label>
+      </div>
+
+      <div class="sec-title">Physiology</div>
+      <div class="chk-grid">
+        <label><input type="checkbox" id="chk-blink" checked>Auto Blink</label>
+        <label><input type="checkbox" id="chk-breathe" checked>Breathing</label>
+        <label><input type="checkbox" id="chk-gaze" checked>Cursor Gaze</label>
+      </div>
+    </div>
+
+    <div id="pane-aus" class="tab-pane">
+      <div class="sec-title">Side Target</div>
+      <div class="side-bar">
+        <button type="button" class="side-btn active" data-mask="3">Both</button>
+        <button type="button" class="side-btn" data-mask="1">Left (+X)</button>
+        <button type="button" class="side-btn" data-mask="2">Right (-X)</button>
+      </div>
+      <div id="au-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+    </div>
+
+    <div id="pane-joints" class="tab-pane">
+      <div class="sec-title">Cervical Posture (C0-C7)</div>
+      <div class="slider-row"><div class="sr-top"><span class="sr-name">Pitch (Nod)</span><span id="j-hp-v">0deg</span></div><input id="j-hp" type="range" min="-40" max="38" step="1" value="0"></div>
+      <div class="slider-row"><div class="sr-top"><span class="sr-name">Yaw (Turn)</span><span id="j-hy-v">0deg</span></div><input id="j-hy" type="range" min="-65" max="65" step="1" value="0"></div>
+      <div class="slider-row"><div class="sr-top"><span class="sr-name">Roll (Tilt)</span><span id="j-hr-v">0deg</span></div><input id="j-hr" type="range" min="-32" max="32" step="1" value="0"></div>
+
+      <div class="sec-title">TMJ (Bicondylar Jaw)</div>
+      <div class="slider-row"><div class="sr-top"><span class="sr-name">Open Hinge</span><span id="j-jp-v">0deg</span></div><input id="j-jp" type="range" min="0" max="35" step="1" value="0"></div>
+      <div class="slider-row"><div class="sr-top"><span class="sr-name">Protrusion Glide</span><span id="j-jg-v">0.0mm</span></div><input id="j-jg" type="range" min="-2" max="12" step="0.5" value="0"></div>
+      <div class="slider-row"><div class="sr-top"><span class="sr-name">Lateral Excursion</span><span id="j-jl-v">0.0mm</span></div><input id="j-jl" type="range" min="-9" max="9" step="0.5" value="0"></div>
+
+      <div class="sec-title">Oculomotor Gaze (Hering Law)</div>
+      <div class="slider-row"><div class="sr-top"><span class="sr-name">Gaze Pitch</span><span id="j-gp-v">0deg</span></div><input id="j-gp" type="range" min="-25" max="25" step="1" value="0"></div>
+      <div class="slider-row"><div class="sr-top"><span class="sr-name">Gaze Yaw</span><span id="j-gy-v">0deg</span></div><input id="j-gy" type="range" min="-35" max="35" step="1" value="0"></div>
+      <div class="slider-row"><div class="sr-top"><span class="sr-name">Vergence</span><span id="j-gv-v">0deg</span></div><input id="j-gv" type="range" min="0" max="18" step="1" value="0"></div>
+
+      <button type="button" id="j-clear" class="util-btn" style="margin-top:6px;">Release Joint Overrides</button>
+    </div>
+
+    <div id="pane-muscles" class="tab-pane">
+      <input id="muscle-search" type="search" placeholder="Search 93 muscles (e.g. Masseter, AU12)...">
+      <div id="muscle-list" style="display:flex; flex-direction:column; gap:4px;"></div>
+    </div>
+  </aside>
+
+  <div id="hud-bottom">
+    <div id="hud-stats">Loading head.wasm...</div>
+    <div class="hud-hint">Drag orbit · Right-drag/Shift pan · Scroll zoom · Click muscle to inspect</div>
+  </div>
+
+  <div id="ecs-drawer"><div id="ecs-mount"></div></div>
+
+  <div id="boot-error">
+    <strong style="color:#ff3547;">Head 3D Initialization Failed</strong>
+    <span id="boot-error-msg" style="font-size:12px; color:#ffd6da;"></span>
+  </div>
+
+  <script type="module" src="/head_app.js"></script>
+</body>
+</html>

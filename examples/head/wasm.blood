@@ -1,0 +1,329 @@
+namespace examples.head
+
+struct WasmHeadApp {
+    sim: HeadSim
+    planes: HeadPlanes
+}
+
+priv fn copy_f32_slice(src: [f32], mut dst: [f32]) -> u32 {
+    if (dst.len() == 0u64) {
+        return src.len().to_u32()
+    }
+    let n = if (src.len() < dst.len()) { src.len() } else { dst.len() }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    n.to_u32()
+}
+
+priv fn copy_u32_slice(src: [u32], mut dst: [u32]) -> u32 {
+    if (dst.len() == 0u64) {
+        return src.len().to_u32()
+    }
+    let n = if (src.len() < dst.len()) { src.len() } else { dst.len() }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    n.to_u32()
+}
+
+priv fn copy_str_to_slice(src: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(src)
+    let total = bytes.len()
+    if (out.len() == 0u64) {
+        return total.to_u32()
+    }
+    let n = if (total < out.len()) { total } else { out.len() }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_u32()
+}
+
+@export("head_init")
+pub fn head_init(seed: u64) -> u64 {
+    let sim = HeadSim.new(seed) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let planes = HeadPlanes.new(sim.skin.indices.len())
+    sim.pack_planes(mut planes)
+    let app = WasmHeadApp { sim: move sim, planes: move planes }
+    std.hot.box_new<WasmHeadApp>(move app)
+}
+
+@export("head_destroy")
+pub fn head_destroy(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let _ = std.hot.try_box_drop<WasmHeadApp>(handle)
+}
+
+@export("head_reset")
+pub fn head_reset(handle: u64, seed: u64) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    app.sim.reset(seed) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}
+
+@export("head_step")
+pub fn head_step(handle: u64, dt: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    app.sim.step(dt) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes)
+    app.sim.tick
+}
+
+@export("head_set_preset")
+pub fn head_set_preset(handle: u64, preset_id: u32) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    app.sim.set_preset(preset_id)
+}
+
+@export("head_set_au")
+pub fn head_set_au(handle: u64, au_idx: u32, value: f32, side_mask: u32) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    app.sim.set_au(au_idx, value, side_mask)
+}
+
+@export("head_set_muscle")
+pub fn head_set_muscle(handle: u64, muscle_idx: u32, value: f32) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    app.sim.set_muscle(muscle_idx, value)
+}
+
+@export("head_clear_overrides")
+pub fn head_clear_overrides(handle: u64) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    app.sim.clear_overrides()
+}
+
+@export("head_set_joint_target")
+pub fn head_set_joint_target(handle: u64, joint_kind: u32, x: f32, y: f32, z: f32) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    app.sim.set_joint_target(joint_kind, x, y, z)
+}
+
+@export("head_set_flags")
+pub fn head_set_flags(handle: u64, auto_blink: u32, auto_breathe: u32, gaze_follow: u32) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    app.sim.set_flags(auto_blink, auto_breathe, gaze_follow)
+}
+
+@export("head_trigger_blink")
+pub fn head_trigger_blink(handle: u64) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    app.sim.trigger_blink()
+}
+
+@export("head_poke")
+pub fn head_poke(handle: u64, px: f32, py: f32, pz: f32, fx: f32, fy: f32, fz: f32) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    app.sim.poke(px, py, pz, fx, fy, fz)
+}
+
+@export("head_counts")
+pub fn head_counts(handle: u64, mut out: [u32]) -> u32 {
+    if (handle == 0u64 || out.len() < 7u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    out[0] = SKIN_VERT_COUNT.to_u32()
+    out[1] = app.sim.skin.indices.len().to_u32()
+    out[2] = BONE_COUNT.to_u32()
+    out[3] = MUSCLE_COUNT.to_u32()
+    out[4] = JOINT_COUNT.to_u32()
+    out[5] = ANCHOR_COUNT.to_u32()
+    out[6] = TELEMETRY_LEN.to_u32()
+    7u32
+}
+
+@export("head_read_skin_indices")
+pub fn head_read_skin_indices(handle: u64, mut out: [u32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    copy_u32_slice(app.sim.skin.indices.view_of(), mut out)
+}
+
+@export("head_read_skin_vertices")
+pub fn head_read_skin_vertices(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    copy_f32_slice(app.planes.skin_verts.view_of(), mut out)
+}
+
+@export("head_read_bones")
+pub fn head_read_bones(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    copy_f32_slice(app.planes.bones.view_of(), mut out)
+}
+
+@export("head_read_muscles")
+pub fn head_read_muscles(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    copy_f32_slice(app.planes.muscles.view_of(), mut out)
+}
+
+@export("head_read_joints")
+pub fn head_read_joints(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    copy_f32_slice(app.planes.joints.view_of(), mut out)
+}
+
+@export("head_read_anchors")
+pub fn head_read_anchors(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    copy_f32_slice(app.planes.anchors.view_of(), mut out)
+}
+
+@export("head_read_telemetry")
+pub fn head_read_telemetry(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    copy_f32_slice(app.planes.telemetry.view_of(), mut out)
+}
+
+// ── Shared ECS Explorer ABI (used by apps/web/ecs_explorer.js) ──────────────
+
+@export("head_ecs_summary")
+pub fn head_ecs_summary(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_summary_json(), mut out)
+}
+
+@export("head_ecs_archetype")
+pub fn head_ecs_archetype(handle: u64, arch_id: u32, offset: u32, limit: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_archetype_entities_json(arch_id, offset.to_u64(), limit.to_u64()), mut out)
+}
+
+@export("head_ecs_entity")
+pub fn head_ecs_entity(handle: u64, entity_raw: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    copy_str_to_slice(app.sim.w.inspect_entity_json(entity_raw), mut out)
+}
+
+@export("head_ecs_set_floats")
+pub fn head_ecs_set_floats(handle: u64, entity_raw: u64, comp_raw: u32, vals: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_floats(entity_raw, comp_raw, vals)) {
+        return 0u32
+    }
+    app.sim.pack_planes(mut app.planes)
+    1u32
+}
+
+@export("head_ecs_set_word")
+pub fn head_ecs_set_word(handle: u64, entity_raw: u64, comp_raw: u32, val: u64) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_word(entity_raw, comp_raw, val)) {
+        return 0u32
+    }
+    1u32
+}
+
+@export("head_ecs_set_bytes")
+pub fn head_ecs_set_bytes(handle: u64, entity_raw: u64, comp_raw: u32, data: [u8]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_bytes(entity_raw, comp_raw, data)) {
+        return 0u32
+    }
+    1u32
+}
+
+@export("head_ecs_set_enabled")
+pub fn head_ecs_set_enabled(handle: u64, entity_raw: u64, comp_raw: u32, enabled: u32) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_enabled(entity_raw, comp_raw, enabled != 0u32)) {
+        return 0u32
+    }
+    1u32
+}
+
+@export("head_ecs_toggle_component")
+pub fn head_ecs_toggle_component(handle: u64, entity_raw: u64, comp_raw: u32, add: u32) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    if (!app.sim.w.inspect_toggle_component(entity_raw, comp_raw, add != 0u32)) {
+        return 0u32
+    }
+    1u32
+}
+
+@export("head_ecs_despawn")
+pub fn head_ecs_despawn(handle: u64, entity_raw: u64) -> u32 {
+    let _ = handle
+    let _ = entity_raw
+    0u32
+}

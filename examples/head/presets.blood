@@ -1,0 +1,401 @@
+namespace examples.head
+
+// Expression & behavioral presets
+pub const PRESET_NEUTRAL: u32 = 0u32
+pub const PRESET_SMILE: u32 = 1u32
+pub const PRESET_SURPRISE: u32 = 2u32
+pub const PRESET_ANGER: u32 = 3u32
+pub const PRESET_DISGUST: u32 = 4u32
+pub const PRESET_SADNESS: u32 = 5u32
+pub const PRESET_FEAR: u32 = 6u32
+pub const PRESET_WINK_SMIRK: u32 = 7u32
+pub const PRESET_CHEWING: u32 = 8u32
+pub const PRESET_SPEAKING: u32 = 9u32
+
+// FACS Action Unit indices (0..20 = 21 AUs)
+pub const AU_1_INNER_BROW: u64 = 0u64
+pub const AU_2_OUTER_BROW: u64 = 1u64
+pub const AU_4_BROW_LOWER: u64 = 2u64
+pub const AU_5_UPPER_LID: u64 = 3u64
+pub const AU_6_CHEEK_RAISE: u64 = 4u64
+pub const AU_7_LID_TIGHTEN: u64 = 5u64
+pub const AU_9_NOSE_WRINKLE: u64 = 6u64
+pub const AU_10_UPPER_LIP: u64 = 7u64
+pub const AU_12_SMILE: u64 = 8u64
+pub const AU_14_DIMPLER: u64 = 9u64
+pub const AU_15_FROWN: u64 = 10u64
+pub const AU_16_LOWER_LIP: u64 = 11u64
+pub const AU_17_CHIN_RAISE: u64 = 12u64
+pub const AU_20_LIP_STRETCH: u64 = 13u64
+pub const AU_22_FUNNEL: u64 = 14u64
+pub const AU_23_TIGHTEN: u64 = 15u64
+pub const AU_25_LIPS_PART: u64 = 16u64
+pub const AU_26_JAW_DROP: u64 = 17u64
+pub const AU_27_MOUTH_STRETCH: u64 = 18u64
+pub const AU_43_EYES_CLOSED: u64 = 19u64
+pub const AU_45_BLINK: u64 = 20u64
+
+priv fn set_pair(mut u: Vec<f32>, ml: u64, mr: u64, vl: f32, vr: f32) {
+    if (vl > u[ml]) { u[ml] = vl }
+    if (vr > u[mr]) { u[mr] = vr }
+}
+
+priv fn add_m(mut u: Vec<f32>, idx: u64, v: f32) {
+    let n = clamp_f32(u[idx] + v, 0.0f32, 1.0f32)
+    u[idx] = n
+}
+
+/// Applies one FACS Action Unit (0..20) with left/right activation values `[0..1]`.
+pub fn apply_au_weights(mut u: Vec<f32>, au_idx: u64, vl: f32, vr: f32) {
+    let cl = clamp_f32(vl, 0.0f32, 1.0f32)
+    let cr = clamp_f32(vr, 0.0f32, 1.0f32)
+    if (cl <= 0.001f32 && cr <= 0.001f32) {
+        return
+    }
+    let cm = max_f32(cl, cr)
+    match au_idx {
+        // AU1: Inner brow raiser (Frontalis medialis + mild Occipitalis brace)
+        0u64 => {
+            set_pair(mut u, M_FRONT_MED_L, M_FRONT_MED_R, cl, cr)
+            set_pair(mut u, M_OCCIP_L, M_OCCIP_R, cl * 0.25f32, cr * 0.25f32)
+        },
+        // AU2: Outer brow raiser (Frontalis lateralis)
+        1u64 => {
+            set_pair(mut u, M_FRONT_LAT_L, M_FRONT_LAT_R, cl, cr)
+            set_pair(mut u, M_OCCIP_L, M_OCCIP_R, cl * 0.20f32, cr * 0.20f32)
+        },
+        // AU4: Brow lowerer (Corrugator + Depressor supercilii + Procerus)
+        2u64 => {
+            set_pair(mut u, M_CORRUG_L, M_CORRUG_R, cl, cr)
+            set_pair(mut u, M_DEPSUP_L, M_DEPSUP_R, cl * 0.85f32, cr * 0.85f32)
+            if (cm * 0.75f32 > u[M_PROCERUS]) { u[M_PROCERUS] = cm * 0.75f32 }
+        },
+        // AU5: Upper lid raiser (Levator palpebrae superioris)
+        3u64 => {
+            set_pair(mut u, M_LPS_L, M_LPS_R, cl, cr)
+        },
+        // AU6: Cheek raiser (Orbicularis oculi orbital)
+        4u64 => {
+            set_pair(mut u, M_OO_ORB_L, M_OO_ORB_R, cl, cr)
+        },
+        // AU7: Lid tightener (Orbicularis oculi palpebral)
+        5u64 => {
+            set_pair(mut u, M_OO_PALP_L, M_OO_PALP_R, cl * 0.65f32, cr * 0.65f32)
+        },
+        // AU9: Nose wrinkler (LLSAN + Nasalis transverse + Depressor septi + Procerus)
+        6u64 => {
+            set_pair(mut u, M_LLSAN_L, M_LLSAN_R, cl, cr)
+            set_pair(mut u, M_NASALIS_TR_L, M_NASALIS_TR_R, cl * 0.85f32, cr * 0.85f32)
+            set_pair(mut u, M_DEP_SEPTI_L, M_DEP_SEPTI_R, cl * 0.60f32, cr * 0.60f32)
+            if (cm * 0.65f32 > u[M_PROCERUS]) { u[M_PROCERUS] = cm * 0.65f32 }
+        },
+        // AU10: Upper lip raiser (LLS + Zygomaticus minor)
+        7u64 => {
+            set_pair(mut u, M_LLS_L, M_LLS_R, cl, cr)
+            set_pair(mut u, M_ZMI_L, M_ZMI_R, cl * 0.65f32, cr * 0.65f32)
+        },
+        // AU12: Lip corner puller (Zygomaticus major + mild LAO)
+        8u64 => {
+            set_pair(mut u, M_ZMJ_L, M_ZMJ_R, cl, cr)
+            set_pair(mut u, M_LAO_L, M_LAO_R, cl * 0.30f32, cr * 0.30f32)
+        },
+        // AU14: Dimpler (Buccinator)
+        9u64 => {
+            set_pair(mut u, M_BUCC_L, M_BUCC_R, cl, cr)
+        },
+        // AU15: Lip corner depressor (DAO)
+        10u64 => {
+            set_pair(mut u, M_DAO_L, M_DAO_R, cl, cr)
+        },
+        // AU16: Lower lip depressor (DLI)
+        11u64 => {
+            set_pair(mut u, M_DLI_L, M_DLI_R, cl, cr)
+        },
+        // AU17: Chin raiser (Mentalis)
+        12u64 => {
+            set_pair(mut u, M_MENTALIS_L, M_MENTALIS_R, cl, cr)
+        },
+        // AU20: Lip stretcher (Risorius + Platysma)
+        13u64 => {
+            set_pair(mut u, M_RISORIUS_L, M_RISORIUS_R, cl, cr)
+            set_pair(mut u, M_PLATYSMA_L, M_PLATYSMA_R, cl * 0.70f32, cr * 0.70f32)
+        },
+        // AU22: Lip funneler (Orbicularis oris marginal)
+        14u64 => {
+            set_pair(mut u, M_OOR_MARG_U_L, M_OOR_MARG_U_R, cl, cr)
+            set_pair(mut u, M_OOR_MARG_L_L, M_OOR_MARG_L_R, cl, cr)
+        },
+        // AU23: Lip tightener (Orbicularis oris peripheral)
+        15u64 => {
+            set_pair(mut u, M_OOR_PER_U_L, M_OOR_PER_U_R, cl, cr)
+            set_pair(mut u, M_OOR_PER_L_L, M_OOR_PER_L_R, cl, cr)
+        },
+        // AU25: Lips part
+        16u64 => {
+            set_pair(mut u, M_DLI_L, M_DLI_R, cl * 0.30f32, cr * 0.30f32)
+            set_pair(mut u, M_LAT_PTERYG_INF_L, M_LAT_PTERYG_INF_R, cl * 0.16f32, cr * 0.16f32)
+        },
+        // AU26: Jaw drop
+        17u64 => {
+            set_pair(mut u, M_LAT_PTERYG_INF_L, M_LAT_PTERYG_INF_R, cl * 0.60f32, cr * 0.60f32)
+            set_pair(mut u, M_DIGASTRIC_L, M_DIGASTRIC_R, cl * 0.55f32, cr * 0.55f32)
+            set_pair(mut u, M_MYLOHYOID_L, M_MYLOHYOID_R, cl * 0.45f32, cr * 0.45f32)
+            set_pair(mut u, M_GENIOHYOID_L, M_GENIOHYOID_R, cl * 0.42f32, cr * 0.42f32)
+            set_pair(mut u, M_INFRAHYOID_L, M_INFRAHYOID_R, cl * 0.35f32, cr * 0.35f32)
+        },
+        // AU27: Mouth stretch (max openers + platysma)
+        18u64 => {
+            set_pair(mut u, M_LAT_PTERYG_INF_L, M_LAT_PTERYG_INF_R, cl, cr)
+            set_pair(mut u, M_DIGASTRIC_L, M_DIGASTRIC_R, cl * 0.92f32, cr * 0.92f32)
+            set_pair(mut u, M_MYLOHYOID_L, M_MYLOHYOID_R, cl * 0.80f32, cr * 0.80f32)
+            set_pair(mut u, M_GENIOHYOID_L, M_GENIOHYOID_R, cl * 0.80f32, cr * 0.80f32)
+            set_pair(mut u, M_INFRAHYOID_L, M_INFRAHYOID_R, cl * 0.70f32, cr * 0.70f32)
+            set_pair(mut u, M_PLATYSMA_L, M_PLATYSMA_R, cl * 0.65f32, cr * 0.65f32)
+            set_pair(mut u, M_DLI_L, M_DLI_R, cl * 0.35f32, cr * 0.35f32)
+        },
+        // AU43: Eyes closed
+        19u64 => {
+            set_pair(mut u, M_OO_PALP_L, M_OO_PALP_R, cl, cr)
+            if (cl > 0.25f32) { u[M_LPS_L] = min_f32(u[M_LPS_L], (1.0f32 - cl) * 0.45f32) }
+            if (cr > 0.25f32) { u[M_LPS_R] = min_f32(u[M_LPS_R], (1.0f32 - cr) * 0.45f32) }
+        },
+        // AU45: Blink
+        _ => {
+            set_pair(mut u, M_OO_PALP_L, M_OO_PALP_R, cl, cr)
+            if (cl > 0.25f32) { u[M_LPS_L] = min_f32(u[M_LPS_L], (1.0f32 - cl) * 0.45f32) }
+            if (cr > 0.25f32) { u[M_LPS_R] = min_f32(u[M_LPS_R], (1.0f32 - cr) * 0.45f32) }
+        },
+    }
+}
+
+/// Evaluates the expression preset into muscle excitations `u` (len MUSCLE_COUNT)
+/// and returns `(head_pitch, head_yaw, head_roll, jaw_lat_x)`.
+pub fn eval_preset(
+    preset_id: u32,
+    t: f32,
+    mut u: Vec<f32>,
+) -> (f32, f32, f32, f32) {
+    // Tonic rest tone
+    for i in 0..MUSCLE_COUNT {
+        u[i] = 0.0f32
+    }
+    u[M_LPS_L] = 0.55f32
+    u[M_LPS_R] = 0.55f32
+    u[M_MASSETER_SUP_L] = 0.05f32
+    u[M_MASSETER_SUP_R] = 0.05f32
+    u[M_TEMP_ANT_L] = 0.05f32
+    u[M_TEMP_ANT_R] = 0.05f32
+
+    match preset_id {
+        // 0: Neutral
+        0u32 => (0.0f32, 0.0f32, 0.0f32, 0.0f32),
+
+        // 1: Genuine Duchenne Smile
+        1u32 => {
+            apply_au_weights(mut u, AU_6_CHEEK_RAISE, 0.75f32, 0.75f32)
+            apply_au_weights(mut u, AU_12_SMILE, 0.88f32, 0.88f32)
+            add_m(mut u, M_ZMI_L, 0.35f32)
+            add_m(mut u, M_ZMI_R, 0.35f32)
+            add_m(mut u, M_LLS_L, 0.16f32)
+            add_m(mut u, M_LLS_R, 0.16f32)
+            add_m(mut u, M_RISORIUS_L, 0.15f32)
+            add_m(mut u, M_RISORIUS_R, 0.15f32)
+            apply_au_weights(mut u, AU_25_LIPS_PART, 0.35f32, 0.35f32)
+            u[M_LPS_L] = 0.45f32
+            u[M_LPS_R] = 0.45f32
+            (-3.0f32 * DEG_TO_RAD, 0.0f32, 0.0f32, 0.0f32)
+        },
+
+        // 2: Surprise
+        2u32 => {
+            apply_au_weights(mut u, AU_1_INNER_BROW, 0.90f32, 0.90f32)
+            apply_au_weights(mut u, AU_2_OUTER_BROW, 0.90f32, 0.90f32)
+            apply_au_weights(mut u, AU_5_UPPER_LID, 1.00f32, 1.00f32)
+            apply_au_weights(mut u, AU_26_JAW_DROP, 0.88f32, 0.88f32)
+            add_m(mut u, M_DLI_L, 0.18f32)
+            add_m(mut u, M_DLI_R, 0.18f32)
+            (-4.0f32 * DEG_TO_RAD, 0.0f32, 0.0f32, 0.0f32)
+        },
+
+        // 3: Anger / Snarl
+        3u32 => {
+            apply_au_weights(mut u, AU_4_BROW_LOWER, 0.95f32, 0.95f32)
+            apply_au_weights(mut u, AU_7_LID_TIGHTEN, 0.72f32, 0.72f32)
+            apply_au_weights(mut u, AU_9_NOSE_WRINKLE, 0.52f32, 0.52f32)
+            apply_au_weights(mut u, AU_10_UPPER_LIP, 0.65f32, 0.65f32)
+            apply_au_weights(mut u, AU_23_TIGHTEN, 0.55f32, 0.55f32)
+            add_m(mut u, M_NASALIS_ALAR_L, 0.55f32)
+            add_m(mut u, M_NASALIS_ALAR_R, 0.55f32)
+            u[M_MASSETER_SUP_L] = 0.80f32
+            u[M_MASSETER_SUP_R] = 0.80f32
+            u[M_MASSETER_DEEP_L] = 0.70f32
+            u[M_MASSETER_DEEP_R] = 0.70f32
+            u[M_TEMP_ANT_L] = 0.68f32
+            u[M_TEMP_ANT_R] = 0.68f32
+            u[M_TEMP_MID_L] = 0.60f32
+            u[M_TEMP_MID_R] = 0.60f32
+            (8.0f32 * DEG_TO_RAD, 0.0f32, 0.0f32, 0.0f32)
+        },
+
+        // 4: Disgust
+        4u32 => {
+            apply_au_weights(mut u, AU_9_NOSE_WRINKLE, 0.92f32, 0.92f32)
+            apply_au_weights(mut u, AU_10_UPPER_LIP, 0.82f32, 0.82f32)
+            apply_au_weights(mut u, AU_4_BROW_LOWER, 0.45f32, 0.45f32)
+            apply_au_weights(mut u, AU_15_FROWN, 0.48f32, 0.48f32)
+            apply_au_weights(mut u, AU_17_CHIN_RAISE, 0.52f32, 0.52f32)
+            apply_au_weights(mut u, AU_6_CHEEK_RAISE, 0.36f32, 0.36f32)
+            (-3.0f32 * DEG_TO_RAD, 0.0f32, 0.0f32, 0.0f32)
+        },
+
+        // 5: Sadness
+        5u32 => {
+            apply_au_weights(mut u, AU_1_INNER_BROW, 0.88f32, 0.88f32)
+            apply_au_weights(mut u, AU_4_BROW_LOWER, 0.65f32, 0.65f32)
+            apply_au_weights(mut u, AU_15_FROWN, 0.82f32, 0.82f32)
+            apply_au_weights(mut u, AU_17_CHIN_RAISE, 0.55f32, 0.55f32)
+            u[M_LPS_L] = 0.36f32
+            u[M_LPS_R] = 0.36f32
+            add_m(mut u, M_OO_PALP_L, 0.24f32)
+            add_m(mut u, M_OO_PALP_R, 0.24f32)
+            (10.0f32 * DEG_TO_RAD, 0.0f32, 0.0f32, 0.0f32)
+        },
+
+        // 6: Fear
+        6u32 => {
+            apply_au_weights(mut u, AU_1_INNER_BROW, 0.86f32, 0.86f32)
+            apply_au_weights(mut u, AU_2_OUTER_BROW, 0.72f32, 0.72f32)
+            apply_au_weights(mut u, AU_4_BROW_LOWER, 0.78f32, 0.78f32)
+            apply_au_weights(mut u, AU_5_UPPER_LID, 1.00f32, 1.00f32)
+            apply_au_weights(mut u, AU_20_LIP_STRETCH, 0.85f32, 0.85f32)
+            apply_au_weights(mut u, AU_26_JAW_DROP, 0.55f32, 0.55f32)
+            add_m(mut u, M_NASALIS_ALAR_L, 0.68f32)
+            add_m(mut u, M_NASALIS_ALAR_R, 0.68f32)
+            (-5.0f32 * DEG_TO_RAD, 0.0f32, 0.0f32, 0.0f32)
+        },
+
+        // 7: Wink / Smirk (asymmetric)
+        7u32 => {
+            apply_au_weights(mut u, AU_6_CHEEK_RAISE, 0.82f32, 0.0f32)
+            apply_au_weights(mut u, AU_43_EYES_CLOSED, 1.00f32, 0.0f32)
+            apply_au_weights(mut u, AU_12_SMILE, 0.82f32, 0.12f32)
+            apply_au_weights(mut u, AU_14_DIMPLER, 0.35f32, 0.0f32)
+            apply_au_weights(mut u, AU_2_OUTER_BROW, 0.0f32, 0.52f32)
+            u[M_LPS_L] = 0.0f32
+            u[M_LPS_R] = 0.65f32
+            (0.0f32, -6.0f32 * DEG_TO_RAD, -5.0f32 * DEG_TO_RAD, 0.0f32)
+        },
+
+        // 8: Chewing / Mastication cycle (T = 0.85s, alternates working side)
+        8u32 => {
+            let period = 0.85f32
+            let cycle_idx = (t / period).floor().to_u32()
+            let ph = (t / period) - (t / period).floor()
+            let right_working = (cycle_idx & 1u32) == 0u32
+            let lat_sign = if (right_working) { -1.0f32 } else { 1.0f32 }
+            let lat_x = if (ph < 0.32f32) {
+                lat_sign * 0.004f32 * (ph / 0.32f32)
+            } else if (ph < 0.65f32) {
+                lat_sign * (0.004f32 + 0.0035f32 * ((ph - 0.32f32) / 0.33f32))
+            } else if (ph < 0.92f32) {
+                lat_sign * 0.0075f32 * (1.0f32 - (ph - 0.65f32) / 0.27f32)
+            } else {
+                0.0f32
+            }
+
+            if (ph < 0.32f32) {
+                let s = std.f32.sin(PI * ph / 0.32f32)
+                apply_au_weights(mut u, AU_26_JAW_DROP, 0.72f32 * s, 0.72f32 * s)
+                set_pair(mut u, M_BUCC_L, M_BUCC_R, 0.25f32, 0.25f32)
+            } else if (ph < 0.65f32) {
+                let k = (ph - 0.32f32) / 0.33f32
+                set_pair(mut u, M_BUCC_L, M_BUCC_R, 0.62f32, 0.62f32)
+                if (right_working) {
+                    u[M_TEMP_POST_R] = 0.50f32 * k
+                    u[M_TEMP_ANT_R] = 0.60f32 * k
+                    u[M_MASSETER_SUP_R] = 0.48f32 * k
+                    u[M_LAT_PTERYG_INF_L] = 0.52f32 * k
+                    u[M_MED_PTERYG_L] = 0.48f32 * k
+                } else {
+                    u[M_TEMP_POST_L] = 0.50f32 * k
+                    u[M_TEMP_ANT_L] = 0.60f32 * k
+                    u[M_MASSETER_SUP_L] = 0.48f32 * k
+                    u[M_LAT_PTERYG_INF_R] = 0.52f32 * k
+                    u[M_MED_PTERYG_R] = 0.48f32 * k
+                }
+            } else if (ph < 0.92f32) {
+                let s = std.f32.sin(PI * (ph - 0.65f32) / 0.27f32)
+                set_pair(mut u, M_BUCC_L, M_BUCC_R, 0.50f32, 0.50f32)
+                if (right_working) {
+                    u[M_MASSETER_SUP_R] = 0.92f32 * s
+                    u[M_MASSETER_DEEP_R] = 0.80f32 * s
+                    u[M_TEMP_ANT_R] = 0.86f32 * s
+                    u[M_TEMP_MID_R] = 0.78f32 * s
+                    u[M_MED_PTERYG_R] = 0.75f32 * s
+                    u[M_LAT_PTERYG_SUP_R] = 0.68f32 * s
+                    u[M_MASSETER_SUP_L] = 0.58f32 * s
+                    u[M_MED_PTERYG_L] = 0.68f32 * s
+                } else {
+                    u[M_MASSETER_SUP_L] = 0.92f32 * s
+                    u[M_MASSETER_DEEP_L] = 0.80f32 * s
+                    u[M_TEMP_ANT_L] = 0.86f32 * s
+                    u[M_TEMP_MID_L] = 0.78f32 * s
+                    u[M_MED_PTERYG_L] = 0.75f32 * s
+                    u[M_LAT_PTERYG_SUP_L] = 0.68f32 * s
+                    u[M_MASSETER_SUP_R] = 0.58f32 * s
+                    u[M_MED_PTERYG_R] = 0.68f32 * s
+                }
+            }
+            (2.0f32 * DEG_TO_RAD, 0.0f32, 0.0f32, lat_x)
+        },
+
+        // 9: Speaking / Viseme articulation cycle (/a/, /i/, /u/, /o/, /m/)
+        _ => {
+            let slot = (t * 2.2f32)
+            let idx = (slot.floor().to_u32()) % 5u32
+            let f = slot - slot.floor()
+            let env = 0.35f32 + 0.65f32 * std.f32.sin(PI * f)
+            match idx {
+                // /a/ "ah"
+                0u32 => {
+                    apply_au_weights(mut u, AU_26_JAW_DROP, 0.68f32 * env, 0.68f32 * env)
+                    apply_au_weights(mut u, AU_10_UPPER_LIP, 0.22f32 * env, 0.22f32 * env)
+                    apply_au_weights(mut u, AU_16_LOWER_LIP, 0.28f32 * env, 0.28f32 * env)
+                    apply_au_weights(mut u, AU_22_FUNNEL, 0.12f32 * env, 0.12f32 * env)
+                },
+                // /i/ "ee"
+                1u32 => {
+                    apply_au_weights(mut u, AU_25_LIPS_PART, 0.35f32 * env, 0.35f32 * env)
+                    apply_au_weights(mut u, AU_20_LIP_STRETCH, 0.68f32 * env, 0.68f32 * env)
+                    apply_au_weights(mut u, AU_12_SMILE, 0.52f32 * env, 0.52f32 * env)
+                    apply_au_weights(mut u, AU_10_UPPER_LIP, 0.32f32 * env, 0.32f32 * env)
+                    apply_au_weights(mut u, AU_16_LOWER_LIP, 0.28f32 * env, 0.28f32 * env)
+                },
+                // /u/ "oo"
+                2u32 => {
+                    apply_au_weights(mut u, AU_26_JAW_DROP, 0.24f32 * env, 0.24f32 * env)
+                    apply_au_weights(mut u, AU_22_FUNNEL, 0.88f32 * env, 0.88f32 * env)
+                    apply_au_weights(mut u, AU_23_TIGHTEN, 0.44f32 * env, 0.44f32 * env)
+                    apply_au_weights(mut u, AU_17_CHIN_RAISE, 0.25f32 * env, 0.25f32 * env)
+                },
+                // /o/ "oh"
+                3u32 => {
+                    apply_au_weights(mut u, AU_26_JAW_DROP, 0.50f32 * env, 0.50f32 * env)
+                    apply_au_weights(mut u, AU_22_FUNNEL, 0.72f32 * env, 0.72f32 * env)
+                    apply_au_weights(mut u, AU_16_LOWER_LIP, 0.16f32 * env, 0.16f32 * env)
+                },
+                // /m,b,p/ bilabial seal
+                _ => {
+                    apply_au_weights(mut u, AU_23_TIGHTEN, 0.90f32 * env, 0.90f32 * env)
+                    apply_au_weights(mut u, AU_17_CHIN_RAISE, 0.45f32 * env, 0.45f32 * env)
+                    apply_au_weights(mut u, AU_22_FUNNEL, 0.15f32 * env, 0.15f32 * env)
+                },
+            }
+            let brow_lift = 0.25f32 * (0.5f32 + 0.5f32 * std.f32.sin(t * 1.9f32))
+            apply_au_weights(mut u, AU_1_INNER_BROW, brow_lift, brow_lift)
+            let nod = 2.4f32 * DEG_TO_RAD * std.f32.sin(t * 2.5f32)
+            let yaw = 3.2f32 * DEG_TO_RAD * std.f32.sin(t * 1.3f32)
+            (nod, yaw, 0.0f32, 0.0f32)
+        },
+    }
+}

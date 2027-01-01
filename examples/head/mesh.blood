@@ -1,0 +1,671 @@
+namespace examples.head
+
+/// Sculpted human head/face/neck bust mesh with precomputed bone weights,
+/// anatomical zone IDs, and anchor/muscle influence weights for zero-alloc deformation.
+pub struct SkinMesh {
+    pub rest_pos: Vec<f32>      // 3 * N
+    pub rest_norm: Vec<f32>     // 3 * N
+    pub zones: Vec<f32>         // N
+    // Skinning weights: bone_a, w_a, bone_b, w_b (4 * N)
+    pub bone_idx_a: Vec<u32>
+    pub bone_idx_b: Vec<u32>
+    pub bone_w_a: Vec<f32>
+    pub bone_w_b: Vec<f32>
+    // Soft-tissue anchor influences (up to 4 anchors per vertex, flat arrays 4*N)
+    pub anc_idx: Vec<u32>
+    pub anc_w: Vec<f32>
+    // Triangle index list (3 * T)
+    pub indices: Vec<u32>
+    // Scratch accumulators (reused every tick, zero allocations)
+    pub cur_pos: Vec<f32>       // 3 * N
+    pub cur_norm: Vec<f32>      // 3 * N
+    pub cur_strain: Vec<f32>    // N
+    // Flags: 1 if vertex belongs to upper/lower lip vermilion or oral rim
+    pub lip_kind: Vec<u8>       // 0=none, 1=upper_lip, 2=lower_lip
+    pub eyelid_side: Vec<u8>    // 0=none, 1=L_up, 2=R_up, 3=L_lo, 4=R_lo
+    pub mouth_edge: Vec<u8>     // 1 if on oral opening rim
+    pub eye_hole: Vec<u8>       // 1 if inside palpebral aperture (skip tris)
+    pub mouth_hole: Vec<u8>     // 1 if inside oral aperture (skip tris)
+}
+
+priv fn gauss2(dx: f32, dy: f32, sx: f32, sy: f32) -> f32 {
+    let tx = dx / sx
+    let ty = dy / sy
+    std.f32.exp(-0.5f32 * (tx * tx + ty * ty))
+}
+
+priv fn gauss1(d: f32, s: f32) -> f32 {
+    let t = d / s
+    std.f32.exp(-0.5f32 * t * t)
+}
+
+/// Evaluates sculpted head + neck surface point at grid `(u, v)` in `[0, 1] x [0, 1]`.
+/// `u = 0.5` is the anterior midline (`+Z`); `u = 0 / 1` is posterior midline (`-Z`).
+/// `v = 0` is crown (`+0.115`), `v = 1` is lower neck/clavicle bust base (`-0.215`).
+priv fn eval_head_surface(u: f32, v: f32) -> (Vec3, f32, u8, u8) {
+    // Cylindrical angle: theta=0 at +Z (front), +theta toward +X (anatomical left)
+    let theta = (u - 0.5f32) * TWO_PI
+    let st = std.f32.sin(theta)
+    let ct = std.f32.cos(theta)
+    let front_mask = smoothstep_f32(0.0f32, 0.45f32, ct)
+
+    // Smooth vertical parameter spanning crown -> chin -> neck -> bust base
+    let y_top = 0.115f32
+    let y_bot = -0.205f32
+    let y = if (v < 0.72f32) {
+        // Higher resolution across face/cranium
+        let vf = v / 0.72f32
+        // Slight cosine bunching at crown for clean pole geometry
+        let yc = std.f32.cos(vf * PI * 0.5f32)
+        y_top * (1.0f32 - (1.0f32 - yc) * 0.35f32) + (-0.115f32 - y_top) * (vf * vf * 0.35f32 + vf * 0.65f32)
+    } else {
+        let vn = (v - 0.72f32) / 0.28f32
+        -0.115f32 + (y_bot - (-0.115f32)) * vn
+    }
+
+    // Clamp crown pole gently
+    let crown_t = smoothstep_f32(0.0f32, 0.095f32, 0.115f32 - y)
+    // Transition mask: 1 on head, 0 on lower neck
+    let head_m = smoothstep_f32(-0.125f32, -0.092f32, y)
+    let neck_m = 1.0f32 - head_m
+
+    // Base cranium ellipsoid radii (width=0.0785, depth_f=0.092, depth_b=0.103)
+    let y_rel = (y - 0.018f32) / 0.098f32
+    let vault_r = std.f32.sqrt(max_f32(0.0004f32, 1.0f32 - clamp_f32(y_rel * y_rel, 0.0f32, 0.9996f32)))
+
+    // Narrow jaw tapering smoothly from temples to chin
+    let jaw_t = smoothstep_f32(-0.008f32, -0.112f32, y)
+    let rx_skull = 0.078f32 * vault_r
+    let rx_face = (0.073f32 * (1.0f32 - jaw_t * 0.42f32) + 0.016f32 * jaw_t * smoothstep_f32(-0.088f32, -0.115f32, y))
+    let rx_head = if (y > 0.015f32) {
+        rx_skull
+    } else {
+        let mix_j = smoothstep_f32(0.015f32, -0.065f32, y)
+        rx_skull * (1.0f32 - mix_j) + rx_face * mix_j
+    }
+
+    let rz_back = 0.101f32 * vault_r * smoothstep_f32(-0.108f32, -0.025f32, y) + 0.048f32 * smoothstep_f32(-0.025f32, -0.110f32, y)
+    let rz_front_base = 0.090f32 * vault_r
+    let rz_front_face = 0.089f32 - 0.008f32 * jaw_t * jaw_t + 0.004f32 * gauss1(y + 0.100f32, 0.012f32)
+    let rz_front = if (y > 0.018f32) {
+        rz_front_base
+    } else {
+        let mix_f = smoothstep_f32(0.018f32, -0.032f32, y)
+        rz_front_base * (1.0f32 - mix_f) + rz_front_face * mix_f
+    }
+
+    let rz_head = if (ct >= 0.0f32) { rz_front } else { rz_back }
+
+    // Neck cylinder + clavicle flare at base
+    let neck_t = smoothstep_f32(-0.105f32, -0.205f32, y)
+    let rx_neck = 0.052f32 + 0.042f32 * neck_t * neck_t
+    let rz_neck = 0.050f32 + 0.022f32 * neck_t * neck_t
+    let neck_cz = -0.018f32 - 0.005f32 * neck_t
+
+    let rx = (rx_head * head_m + rx_neck * neck_m) * crown_t
+    let rz = (rz_head * head_m + rz_neck * neck_m) * crown_t
+    let cz = (-0.005f32 * head_m + neck_cz * neck_m)
+
+    let x = st * rx
+    let z = ct * rz + cz
+
+    // Posterior flattening under chin (submental undercut)
+    let submental = (1.0f32 - smoothstep_f32(-0.102f32, -0.082f32, y)) * smoothstep_f32(-0.140f32, -0.105f32, y) * smoothstep_f32(-0.10f32, 0.45f32, ct)
+    z -= submental * 0.014f32
+
+    // Keep crown rounded & clean
+    if (v < 0.045f32) {
+        let vt = v / 0.045f32
+        let r_c = 0.012f32 * vt
+        return (v3(st * r_c, y_top - 0.002f32 * vt * vt, -0.008f32 + ct * r_c * 1.15f32), ZONE_SCALP, 0u8, 0u8)
+    }
+
+    // ── Anatomical Facial Sculpting (anterior half) ─────────────────────────
+    let ax = abs_f32(x)
+    let side_sign = if (x >= 0.0f32) { 1.0f32 } else { -1.0f32 }
+
+    // 1. Forehead flattening & slight temple recession
+    let forehead_w = gauss1(y - 0.052f32, 0.028f32) * front_mask
+    z -= 0.003f32 * forehead_w * smoothstep_f32(0.03f32, 0.065f32, ax)
+    let temple_w = gauss2(ax - 0.064f32, y - 0.026f32, 0.014f32, 0.022f32) * smoothstep_f32(-0.20f32, 0.55f32, ct)
+    x -= side_sign * temple_w * 0.0045f32
+
+    // 2. Superciliary brow arches + glabella keystone
+    let brow_arch_y = 0.024f32 + 0.0045f32 * gauss1(ax - 0.034f32, 0.015f32) - 0.0025f32 * smoothstep_f32(0.044f32, 0.058f32, ax)
+    let brow_ridge = gauss1(y - brow_arch_y, 0.008f32) * smoothstep_f32(0.062f32, 0.008f32, ax) * front_mask
+    z += brow_ridge * 0.0068f32
+    let glabella = gauss2(x, y - 0.024f32, 0.012f32, 0.009f32) * front_mask
+    z += glabella * 0.0042f32
+
+    // 3. Orbital sockets (recess around eyes so globes sit properly inside orbits)
+    let odx = ax - 0.032f32
+    let ody = y - 0.004f32
+    let orbit_hollow = gauss2(odx, ody, 0.0175f32, 0.0145f32) * front_mask
+    z -= orbit_hollow * 0.0115f32
+
+    // Upper & lower eyelid tarsal rims curving cleanly over globe (r=0.012 at z=0.068)
+    let eye_norm_x = odx / 0.015f32
+    let eye_in_x = max_f32(0.0f32, 1.0f32 - eye_norm_x * eye_norm_x)
+    let eye_arch = std.f32.sqrt(eye_in_x)
+    let ulid_y = 0.004f32 + 0.0052f32 * eye_arch
+    let llid_y = 0.004f32 - 0.0044f32 * eye_arch
+    let lid_band_x = gauss1(odx, 0.015f32)
+    let ulid_bump = gauss1(y - (ulid_y + 0.0038f32), 0.0038f32) * lid_band_x * front_mask
+    let llid_bump = gauss1(y - (llid_y - 0.0032f32), 0.0032f32) * lid_band_x * front_mask
+    z += (ulid_bump * 0.0085f32 + llid_bump * 0.0068f32)
+
+    // 4. Nose bridge, tip (pronasale at y=-0.030, z=+0.112), and alar wings
+    let nasion_dip = gauss2(x, y - 0.012f32, 0.009f32, 0.006f32) * front_mask
+    z -= nasion_dip * 0.0040f32
+    let nose_v = smoothstep_f32(0.014f32, -0.029f32, y) * smoothstep_f32(-0.044f32, -0.031f32, y)
+    let nose_ridge_w = 0.0075f32 + 0.0045f32 * smoothstep_f32(0.010f32, -0.028f32, y)
+    let nose_bridge = gauss1(x, nose_ridge_w) * nose_v * front_mask
+    let nose_tip = gauss2(x, y + 0.030f32, 0.0105f32, 0.0090f32) * front_mask
+    let nose_ala = gauss2(ax - 0.0155f32, y + 0.034f32, 0.0070f32, 0.0058f32) * front_mask
+    let nostril_dip = gauss2(ax - 0.0085f32, y + 0.039f32, 0.0042f32, 0.0030f32) * front_mask
+    z += nose_bridge * 0.0185f32 + nose_tip * 0.024f32 + nose_ala * 0.0105f32 - nostril_dip * 0.0055f32
+
+    // 5. Cheekbones / malar eminence & zygomatic arch fullness + buccal hollow
+    let malar = gauss2(ax - 0.044f32, y + 0.022f32, 0.017f32, 0.015f32) * smoothstep_f32(0.0f32, 0.55f32, ct)
+    z += malar * 0.0075f32
+    x += side_sign * malar * 0.0042f32
+    let buccal = gauss2(ax - 0.046f32, y + 0.056f32, 0.015f32, 0.016f32) * smoothstep_f32(0.05f32, 0.6f32, ct)
+    x -= side_sign * buccal * 0.0035f32
+
+    // 6. Philtrum groove & raised crista ridges
+    let philtrum = gauss2(x, y + 0.049f32, 0.0032f32, 0.0065f32) * front_mask
+    let phil_ridge = gauss2(ax - 0.0055f32, y + 0.050f32, 0.0024f32, 0.0065f32) * front_mask
+    z += phil_ridge * 0.0022f32 - philtrum * 0.0024f32
+
+    // 7. Upper & lower vermilion lips + oral fissure contour
+    let lip_span = max_f32(0.0f32, 1.0f32 - (ax / 0.028f32) * (ax / 0.028f32))
+    let cupids_bow = 0.0014f32 * gauss1(ax - 0.005f32, 0.0035f32) - 0.0010f32 * gauss1(x, 0.003f32)
+    let ulip_center_y = -0.057f32 + cupids_bow
+    let llip_center_y = -0.070f32
+    let ulip_vol = gauss1(y - ulip_center_y, 0.0052f32) * lip_span * front_mask
+    let llip_vol = gauss1(y - llip_center_y, 0.0058f32) * lip_span * front_mask
+    let oral_crease = gauss1(y + 0.0635f32, 0.0024f32) * smoothstep_f32(0.032f32, 0.012f32, ax) * front_mask
+    z += ulip_vol * 0.0105f32 + llip_vol * 0.0112f32 - oral_crease * 0.0072f32
+
+    // 8. Mentolabial sulcus & chin pad (pogonion)
+    let sulcus = gauss2(x, y + 0.084f32, 0.018f32, 0.006f32) * front_mask
+    let chin = gauss2(x, y + 0.100f32, 0.018f32, 0.012f32) * front_mask
+    z += chin * 0.0078f32 - sulcus * 0.0046f32
+
+    // 9. Mandibular jawline sharpness (gonion angle) & subtle neck SCM bands
+    let gonion = gauss2(ax - 0.050f32, y + 0.078f32, 0.016f32, 0.016f32) * smoothstep_f32(-0.35f32, 0.35f32, ct)
+    x += side_sign * gonion * 0.0045f32
+    let scm_x = 0.016f32 + 0.036f32 * smoothstep_f32(-0.200f32, -0.100f32, y)
+    let scm = gauss1(ax - scm_x, 0.0085f32) * neck_m * smoothstep_f32(-0.25f32, 0.55f32, ct)
+    z += scm * 0.0042f32
+    x += side_sign * scm * 0.0028f32
+
+    // Subtle thyroid cartilage / laryngeal prominence
+    let larynx = gauss2(x, y + 0.132f32, 0.012f32, 0.012f32) * front_mask * neck_m
+    z += larynx * 0.0045f32
+
+    // Subtle occipital roundness
+    let occip = gauss2(x, y - 0.018f32, 0.045f32, 0.036f32) * smoothstep_f32(0.0f32, -0.75f32, ct)
+    z -= occip * 0.006f32
+
+    // ── Determine anatomical zone ID & lip/eyelid ownership flags ───────────
+    let zone = if (y > 0.062f32 || ct < -0.15f32 && y > -0.075f32) {
+        ZONE_SCALP
+    } else if (y < -0.105f32) {
+        ZONE_NECK
+    } else if (front_mask > 0.25f32 && ax < 0.019f32 && y > -0.044f32 && y < 0.014f32) {
+        ZONE_NOSE
+    } else if (front_mask > 0.25f32 && ax < 0.016f32 && y >= 0.014f32 && y < 0.036f32) {
+        ZONE_GLABELLA
+    } else if (front_mask > 0.25f32 && y >= 0.026f32 && y <= 0.064f32) {
+        ZONE_FOREHEAD
+    } else if (front_mask > 0.25f32 && odx * odx / 0.00032f32 + ody * ody / 0.00018f32 < 1.0f32) {
+        ZONE_EYELID
+    } else if (front_mask > 0.25f32 && odx * odx / 0.00075f32 + ody * ody / 0.00048f32 < 1.0f32) {
+        ZONE_PERIORBITAL
+    } else if (front_mask > 0.25f32 && ax < 0.028f32 && y > -0.077f32 && y < -0.050f32) {
+        ZONE_VERMILION
+    } else if (front_mask > 0.25f32 && ax < 0.034f32 && y >= -0.054f32 && y <= -0.038f32) {
+        ZONE_UPPER_LIP
+    } else if (front_mask > 0.25f32 && ax < 0.034f32 && y >= -0.084f32 && y < -0.072f32) {
+        ZONE_LOWER_LIP
+    } else if (front_mask > 0.25f32 && ax < 0.028f32 && y < -0.082f32 && y >= -0.116f32) {
+        ZONE_CHIN
+    } else if (front_mask > 0.25f32 && ax > 0.018f32 && ax < 0.044f32 && y < -0.028f32 && y > -0.078f32) {
+        ZONE_NASOLABIAL
+    } else if (y < -0.068f32 && y >= -0.106f32) {
+        ZONE_JAW
+    } else {
+        ZONE_CHEEK
+    }
+
+    let lip_k: u8 = if (front_mask > 0.35f32 && ax < 0.032f32 && y <= -0.048f32 && y >= -0.0635f32) {
+        1u8
+    } else if (front_mask > 0.35f32 && ax < 0.032f32 && y < -0.0635f32 && y >= -0.079f32) {
+        2u8
+    } else {
+        0u8
+    }
+
+    let lid_side: u8 = if (front_mask > 0.35f32 && abs_f32(odx) < 0.017f32) {
+        if (y >= 0.004f32 && y < 0.020f32) {
+            if (x >= 0.0f32) { 1u8 } else { 2u8 }
+        } else if (y < 0.004f32 && y > -0.012f32) {
+            if (x >= 0.0f32) { 3u8 } else { 4u8 }
+        } else {
+            0u8
+        }
+    } else {
+        0u8
+    }
+
+    (v3(x, y, z), zone, lip_k, lid_side)
+}
+
+pub fn SkinMesh.build() -> SkinMesh {
+        let n = SKIN_VERT_COUNT
+        let rest_pos = Vec.with_capacity<f32>(n * 3u64)
+        let rest_norm = Vec.with_capacity<f32>(n * 3u64)
+        let zones = Vec.with_capacity<f32>(n)
+        let bone_idx_a = Vec.with_capacity<u32>(n)
+        let bone_idx_b = Vec.with_capacity<u32>(n)
+        let bone_w_a = Vec.with_capacity<f32>(n)
+        let bone_w_b = Vec.with_capacity<f32>(n)
+        let anc_idx = Vec.with_capacity<u32>(n * 4u64)
+        let anc_w = Vec.with_capacity<f32>(n * 4u64)
+        let lip_kind = Vec.with_capacity<u8>(n)
+        let eyelid_side = Vec.with_capacity<u8>(n)
+        let mouth_edge = Vec.with_capacity<u8>(n)
+        let eye_hole = Vec.with_capacity<u8>(n)
+        let mouth_hole = Vec.with_capacity<u8>(n)
+
+        for r in 0..SKIN_ROWS {
+            let v = r.to_f32() / (SKIN_ROWS - 1u64).to_f32()
+            for c in 0..SKIN_COLS {
+                let u = c.to_f32() / (SKIN_COLS - 1u64).to_f32()
+                let (p, zone, lip_k, lid_s) = eval_head_surface(u, v)
+                rest_pos.push(p.x)
+                rest_pos.push(p.y)
+                rest_pos.push(p.z)
+                rest_norm.push(0.0f32)
+                rest_norm.push(0.0f32)
+                rest_norm.push(1.0f32)
+                zones.push(zone)
+                lip_kind.push(lip_k)
+                eyelid_side.push(lid_s)
+
+                // Palpebral fissure aperture opening (frames eyeballs at (±0.032, 0.004, 0.068))
+                let ax = abs_f32(p.x)
+                let ex = (ax - 0.032f32) / 0.0135f32
+                let ey = (p.y - 0.004f32) / 0.0048f32
+                let in_eye: u8 = if (p.z > 0.052f32 && (ex * ex + ey * ey) < 0.92f32) { 1u8 } else { 0u8 }
+                eye_hole.push(in_eye)
+
+                // Oral fissure aperture opening (separates upper & lower lips cleanly)
+                let mx = ax / 0.0245f32
+                let my = (p.y + 0.0635f32) / 0.0028f32
+                let in_mouth: u8 = if (p.z > 0.060f32 && (mx * mx + my * my) < 0.85f32) { 1u8 } else { 0u8 }
+                mouth_hole.push(in_mouth)
+
+                let is_medge: u8 = if (p.z > 0.060f32 && ax < 0.028f32 && abs_f32(p.y + 0.0635f32) < 0.0072f32) { 1u8 } else { 0u8 }
+                mouth_edge.push(is_medge)
+
+                // Dual-bone skinning weights
+                let mand_w_raw = smoothstep_f32(-0.060f32, -0.072f32, p.y)
+                    * smoothstep_f32(-0.010f32, 0.042f32, p.z)
+                    * smoothstep_f32(-0.120f32, -0.100f32, p.y)
+                let jaw_side = smoothstep_f32(0.068f32, 0.044f32, ax)
+                let mand_w = clamp_f32(mand_w_raw * jaw_side, 0.0f32, 1.0f32)
+                let neck_w = clamp_f32(smoothstep_f32(-0.088f32, -0.132f32, p.y), 0.0f32, 1.0f32)
+
+                if (lid_s != 0u8 && in_eye == 0u8) {
+                    let lid_b = if (lid_s == 1u8) {
+                        BONE_LID_UP_L.to_u32()
+                    } else if (lid_s == 2u8) {
+                        BONE_LID_UP_R.to_u32()
+                    } else if (lid_s == 3u8) {
+                        BONE_LID_LO_L.to_u32()
+                    } else {
+                        BONE_LID_LO_R.to_u32()
+                    }
+                    let ey_dist = abs_f32(p.y - 0.004f32)
+                    let lw = clamp_f32(1.0f32 - smoothstep_f32(0.004f32, 0.014f32, ey_dist), 0.0f32, 0.90f32) * smoothstep_f32(0.017f32, 0.008f32, abs_f32(ax - 0.032f32))
+                    bone_idx_a.push(BONE_CRANIUM.to_u32())
+                    bone_w_a.push(1.0f32 - lw)
+                    bone_idx_b.push(lid_b)
+                    bone_w_b.push(lw)
+                } else if (neck_w > 0.02f32) {
+                    bone_idx_a.push(BONE_CRANIUM.to_u32())
+                    bone_w_a.push(1.0f32 - neck_w)
+                    bone_idx_b.push(BONE_CERVICAL.to_u32())
+                    bone_w_b.push(neck_w)
+                } else if (mand_w > 0.01f32) {
+                    bone_idx_a.push(BONE_CRANIUM.to_u32())
+                    bone_w_a.push(1.0f32 - mand_w)
+                    bone_idx_b.push(BONE_MANDIBLE.to_u32())
+                    bone_w_b.push(mand_w)
+                } else {
+                    bone_idx_a.push(BONE_CRANIUM.to_u32())
+                    bone_w_a.push(1.0f32)
+                    bone_idx_b.push(BONE_CRANIUM.to_u32())
+                    bone_w_b.push(0.0f32)
+                }
+
+                // Precompute top 4 soft-tissue anchor influences by inverse Gaussian distance
+                let top_i0 = 0u32
+                let top_i1 = 0u32
+                let top_i2 = 0u32
+                let top_i3 = 0u32
+                let top_w0 = 0.0f32
+                let top_w1 = 0.0f32
+                let top_w2 = 0.0f32
+                let top_w3 = 0.0f32
+
+                // Only anterior & lateral face vertices take facial anchor deformation
+                if (p.z > 0.018f32 && p.y > -0.125f32) {
+                    for ai in 0..ANCHOR_COUNT {
+                        let aseed = anchor_seed(ai)
+                        // Skip fixed retaining ligaments for direct displacement pull
+                        if (aseed.kind == AKIND_LIGAMENT) {
+                            continue
+                        }
+                        let bp = bone_seed(aseed.parent_bone).rest_pos
+                        let aw = v3_add(bp, aseed.local_pos)
+                        // Prevent upper lip anchor pulling lower lip across fissure and vice versa
+                        if (lip_k == 1u8 && (ai == ANC_LLIP_MID || ai == ANC_LLIP_L || ai == ANC_LLIP_R)) {
+                            continue
+                        }
+                        if (lip_k == 2u8 && (ai == ANC_ULIP_MID || ai == ANC_ULIP_L || ai == ANC_ULIP_R)) {
+                            continue
+                        }
+                        let d = v3_len(v3_sub(p, aw))
+                        let sigma = if (aseed.kind == AKIND_LIP) {
+                            0.015f32
+                        } else if (aseed.kind == AKIND_MODIOLUS) {
+                            0.022f32
+                        } else if (aseed.kind == AKIND_NASAL) {
+                            0.014f32
+                        } else if (aseed.kind == AKIND_BROW) {
+                            0.020f32
+                        } else if (aseed.kind == AKIND_CHIN) {
+                            0.018f32
+                        } else if (aseed.kind == AKIND_GALEA) {
+                            0.028f32
+                        } else {
+                            0.025f32
+                        }
+                        let w = std.f32.exp(-0.5f32 * (d / sigma) * (d / sigma))
+                        if (w < 0.08f32) {
+                            continue
+                        }
+                        if (w > top_w0) {
+                            top_i3 = top_i2; top_w3 = top_w2
+                            top_i2 = top_i1; top_w2 = top_w1
+                            top_i1 = top_i0; top_w1 = top_w0
+                            top_i0 = ai.to_u32(); top_w0 = w
+                        } else if (w > top_w1) {
+                            top_i3 = top_i2; top_w3 = top_w2
+                            top_i2 = top_i1; top_w2 = top_w1
+                            top_i1 = ai.to_u32(); top_w1 = w
+                        } else if (w > top_w2) {
+                            top_i3 = top_i2; top_w3 = top_w2
+                            top_i2 = ai.to_u32(); top_w2 = w
+                        } else if (w > top_w3) {
+                            top_i3 = ai.to_u32(); top_w3 = w
+                        }
+                    }
+                }
+                let wsum = top_w0 + top_w1 + top_w2 + top_w3
+                let scale = if (wsum > 1.0f32) { 1.0f32 / wsum } else { 1.0f32 }
+                anc_idx.push(top_i0); anc_idx.push(top_i1); anc_idx.push(top_i2); anc_idx.push(top_i3)
+                anc_w.push(top_w0 * scale); anc_w.push(top_w1 * scale); anc_w.push(top_w2 * scale); anc_w.push(top_w3 * scale)
+            }
+        }
+
+        // Build triangle indices, skipping palpebral and oral fissure apertures
+        let indices = Vec.with_capacity<u32>((SKIN_ROWS - 1u64) * (SKIN_COLS - 1u64) * 6u64)
+        for r in 0..(SKIN_ROWS - 1u64) {
+            for c in 0..(SKIN_COLS - 1u64) {
+                let i0 = (r * SKIN_COLS + c).to_u32()
+                let i1 = i0 + 1u32
+                let i2 = ((r + 1u64) * SKIN_COLS + c).to_u32()
+                let i3 = i2 + 1u32
+
+                let eh = eye_hole[i0.to_u64()] + eye_hole[i1.to_u64()] + eye_hole[i2.to_u64()] + eye_hole[i3.to_u64()]
+                let mh = mouth_hole[i0.to_u64()] + mouth_hole[i1.to_u64()] + mouth_hole[i2.to_u64()] + mouth_hole[i3.to_u64()]
+                if (eh >= 2u8 || mh >= 2u8) {
+                    continue
+                }
+                // Winding order outward (+Z facing viewer: CCW)
+                indices.push(i0)
+                indices.push(i2)
+                indices.push(i1)
+                indices.push(i1)
+                indices.push(i2)
+                indices.push(i3)
+            }
+        }
+
+        let cur_pos = rest_pos.clone()
+        let cur_norm = rest_norm.clone()
+        let cur_strain = Vec.with_capacity<f32>(n)
+        for _ in 0..n {
+            cur_strain.push(0.0f32)
+        }
+
+        let mesh = SkinMesh {
+            rest_pos,
+            rest_norm,
+            zones,
+            bone_idx_a,
+            bone_idx_b,
+            bone_w_a,
+            bone_w_b,
+            anc_idx,
+            anc_w,
+            indices,
+            cur_pos,
+            cur_norm,
+            cur_strain,
+            lip_kind,
+            eyelid_side,
+            mouth_edge,
+            eye_hole,
+            mouth_hole,
+        }
+        mesh.recompute_normals(1u8)
+        mesh
+    }
+
+pub fn SkinMesh.recompute_normals(mut m: SkinMesh, save_rest: u8) {
+        let n = SKIN_VERT_COUNT
+        for i in 0..(n * 3u64) {
+            m.cur_norm[i] = 0.0f32
+        }
+        let tri_count = m.indices.len() / 3u64
+        for t in 0..tri_count {
+            let ia = m.indices[t * 3u64].to_u64() * 3u64
+            let ib = m.indices[t * 3u64 + 1u64].to_u64() * 3u64
+            let ic = m.indices[t * 3u64 + 2u64].to_u64() * 3u64
+            let p0 = v3(m.cur_pos[ia], m.cur_pos[ia + 1u64], m.cur_pos[ia + 2u64])
+            let p1 = v3(m.cur_pos[ib], m.cur_pos[ib + 1u64], m.cur_pos[ib + 2u64])
+            let p2 = v3(m.cur_pos[ic], m.cur_pos[ic + 1u64], m.cur_pos[ic + 2u64])
+            let fn_v = v3_cross(v3_sub(p1, p0), v3_sub(p2, p0))
+            m.cur_norm[ia] += fn_v.x; m.cur_norm[ia + 1u64] += fn_v.y; m.cur_norm[ia + 2u64] += fn_v.z
+            m.cur_norm[ib] += fn_v.x; m.cur_norm[ib + 1u64] += fn_v.y; m.cur_norm[ib + 2u64] += fn_v.z
+            m.cur_norm[ic] += fn_v.x; m.cur_norm[ic + 1u64] += fn_v.y; m.cur_norm[ic + 2u64] += fn_v.z
+        }
+        for i in 0..n {
+            let k = i * 3u64
+            let nn = v3_norm(v3(m.cur_norm[k], m.cur_norm[k + 1u64], m.cur_norm[k + 2u64]))
+            m.cur_norm[k] = nn.x
+            m.cur_norm[k + 1u64] = nn.y
+            m.cur_norm[k + 2u64] = nn.z
+            if (save_rest != 0u8) {
+                m.rest_norm[k] = nn.x
+                m.rest_norm[k + 1u64] = nn.y
+                m.rest_norm[k + 2u64] = nn.z
+            }
+        }
+    }
+
+    /// Zero-allocation real-time skin deformation driven by bone transforms,
+    /// soft-tissue anchor displacements, muscle activations, and dental-arch clamp.
+pub fn SkinMesh.deform(
+        mut m: SkinMesh,
+        bone_pos: Vec<f32>,      // 3 * BONE_COUNT
+        bone_quat: Vec<f32>,     // 4 * BONE_COUNT
+        anc_disp: Vec<f32>,      // 3 * ANCHOR_COUNT (world displacement relative to rest)
+        muscle_act: Vec<f32>,    // MUSCLE_COUNT
+        mut out_verts: Vec<f32>, // SKIN_VERT_STRIDE * SKIN_VERT_COUNT
+    ) {
+        let n = SKIN_VERT_COUNT
+
+        // Pre-fetch key muscle activations for fast regional bulge/wrinkle strain
+        let a_front_m = max_f32(muscle_act[M_FRONT_MED_L], muscle_act[M_FRONT_MED_R])
+        let a_front_l = max_f32(muscle_act[M_FRONT_LAT_L], muscle_act[M_FRONT_LAT_R])
+        let a_corrug = max_f32(muscle_act[M_CORRUG_L], muscle_act[M_CORRUG_R])
+        let a_proc = muscle_act[M_PROCERUS]
+        let a_oo_orb = max_f32(muscle_act[M_OO_ORB_L], muscle_act[M_OO_ORB_R])
+        let a_nasal = max_f32(muscle_act[M_LLSAN_L], muscle_act[M_LLSAN_R])
+        let a_nas_tr = max_f32(muscle_act[M_NASALIS_TR_L], muscle_act[M_NASALIS_TR_R])
+        let a_zmj = max_f32(muscle_act[M_ZMJ_L], muscle_act[M_ZMJ_R])
+        let a_lls = max_f32(muscle_act[M_LLS_L], muscle_act[M_LLS_R])
+        let a_bucc = max_f32(muscle_act[M_BUCC_L], muscle_act[M_BUCC_R])
+        let a_dao = max_f32(muscle_act[M_DAO_L], muscle_act[M_DAO_R])
+        let a_ment = max_f32(muscle_act[M_MENTALIS_L], muscle_act[M_MENTALIS_R])
+        let a_oor_m = max_f32(muscle_act[M_OOR_MARG_U_L], muscle_act[M_OOR_MARG_U_R])
+        let a_oor_p = max_f32(muscle_act[M_OOR_PER_U_L], muscle_act[M_OOR_PER_U_R])
+        let a_mass_l = muscle_act[M_MASSETER_SUP_L]
+        let a_mass_r = muscle_act[M_MASSETER_SUP_R]
+        let a_temp_l = max_f32(muscle_act[M_TEMP_ANT_L], muscle_act[M_TEMP_MID_L])
+        let a_temp_r = max_f32(muscle_act[M_TEMP_ANT_R], muscle_act[M_TEMP_MID_R])
+
+        for i in 0..n {
+            let k = i * 3u64
+            let rp = v3(m.rest_pos[k], m.rest_pos[k + 1u64], m.rest_pos[k + 2u64])
+            let rn = v3(m.rest_norm[k], m.rest_norm[k + 1u64], m.rest_norm[k + 2u64])
+
+            // 1. Weighted dual-bone kinematics
+            let ba = m.bone_idx_a[i].to_u64()
+            let bb = m.bone_idx_b[i].to_u64()
+            let wa = m.bone_w_a[i]
+            let wb = m.bone_w_b[i]
+
+            let bsa = bone_seed(ba).rest_pos
+            let pa = transform_point(
+                v3(bone_pos[ba * 3u64], bone_pos[ba * 3u64 + 1u64], bone_pos[ba * 3u64 + 2u64]),
+                Quat { x: bone_quat[ba * 4u64], y: bone_quat[ba * 4u64 + 1u64], z: bone_quat[ba * 4u64 + 2u64], w: bone_quat[ba * 4u64 + 3u64] },
+                v3_sub(rp, bsa),
+            )
+            let p = if (wb > 0.001f32) {
+                let bsb = bone_seed(bb).rest_pos
+                let pb = transform_point(
+                    v3(bone_pos[bb * 3u64], bone_pos[bb * 3u64 + 1u64], bone_pos[bb * 3u64 + 2u64]),
+                    Quat { x: bone_quat[bb * 4u64], y: bone_quat[bb * 4u64 + 1u64], z: bone_quat[bb * 4u64 + 2u64], w: bone_quat[bb * 4u64 + 3u64] },
+                    v3_sub(rp, bsb),
+                )
+                v3_add(v3_scale(pa, wa), v3_scale(pb, wb))
+            } else {
+                pa
+            }
+
+            // 2. Soft-tissue anchor displacement blend (Modiolus, lips, brows, alae, chin)
+            let ak = i * 4u64
+            let dx = 0.0f32
+            let dy = 0.0f32
+            let dz = 0.0f32
+            for s in 0..4u64 {
+                let w = m.anc_w[ak + s]
+                if (w > 0.001f32) {
+                    let ai = m.anc_idx[ak + s].to_u64() * 3u64
+                    dx += anc_disp[ai] * w
+                    dy += anc_disp[ai + 1u64] * w
+                    dz += anc_disp[ai + 2u64] * w
+                }
+            }
+            p.x += dx
+            p.y += dy
+            p.z += dz
+
+            // 3. Volume-preserving muscle belly bulges (masseter, temporalis, cheek pad, lips)
+            let ax = abs_f32(rp.x)
+            let side_bulge = 0.0f32
+            if (rp.z > 0.005f32 && rp.z < 0.068f32) {
+                let ma = if (rp.x >= 0.0f32) { a_mass_l } else { a_mass_r }
+                let ta = if (rp.x >= 0.0f32) { a_temp_l } else { a_temp_r }
+                side_bulge += ma * 0.0038f32 * gauss2(ax - 0.055f32, rp.y + 0.052f32, 0.014f32, 0.022f32)
+                side_bulge += ta * 0.0024f32 * gauss2(ax - 0.064f32, rp.y - 0.022f32, 0.016f32, 0.022f32)
+            }
+            // Cheek pad lift & bulge during smile / squint
+            let malar_bulge = (a_oo_orb * 0.0030f32 + a_zmj * 0.0024f32) * gauss2(ax - 0.042f32, rp.y + 0.026f32, 0.016f32, 0.015f32) * smoothstep_f32(0.030f32, 0.068f32, rp.z)
+            // Buccinator dimple suck-in
+            let bucc_pull = a_bucc * 0.0032f32 * gauss2(ax - 0.044f32, rp.y + 0.058f32, 0.014f32, 0.014f32) * smoothstep_f32(0.028f32, 0.065f32, rp.z)
+            // Lip marginal pucker funnel vs peripheral tighten
+            let lip_f = if (m.lip_kind[i] != 0u8) {
+                let lm = gauss1(ax, 0.024f32)
+                (a_oor_m * 0.0052f32 - a_oor_p * 0.0026f32) * lm
+            } else {
+                0.0f32
+            }
+            // Chin dimple bulge
+            let chin_b = a_ment * 0.0028f32 * gauss2(rp.x, rp.y + 0.098f32, 0.014f32, 0.010f32)
+            let n_off = side_bulge + malar_bulge - bucc_pull + lip_f + chin_b
+            p = v3_add(p, v3_scale(rn, n_off))
+
+            // 4. Keep inner lip vertices outside dental arch cylinder (no interpenetration)
+            if (m.lip_kind[i] != 0u8 && rp.z > 0.062f32) {
+                let rad_xz = std.f32.sqrt(p.x * p.x + (p.z - 0.052f32) * (p.z - 0.052f32))
+                let min_r = 0.034f32
+                if (rad_xz < min_r && rad_xz > 1e-5f32) {
+                    let s = min_r / rad_xz
+                    p.x *= s
+                    p.z = 0.052f32 + (p.z - 0.052f32) * s
+                }
+            }
+
+            m.cur_pos[k] = p.x
+            m.cur_pos[k + 1u64] = p.y
+            m.cur_pos[k + 2u64] = p.z
+
+            // 5. Signed regional compressive strain for dynamic GPU wrinkles & heatmap
+            let z = m.zones[i]
+            let strain = if (z == ZONE_FOREHEAD) {
+                -(a_front_m * 0.65f32 + a_front_l * 0.65f32) * gauss1(rp.y - 0.044f32, 0.016f32)
+            } else if (z == ZONE_GLABELLA) {
+                -(a_corrug * 0.90f32 + a_proc * 0.70f32)
+            } else if (z == ZONE_PERIORBITAL) {
+                -(a_oo_orb * 0.95f32) * smoothstep_f32(0.032f32, 0.052f32, ax)
+            } else if (z == ZONE_NOSE) {
+                -(a_nasal * 0.85f32 + a_nas_tr * 0.75f32)
+            } else if (z == ZONE_NASOLABIAL) {
+                -(a_zmj * 0.75f32 + a_lls * 0.65f32 + a_nasal * 0.45f32)
+            } else if (z == ZONE_UPPER_LIP || z == ZONE_LOWER_LIP || z == ZONE_VERMILION) {
+                clamp_f32(-(a_oor_m * 0.85f32 + a_oor_p * 0.65f32) + a_zmj * 0.35f32, -1.0f32, 1.0f32)
+            } else if (z == ZONE_CHIN) {
+                -(a_ment * 0.90f32 + a_dao * 0.35f32)
+            } else if (z == ZONE_JAW) {
+                -(a_dao * 0.45f32) + (a_mass_l * 0.35f32 + a_mass_r * 0.35f32)
+            } else {
+                0.0f32
+            }
+            m.cur_strain[i] = clamp_f32(strain, -1.0f32, 1.0f32)
+        }
+
+        // 6. Recompute smooth area-weighted vertex normals in place
+        m.recompute_normals(0u8)
+
+        // 7. Pack flat vertex buffer (8 f32/vert: px,py,pz, nx,ny,nz, strain, zone)
+        for i in 0..n {
+            let k = i * 3u64
+            let o = i * SKIN_VERT_STRIDE
+            out_verts[o] = m.cur_pos[k]
+            out_verts[o + 1u64] = m.cur_pos[k + 1u64]
+            out_verts[o + 2u64] = m.cur_pos[k + 2u64]
+            out_verts[o + 3u64] = m.cur_norm[k]
+            out_verts[o + 4u64] = m.cur_norm[k + 1u64]
+            out_verts[o + 5u64] = m.cur_norm[k + 2u64]
+            out_verts[o + 6u64] = m.cur_strain[i]
+            out_verts[o + 7u64] = m.zones[i]
+        }
+    }

@@ -1,0 +1,10 @@
+Package {
+    name: "example-head"
+    entry: "examples.head.main"
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+    ]
+    ffi: Ffi {
+        symbols: ["head_*"]
+    }
+}

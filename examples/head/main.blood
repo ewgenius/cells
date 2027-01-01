@@ -1,0 +1,33 @@
+namespace examples.head
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$msg\n") catch {
+        err => {
+            std.sys.Stdio.eprintln("write_out failed: ${std.text.show(err)}")
+        },
+    }
+}
+
+priv fn run_headless() -> u8 needs { std.sys.Stdio } fails { cells.Error } {
+    let sim = HeadSim.new(DEFAULT_SEED)?
+    sim.set_preset(PRESET_SMILE)
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..120u32 {
+        sim.step(dt)?
+    }
+    let planes = HeadPlanes.new(sim.skin.indices.len())
+    sim.pack_planes(mut planes)
+    write_line("cells Head 3D ECS (abi=$ABI_VERSION, entities=${sim.w.live_count()}, bones=$BONE_COUNT, joints=$JOINT_COUNT, muscles=$MUSCLE_COUNT, anchors=$ANCHOR_COUNT, skin_verts=$SKIN_VERT_COUNT, skin_tris=${sim.skin.indices.len() / 3u64}, total_force_n=${sim.total_force_n()}, jaw_deg=${sim.jaw_pitch_deg()})")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_headless() catch {
+            err => {
+                std.sys.Stdio.eprintln("head error: ${std.text.show(err)}")
+                1u8
+            },
+        }
+    }
+}

@@ -35,6 +35,7 @@ const DEMOS = [
   ["/robot", "Robot 3D", "Articulated 3D android built on the XPBD physics package."],
   ["/tesseract", "Tesseract 4D", "Interactive 4D physics simulation rendered with WebGPU."],
   ["/matrix", "Matrix Time", "3D physics playground with bullet time and forked timelines."],
+  ["/head", "Head 3D", "Anatomical 3D human head with 93 muscles, 11 joints, and FACS expressions."],
 ] as const;
 
 export function DocsApp() {
@@ -64,6 +65,7 @@ export function DocsApp() {
           <a href="/robot">Robot 3D</a>
           <a href="/tesseract">Tesseract 4D</a>
           <a href="/matrix">Matrix Time</a>
+          <a href="/head">Head 3D</a>
           <a href="https://github.com/ewgenius/cells" target="_blank" rel="noopener noreferrer">
             GitHub
           </a>

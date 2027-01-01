@@ -1,0 +1,328 @@
+// Head 3D — WebGL2 Fallback Anatomical Renderer (mirrors HeadWebGPURenderer API & shaders)
+
+import { SKIN_VERT_STRIDE, BONE_STRIDE } from './head_constants.js';
+import { SOLID_STRIDE, buildBoneMatrix, buildDynamicMuscles, buildOverlays } from './head_geometry.js';
+
+const GLSL_LIGHT = /* glsl */ `
+vec3 studioLight(vec3 pos, vec3 nrm, vec3 albedo, float specPow, float specStr, float sssAmt) {
+  vec3 N = normalize(nrm);
+  vec3 V = normalize(uEyePos - pos);
+  vec3 L1 = normalize(vec3(0.55, 0.72, 0.85));
+  vec3 L2 = normalize(vec3(-0.78, 0.25, -0.55));
+  vec3 L3 = normalize(vec3(0.15, -0.75, 0.45));
+  float ndl1 = dot(N, L1);
+  float diff1 = max(ndl1, 0.0);
+  float wrap1 = max((ndl1 + sssAmt) / (1.0 + sssAmt), 0.0);
+  float sssBand = pow(clamp(1.0 - abs(ndl1), 0.0, 1.0), 2.5) * sssAmt;
+  float diff2 = max(dot(N, L2), 0.0);
+  float diff3 = max(dot(N, L3), 0.0);
+  float rim = pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 3.0);
+  vec3 H1 = normalize(L1 + V);
+  float spec = pow(max(dot(N, H1), 0.0), specPow) * specStr;
+  vec3 keyCol = vec3(1.05, 0.98, 0.92);
+  vec3 rimCol = vec3(0.48, 0.64, 0.86);
+  vec3 fillCol = vec3(0.42, 0.16, 0.18);
+  vec3 sssCol = vec3(0.85, 0.20, 0.14);
+  vec3 col = albedo * vec3(0.14, 0.11, 0.12);
+  col += albedo * keyCol * mix(diff1, wrap1, 0.7) * 0.95;
+  col += sssCol * sssBand * 0.45;
+  col += albedo * rimCol * diff2 * 0.45;
+  col += albedo * fillCol * diff3 * 0.42;
+  col += rimCol * rim * 0.28;
+  col += keyCol * spec;
+  return col;
+}
+`;
+
+const SKIN_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in vec2 aSZ;
+uniform mat4 uViewProj;
+out vec3 vPos; out vec3 vNorm; out float vStrain; out float vZone;
+void main() {
+  gl_Position = uViewProj * vec4(aPos, 1.0);
+  vPos = aPos; vNorm = aNorm; vStrain = aSZ.x; vZone = aSZ.y;
+}`;
+
+const SKIN_FS = `#version 300 es
+precision highp float;
+in vec3 vPos; in vec3 vNorm; in float vStrain; in float vZone;
+uniform vec3 uEyePos;
+uniform vec4 uParams;
+out vec4 fragColor;
+${GLSL_LIGHT}
+float hash21(vec2 p) { vec2 q = fract(p * vec2(123.34, 456.21)); return fract(q.x * (q.y + 34.12)); }
+void main() {
+  vec3 N = normalize(vNorm);
+  vec3 V = normalize(uEyePos - vPos);
+  if (uParams.x > 0.5 && uParams.x < 1.5) {
+    float fres = pow(clamp(1.0 - abs(dot(N, V)), 0.0, 1.0), 2.2);
+    vec3 gc = mix(vec3(0.55, 0.34, 0.34), vec3(0.98, 0.88, 0.84), fres);
+    fragColor = vec4(gc, clamp(0.08 + fres * uParams.w, 0.05, 0.52));
+    return;
+  }
+  vec3 base = vec3(0.78, 0.59, 0.50);
+  float grain = (hash21(vPos.xy * 420.0) - 0.5) * 0.025;
+  base += vec3(grain, grain * 0.7, grain * 0.6);
+  float specPow = 28.0, specStr = 0.14, sss = 0.42;
+  float z = vZone;
+  if (abs(z - 9.0) < 0.4) { base = vec3(0.68, 0.25, 0.26); specPow = 54.0; specStr = 0.36; sss = 0.55; }
+  else if (abs(z - 0.0) < 0.4) { base = mix(vec3(0.38, 0.27, 0.24), base, smoothstep(0.09, 0.04, vPos.y) * smoothstep(-0.02, 0.04, vPos.z)); specPow = 18.0; specStr = 0.08; }
+  else if (abs(z - 6.0) < 0.4 || abs(z - 7.0) < 0.4) { base = mix(base, vec3(0.80, 0.50, 0.44), 0.28); }
+  else if (abs(z - 4.0) < 0.4) { base = mix(base, vec3(0.70, 0.46, 0.40), 0.32); sss = 0.52; }
+  float ax = abs(vPos.x);
+  float browY = 0.024 + 0.004 * exp(-0.5 * pow((ax - 0.032) / 0.015, 2.0));
+  float bm = exp(-0.5 * pow((vPos.y - browY) / 0.0040, 2.0)) * smoothstep(0.010, 0.016, ax) * smoothstep(0.056, 0.045, ax) * smoothstep(0.055, 0.072, vPos.z);
+  base = mix(base, vec3(0.22, 0.14, 0.11), bm * 0.72);
+  float comp = clamp(-vStrain, 0.0, 1.0);
+  float wc = 0.0;
+  if (abs(z - 1.0) < 0.4) wc = pow(max(sin(vPos.y * 580.0), 0.0), 4.0) * comp;
+  else if (abs(z - 2.0) < 0.4) wc = pow(max(cos(vPos.x * 760.0), 0.0), 4.0) * comp;
+  else if (abs(z - 7.0) < 0.4) { float fd = abs((ax - 0.020) + (vPos.y + 0.036) * 0.45); wc = exp(-0.5 * pow(fd / 0.004, 2.0)) * comp * 1.15; }
+  base *= (1.0 - wc * 0.34);
+  vec3 col = studioLight(vPos, N, base, specPow, specStr, sss);
+  if (uParams.y > 0.5) {
+    float st = clamp(vStrain, 0.0, 1.0);
+    col = mix(mix(col, vec3(0.15, 0.55, 1.0), st * 0.72), mix(vec3(1.0, 0.78, 0.12), vec3(1.0, 0.18, 0.12), comp), smoothstep(0.05, 0.85, comp) * 0.78);
+  }
+  fragColor = vec4(pow(max(col, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+}`;
+
+const SOLID_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in vec2 aUV;
+layout(location=3) in vec2 aME;
+uniform mat4 uViewProj;
+uniform mat4 uBones[12];
+out vec3 vPos; out vec3 vNorm; out vec3 vLPos; out float vMat;
+void main() {
+  int bi = int(clamp(aME.y, 0.0, 11.0));
+  mat4 m = uBones[bi];
+  vec3 wp = (m * vec4(aPos, 1.0)).xyz;
+  vPos = wp; vNorm = normalize((m * vec4(aNorm, 0.0)).xyz); vLPos = aPos; vMat = aME.x;
+  gl_Position = uViewProj * vec4(wp, 1.0);
+}`;
+
+const SOLID_FS = `#version 300 es
+precision highp float;
+in vec3 vPos; in vec3 vNorm; in vec3 vLPos; in float vMat;
+uniform vec3 uEyePos;
+out vec4 fragColor;
+${GLSL_LIGHT}
+void main() {
+  float m = vMat; vec3 col;
+  if (m < 0.5) { float g = 0.94 + 0.06 * sin(vLPos.x * 240.0) * cos(vLPos.y * 180.0); col = studioLight(vPos, vNorm, vec3(0.86, 0.80, 0.69) * g, 22.0, 0.16, 0.18); }
+  else if (m < 1.5) col = studioLight(vPos, vNorm, vec3(0.55, 0.72, 0.80), 26.0, 0.18, 0.25);
+  else if (m < 2.5) col = studioLight(vPos, vNorm, vec3(0.94, 0.91, 0.84), 68.0, 0.45, 0.22);
+  else if (m < 3.5) {
+    vec3 d = normalize(vLPos); float r = length(d.xy); vec3 alb = vec3(0.94, 0.92, 0.90);
+    if (d.z > 0.35 && r < 0.50) {
+      float f = 0.80 + 0.20 * sin(atan(d.y, d.x) * 26.0 + r * 18.0);
+      vec3 ir = mix(vec3(0.14, 0.38, 0.42), vec3(0.42, 0.28, 0.16), smoothstep(0.18, 0.45, r)) * f;
+      alb = mix(ir, vec3(0.08, 0.10, 0.12), smoothstep(0.42, 0.50, r) * 0.75);
+      if (r < 0.20) alb = vec3(0.02, 0.02, 0.03);
+    }
+    col = studioLight(vPos, vNorm, alb, 140.0, 0.88, 0.18);
+  }
+  else if (m < 5.5) col = vec3(0.08, 0.02, 0.025);
+  else if (m < 6.5) col = vec3(0.05, 0.88, 0.98);
+  else if (m < 7.5) col = vec3(0.10, 0.76, 1.0);
+  else if (m < 8.5) col = vec3(1.0, 0.72, 0.12);
+  else if (m < 9.5) col = vec3(1.0, 0.18, 0.52);
+  else if (m < 10.5) col = vec3(1.0, 0.82, 0.36);
+  else col = vec3(0.92, 0.95, 1.0);
+  fragColor = vec4(pow(max(col, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+}`;
+
+const MUSCLE_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in vec2 aUV;
+layout(location=3) in vec2 aAM;
+uniform mat4 uViewProj;
+out vec3 vPos; out vec3 vNorm; out vec2 vUV; out float vAct; out float vMeta;
+void main() {
+  gl_Position = uViewProj * vec4(aPos, 1.0);
+  vPos = aPos; vNorm = aNorm; vUV = aUV; vAct = aAM.x; vMeta = aAM.y;
+}`;
+
+const MUSCLE_FS = `#version 300 es
+precision highp float;
+in vec3 vPos; in vec3 vNorm; in vec2 vUV; in float vAct; in float vMeta;
+uniform vec3 uEyePos;
+out vec4 fragColor;
+${GLSL_LIGHT}
+void main() {
+  bool sel = vMeta > 2.5;
+  bool deep = (vMeta - (sel ? 4.0 : 0.0)) > 0.5;
+  float a = clamp(vAct, 0.0, 1.0);
+  float str = 0.80 + 0.20 * sin(vUV.y * 62.83 + sin(vUV.x * 12.0) * 0.4);
+  float td = smoothstep(0.14, 0.01, vUV.x) + smoothstep(0.86, 0.99, vUV.x);
+  vec3 rC = deep ? vec3(0.40, 0.11, 0.18) : vec3(0.58, 0.14, 0.15);
+  vec3 hC = deep ? vec3(1.00, 0.72, 0.08) : vec3(1.00, 0.36, 0.18);
+  vec3 alb = mix(mix(rC, hC, a) * str, vec3(0.88, 0.82, 0.74), clamp(td, 0.0, 1.0) * 0.78);
+  if (sel) alb = mix(alb, vec3(0.35, 0.96, 1.0), 0.55);
+  vec3 col = studioLight(vPos, vNorm, alb, 36.0, 0.26, 0.35);
+  fragColor = vec4(pow(max(col, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+}`;
+
+function compile(gl, vsSrc, fsSrc) {
+  const mk = (t, s) => {
+    const sh = gl.createShader(t);
+    gl.shaderSource(sh, s);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  };
+  const p = gl.createProgram();
+  gl.attachShader(p, mk(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+
+export class HeadWebGLRenderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.kind = 'webgl2';
+    this.gl = null;
+    this.boneMats = new Float32Array(12 * 16);
+  }
+
+  async init() {
+    const gl = this.canvas.getContext('webgl2', { antialias: true, alpha: false });
+    if (!gl) return false;
+    this.gl = gl;
+    this.pSkin = compile(gl, SKIN_VS, SKIN_FS);
+    this.pSolid = compile(gl, SOLID_VS, SOLID_FS);
+    this.pMuscle = compile(gl, MUSCLE_VS, MUSCLE_FS);
+    this.uSkin = { vp: gl.getUniformLocation(this.pSkin, 'uViewProj'), eye: gl.getUniformLocation(this.pSkin, 'uEyePos'), prm: gl.getUniformLocation(this.pSkin, 'uParams') };
+    this.uSolid = { vp: gl.getUniformLocation(this.pSolid, 'uViewProj'), eye: gl.getUniformLocation(this.pSolid, 'uEyePos'), bones: gl.getUniformLocation(this.pSolid, 'uBones') };
+    this.uMus = { vp: gl.getUniformLocation(this.pMuscle, 'uViewProj'), eye: gl.getUniformLocation(this.pMuscle, 'uEyePos') };
+    gl.enable(gl.DEPTH_TEST);
+    gl.clearColor(0.016, 0.008, 0.012, 1.0);
+    return true;
+  }
+
+  resize(w, h) {
+    if (!this.gl) return;
+    this.gl.viewport(0, 0, Math.max(1, Math.floor(w)), Math.max(1, Math.floor(h)));
+  }
+
+  _mkSolidVao(geo) {
+    const gl = this.gl;
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const vb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+    gl.bufferData(gl.ARRAY_BUFFER, geo.verts, gl.STATIC_DRAW);
+    const ib = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, geo.indices, gl.STATIC_DRAW);
+    const st = SOLID_STRIDE * 4;
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, st, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, st, 12);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, st, 24);
+    gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 2, gl.FLOAT, false, st, 32);
+    gl.bindVertexArray(null);
+    return { vao, vb, ib, count: geo.indices.length };
+  }
+
+  setStaticGeometry(skinIndices, staticGeo) {
+    const gl = this.gl;
+    this.skinVao = gl.createVertexArray();
+    gl.bindVertexArray(this.skinVao);
+    this.skinVb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.skinVb);
+    this.skinIb = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.skinIb);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, skinIndices, gl.STATIC_DRAW);
+    const st = SKIN_VERT_STRIDE * 4;
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, st, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, st, 12);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, st, 24);
+    this.skinIdxCount = skinIndices.length;
+
+    this.skel = this._mkSolidVao(staticGeo.skeleton);
+    this.eyes = this._mkSolidVao(staticGeo.eyesTeeth);
+    this.rails = this._mkSolidVao(staticGeo.tmjRails);
+    this.mus = this._mkSolidVao({ verts: new Float32Array(0), indices: new Uint32Array(0) });
+    this.ov = this._mkSolidVao({ verts: new Float32Array(0), indices: new Uint32Array(0) });
+  }
+
+  render(frame) {
+    const gl = this.gl;
+    if (!gl || !this.skinVao) return;
+    const { viewProj, eyePos, layers, skinVerts, bones, muscles, joints, anchors, hoveredMuscle, selectedMuscle, time } = frame;
+
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const bc = Math.min(12, Math.floor(bones.length / BONE_STRIDE));
+    for (let b = 0; b < bc; b++) this.boneMats.set(buildBoneMatrix(bones, b), b * 16);
+
+    gl.useProgram(this.pSolid);
+    gl.uniformMatrix4fv(this.uSolid.vp, false, viewProj);
+    gl.uniform3f(this.uSolid.eye, eyePos[0], eyePos[1], eyePos[2]);
+    gl.uniformMatrix4fv(this.uSolid.bones, false, this.boneMats);
+    gl.enable(gl.CULL_FACE);
+    if (layers.skeleton) { gl.bindVertexArray(this.skel.vao); gl.drawElements(gl.TRIANGLES, this.skel.count, gl.UNSIGNED_INT, 0); }
+    if (layers.eyesTeeth) { gl.bindVertexArray(this.eyes.vao); gl.drawElements(gl.TRIANGLES, this.eyes.count, gl.UNSIGNED_INT, 0); }
+    gl.disable(gl.CULL_FACE);
+
+    if (layers.superficial || layers.deep) {
+      const mGeo = buildDynamicMuscles(muscles, layers.superficial, layers.deep, hoveredMuscle, selectedMuscle);
+      if (mGeo.indices.length > 0) {
+        gl.useProgram(this.pMuscle);
+        gl.uniformMatrix4fv(this.uMus.vp, false, viewProj);
+        gl.uniform3f(this.uMus.eye, eyePos[0], eyePos[1], eyePos[2]);
+        gl.bindVertexArray(this.mus.vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.mus.vb); gl.bufferData(gl.ARRAY_BUFFER, mGeo.verts, gl.DYNAMIC_DRAW);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.mus.ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mGeo.indices, gl.DYNAMIC_DRAW);
+        gl.drawElements(gl.TRIANGLES, mGeo.indices.length, gl.UNSIGNED_INT, 0);
+      }
+    }
+
+    if (layers.skinMode !== 2) {
+      gl.useProgram(this.pSkin);
+      gl.uniformMatrix4fv(this.uSkin.vp, false, viewProj);
+      gl.uniform3f(this.uSkin.eye, eyePos[0], eyePos[1], eyePos[2]);
+      gl.uniform4f(this.uSkin.prm, layers.skinMode, layers.heatmap ? 1 : 0, time, layers.ghostAlpha ?? 0.34);
+      gl.bindVertexArray(this.skinVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.skinVb);
+      gl.bufferData(gl.ARRAY_BUFFER, skinVerts, gl.DYNAMIC_DRAW);
+      if (layers.skinMode === 1) {
+        gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+      }
+      gl.drawElements(gl.TRIANGLES, this.skinIdxCount, gl.UNSIGNED_INT, 0);
+      if (layers.skinMode === 1) {
+        gl.depthMask(true); gl.disable(gl.BLEND);
+      }
+    }
+
+    if (layers.joints || layers.landmarks) {
+      gl.useProgram(this.pSolid);
+      gl.uniformMatrix4fv(this.uSolid.vp, false, viewProj);
+      gl.uniform3f(this.uSolid.eye, eyePos[0], eyePos[1], eyePos[2]);
+      gl.uniformMatrix4fv(this.uSolid.bones, false, this.boneMats);
+      gl.disable(gl.DEPTH_TEST);
+      if (layers.joints) { gl.bindVertexArray(this.rails.vao); gl.drawElements(gl.TRIANGLES, this.rails.count, gl.UNSIGNED_INT, 0); }
+      const oGeo = buildOverlays(joints, muscles, anchors, layers.joints, layers.landmarks);
+      if (oGeo.indices.length > 0) {
+        gl.bindVertexArray(this.ov.vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.ov.vb); gl.bufferData(gl.ARRAY_BUFFER, oGeo.verts, gl.DYNAMIC_DRAW);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ov.ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, oGeo.indices, gl.DYNAMIC_DRAW);
+        gl.drawElements(gl.TRIANGLES, oGeo.indices.length, gl.UNSIGNED_INT, 0);
+      }
+      gl.enable(gl.DEPTH_TEST);
+    }
+  }
+
+  destroy() {
+    this.gl = null;
+  }
+}

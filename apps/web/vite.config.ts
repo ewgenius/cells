@@ -21,6 +21,7 @@ export default defineConfig({
 						robot: resolve(rootDir, "robot/index.html"),
 						tesseract: resolve(rootDir, "tesseract/index.html"),
 						matrix: resolve(rootDir, "matrix/index.html"),
+						head: resolve(rootDir, "head/index.html"),
 					},
 				},
 			},

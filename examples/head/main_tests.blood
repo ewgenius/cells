@@ -1,0 +1,113 @@
+namespace examples.head
+
+priv fn is_finite_f32(v: f32) -> bool {
+    !std.f32.is_nan(v) && !std.f32.is_infinite(v)
+}
+
+test "head ecs spawns full craniofacial anatomy" {
+    let sim = HeadSim.new(DEFAULT_SEED)?
+    assert sim.bone_ids.len() == BONE_COUNT
+    assert sim.joint_ids.len() == JOINT_COUNT
+    assert sim.muscle_ids.len() == MUSCLE_COUNT
+    assert sim.anchor_ids.len() == ANCHOR_COUNT
+    assert sim.w.live_count() >= BONE_COUNT + JOINT_COUNT + MUSCLE_COUNT + ANCHOR_COUNT
+    assert sim.skin.indices.len() > 9000u64
+    let planes = HeadPlanes.new(sim.skin.indices.len())
+    sim.pack_planes(mut planes)
+    assert planes.bones.len() == BONE_COUNT * BONE_STRIDE
+    assert planes.muscles.len() == MUSCLE_COUNT * MUSCLE_STRIDE
+    assert planes.joints.len() == JOINT_COUNT * JOINT_STRIDE
+    assert planes.anchors.len() == ANCHOR_COUNT * ANCHOR_STRIDE
+    assert planes.skin_verts.len() == SKIN_VERT_COUNT * SKIN_VERT_STRIDE
+}
+
+test "all 10 presets stay finite and within joint ROM" {
+    let sim = HeadSim.new(DEFAULT_SEED)?
+    let planes = HeadPlanes.new(sim.skin.indices.len())
+    let dt = 1.0f32 / 60.0f32
+    for p in 0..PRESET_COUNT.to_u32() {
+        sim.set_preset(p)
+        for _ in 0..45u32 {
+            sim.step(dt)?
+        }
+        sim.pack_planes(mut planes)
+        for i in 0..planes.skin_verts.len() {
+            assert is_finite_f32(planes.skin_verts[i])
+        }
+        for i in 0..planes.muscles.len() {
+            assert is_finite_f32(planes.muscles[i])
+        }
+        let jaw_deg = sim.jaw_pitch_deg()
+        assert jaw_deg >= -0.5f32 && jaw_deg <= 36.0f32
+    }
+}
+
+test "biomechanical coupling: smile lifts modiolus, surprise opens tmj" {
+    let sim = HeadSim.new(DEFAULT_SEED)?
+    let dt = 1.0f32 / 60.0f32
+    // Settle neutral
+    for _ in 0..30u32 {
+        sim.step(dt)?
+    }
+    let mod_rest_y = sim.anchor_pos[ANC_MODIOLUS_L * 3u64 + 1u64]
+    let jaw_neutral = sim.jaw_pitch_deg()
+
+    // Duchenne Smile activates ZMj and elevates Modiolus
+    sim.set_preset(PRESET_SMILE)
+    for _ in 0..60u32 {
+        sim.step(dt)?
+    }
+    let mod_smile_y = sim.anchor_pos[ANC_MODIOLUS_L * 3u64 + 1u64]
+    assert mod_smile_y > mod_rest_y + 0.003f32
+
+    // Sadness depresses Modiolus via DAO
+    sim.set_preset(PRESET_SADNESS)
+    for _ in 0..60u32 {
+        sim.step(dt)?
+    }
+    let mod_sad_y = sim.anchor_pos[ANC_MODIOLUS_L * 3u64 + 1u64]
+    assert mod_sad_y < mod_rest_y - 0.001f32
+
+    // Surprise engages Lat Pterygoid + Digastric to open TMJ
+    sim.set_preset(PRESET_SURPRISE)
+    for _ in 0..60u32 {
+        sim.step(dt)?
+    }
+    let jaw_surprise = sim.jaw_pitch_deg()
+    assert jaw_surprise > jaw_neutral + 8.0f32
+}
+
+test "skin normals stay unit length under jaw drop" {
+    let sim = HeadSim.new(DEFAULT_SEED)?
+    let planes = HeadPlanes.new(sim.skin.indices.len())
+    sim.set_preset(PRESET_SURPRISE)
+    for _ in 0..50u32 {
+        sim.step(1.0f32 / 60.0f32)?
+    }
+    sim.pack_planes(mut planes)
+    for i in 0..SKIN_VERT_COUNT {
+        let o = i * SKIN_VERT_STRIDE
+        let nx = planes.skin_verts[o + 3u64]
+        let ny = planes.skin_verts[o + 4u64]
+        let nz = planes.skin_verts[o + 5u64]
+        let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        assert len > 0.95f32 && len < 1.05f32
+    }
+}
+
+test "deterministic simulation replay" {
+    let a = HeadSim.new(DEFAULT_SEED)?
+    let b = HeadSim.new(DEFAULT_SEED)?
+    a.set_preset(PRESET_CHEWING)
+    b.set_preset(PRESET_CHEWING)
+    a.set_flags(0u32, 0u32, 0u32)
+    b.set_flags(0u32, 0u32, 0u32)
+    for _ in 0..90u32 {
+        a.step(1.0f32 / 60.0f32)?
+        b.step(1.0f32 / 60.0f32)?
+    }
+    assert a.jaw_pitch_deg() == b.jaw_pitch_deg()
+    assert a.total_force_n() == b.total_force_n()
+    assert a.anchor_pos[0] == b.anchor_pos[0]
+    assert a.anchor_pos[1] == b.anchor_pos[1]
+}
