@@ -219,7 +219,7 @@ function planBumpEdits(prev, next) {
       replaceWithCount(
         src,
         /^(\s*version:\s*")\d+\.\d+\.\d+(")/gm,
-        `$1${next}$2`,
+        (_, p1, p2) => `${p1}${next}${p2}`,
       ),
     );
   }
@@ -228,7 +228,7 @@ function planBumpEdits(prev, next) {
     replaceWithCount(
       src,
       /(pub fn version\(\) -> str \{\s*\n\s*")\d+\.\d+\.\d+(")/,
-      `$1${next}$2`,
+      (_, p1, p2) => `${p1}${next}${p2}`,
     ),
   );
 
@@ -237,23 +237,23 @@ function planBumpEdits(prev, next) {
       replaceWithCount(
         src,
         /(\b(?:core_)?version\(\)\s*==\s*")\d+\.\d+\.\d+(")/g,
-        `$1${next}$2`,
+        (_, p1, p2) => `${p1}${next}${p2}`,
       ),
     );
   }
 
   const installRe = new RegExp(`(github:ewgenius/cells@v)${prevEsc}\\b`, "g");
-  addEdit(README_FILE, (src) => replaceWithCount(src, installRe, `$1${next}`));
-  addEdit(SKILL_FILE, (src) => replaceWithCount(src, installRe, `$1${next}`));
+  addEdit(README_FILE, (src) => replaceWithCount(src, installRe, (_, p1) => `${p1}${next}`));
+  addEdit(SKILL_FILE, (src) => replaceWithCount(src, installRe, (_, p1) => `${p1}${next}`));
 
   addEdit(DOCS_APP_FILE, (src) => {
     let total = 0;
     let out = src;
     for (const [re, repl] of [
-      [new RegExp(`(github:ewgenius/cells@v)${prevEsc}\\b`, "g"), `$1${next}`],
-      [new RegExp(`(Install \\(v)${prevEsc}(\\))`, "g"), `$1${next}$2`],
-      [new RegExp(`(Interactive Guide · v)${prevEsc}\\b`, "g"), `$1${next}`],
-      [new RegExp(`(\\(<code>v)${prevEsc}(<\\/code>\\))`, "g"), `$1${next}$2`],
+      [new RegExp(`(github:ewgenius/cells@v)${prevEsc}\\b`, "g"), (_, p1) => `${p1}${next}`],
+      [new RegExp(`(Install \\(v)${prevEsc}(\\))`, "g"), (_, p1, p2) => `${p1}${next}${p2}`],
+      [new RegExp(`(Interactive Guide · v)${prevEsc}\\b`, "g"), (_, p1) => `${p1}${next}`],
+      [new RegExp(`(\\(<code>v)${prevEsc}(<\\/code>\\))`, "g"), (_, p1, p2) => `${p1}${next}${p2}`],
     ]) {
       const r = replaceWithCount(out, re, repl);
       out = r.text;
