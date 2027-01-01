@@ -957,8 +957,95 @@ function addOrbicularisOrisQuad(v, idx, env, side, isUpper, isMarginal, act, fla
   }, act, flags + 16.0, xformPt, xformNrm);
 }
 
+// Builds a ribbon/sheet directly from LIVE ECS world-space endpoints (p0 -> pm -> p1).
+// Never projects onto the static un-tilted rest-space `env` and never double-transforms!
+function addWorldBand(v, idx, p0, pm, p1, w0, wm, w1, thick, segsU, segsV, act, flags, centerRef) {
+  const base = v.length / MUSCLE_VERT_STRIDE;
+  const row = segsV + 1;
+  const grid = new Array((segsU + 1) * row);
+  const nGrid = new Array((segsU + 1) * row);
+  for (let iu = 0; iu <= segsU; iu++) {
+    const u = iu / segsU;
+    const omt = 1 - u;
+    const cx = omt * omt * p0[0] + 2 * omt * u * pm[0] + u * u * p1[0];
+    const cy = omt * omt * p0[1] + 2 * omt * u * pm[1] + u * u * p1[1];
+    const cz = omt * omt * p0[2] + 2 * omt * u * pm[2] + u * u * p1[2];
+
+    const tx = 2 * omt * (pm[0] - p0[0]) + 2 * u * (p1[0] - pm[0]);
+    const ty = 2 * omt * (pm[1] - p0[1]) + 2 * u * (p1[1] - pm[1]);
+    const tz = 2 * omt * (pm[2] - p0[2]) + 2 * u * (p1[2] - pm[2]);
+    const tang = v3Norm(tx, ty, tz);
+
+    let out = v3Norm(cx - centerRef[0], (cy - centerRef[1]) * 0.45, cz - centerRef[2]);
+    let side = v3Cross(tang, out);
+    if (Math.hypot(side[0], side[1], side[2]) < 1e-4) side = [1, 0, 0];
+    else side = v3Norm(side[0], side[1], side[2]);
+    out = v3Norm(...v3Cross(side, tang));
+    if (out[0] * (cx - centerRef[0]) + out[1] * (cy - centerRef[1]) + out[2] * (cz - centerRef[2]) < 0) {
+      out = [-out[0], -out[1], -out[2]];
+    }
+
+    const w = omt * omt * w0 + 2 * omt * u * wm + u * u * w1;
+    const belly = Math.sin(u * Math.PI);
+    for (let iv = 0; iv <= segsV; iv++) {
+      const vv = iv / segsV;
+      const sv = (vv - 0.5) * 2;
+      const edgeRound = Math.sqrt(Math.max(0, 1 - sv * sv * 0.92));
+      const bump = thick * edgeRound * (0.4 + 0.6 * belly) * (1 + act * 0.20 * belly);
+      grid[iu * row + iv] = [
+        cx + side[0] * sv * w * 0.5 + out[0] * bump,
+        cy + side[1] * sv * w * 0.5 + out[1] * bump,
+        cz + side[2] * sv * w * 0.5 + out[2] * bump,
+      ];
+      nGrid[iu * row + iv] = out;
+    }
+  }
+  for (let iu = 0; iu <= segsU; iu++) {
+    const u = iu / segsU;
+    for (let iv = 0; iv <= segsV; iv++) {
+      const vv = iv / segsV;
+      const p = grid[iu * row + iv];
+      const n = nGrid[iu * row + iv];
+      v.push(p[0], p[1], p[2], n[0], n[1], n[2], u, vv, act, flags);
+    }
+  }
+  for (let iu = 0; iu < segsU; iu++) {
+    for (let iv = 0; iv < segsV; iv++) {
+      const a = base + iu * row + iv;
+      const b = a + 1;
+      const c = base + (iu + 1) * row + iv;
+      const d = c + 1;
+      idx.push(a, c, b, b, c, d);
+    }
+  }
+}
+
+// Clamps neck-to-head muscle rest projections inside the sleek neck/clavicle cylinder
+// so Platysma/SCM/Trapezius never flare onto the wide outer bust shoulders.
+function makeNeckEnv(env) {
+  const clampR = (x, y, z) => {
+    if (y >= -0.110) return [x, y, z];
+    const maxR = 0.058 + Math.max(0, (-0.120 - y) * 0.35);
+    const rad = Math.hypot(x, z);
+    if (rad > maxR && rad > 1e-5) {
+      const s = maxR / rad;
+      return [x * s, y, z * s];
+    }
+    return [x, y, z];
+  };
+  return {
+    sampleR: env.sampleR,
+    clampInside: env.clampInside,
+    projectAtDepth(x, y, z, depth) {
+      const p = env.projectAtDepth(x, y, z, depth);
+      return clampR(p[0], p[1], p[2]);
+    },
+  };
+}
+
 export function buildDynamicMuscles(muscles, bones, showSup, showDeep, hoveredMuscle, selectedMuscle, envelope = null) {
   const env = envelope || buildSkinEnvelope(null, null);
+  const neckEnv = makeNeckEnv(env);
   const count = Math.floor(muscles.length / MUSCLE_STRIDE);
   const v = [];
   const idx = [];
@@ -968,6 +1055,8 @@ export function buildDynamicMuscles(muscles, bones, showSup, showDeep, hoveredMu
   const mCran = hasBones ? buildBoneMatrix(bones, 3) : null;
   const mMand = hasBones ? buildBoneMatrix(bones, 4) : null;
   const mCerv = hasBones ? buildBoneMatrix(bones, 0) : null;
+  const cranCenter = mCran ? [mCran[12], mCran[13], mCran[14]] : [0, 0, 0];
+  const neckCenter = [0, -0.11, -0.01];
 
   const cranPt = mCran ? (p) => boneDeltaPoint(mCran, p, 0, 0, 0) : null;
   const cranNm = mCran ? (n) => boneDeltaNormal(mCran, n) : null;
@@ -1084,6 +1173,10 @@ export function buildDynamicMuscles(muscles, bones, showSup, showDeep, hoveredMu
       addConformalBand(v, idx, env, [side * 0.017, -0.036, 0.091], [side * 0.017, -0.030, 0.095], [side * 0.013, -0.024, 0.098], 0.006, 0.007, 0.006, 0.0066, 0.0008, 5, 4, act, flags + 16.0, false, cranPt, cranNm);
       continue;
     }
+    if (i === 21 || i === 22) {
+      addConformalBand(v, idx, env, [side * 0.005, -0.046, 0.082], [side * 0.004, -0.041, 0.085], [side * 0.003, -0.036, 0.086], 0.0045, 0.0045, 0.004, 0.0074, 0.0006, 5, 3, act, flags + 16.0, false, cranPt, cranNm);
+      continue;
+    }
     if (i === 23 || i === 24) {
       addConformalBand(v, idx, env, [side * 0.013, 0.004, 0.090], [side * 0.016, -0.020, 0.093], [side * 0.017, -0.044, 0.090], 0.0075, 0.0085, 0.010, 0.0068, 0.0009, 8, 5, act, flags + 16.0, false, cranPt, cranNm);
       continue;
@@ -1137,22 +1230,21 @@ export function buildDynamicMuscles(muscles, bones, showSup, showDeep, hoveredMu
       continue;
     }
 
-    // ── Platysma broad neck sheet (strictly inside neck/clavicle slope!) ──
+    // ── Platysma broad neck sheet (clamped to sleek neck cylinder) ──
     if (i === 51 || i === 52) {
       addConformalBand(
-        v, idx, env,
-        [side * 0.048, -0.158, 0.032],
-        [side * 0.042, -0.124, 0.040],
-        [side * 0.040, -0.090, 0.054],
-        0.052, 0.048, 0.044,
-        0.0105, 0.0008, 12, 8, act, flags + 16.0, false, v2mPt, v2mNm,
+        v, idx, neckEnv,
+        [side * 0.036, -0.152, 0.028],
+        [side * 0.038, -0.120, 0.038],
+        [side * 0.036, -0.088, 0.052],
+        0.034, 0.032, 0.028,
+        0.0085, 0.0008, 10, 6, act, flags + 16.0, false, v2mPt, v2mNm,
       );
       continue;
     }
 
-    // ── Subtle tucked Auricular slips (53..58) ──
+    // ── Auricular slips (53..58) — omitted in Écorché (no outer ear pinna) ──
     if (i >= 53 && i <= 58) {
-      addConformalBand(v, idx, env, p0, pm, p1, 0.007, 0.008, 0.005, 0.0088, 0.0006, 4, 3, act, flags, false, cranPt, cranNm);
       continue;
     }
 
@@ -1180,35 +1272,37 @@ export function buildDynamicMuscles(muscles, bones, showSup, showDeep, hoveredMu
       continue;
     }
 
-    // ── Sternocleidomastoid (cervical -> cranium mastoid) ──
+    // ── Sternocleidomastoid (cervical -> cranium mastoid, clamped to neck cylinder) ──
     if (i === 83 || i === 84) {
       addConformalBand(
-        v, idx, env,
-        [side * 0.018, -0.175, 0.034],
-        [side * 0.040, -0.125, 0.014],
-        [side * 0.052, -0.056, -0.022],
-        0.026, 0.024, 0.022,
-        0.0092, 0.0012, 10, 6, act, flags + 16.0, false, v2cPt, v2cNm,
+        v, idx, neckEnv,
+        [side * 0.016, -0.165, 0.030],
+        [side * 0.036, -0.118, 0.014],
+        [side * 0.048, -0.054, -0.022],
+        0.022, 0.022, 0.020,
+        0.0086, 0.0012, 10, 6, act, flags + 16.0, false, v2cPt, v2cNm,
       );
       continue;
     }
 
-    // ── Upper Trapezius (cervical -> cranium occiput, inside bust slope!) ──
+    // ── Upper Trapezius (cervical -> cranium occiput, clamped to neck cylinder) ──
     if (i === 87 || i === 88) {
       addConformalBand(
-        v, idx, env,
-        [side * 0.056, -0.145, -0.012],
-        [side * 0.046, -0.108, -0.030],
-        [side * 0.028, -0.054, -0.066],
-        0.028, 0.028, 0.024,
-        0.0130, 0.0009, 10, 6, act, flags + 16.0, true, v2cPt, v2cNm,
+        v, idx, neckEnv,
+        [side * 0.048, -0.148, -0.024],
+        [side * 0.040, -0.105, -0.036],
+        [side * 0.026, -0.054, -0.064],
+        0.024, 0.022, 0.018,
+        0.0105, 0.0009, 10, 6, act, flags + 16.0, true, v2cPt, v2cNm,
       );
       continue;
     }
 
     // ── Remaining deep masticatory, supra/infrahyoid & deep cervical muscles ──
-    const w = Math.max(0.007, muscles[o + 9] * 1.15);
-    addConformalBand(v, idx, env, p0, pm, p1, w, w * 1.15, w * 0.85, Math.max(0.0090, baseDepth), 0.0009, 6, 4, act, flags, false, null, null);
+    // ECS outputs p0/pm/p1 in live tilted world space -> render directly via addWorldBand!
+    const w = Math.max(0.006, muscles[o + 9] * 0.95);
+    const isLowerNeck = (i === 81 || i === 82 || i === 85 || i === 86 || (i >= 89 && i <= 92));
+    addWorldBand(v, idx, p0, pm, p1, w, w * 1.1, w * 0.85, Math.min(0.0032, w * 0.25), 7, 4, act, flags + 16.0, isLowerNeck ? neckCenter : cranCenter);
   }
 
   return { verts: new Float32Array(v), indices: new Uint32Array(idx) };

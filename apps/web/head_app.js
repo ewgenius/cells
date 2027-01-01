@@ -271,7 +271,16 @@ async function boot() {
     ecsExplorer: null,
   };
   sim.ex.head_set_preset(sim.handle, state.preset);
-  for (let i = 0; i < 30; i++) sim.ex.head_step(sim.handle, 1 / 60);
+  const qPitch = Number(params.get('pitch'));
+  const qYaw = Number(params.get('yaw'));
+  const qRoll = Number(params.get('roll'));
+  if (params.has('pitch') || params.has('yaw') || params.has('roll')) {
+    const pRad = Number.isFinite(qPitch) ? qPitch * DEG2RAD : 0;
+    const yRad = Number.isFinite(qYaw) ? qYaw * DEG2RAD : 0;
+    const rRad = Number.isFinite(qRoll) ? qRoll * DEG2RAD : 0;
+    sim.ex.head_set_joint_target(sim.handle, 0, pRad, yRad, rRad);
+  }
+  for (let i = 0; i < 45; i++) sim.ex.head_step(sim.handle, 1 / 60);
   sim.pullAll();
 
   function resize() {

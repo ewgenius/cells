@@ -815,6 +815,15 @@ pub fn SkinMesh.deform(
         let a_temp_l = max_f32(muscle_act[M_TEMP_ANT_L], muscle_act[M_TEMP_MID_L])
         let a_temp_r = max_f32(muscle_act[M_TEMP_ANT_R], muscle_act[M_TEMP_MID_R])
 
+        let cran_p = v3(bone_pos[BONE_CRANIUM * 3u64], bone_pos[BONE_CRANIUM * 3u64 + 1u64], bone_pos[BONE_CRANIUM * 3u64 + 2u64])
+        let cran_q = Quat {
+            x: bone_quat[BONE_CRANIUM * 4u64],
+            y: bone_quat[BONE_CRANIUM * 4u64 + 1u64],
+            z: bone_quat[BONE_CRANIUM * 4u64 + 2u64],
+            w: bone_quat[BONE_CRANIUM * 4u64 + 3u64],
+        }
+        let cran_q_inv = Quat { x: -cran_q.x, y: -cran_q.y, z: -cran_q.z, w: cran_q.w }
+
         for i in 0..n {
             let k = i * 3u64
             let rp = v3(m.rest_pos[k], m.rest_pos[k + 1u64], m.rest_pos[k + 2u64])
@@ -826,10 +835,11 @@ pub fn SkinMesh.deform(
             let wa = m.bone_w_a[i]
             let wb = m.bone_w_b[i]
 
+            let ba_q = Quat { x: bone_quat[ba * 4u64], y: bone_quat[ba * 4u64 + 1u64], z: bone_quat[ba * 4u64 + 2u64], w: bone_quat[ba * 4u64 + 3u64] }
             let bsa = bone_seed(ba).rest_pos
             let pa = transform_point(
                 v3(bone_pos[ba * 3u64], bone_pos[ba * 3u64 + 1u64], bone_pos[ba * 3u64 + 2u64]),
-                Quat { x: bone_quat[ba * 4u64], y: bone_quat[ba * 4u64 + 1u64], z: bone_quat[ba * 4u64 + 2u64], w: bone_quat[ba * 4u64 + 3u64] },
+                ba_q,
                 v3_sub(rp, bsa),
             )
             let p = if (wb > 0.001f32) {
@@ -862,7 +872,7 @@ pub fn SkinMesh.deform(
             p.y += dy
             p.z += dz
 
-            // 3. Volume-preserving muscle belly bulges (masseter, temporalis, cheek pad, lips)
+            // 3. Volume-preserving muscle belly bulges (applied along live rotated normal!)
             let ax = abs_f32(rp.x)
             let side_bulge = 0.0f32
             if (rp.z > 0.005f32 && rp.z < 0.068f32) {
@@ -871,30 +881,28 @@ pub fn SkinMesh.deform(
                 side_bulge += ma * 0.0038f32 * gauss2(ax - 0.055f32, rp.y + 0.052f32, 0.014f32, 0.022f32)
                 side_bulge += ta * 0.0024f32 * gauss2(ax - 0.064f32, rp.y - 0.022f32, 0.016f32, 0.022f32)
             }
-            // Cheek pad lift & bulge during smile / squint
             let malar_bulge = (a_oo_orb * 0.0030f32 + a_zmj * 0.0024f32) * gauss2(ax - 0.042f32, rp.y + 0.026f32, 0.016f32, 0.015f32) * smoothstep_f32(0.030f32, 0.068f32, rp.z)
-            // Buccinator dimple suck-in
             let bucc_pull = a_bucc * 0.0032f32 * gauss2(ax - 0.044f32, rp.y + 0.058f32, 0.014f32, 0.014f32) * smoothstep_f32(0.028f32, 0.065f32, rp.z)
-            // Lip marginal pucker funnel vs peripheral tighten
             let lip_f = if (m.lip_kind[i] != 0u8) {
                 let lm = gauss1(ax, 0.024f32)
                 (a_oor_m * 0.0052f32 - a_oor_p * 0.0026f32) * lm
             } else {
                 0.0f32
             }
-            // Chin dimple bulge
             let chin_b = a_ment * 0.0028f32 * gauss2(rp.x, rp.y + 0.098f32, 0.014f32, 0.010f32)
             let n_off = side_bulge + malar_bulge - bucc_pull + lip_f + chin_b
-            p = v3_add(p, v3_scale(rn, n_off))
+            let wn = quat_rotate(ba_q, rn)
+            p = v3_add(p, v3_scale(wn, n_off))
 
-            // 4. Keep inner lip vertices outside dental arch cylinder (no interpenetration)
+            // 4. Keep inner lip vertices outside dental arch cylinder in Cranium-local space
             if (m.lip_kind[i] != 0u8 && rp.z > 0.062f32) {
-                let rad_xz = std.f32.sqrt(p.x * p.x + (p.z - 0.052f32) * (p.z - 0.052f32))
+                let lp = quat_rotate(cran_q_inv, v3_sub(p, cran_p))
+                let rad_xz = std.f32.sqrt(lp.x * lp.x + (lp.z - 0.052f32) * (lp.z - 0.052f32))
                 let min_r = 0.034f32
                 if (rad_xz < min_r && rad_xz > 1e-5f32) {
                     let s = min_r / rad_xz
-                    p.x *= s
-                    p.z = 0.052f32 + (p.z - 0.052f32) * s
+                    let lpc = v3(lp.x * s, lp.y, 0.052f32 + (lp.z - 0.052f32) * s)
+                    p = v3_add(cran_p, quat_rotate(cran_q, lpc))
                 }
             }
 

@@ -93,11 +93,19 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
     return vec4<f32>(ghostCol, alpha);
   }
 
-  // Smooth anatomical warm skin tone (ZERO blocky per-vertex zone edges!)
-  let ax = abs(i.wPos.x);
-  let front = smoothstep(0.015, 0.072, i.wPos.z);
+  // Smooth anatomical warm skin tone evaluated in Cranium-local & Mandible-local space
+  // so brows, lips, eyelids, lashes, cheeks & wrinkles stay glued under head tilt & jaw drop!
+  let cT = u.bones[3][3].xyz;
+  let dC = i.wPos - cT;
+  let hPos = vec3<f32>(dot(dC, u.bones[3][0].xyz), dot(dC, u.bones[3][1].xyz), dot(dC, u.bones[3][2].xyz));
+  let mT = u.bones[4][3].xyz;
+  let dM = i.wPos - mT;
+  let mPos = vec3<f32>(dot(dM, u.bones[4][0].xyz), dot(dM, u.bones[4][1].xyz) - 0.016, dot(dM, u.bones[4][2].xyz));
+
+  let ax = abs(hPos.x);
+  let front = smoothstep(0.015, 0.072, hPos.z);
   var base = vec3<f32>(0.76, 0.56, 0.46);
-  let grain = (hash21(i.wPos.xy * 520.0 + i.wPos.z * 210.0) - 0.5) * 0.022;
+  let grain = (hash21(hPos.xy * 520.0 + hPos.z * 210.0) - 0.5) * 0.022;
   base += vec3<f32>(grain, grain * 0.72, grain * 0.58);
 
   var specPow = 28.0;
@@ -105,15 +113,16 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
   var sss = 0.44;
 
   // Soft natural cheek, nose tip & ear warmth
-  let cheekW = exp(-0.5 * (pow((ax - 0.036) / 0.022, 2.0) + pow((i.wPos.y + 0.024) / 0.020, 2.0))) * front;
-  let noseW = exp(-0.5 * (pow(ax / 0.014, 2.0) + pow((i.wPos.y + 0.028) / 0.016, 2.0))) * front;
+  let cheekW = exp(-0.5 * (pow((ax - 0.036) / 0.022, 2.0) + pow((hPos.y + 0.024) / 0.020, 2.0))) * front;
+  let noseW = exp(-0.5 * (pow(ax / 0.014, 2.0) + pow((hPos.y + 0.028) / 0.016, 2.0))) * front;
   base = mix(base, vec3<f32>(0.78, 0.44, 0.38), cheekW * 0.24 + noseW * 0.18);
 
   // Smooth per-fragment Cupid's-bow vermilion lip mask synced to aligned scan lips (seam at y=-0.0554)
-  let lipSpan = smoothstep(0.026, 0.014, ax);
+  let uLipSpan = smoothstep(0.026, 0.014, ax);
+  let lLipSpan = smoothstep(0.026, 0.014, abs(mPos.x));
   let cupids = 0.0018 * exp(-0.5 * pow((ax - 0.0052) / 0.0038, 2.0)) - 0.0010 * exp(-0.5 * pow(ax / 0.0030, 2.0));
-  let uLip = exp(-0.5 * pow((i.wPos.y + 0.0512 - cupids) / 0.0035, 2.0)) * lipSpan * smoothstep(0.072, 0.090, i.wPos.z);
-  let lLip = exp(-0.5 * pow((i.wPos.y + 0.0604) / 0.0040, 2.0)) * lipSpan * smoothstep(0.072, 0.090, i.wPos.z);
+  let uLip = exp(-0.5 * pow((hPos.y + 0.0512 - cupids) / 0.0035, 2.0)) * uLipSpan * smoothstep(0.072, 0.090, hPos.z);
+  let lLip = exp(-0.5 * pow((mPos.y + 0.0604) / 0.0040, 2.0)) * lLipSpan * smoothstep(0.072, 0.090, mPos.z);
   let lipMask = clamp((uLip + lLip) * 1.12, 0.0, 1.0);
   base = mix(base, vec3<f32>(0.62, 0.25, 0.24), lipMask * 0.80);
   specPow = mix(specPow, 52.0, lipMask);
@@ -121,30 +130,30 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
 
   // Soft brow shadow along superciliary arch (no hard cutoffs)
   let browY = 0.026 + 0.004 * exp(-0.5 * pow((ax - 0.029) / 0.014, 2.0));
-  let browMask = exp(-0.5 * pow((i.wPos.y - browY) / 0.0042, 2.0))
+  let browMask = exp(-0.5 * pow((hPos.y - browY) / 0.0042, 2.0))
                * smoothstep(0.008, 0.016, ax)
                * smoothstep(0.054, 0.042, ax)
-               * smoothstep(0.058, 0.076, i.wPos.z);
+               * smoothstep(0.058, 0.076, hPos.z);
   base = mix(base, vec3<f32>(0.24, 0.16, 0.12), browMask * 0.56);
 
   // Soft eyelid shadow crease + subtle upper lash-line darkening
-  let lidMask = exp(-0.5 * (pow((ax - 0.0288) / 0.014, 2.0) + pow((i.wPos.y - 0.0040) / 0.0085, 2.0))) * front;
+  let lidMask = exp(-0.5 * (pow((ax - 0.0288) / 0.014, 2.0) + pow((hPos.y - 0.0040) / 0.0085, 2.0))) * front;
   base = mix(base, vec3<f32>(0.62, 0.42, 0.36), lidMask * 0.24);
   let eu = (ax - 0.0288) / 0.0110;
   let eArch = sqrt(max(0.0, 1.0 - eu * eu));
   let lashY = 0.0040 + eu * 0.0009 + 0.0038 * eArch;
-  let lashMask = exp(-0.5 * pow((i.wPos.y - lashY) / 0.0013, 2.0)) * smoothstep(1.04, 0.72, abs(eu)) * smoothstep(0.068, 0.076, i.wPos.z);
+  let lashMask = exp(-0.5 * pow((hPos.y - lashY) / 0.0013, 2.0)) * smoothstep(1.04, 0.72, abs(eu)) * smoothstep(0.068, 0.076, hPos.z);
   base = mix(base, vec3<f32>(0.12, 0.08, 0.07), lashMask * 0.65);
 
   // Soft, organic dynamic wrinkle crease shading driven by Blood ECS regional strain
   let comp = clamp(-strain, 0.0, 1.0);
   let fhEnv = smoothstep(0.048, 0.018, ax);
-  let fhW = smoothstep(0.028, 0.040, i.wPos.y) * smoothstep(0.068, 0.052, i.wPos.y) * fhEnv * front;
-  let glW = exp(-0.5 * (pow(ax / 0.012, 2.0) + pow((i.wPos.y - 0.022) / 0.009, 2.0))) * front;
-  let foldD = abs((ax - 0.020) + (i.wPos.y + 0.036) * 0.45);
-  let nlW = exp(-0.5 * pow(foldD / 0.0046, 2.0)) * smoothstep(-0.072, -0.050, i.wPos.y) * smoothstep(-0.024, -0.038, i.wPos.y) * front;
-  var wCrease = pow(max(sin(i.wPos.y * 460.0 + ax * 18.0), 0.0), 2.0) * fhW * 0.65
-              + pow(max(cos(i.wPos.x * 620.0), 0.0), 2.0) * glW * 0.55
+  let fhW = smoothstep(0.028, 0.040, hPos.y) * smoothstep(0.068, 0.052, hPos.y) * fhEnv * front;
+  let glW = exp(-0.5 * (pow(ax / 0.012, 2.0) + pow((hPos.y - 0.022) / 0.009, 2.0))) * front;
+  let foldD = abs((ax - 0.020) + (hPos.y + 0.036) * 0.45);
+  let nlW = exp(-0.5 * pow(foldD / 0.0046, 2.0)) * smoothstep(-0.072, -0.050, hPos.y) * smoothstep(-0.024, -0.038, hPos.y) * front;
+  var wCrease = pow(max(sin(hPos.y * 460.0 + ax * 18.0), 0.0), 2.0) * fhW * 0.65
+              + pow(max(cos(hPos.x * 620.0), 0.0), 2.0) * glW * 0.55
               + nlW * 0.90;
   base *= (1.0 - clamp(wCrease * comp, 0.0, 1.0) * 0.13);
 
@@ -271,6 +280,8 @@ fn vs_main(
 
 @fragment
 fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
+  let V = normalize(u.eyePos.xyz - i.wPos);
+  let N = select(-i.wNorm, i.wNorm, dot(i.wNorm, V) >= 0.0);
   let isLowTendon = i.flags >= 15.5;
   let fBase = i.flags - select(0.0, 16.0, isLowTendon);
   let isGalea = fBase > 7.5 && fBase < 12.0;
@@ -279,7 +290,7 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
   if (isGalea) {
     let grain = 0.90 + 0.06 * sin(i.uv.x * 110.0 + sin(i.uv.y * 18.0) * 1.4) + 0.04 * sin(i.uv.y * 85.0);
     let albG = vec3<f32>(0.84, 0.74, 0.64) * grain;
-    let colG = studioLight(i.wPos, i.wNorm, albG, 24.0, 0.16, 0.22);
+    let colG = studioLight(i.wPos, N, albG, 24.0, 0.16, 0.22);
     return vec4<f32>(pow(max(colG, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
   }
 
@@ -305,7 +316,7 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
   if (isSel) {
     alb = mix(alb, vec3<f32>(0.35, 0.96, 1.0), 0.52);
   }
-  let col = studioLight(i.wPos, i.wNorm, alb, 46.0, 0.28, 0.26);
+  let col = studioLight(i.wPos, N, alb, 46.0, 0.28, 0.26);
   return vec4<f32>(pow(max(col, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
 }
 `;
