@@ -1,0 +1,316 @@
+namespace examples.tornado
+
+struct WasmTornadoApp {
+    sim: TornadoSim
+    planes: TornadoPlanes
+}
+
+priv fn copy_f32(src: [f32], mut dst: [f32]) -> u32 {
+    if (dst.len() == 0u64) {
+        return src.len().to_u32()
+    }
+    let n = if (src.len() < dst.len()) { src.len() } else { dst.len() }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    n.to_u32()
+}
+
+priv fn copy_str(src: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(src)
+    let total = bytes.len()
+    if (out.len() == 0u64) {
+        return total.to_u32()
+    }
+    let n = if (total < out.len()) { total } else { out.len() }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_u32()
+}
+
+@export("torn_init")
+pub fn torn_init(seed: u64, ef_preset: u32) -> u64 {
+    let sim = TornadoSim.new(seed, ef_preset) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    let planes = TornadoPlanes.new(sim.body_ids.len())
+    sim.pack_planes(mut planes) catch {
+        err => {
+            let _ = err
+            return 0u64
+        },
+    }
+    std.hot.box_new<WasmTornadoApp>(WasmTornadoApp { sim: move sim, planes: move planes })
+}
+
+@export("torn_destroy")
+pub fn torn_destroy(handle: u64) {
+    if (handle == 0u64) {
+        return
+    }
+    let _ = std.hot.try_box_drop<WasmTornadoApp>(handle)
+}
+
+@export("torn_reset")
+pub fn torn_reset(handle: u64, seed: u64, ef_preset: u32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else {
+        return 0u32
+    }
+    let new_sim = TornadoSim.new(seed, ef_preset) catch {
+        err => {
+            let _ = err
+            std.hot.box_put<WasmTornadoApp>(handle, move app)
+            return 0u32
+        },
+    }
+    let new_planes = TornadoPlanes.new(new_sim.body_ids.len())
+    new_sim.pack_planes(mut new_planes) catch {
+        err => {
+            let _ = err
+            std.hot.box_put<WasmTornadoApp>(handle, move app)
+            return 0u32
+        },
+    }
+    std.hot.box_put<WasmTornadoApp>(handle, WasmTornadoApp { sim: move new_sim, planes: move new_planes })
+    1u32
+}
+
+@export("torn_step")
+pub fn torn_step(handle: u64, dt: f32) -> u32 {
+    if (handle == 0u64) {
+        return 0u32
+    }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else {
+        return 0u32
+    }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    app.sim.step(dt) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("torn_set_param")
+pub fn torn_set_param(handle: u64, param_id: u32, val: f32) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    app.sim.set_param(param_id, val)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("torn_set_ef_preset")
+pub fn torn_set_ef_preset(handle: u64, ef: u32) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    app.sim.set_ef_preset(ef)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("torn_set_playback")
+pub fn torn_set_playback(handle: u64, mode: u32) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    app.sim.set_playback(mode)
+}
+
+@export("torn_seek_history")
+pub fn torn_seek_history(handle: u64, frame_idx: u32) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    let ok = app.sim.seek_history(frame_idx.to_u64()) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    if (ok) {
+        app.sim.pack_planes(mut app.planes) catch {
+            err => {
+                let _ = err
+                return 0u32
+            },
+        }
+        1u32
+    } else {
+        0u32
+    }
+}
+
+@export("torn_steer_target")
+pub fn torn_steer_target(handle: u64, x: f32, z: f32) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    app.sim.steer_target(x, z)
+    app.sim.pack_planes(mut app.planes) catch {
+        err => { let _ = err },
+    }
+}
+
+@export("torn_counts")
+pub fn torn_counts(handle: u64, mut out: [u32]) -> u32 {
+    if (handle == 0u64 || out.len() < 6u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    out[0] = app.planes.body_count.to_u32()
+    out[1] = PARTICLE_COUNT.to_u32()
+    out[2] = VORTEX_OUT_LEN.to_u32()
+    out[3] = SCOUR_MAX.to_u32()
+    out[4] = TELEMETRY_LEN.to_u32()
+    out[5] = ABI_VERSION
+    6u32
+}
+
+@export("torn_read_bodies")
+pub fn torn_read_bodies(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    copy_f32(app.planes.bodies.view_of(), mut out)
+}
+
+@export("torn_read_particles")
+pub fn torn_read_particles(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    copy_f32(app.planes.particles.view_of(), mut out)
+}
+
+@export("torn_read_vortex")
+pub fn torn_read_vortex(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    copy_f32(app.planes.vortex.view_of(), mut out)
+}
+
+@export("torn_read_scour")
+pub fn torn_read_scour(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    copy_f32(app.planes.scour.view_of(), mut out)
+}
+
+@export("torn_read_telemetry")
+pub fn torn_read_telemetry(handle: u64, mut out: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    copy_f32(app.planes.telemetry.view_of(), mut out)
+}
+
+// ECS Tree Explorer JSON inspection exports
+@export("torn_ecs_summary")
+pub fn torn_ecs_summary(handle: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    copy_str(app.sim.w.inspect_summary_json(), mut out)
+}
+
+@export("torn_ecs_archetype")
+pub fn torn_ecs_archetype(handle: u64, arch_id: u32, offset: u32, limit: u32, mut out: [u8]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    copy_str(app.sim.w.inspect_archetype_entities_json(arch_id, offset.to_u64(), limit.to_u64()), mut out)
+}
+
+@export("torn_ecs_entity")
+pub fn torn_ecs_entity(handle: u64, entity_raw: u64, mut out: [u8]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    copy_str(app.sim.w.inspect_entity_json(entity_raw), mut out)
+}
+
+@export("torn_ecs_set_floats")
+pub fn torn_ecs_set_floats(handle: u64, entity_raw: u64, comp_raw: u32, vals: [f32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_floats(entity_raw, comp_raw, vals)) { return 0u32 }
+    app.sim.pack_planes(mut app.planes) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}
+
+@export("torn_ecs_set_word")
+pub fn torn_ecs_set_word(handle: u64, entity_raw: u64, comp_raw: u32, val: u64) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_word(entity_raw, comp_raw, val)) { return 0u32 }
+    1u32
+}
+
+@export("torn_ecs_set_bytes")
+pub fn torn_ecs_set_bytes(handle: u64, entity_raw: u64, comp_raw: u32, data: [u8]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_bytes(entity_raw, comp_raw, data)) { return 0u32 }
+    1u32
+}
+
+@export("torn_ecs_set_enabled")
+pub fn torn_ecs_set_enabled(handle: u64, entity_raw: u64, comp_raw: u32, enabled: u32) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    if (!app.sim.w.inspect_set_enabled(entity_raw, comp_raw, enabled != 0u32)) { return 0u32 }
+    1u32
+}
+
+@export("torn_ecs_toggle_component")
+pub fn torn_ecs_toggle_component(handle: u64, entity_raw: u64, comp_raw: u32, add: u32) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    if (!app.sim.w.inspect_toggle_component(entity_raw, comp_raw, add != 0u32)) { return 0u32 }
+    1u32
+}
+
+@export("torn_ecs_despawn")
+pub fn torn_ecs_despawn(handle: u64, entity_raw: u64) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmTornadoApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmTornadoApp>(handle, move app) }
+    app.sim.w.despawn(cells.EntityId.from_raw(entity_raw)) catch {
+        err => {
+            let _ = err
+            return 0u32
+        },
+    }
+    1u32
+}

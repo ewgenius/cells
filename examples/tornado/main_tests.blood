@@ -1,0 +1,102 @@
+namespace examples.tornado
+
+test "vortex models finite and peak" {
+    let cfg = VortexConfig.default()
+    apply_ef_preset(mut cfg, 4u32)
+    cfg.pos_x = 0.0f32
+    cfg.pos_z = 0.0f32
+    cfg.move_speed = 0.0f32
+    cfg.sub_vortex_count = 0u32
+
+    let w_center = sample_wind(cfg, cells.physics.Vec3.new(0.0f32, 20.0f32, 0.0f32))
+    let w_wall = sample_wind(cfg, cells.physics.Vec3.new(cfg.core_radius, 20.0f32, 0.0f32))
+    let w_far = sample_wind(cfg, cells.physics.Vec3.new(120.0f32, 20.0f32, 0.0f32))
+
+    assert std.f32.is_finite(w_center.speed)
+    assert std.f32.is_finite(w_wall.speed)
+    assert std.f32.is_finite(w_far.speed)
+    assert w_wall.speed > w_center.speed
+    assert w_wall.speed > w_far.speed
+    assert w_center.pressure_deficit > w_far.pressure_deficit
+}
+
+test "ef presets monotonic" {
+    let c0 = VortexConfig.default()
+    let c5 = VortexConfig.default()
+    apply_ef_preset(mut c0, 0u32)
+    apply_ef_preset(mut c5, 5u32)
+    assert c5.v_max > c0.v_max
+    assert c5.core_radius > c0.core_radius
+    assert c5.swirl_ratio > c0.swirl_ratio
+    assert c5.sub_vortex_count > c0.sub_vortex_count
+}
+
+test "ef4 breaks structures and lifts debris" {
+    let sim = TornadoSim.new(DEFAULT_SEED, 4u32)?
+    // Place tornado directly upwind near village center so it sweeps right through
+    sim.cfg.pos_x = -24.0f32
+    sim.cfg.pos_z = -12.0f32
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..240u32 {
+        sim.step(dt)?
+    }
+    assert sim.destroyed_count > 0u32
+    assert sim.airborne_count > 0u32
+
+    // Verify all body transforms remain finite
+    let n_b = sim.body_ids.len()
+    for i in 0..n_b {
+        let tr = sim.w.get_floats(sim.body_ids[i], sim.pc.c_transform)?
+        assert std.f32.is_finite(tr[0])
+        assert std.f32.is_finite(tr[1])
+        assert std.f32.is_finite(tr[2])
+    }
+}
+
+test "column ring rewind restores exact state" {
+    let sim = TornadoSim.new(DEFAULT_SEED, 4u32)?
+    sim.cfg.pos_x = -20.0f32
+    sim.cfg.pos_z = -10.0f32
+    let dt = 1.0f32 / 60.0f32
+
+    // Step to snapshot 2 (12 ticks) and record exact tornado pos & a body pos
+    for _ in 0..12u32 {
+        sim.step(dt)?
+    }
+    let saved_x = sim.cfg.pos_x
+    let saved_z = sim.cfg.pos_z
+    let saved_tick = sim.sim_tick
+    let saved_snap = sim.hist_cursor
+
+    // Advance much further into village destruction
+    for _ in 0..90u32 {
+        sim.step(dt)?
+    }
+    assert sim.sim_tick > saved_tick
+    assert abs_f32(sim.cfg.pos_x - saved_x) > 1.0f32
+
+    // Seek back to saved_snap and verify exact restoration
+    let ok = sim.seek_history(saved_snap)?
+    assert ok
+    assert abs_f32(sim.cfg.pos_x - saved_x) < 1.0e-4f32
+    assert abs_f32(sim.cfg.pos_z - saved_z) < 1.0e-4f32
+    assert sim.sim_tick == saved_tick
+}
+
+test "aero sheet and suction finite" {
+    let cfg = VortexConfig.default()
+    apply_ef_preset(mut cfg, 5u32)
+    cfg.pos_x = 0.0f32
+    cfg.pos_z = 0.0f32
+    let wind = sample_wind(cfg, cells.physics.Vec3.new(15.0f32, 8.0f32, 0.0f32))
+    let af = compute_aero_force(
+        AERO_SHEET, 12.0f32, 3.5f32, 1.8f32, 1.24f32, 85.0f32,
+        cells.physics.Quat.from_axis_angle(cells.physics.Vec3.new(0.0f32, 0.0f32, 1.0f32), 0.45f32),
+        cells.physics.Vec3.zero(), cells.physics.Vec3.new(0.5f32, 1.2f32, -0.3f32),
+        wind, 1.0f32 / 60.0f32,
+    )
+    assert std.f32.is_finite(af.force.x)
+    assert std.f32.is_finite(af.force.y)
+    assert std.f32.is_finite(af.force.z)
+    assert cells.physics.Vec3.len(af.force) > 100.0f32
+}

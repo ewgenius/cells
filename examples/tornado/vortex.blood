@@ -1,0 +1,453 @@
+namespace examples.tornado
+
+pub const PI: f32 = 3.14159265f32
+pub const TWO_PI: f32 = 6.2831853f32
+pub const DEG_TO_RAD: f32 = 0.017453292f32
+pub const RAD_TO_DEG: f32 = 57.2957795f32
+pub const AIR_RHO: f32 = 1.225f32
+pub const GRAVITY: f32 = 9.81f32
+
+pub const DEFAULT_SEED: u64 = 0x544F524E41444F27u64
+pub const ABI_VERSION: u32 = 1u32
+
+// Parameters exposed to WASM sliders / UI
+pub const PARAM_V_MAX: u32 = 0u32
+pub const PARAM_MOVE_SPEED: u32 = 1u32
+pub const PARAM_HEADING_DEG: u32 = 2u32
+pub const PARAM_CORE_RADIUS: u32 = 3u32
+pub const PARAM_SWIRL_RATIO: u32 = 4u32
+pub const PARAM_UPDRAFT_SCALE: u32 = 5u32
+pub const PARAM_SUB_VORTICES: u32 = 6u32
+pub const PARAM_TIME_SCALE: u32 = 7u32
+pub const PARAM_FUNNEL_HEIGHT: u32 = 8u32
+pub const PARAM_SWAY_AMP: u32 = 9u32
+
+// Playback modes
+pub const PLAY_PAUSE: u32 = 0u32
+pub const PLAY_FORWARD: u32 = 1u32
+pub const PLAY_REWIND: u32 = 2u32
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if (v < lo) { lo } else if (v > hi) { hi } else { v }
+}
+
+pub fn abs_f32(v: f32) -> f32 {
+    if (v < 0.0f32) { -v } else { v }
+}
+
+pub fn max_f32(a: f32, b: f32) -> f32 {
+    if (a > b) { a } else { b }
+}
+
+pub fn min_f32(a: f32, b: f32) -> f32 {
+    if (a < b) { a } else { b }
+}
+
+pub fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    let d = e1 - e0
+    if (abs_f32(d) < 1.0e-7f32) {
+        return 0.0f32
+    }
+    let t = clamp_f32((x - e0) / d, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+pub fn exp_neg(x: f32) -> f32 {
+    if (x > 20.0f32) {
+        0.0f32
+    } else if (x < -10.0f32) {
+        std.f32.exp(10.0f32)
+    } else {
+        std.f32.exp(-x)
+    }
+}
+
+pub fn pow_pos(x: f32, e: f32) -> f32 {
+    let cx = max_f32(x, 1.0e-6f32)
+    std.f32.exp(e * std.f32.ln(cx))
+}
+
+pub fn tanh_approx(x: f32) -> f32 {
+    if (x > 5.0f32) {
+        1.0f32
+    } else if (x < -5.0f32) {
+        -1.0f32
+    } else {
+        let e2 = std.f32.exp(2.0f32 * x)
+        (e2 - 1.0f32) / (e2 + 1.0f32)
+    }
+}
+
+@derive(Show)
+pub struct VortexConfig {
+    pub pos_x: f32
+    pub pos_z: f32
+    pub heading_rad: f32
+    pub move_speed: f32
+    pub v_max: f32
+    pub core_radius: f32
+    pub swirl_ratio: f32
+    pub updraft_scale: f32
+    pub sub_vortex_count: u32
+    pub funnel_height: f32
+    pub lcl_height: f32
+    pub sway_amp: f32
+    pub ef_rating: u32
+    pub sim_time: f32
+    pub target_active: u32
+    pub target_x: f32
+    pub target_z: f32
+    pub prev_pos_x: f32
+    pub prev_pos_z: f32
+}
+
+pub fn VortexConfig.default() -> VortexConfig {
+    // Starts upwind at (-62, -36) heading straight across the village crossroads (0, 0).
+    let cfg = VortexConfig {
+        pos_x: -62.0f32,
+        pos_z: -36.0f32,
+        heading_rad: std.f32.atan2(36.0f32, 62.0f32),
+        move_speed: 12.0f32,
+        v_max: 82.0f32,
+        core_radius: 19.0f32,
+        swirl_ratio: 0.92f32,
+        updraft_scale: 1.0f32,
+        sub_vortex_count: 3u32,
+        funnel_height: 118.0f32,
+        lcl_height: 98.0f32,
+        sway_amp: 1.0f32,
+        ef_rating: 4u32,
+        sim_time: 0.0f32,
+        target_active: 0u32,
+        target_x: 0.0f32,
+        target_z: 0.0f32,
+        prev_pos_x: -62.0f32,
+        prev_pos_z: -36.0f32,
+    }
+    cfg
+}
+
+pub fn apply_ef_preset(mut cfg: VortexConfig, ef: u32) {
+    let clamped = if (ef > 5u32) { 5u32 } else { ef }
+    cfg.ef_rating = clamped
+    match clamped {
+        0u32 => {
+            cfg.v_max = 34.0f32
+            cfg.core_radius = 9.0f32
+            cfg.move_speed = 9.0f32
+            cfg.swirl_ratio = 0.22f32
+            cfg.sub_vortex_count = 0u32
+            cfg.updraft_scale = 0.85f32
+            cfg.sway_amp = 1.35f32
+        },
+        1u32 => {
+            cfg.v_max = 45.0f32
+            cfg.core_radius = 12.0f32
+            cfg.move_speed = 11.0f32
+            cfg.swirl_ratio = 0.38f32
+            cfg.sub_vortex_count = 0u32
+            cfg.updraft_scale = 0.95f32
+            cfg.sway_amp = 1.15f32
+        },
+        2u32 => {
+            cfg.v_max = 56.0f32
+            cfg.core_radius = 15.0f32
+            cfg.move_speed = 12.0f32
+            cfg.swirl_ratio = 0.55f32
+            cfg.sub_vortex_count = 1u32
+            cfg.updraft_scale = 1.0f32
+            cfg.sway_amp = 1.05f32
+        },
+        3u32 => {
+            cfg.v_max = 68.0f32
+            cfg.core_radius = 17.0f32
+            cfg.move_speed = 13.0f32
+            cfg.swirl_ratio = 0.72f32
+            cfg.sub_vortex_count = 2u32
+            cfg.updraft_scale = 1.05f32
+            cfg.sway_amp = 1.0f32
+        },
+        4u32 => {
+            cfg.v_max = 82.0f32
+            cfg.core_radius = 20.0f32
+            cfg.move_speed = 12.0f32
+            cfg.swirl_ratio = 0.92f32
+            cfg.sub_vortex_count = 3u32
+            cfg.updraft_scale = 1.10f32
+            cfg.sway_amp = 0.90f32
+        },
+        _ => {
+            cfg.v_max = 104.0f32
+            cfg.core_radius = 25.0f32
+            cfg.move_speed = 15.0f32
+            cfg.swirl_ratio = 1.22f32
+            cfg.sub_vortex_count = 4u32
+            cfg.updraft_scale = 1.22f32
+            cfg.sway_amp = 0.75f32
+        },
+    }
+}
+
+pub fn ef_from_wind(v_max: f32) -> u32 {
+    if (v_max < 38.5f32) {
+        0u32
+    } else if (v_max < 49.5f32) {
+        1u32
+    } else if (v_max < 60.5f32) {
+        2u32
+    } else if (v_max < 74.5f32) {
+        3u32
+    } else if (v_max < 89.5f32) {
+        4u32
+    } else {
+        5u32
+    }
+}
+
+pub fn core_radius_at_height(cfg: VortexConfig, y: f32) -> f32 {
+    let u = clamp_f32(y / max_f32(cfg.funnel_height, 10.0f32), 0.0f32, 1.0f32)
+    let beta_flare = 0.25f32 + 1.15f32 * smoothstep_f32(0.15f32, 1.10f32, cfg.swirl_ratio)
+    cfg.core_radius * (1.0f32 + beta_flare * pow_pos(u, 1.3f32))
+}
+
+pub fn spine_control_point(cfg: VortexConfig, idx: u32) -> cells.physics.Vec3 {
+    let h = cfg.funnel_height
+    let t = cfg.sim_time
+    let amp = cfg.sway_amp * cfg.core_radius * 0.48f32
+    let lag_x = cfg.pos_x - std.f32.cos(cfg.heading_rad) * cfg.move_speed * 0.45f32
+    let lag_z = cfg.pos_z - std.f32.sin(cfg.heading_rad) * cfg.move_speed * 0.45f32
+    match idx {
+        0u32 => cells.physics.Vec3.new(cfg.pos_x, 0.0f32, cfg.pos_z),
+        1u32 => cells.physics.Vec3.new(
+            cfg.pos_x + amp * 0.28f32 * std.f32.sin(t * 0.85f32 + 0.5f32) + (lag_x - cfg.pos_x) * 0.16f32,
+            h * 0.33f32,
+            cfg.pos_z + amp * 0.24f32 * std.f32.cos(t * 0.72f32 + 1.1f32) + (lag_z - cfg.pos_z) * 0.16f32,
+        ),
+        2u32 => cells.physics.Vec3.new(
+            cfg.pos_x + amp * 0.75f32 * std.f32.sin(t * 0.62f32 + 1.9f32) + (lag_x - cfg.pos_x) * 0.48f32,
+            h * 0.68f32,
+            cfg.pos_z + amp * 0.68f32 * std.f32.cos(t * 0.55f32 + 0.2f32) + (lag_z - cfg.pos_z) * 0.48f32,
+        ),
+        _ => cells.physics.Vec3.new(
+            cfg.pos_x + amp * 1.15f32 * std.f32.sin(t * 0.44f32 + 2.7f32) + (lag_x - cfg.pos_x) * 0.82f32,
+            h,
+            cfg.pos_z + amp * 1.05f32 * std.f32.cos(t * 0.39f32 + 2.2f32) + (lag_z - cfg.pos_z) * 0.82f32,
+        ),
+    }
+}
+
+pub fn spine_eval(cfg: VortexConfig, u_in: f32) -> cells.physics.Vec3 {
+    let u = clamp_f32(u_in, 0.0f32, 1.0f32)
+    let omt = 1.0f32 - u
+    let p0 = spine_control_point(cfg, 0u32)
+    let p1 = spine_control_point(cfg, 1u32)
+    let p2 = spine_control_point(cfg, 2u32)
+    let p3 = spine_control_point(cfg, 3u32)
+    let w0 = omt * omt * omt
+    let w1 = 3.0f32 * omt * omt * u
+    let w2 = 3.0f32 * omt * u * u
+    let w3 = u * u * u
+    cells.physics.Vec3.new(
+        p0.x * w0 + p1.x * w1 + p2.x * w2 + p3.x * w3,
+        p0.y * w0 + p1.y * w1 + p2.y * w2 + p3.y * w3,
+        p0.z * w0 + p1.z * w1 + p2.z * w2 + p3.z * w3,
+    )
+}
+
+pub fn translation_vel(cfg: VortexConfig) -> cells.physics.Vec3 {
+    cells.physics.Vec3.new(
+        std.f32.cos(cfg.heading_rad) * cfg.move_speed,
+        0.0f32,
+        std.f32.sin(cfg.heading_rad) * cfg.move_speed,
+    )
+}
+
+@derive(Copy, Show)
+pub struct WindSample {
+    pub vel: cells.physics.Vec3
+    pub pressure_deficit: f32
+    pub grad_p_radial: f32
+    pub r_hat: cells.physics.Vec3
+    pub r_dist: f32
+    pub speed: f32
+}
+
+/// Evaluates Burgers-Rott single-cell tangential velocity & cyclostrophic pressure deficit.
+priv fn burgers_rott_theta(r: f32, rc: f32, v_max: f32) -> f32 {
+    let u = r / max_f32(rc, 0.5f32)
+    let ub = 1.1209f32 * u
+    if (ub < 1.0e-3f32) {
+        (v_max / 0.6382f32) * ub
+    } else {
+        (v_max / 0.6382f32) * (1.0f32 - exp_neg(ub * ub)) / ub
+    }
+}
+
+priv fn burgers_rott_dp(r: f32, rc: f32, v_max: f32) -> f32 {
+    let u = r / max_f32(rc, 0.5f32)
+    let u2 = u * u
+    AIR_RHO * v_max * v_max * (1.702f32 + 0.7366f32 * u2) / (1.0f32 + 1.1f32 * u2 + 0.6f32 * u2 * u2)
+}
+
+/// Evaluates Sullivan (1959) two-cell tangential velocity using branchless H(eta)/H_inf fit.
+priv fn sullivan_theta(r: f32, rc: f32, v_max: f32) -> f32 {
+    let u = r / max_f32(rc, 0.5f32)
+    let eta = 6.240f32 * u * u
+    if (eta < 1.0e-4f32) {
+        (v_max / 0.3534f32) * 0.026383f32 * std.f32.sqrt(max_f32(eta, 0.0f32))
+    } else {
+        let h_norm = 1.0f32 - exp_neg(eta * (0.026383f32 + 0.05f32 * eta))
+        (v_max / 0.3534f32) * h_norm / std.f32.sqrt(eta)
+    }
+}
+
+/// Full 3D meteorological wind field at world point `p` (Y-up meters):
+/// Burgers-Rott + Sullivan two-cell blend + ground boundary-layer corner inflow +
+/// Fujita multi-vortex superposition + cyclostrophic suction pressure gradient.
+pub fn sample_wind(cfg: VortexConfig, p: cells.physics.Vec3) -> WindSample {
+    let h_top = max_f32(cfg.funnel_height, 10.0f32)
+    let y = max_f32(p.y, 0.0f32)
+    let u_h = clamp_f32(y / h_top, 0.0f32, 1.0f32)
+    let c = spine_eval(cfg, u_h)
+    let rc = core_radius_at_height(cfg, y)
+
+    let dx = p.x - c.x
+    let dz = p.z - c.z
+    let r = max_f32(std.f32.sqrt(dx * dx + dz * dz), 0.001f32)
+    let rx = dx / r
+    let rz = dz / r
+    // Cyclonic (CCW from above in Y-up right-handed coords): theta_hat = (rz, 0, -rx)
+    let tx = rz
+    let tz = -rx
+
+    // Swirl ratio transition: single-cell Burgers-Rott -> two-cell Sullivan above breakdown height
+    let z_bd = h_top * clamp_f32((0.65f32 - cfg.swirl_ratio) / 0.35f32, 0.0f32, 1.0f32)
+    let bd_mask = smoothstep_f32(max_f32(0.0f32, z_bd - 14.0f32), z_bd + 14.0f32, y)
+    let w_two = smoothstep_f32(0.35f32, 0.75f32, cfg.swirl_ratio) * (0.25f32 + 0.75f32 * bd_mask)
+
+    let vt_br = burgers_rott_theta(r, rc, cfg.v_max)
+    let vt_su = sullivan_theta(r, rc, cfg.v_max)
+    let v_theta_core = vt_br * (1.0f32 - w_two) + vt_su * w_two
+
+    // Boundary layer surface friction & slight angular momentum overshoot near 18 m
+    let z0 = 0.25f32
+    let f_surf = clamp_f32(std.f32.ln((y + z0) / z0) / std.f32.ln((10.0f32 + z0) / z0), 0.50f32, 1.0f32)
+    let overshoot = 1.0f32 + 0.14f32 * exp_neg(((y - 18.0f32) / 18.0f32) * ((y - 18.0f32) / 18.0f32))
+    let v_theta = v_theta_core * f_surf * overshoot
+
+    // Radial inflow/outflow with ground corner-flow jet & wall-cloud outflow aloft
+    let alpha_strain = (0.14f32 + 0.0022f32 * cfg.v_max) * cfg.updraft_scale
+    let h_bl = 34.0f32
+    let u_r = r / max_f32(rc, 0.5f32)
+    let eta_s = 6.240f32 * u_r * u_r
+    let rs = 0.4003f32 * rc
+    let vr_br = -alpha_strain * r
+    let vr_su = -alpha_strain * r + (3.0f32 * alpha_strain * rs * rs / max_f32(r, 0.5f32)) * (1.0f32 - exp_neg(eta_s))
+    let vr_raw = vr_br * (1.0f32 - w_two) + vr_su * w_two
+    let vr_taper = 1.0f32 / (1.0f32 + 0.08f32 * u_r * u_r)
+    let f_in = 2.5f32 * (y / h_bl + 0.22f32) * exp_neg(y / h_bl)
+    let f_out = 0.65f32 * smoothstep_f32(0.70f32 * h_top, h_top, y)
+    let v_r = clamp_f32(
+        vr_raw * vr_taper * (0.28f32 + 1.35f32 * f_in) + cfg.v_max * 0.22f32 * f_out * u_r / (1.0f32 + u_r * u_r),
+        -0.68f32 * cfg.v_max,
+        0.55f32 * cfg.v_max,
+    )
+
+    // Vertical updraft (plus central downdraft when two-cell Sullivan dominates)
+    let y_cap = min_f32(y, h_bl * 1.15f32)
+    let vz_br = 2.0f32 * alpha_strain * y_cap
+    let vz_su = 2.0f32 * alpha_strain * y_cap * (1.0f32 - 3.0f32 * exp_neg(eta_s))
+    let vz_ann = (vz_br * (1.0f32 - w_two) + vz_su * w_two)
+        * (0.45f32 + 0.85f32 * exp_neg(0.28f32 * u_r * u_r))
+    // Keep ground debris pickup buoyant in the corner inflow ring
+    let corner_lift = 0.34f32 * cfg.v_max * cfg.updraft_scale
+        * exp_neg(((u_r - 0.85f32) / 0.85f32) * ((u_r - 0.85f32) / 0.85f32))
+        * smoothstep_f32(0.0f32, 3.0f32, y + 1.5f32)
+        * smoothstep_f32(h_top, h_top * 0.72f32, y)
+    let v_z = clamp_f32(vz_ann + corner_lift, -0.35f32 * cfg.v_max, 0.72f32 * cfg.v_max)
+
+    let tv = translation_vel(cfg)
+    let wx = tv.x + v_r * rx + v_theta * tx
+    let wy = v_z
+    let wz = tv.z + v_r * rz + v_theta * tz
+
+    let dp_parent = burgers_rott_dp(r, rc, cfg.v_max) * (1.0f32 - 0.38f32 * w_two)
+    let dp_total = dp_parent
+    let g_rad_mag = AIR_RHO * v_theta * v_theta / max_f32(r, 1.5f32)
+    let gx = g_rad_mag * rx
+    let gz = g_rad_mag * rz
+
+    // Fujita multi-vortex superposition (suction vortices orbiting parent core for S > 0.65)
+    if (cfg.sub_vortex_count > 0u32 && cfg.swirl_ratio > 0.62f32) {
+        let n_sub = if (cfg.sub_vortex_count > 4u32) { 4u32 } else { cfg.sub_vortex_count }
+        let sub_strength = smoothstep_f32(0.62f32, 1.05f32, cfg.swirl_ratio)
+        let r_orb = 0.68f32 * rc
+        let rc_s = max_f32(3.0f32, 0.22f32 * rc)
+        let v_max_s = 0.42f32 * cfg.v_max * sub_strength
+        let omega_orb = 0.58f32 * cfg.v_max / max_f32(r_orb, 4.0f32)
+        let twist = 0.018f32 * y
+        for i in 0..n_sub {
+            let phi = TWO_PI * i.to_f32() / n_sub.to_f32() + omega_orb * cfg.sim_time + twist
+            let scx = c.x + std.f32.cos(phi) * r_orb
+            let scz = c.z + std.f32.sin(phi) * r_orb
+            let sdx = p.x - scx
+            let sdz = p.z - scz
+            let sr = max_f32(std.f32.sqrt(sdx * sdx + sdz * sdz), 0.25f32)
+            let srx = sdx / sr
+            let srz = sdz / sr
+            let svt = burgers_rott_theta(sr, rc_s, v_max_s) * f_surf
+            wx += svt * srz - 0.16f32 * svt * srx
+            wz += -svt * srx - 0.16f32 * svt * srz
+            wy += 0.28f32 * svt * exp_neg((sr / rc_s) * (sr / rc_s)) * smoothstep_f32(h_top, h_top * 0.65f32, y)
+            dp_total += burgers_rott_dp(sr, rc_s, v_max_s)
+            let sg = AIR_RHO * svt * svt / max_f32(sr, 1.0f32)
+            gx += sg * srx
+            gz += sg * srz
+        }
+    }
+
+    let vel = cells.physics.Vec3.new(wx, wy, wz)
+    let speed = cells.physics.Vec3.len(vel)
+    let g_len = std.f32.sqrt(gx * gx + gz * gz)
+    let r_hat_out = if (g_len > 1.0e-5f32) {
+        cells.physics.Vec3.new(gx / g_len, 0.0f32, gz / g_len)
+    } else {
+        cells.physics.Vec3.new(rx, 0.0f32, rz)
+    }
+
+    WindSample {
+        vel,
+        pressure_deficit: dp_total,
+        grad_p_radial: g_len,
+        r_hat: r_hat_out,
+        r_dist: r,
+        speed,
+    }
+}
+
+pub fn advance_vortex(mut cfg: VortexConfig, dt: f32) {
+    cfg.prev_pos_x = cfg.pos_x
+    cfg.prev_pos_z = cfg.pos_z
+    cfg.sim_time += dt
+
+    if (cfg.target_active != 0u32) {
+        let dx = cfg.target_x - cfg.pos_x
+        let dz = cfg.target_z - cfg.pos_z
+        let dist = std.f32.sqrt(dx * dx + dz * dz)
+        if (dist > 2.5f32) {
+            cfg.heading_rad = std.f32.atan2(dz, dx)
+        } else {
+            cfg.target_active = 0u32
+        }
+    }
+
+    cfg.pos_x += std.f32.cos(cfg.heading_rad) * cfg.move_speed * dt
+    cfg.pos_z += std.f32.sin(cfg.heading_rad) * cfg.move_speed * dt
+
+    // Wrap gently around the 360m countryside arena if user leaves it running indefinitely
+    let limit = 172.0f32
+    if (cfg.pos_x > limit) { cfg.pos_x = -limit }
+    if (cfg.pos_x < -limit) { cfg.pos_x = limit }
+    if (cfg.pos_z > limit) { cfg.pos_z = -limit }
+    if (cfg.pos_z < -limit) { cfg.pos_z = limit }
+}

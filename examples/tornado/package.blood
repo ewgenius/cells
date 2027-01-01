@@ -1,0 +1,12 @@
+Package {
+    name: "example-tornado"
+    entry: "examples.tornado.main"
+    deps: [
+        Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
+        Dep { name: "cells.physics", source: .Path { path: "../../pkg/cells-physics" } }
+        Dep { name: "cells.net", source: .Path { path: "../../pkg/cells-net" } }
+    ]
+    ffi: Ffi {
+        symbols: ["torn_*"]
+    }
+}

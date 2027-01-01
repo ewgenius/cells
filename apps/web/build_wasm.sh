@@ -12,6 +12,7 @@ OUT_MTX_WASM="$SCRIPT_DIR/public/matrix.wasm"
 OUT_ARTERY_WASM="$SCRIPT_DIR/public/artery.wasm"
 OUT_DOCS_WASM="$SCRIPT_DIR/public/docs.wasm"
 OUT_HEAD_WASM="$SCRIPT_DIR/public/head.wasm"
+OUT_TORN_WASM="$SCRIPT_DIR/public/tornado.wasm"
 
 SERVE=0
 
@@ -74,7 +75,7 @@ EOF
 fi
 
 echo "Using BLOOD_WASM_LD=$BLOOD_WASM_LD"
-echo "Building bloodstream-game, flock, neoncity, robot, tesseract, matrix, artery, docs & head WASM modules -> $OUT_GAME_WASM, $OUT_FLOCK_WASM, $OUT_NEON_WASM, $OUT_ROBOT_WASM, $OUT_TESS_WASM, $OUT_MTX_WASM, $OUT_ARTERY_WASM, $OUT_DOCS_WASM, $OUT_HEAD_WASM"
+echo "Building bloodstream-game, flock, neoncity, robot, tesseract, matrix, artery, docs, head & tornado WASM modules -> $OUT_GAME_WASM, $OUT_FLOCK_WASM, $OUT_NEON_WASM, $OUT_ROBOT_WASM, $OUT_TESS_WASM, $OUT_MTX_WASM, $OUT_ARTERY_WASM, $OUT_DOCS_WASM, $OUT_HEAD_WASM, $OUT_TORN_WASM"
 
 mkdir -p "$SCRIPT_DIR/public"
 
@@ -89,9 +90,10 @@ mkdir -p "$SCRIPT_DIR/public"
     blood build example-artery --target wasm32-unknown-unknown --emit cdylib --release -o "$OUT_ARTERY_WASM"
     blood build example-docs --target wasm32-unknown-unknown --emit cdylib --release -o "$OUT_DOCS_WASM"
     blood build example-head --target wasm32-unknown-unknown --emit cdylib --release -o "$OUT_HEAD_WASM"
+    blood build example-tornado --target wasm32-unknown-unknown --emit cdylib --release -o "$OUT_TORN_WASM"
 )
 
-for target_wasm in "$OUT_GAME_WASM" "$OUT_FLOCK_WASM" "$OUT_NEON_WASM" "$OUT_ROBOT_WASM" "$OUT_TESS_WASM" "$OUT_MTX_WASM" "$OUT_ARTERY_WASM" "$OUT_DOCS_WASM" "$OUT_HEAD_WASM"; do
+for target_wasm in "$OUT_GAME_WASM" "$OUT_FLOCK_WASM" "$OUT_NEON_WASM" "$OUT_ROBOT_WASM" "$OUT_TESS_WASM" "$OUT_MTX_WASM" "$OUT_ARTERY_WASM" "$OUT_DOCS_WASM" "$OUT_HEAD_WASM" "$OUT_TORN_WASM"; do
     if [[ -f "$target_wasm" ]]; then
         SIZE="$(wc -c < "$target_wasm" | tr -d ' ')"
         echo "Built $target_wasm ($SIZE bytes)"

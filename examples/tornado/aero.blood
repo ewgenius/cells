@@ -1,0 +1,142 @@
+namespace examples.tornado
+
+// Aerodynamic debris classes (Tachikawa 1983 / Wills-Lee-Wyatt 2002)
+pub const AERO_COMPACT: f32 = 0.0f32
+pub const AERO_SHEET: f32 = 1.0f32
+pub const AERO_ROD: f32 = 2.0f32
+pub const AERO_TREE: f32 = 3.0f32
+pub const AERO_RAGDOLL: f32 = 4.0f32
+pub const AERO_FOUNDATION: f32 = 5.0f32
+
+@derive(Copy, Show)
+pub struct AeroForceOut {
+    pub force: cells.physics.Vec3
+    pub torque: cells.physics.Vec3
+}
+
+/// Computes drag, lift, Magnus spin force, cyclostrophic inward suction,
+/// center-of-pressure tumbling torque, and aerodynamic rotational damping
+/// using singularity-free body-frame math clamped for XPBD stability.
+pub fn compute_aero_force(
+    aero_class: f32,
+    area: f32,
+    chord: f32,
+    volume: f32,
+    cd_base: f32,
+    mass: f32,
+    body_rot: cells.physics.Quat,
+    body_vel: cells.physics.Vec3,
+    body_omega: cells.physics.Vec3,
+    wind: WindSample,
+    dt: f32,
+) -> AeroForceOut {
+    if (mass <= 0.0f32 || aero_class == AERO_FOUNDATION) {
+        return AeroForceOut { force: cells.physics.Vec3.zero(), torque: cells.physics.Vec3.zero() }
+    }
+
+    let v_rel = cells.physics.Vec3.sub(wind.vel, body_vel)
+    let v_mag = cells.physics.Vec3.len(v_rel)
+    if (v_mag < 0.05f32) {
+        return AeroForceOut { force: cells.physics.Vec3.zero(), torque: cells.physics.Vec3.zero() }
+    }
+    let v_hat = cells.physics.Vec3.scale(v_rel, 1.0f32 / v_mag)
+    let q_dyn = 0.5f32 * AIR_RHO * v_mag * v_mag
+
+    let f_aero = cells.physics.Vec3.zero()
+    let t_aero = cells.physics.Vec3.zero()
+
+    if (aero_class == AERO_SHEET) {
+        // Unified flat-plate normal (drag + lift) + tangential skin friction + CP shift torque
+        let n_hat = cells.physics.Quat.rotate(body_rot, cells.physics.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        let sa = cells.physics.Vec3.dot(n_hat, v_hat)
+        let v_tan = cells.physics.Vec3.sub(v_hat, cells.physics.Vec3.scale(n_hat, sa))
+        let t_len = cells.physics.Vec3.len(v_tan)
+        let v_t_hat = if (t_len > 1.0e-4f32) { cells.physics.Vec3.scale(v_tan, 1.0f32 / t_len) } else { cells.physics.Vec3.zero() }
+        let c_n = (cd_base + 0.55f32 * t_len) * sa
+        let f_n = cells.physics.Vec3.scale(n_hat, q_dyn * area * c_n)
+        let f_t = cells.physics.Vec3.scale(v_tan, q_dyn * area * 0.045f32)
+        // Extra Bernoulli uplift so loose roof panels loft cleanly in swirling air
+        let f_lift = cells.physics.Vec3.new(0.0f32, q_dyn * area * 0.42f32 * (1.0f32 - abs_f32(sa) * 0.6f32), 0.0f32)
+        f_aero = cells.physics.Vec3.add(cells.physics.Vec3.add(f_n, f_t), f_lift)
+        let d_cp = 0.25f32 * chord * (1.0f32 - abs_f32(sa))
+        let r_cp = cells.physics.Vec3.scale(v_t_hat, -d_cp)
+        t_aero = cells.physics.Vec3.cross(r_cp, f_n)
+    } else if (aero_class == AERO_ROD || aero_class == AERO_TREE) {
+        // Slender rod / tree / plank crossflow drag along body Y axis
+        let a_hat = cells.physics.Quat.rotate(body_rot, cells.physics.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        let v_ax = cells.physics.Vec3.dot(v_rel, a_hat)
+        let v_perp = cells.physics.Vec3.sub(v_rel, cells.physics.Vec3.scale(a_hat, v_ax))
+        let vp_len = cells.physics.Vec3.len(v_perp)
+        let f_n = cells.physics.Vec3.scale(v_perp, 0.5f32 * AIR_RHO * vp_len * cd_base * area)
+        let f_ax = cells.physics.Vec3.scale(a_hat, 0.5f32 * AIR_RHO * abs_f32(v_ax) * v_ax * 0.14f32 * area)
+        f_aero = cells.physics.Vec3.add(f_n, f_ax)
+        let r_off = cells.physics.Vec3.scale(a_hat, chord * 0.14f32)
+        t_aero = cells.physics.Vec3.cross(r_off, f_n)
+    } else if (aero_class == AERO_RAGDOLL) {
+        // Capsule limb drag + gentle swirl torque for natural airborne flailing
+        let f_d = cells.physics.Vec3.scale(v_hat, q_dyn * cd_base * area)
+        f_aero = cells.physics.Vec3.add(f_d, cells.physics.Vec3.new(0.0f32, q_dyn * area * 0.18f32, 0.0f32))
+        let a_hat = cells.physics.Quat.rotate(body_rot, cells.physics.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        t_aero = cells.physics.Vec3.scale(cells.physics.Vec3.cross(a_hat, v_hat), q_dyn * area * chord * 0.18f32)
+    } else {
+        // Compact 3D debris (barrels, crates, hay bales, vehicles, tools)
+        let f_d = cells.physics.Vec3.scale(v_hat, q_dyn * cd_base * area)
+        // Mild upward Bernoulli suction over rounded tops (barrels, hay, cars)
+        let f_up = cells.physics.Vec3.new(0.0f32, q_dyn * area * 0.18f32, 0.0f32)
+        f_aero = cells.physics.Vec3.add(f_d, f_up)
+        let r_off = cells.physics.Quat.rotate(body_rot, cells.physics.Vec3.new(chord * 0.06f32, chord * 0.09f32, 0.0f32))
+        t_aero = cells.physics.Vec3.cross(r_off, f_d)
+    }
+
+    // Magnus spin force (clamped to 1.2x drag magnitude for XPBD stability)
+    let f_drag_len = cells.physics.Vec3.len(f_aero)
+    let f_mag_raw = cells.physics.Vec3.scale(cells.physics.Vec3.cross(body_omega, v_rel), 0.28f32 * 0.5f32 * AIR_RHO * area * chord)
+    let f_mag = cells.physics.Vec3.clamp_len(f_mag_raw, f_drag_len * 1.2f32)
+    f_aero = cells.physics.Vec3.add(f_aero, f_mag)
+
+    // Cyclostrophic inward suction force: F_p = -V_obj * grad(p)
+    let f_suction = cells.physics.Vec3.scale(wind.r_hat, -volume * wind.grad_p_radial)
+    f_aero = cells.physics.Vec3.add(f_aero, cells.physics.Vec3.clamp_len(f_suction, mass * 52.0f32))
+
+    // Aerodynamic rotational damping (prevents infinite spin runaway)
+    let omega_len = cells.physics.Vec3.len(body_omega)
+    let damp_k = 0.18f32 * AIR_RHO * area * chord * chord * (v_mag + omega_len * chord)
+    t_aero = cells.physics.Vec3.sub(t_aero, cells.physics.Vec3.scale(body_omega, damp_k))
+
+    // XPBD per-step stability guard: cap max delta-v per tick
+    let safe_dt = max_f32(dt, 1.0e-4f32)
+    let max_dv = max_f32(18.0f32, v_mag * 0.65f32)
+    let max_f = mass * max_dv / safe_dt
+    f_aero = cells.physics.Vec3.finite_or(cells.physics.Vec3.clamp_len(f_aero, max_f), cells.physics.Vec3.zero())
+    t_aero = cells.physics.Vec3.finite_or(cells.physics.Vec3.clamp_len(t_aero, max_f * max_f32(chord, 0.3f32) * 0.45f32), cells.physics.Vec3.zero())
+
+    AeroForceOut { force: f_aero, torque: t_aero }
+}
+
+/// Evaluates whether an intact static structural panel/tree should fail under wind load.
+/// Uses ASCE 7-22 tornado uplift / shear thresholds (`roof_gone` drops wall strength ~55%).
+pub fn check_breakup(
+    aero_class: f32,
+    area: f32,
+    fail_speed: f32,
+    wind: WindSample,
+    roof_gone: bool,
+) -> bool {
+    if (aero_class == AERO_FOUNDATION || fail_speed <= 0.0f32) {
+        return false
+    }
+    let eff_fail = if (aero_class == AERO_COMPACT && roof_gone) {
+        fail_speed * 0.62f32
+    } else {
+        fail_speed
+    }
+    let q_local = 0.5f32 * AIR_RHO * wind.speed * wind.speed
+    let q_fail = 0.5f32 * AIR_RHO * eff_fail * eff_fail
+    // Factor in pressure deficit surge for tight roof panels (ASCE 7-22 GC_piT jump)
+    let p_net = if (aero_class == AERO_SHEET) {
+        q_local * 1.15f32 + wind.pressure_deficit * 0.25f32 + 0.5f32 * AIR_RHO * max_f32(wind.vel.y, 0.0f32) * max_f32(wind.vel.y, 0.0f32) * 0.4f32
+    } else {
+        q_local * (if (area > 4.0f32) { 1.0f32 } else { 0.92f32 })
+    }
+    p_net >= q_fail
+}

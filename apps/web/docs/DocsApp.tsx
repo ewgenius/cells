@@ -36,6 +36,7 @@ const DEMOS = [
   ["/tesseract", "Tesseract 4D", "Interactive 4D physics simulation rendered with WebGPU."],
   ["/matrix", "Matrix Time", "3D physics playground with bullet time and forked timelines."],
   ["/head", "Head 3D", "Anatomical 3D human head with 93 muscles, 11 joints, and FACS expressions."],
+  ["/tornado", "Tornado 3D", "Volumetric EF0–EF5 tornado with Burgers-Rott/Sullivan physics, village destruction, ragdolls, and ColumnRing rewind."],
 ] as const;
 
 export function DocsApp() {
@@ -66,6 +67,7 @@ export function DocsApp() {
           <a href="/tesseract">Tesseract 4D</a>
           <a href="/matrix">Matrix Time</a>
           <a href="/head">Head 3D</a>
+          <a href="/tornado">Tornado 3D</a>
           <a href="https://github.com/ewgenius/cells" target="_blank" rel="noopener noreferrer">
             GitHub
           </a>

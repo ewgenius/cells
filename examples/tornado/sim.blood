@@ -1,0 +1,862 @@
+namespace examples.tornado
+
+pub const REWIND_FRAMES: u64 = 180u64
+pub const REWIND_INTERVAL: u64 = 6u64 // capture every 6 ticks (0.1s @ 60Hz -> 18s rewind window!)
+pub const SCOUR_MAX: u64 = 64u64
+pub const VORTEX_OUT_LEN: u64 = 32u64
+pub const TELEMETRY_LEN: u64 = 24u64
+
+pub const SNAP_HEADER_F32: u64 = 16u64
+pub const SNAP_BODY_F32: u64 = 16u64 // px,py,pz, qx,qy,qz,qw, vx,vy,vz, wx,wy,wz, body_kind, intact, inv_mass
+
+pub struct TornadoPlanes {
+    pub body_count: u64
+    pub bodies: Vec<f32>     // body_count * BODY_PACK_STRIDE (16)
+    pub particles: Vec<f32>  // PARTICLE_COUNT * PARTICLE_STRIDE (10)
+    pub vortex: Vec<f32>     // VORTEX_OUT_LEN (32)
+    pub scour: Vec<f32>      // SCOUR_MAX * 3 (x, z, radius)
+    pub telemetry: Vec<f32>  // TELEMETRY_LEN (24)
+}
+
+pub fn TornadoPlanes.new(body_count: u64) -> TornadoPlanes {
+    let bodies = zeros_f32(body_count * BODY_PACK_STRIDE)
+    let particles = zeros_f32(PARTICLE_COUNT * PARTICLE_STRIDE)
+    let vortex = zeros_f32(VORTEX_OUT_LEN)
+    let scour = zeros_f32(SCOUR_MAX * 3u64)
+    let telemetry = zeros_f32(TELEMETRY_LEN)
+    TornadoPlanes { body_count, bodies, particles, vortex, scour, telemetry }
+}
+
+pub struct TornadoSim {
+    pub w: cells.World
+    pub pc: cells.physics.Components
+    pub c_vis: cells.ComponentId
+    pub c_aero: cells.ComponentId
+    pub c_rag: cells.ComponentId
+    pub body_ids: Vec<cells.EntityId>
+    pub joint_ids: Vec<cells.EntityId>
+    pub body_mass: Vec<f32>
+    pub body_inv_i: Vec<f32> // 3 * body_count
+    pub group_roof_gone: Vec<u8> // 16 building groups
+
+    pub cfg: VortexConfig
+    pub rng_state: u64
+    pub sim_tick: u64
+    pub playback_mode: u32 // 0=pause, 1=play, 2=rewind
+    pub time_scale: f32
+
+    // Swirling dust/leaf/straw/rain particles (SoA flat Vec<f32>)
+    pub p_pos: Vec<f32>  // 3 * PARTICLE_COUNT
+    pub p_vel: Vec<f32>  // 3 * PARTICLE_COUNT
+    pub p_meta: Vec<f32> // 4 * PARTICLE_COUNT: size, kind, spin, age
+
+    // Torn-earth scour trail for terrain shader
+    pub scour_pts: Vec<f32> // SCOUR_MAX * 3 (x, z, radius)
+    pub scour_count: u64
+    pub last_scour_x: f32
+    pub last_scour_z: f32
+
+    // Live telemetry
+    pub destroyed_count: u32
+    pub airborne_count: u32
+    pub peak_gust_ms: f32
+    pub core_dp_hpa: f32
+
+    // Rewind ring (cells.net.ColumnRing)
+    pub rewind_ring: cells.net.ColumnRing
+    pub snap_buf: Vec<u8>
+    pub snap_bytes: u64
+    pub hist_min: u64
+    pub hist_max: u64
+    pub hist_cursor: u64
+    pub rewind_accum: f32
+}
+
+priv fn zeros_f32(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        v.push(0.0f32)
+    }
+    v
+}
+
+priv fn zeros_u8(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        v.push(0u8)
+    }
+    v
+}
+
+priv fn xorshift64(s_in: u64) -> u64 {
+    let s = if (s_in == 0u64) { DEFAULT_SEED } else { s_in }
+    let a = s ^ (s << 13u64)
+    let b = a ^ (a >> 7u64)
+    b ^ (b << 17u64)
+}
+
+priv fn rand_01(mut s: TornadoSim) -> f32 {
+    s.rng_state = xorshift64(s.rng_state)
+    (s.rng_state & 0xFFFFFFu64).to_f32() / 16777216.0f32
+}
+
+priv fn store_f32_at(mut b: Vec<u8>, byte_off: u64, val: f32) {
+    let bits = std.f32.to_bits(val)
+    b[byte_off] = (bits & 0xFFu32).to_u8()
+    b[byte_off + 1u64] = ((bits >> 8u32) & 0xFFu32).to_u8()
+    b[byte_off + 2u64] = ((bits >> 16u32) & 0xFFu32).to_u8()
+    b[byte_off + 3u64] = ((bits >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn load_f32_at(b: [u8], byte_off: u64) -> f32 {
+    let bits = b[byte_off].to_u32()
+        | (b[byte_off + 1u64].to_u32() << 8u32)
+        | (b[byte_off + 2u64].to_u32() << 16u32)
+        | (b[byte_off + 3u64].to_u32() << 24u32)
+    std.f32.from_bits(bits)
+}
+
+priv fn store_f32_seq(mut b: Vec<u8>, mut idx_f32: u64, val: f32) {
+    store_f32_at(mut b, idx_f32 * 4u64, val)
+    idx_f32 += 1u64
+}
+
+priv fn load_f32_seq(b: [u8], mut idx_f32: u64) -> f32 {
+    let v = load_f32_at(b, idx_f32 * 4u64)
+    idx_f32 += 1u64
+    v
+}
+
+priv fn box_inv_i_scalar(m: f32, hx: f32, hy: f32, hz: f32) -> cells.physics.Vec3 {
+    if (m <= 0.0f32) {
+        return cells.physics.Vec3.zero()
+    }
+    let k = m / 3.0f32
+    let ix = k * (hy * hy + hz * hz)
+    let iy = k * (hx * hx + hz * hz)
+    let iz = k * (hx * hx + hy * hy)
+    cells.physics.Vec3.new(
+        if (ix > 1.0e-5f32) { 1.0f32 / ix } else { 0.0f32 },
+        if (iy > 1.0e-5f32) { 1.0f32 / iy } else { 0.0f32 },
+        if (iz > 1.0e-5f32) { 1.0f32 / iz } else { 0.0f32 },
+    )
+}
+
+priv fn init_particles(mut s: TornadoSim) {
+    for i in 0..PARTICLE_COUNT {
+        let ang = rand_01(mut s) * TWO_PI
+        let kind_r = rand_01(mut s)
+        let kind = if (kind_r < 0.48f32) {
+            0.0f32 // dust / soil grit
+        } else if (kind_r < 0.72f32) {
+            1.0f32 // leaves / grass
+        } else if (kind_r < 0.90f32) {
+            2.0f32 // straw / splinters
+        } else {
+            3.0f32 // rain / mist streaks
+        }
+        let rad = if (kind == 0.0f32) {
+            s.cfg.core_radius * (0.45f32 + rand_01(mut s) * 2.1f32)
+        } else if (kind == 3.0f32) {
+            22.0f32 + rand_01(mut s) * 95.0f32
+        } else {
+            s.cfg.core_radius * (0.35f32 + rand_01(mut s) * 1.85f32)
+        }
+        let y = if (kind == 0.0f32) {
+            0.2f32 + rand_01(mut s) * 22.0f32
+        } else if (kind == 3.0f32) {
+            rand_01(mut s) * 85.0f32
+        } else {
+            0.5f32 + rand_01(mut s) * 68.0f32
+        }
+        let k3 = i * 3u64
+        let k4 = i * 4u64
+        s.p_pos[k3] = s.cfg.pos_x + std.f32.cos(ang) * rad
+        s.p_pos[k3 + 1u64] = y
+        s.p_pos[k3 + 2u64] = s.cfg.pos_z + std.f32.sin(ang) * rad
+        s.p_vel[k3] = 0.0f32
+        s.p_vel[k3 + 1u64] = 0.0f32
+        s.p_vel[k3 + 2u64] = 0.0f32
+        s.p_meta[k4] = if (kind == 0.0f32) {
+            0.45f32 + rand_01(mut s) * 0.65f32
+        } else if (kind == 1.0f32) {
+            0.28f32 + rand_01(mut s) * 0.34f32
+        } else if (kind == 2.0f32) {
+            0.35f32 + rand_01(mut s) * 0.45f32
+        } else {
+            0.22f32 + rand_01(mut s) * 0.16f32
+        }
+        s.p_meta[k4 + 1u64] = kind
+        s.p_meta[k4 + 2u64] = rand_01(mut s) * TWO_PI
+        s.p_meta[k4 + 3u64] = rand_01(mut s) * 8.0f32
+    }
+}
+
+pub fn TornadoSim.new(seed: u64, ef_preset: u32) -> TornadoSim fails { cells.Error } {
+    let w = cells.World.new()
+    let pc = cells.physics.Components.register(mut w)?
+    let c_vis = w.register_component(cells.ComponentSpec {
+        key: "torn.visual",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 8u32 },
+    })?
+    let c_aero = w.register_component(cells.ComponentSpec {
+        key: "torn.aero",
+        storage: cells.StorageMode.Table,
+        layout: cells.ColumnKind.Floats { lanes: 8u32 },
+    })?
+    let c_rag = w.register_component(cells.ComponentSpec {
+        key: "torn.ragdoll",
+        storage: cells.StorageMode.Sparse,
+        layout: cells.ColumnKind.Floats { lanes: 4u32 },
+    })?
+
+    let (body_ids, joint_ids) = build_village(mut w, pc, c_vis, c_aero, c_rag)?
+    let n_b = body_ids.len()
+
+    // Cache initial masses & inertias so flipping BODY_STATIC -> BODY_DYNAMIC on breakup restores true physics!
+    let body_mass = Vec.with_capacity<f32>(n_b)
+    let body_inv_i = Vec.with_capacity<f32>(n_b * 3u64)
+    for i in 0..n_b {
+        let e = body_ids[i]
+        let rb = w.get_floats(e, pc.c_rigid_body)?
+        let col = w.get_floats(e, pc.c_collider)?
+        let aero = w.get_floats(e, c_aero)?
+        let m = if (rb[0] > 0.0f32) {
+            1.0f32 / rb[0]
+        } else if (aero[0] == AERO_SHEET) {
+            95.0f32
+        } else if (aero[0] == AERO_TREE) {
+            180.0f32
+        } else if (aero[0] == AERO_FOUNDATION) {
+            0.0f32
+        } else {
+            340.0f32
+        }
+        body_mass.push(m)
+        let inv_i = box_inv_i_scalar(m, col[1], col[2], col[3])
+        body_inv_i.push(inv_i.x)
+        body_inv_i.push(inv_i.y)
+        body_inv_i.push(inv_i.z)
+    }
+
+    let group_roof_gone = Vec.with_capacity<u8>(16u64)
+    for _ in 0..16u64 {
+        group_roof_gone.push(0u8)
+    }
+
+    let cfg = VortexConfig.default()
+    apply_ef_preset(mut cfg, ef_preset)
+
+    let snap_f32_count = SNAP_HEADER_F32 + n_b * SNAP_BODY_F32 + SCOUR_MAX * 3u64 + PARTICLE_COUNT * 3u64
+    let snap_bytes = snap_f32_count * 4u64
+    let rewind_ring = cells.net.ColumnRing.new(REWIND_FRAMES, snap_bytes)?
+    let snap_buf = zeros_u8(snap_bytes)
+
+    let init_px = cfg.pos_x
+    let init_pz = cfg.pos_z
+    let init_gust = cfg.v_max + cfg.move_speed
+    let init_dp = (1.225f32 * cfg.v_max * cfg.v_max) * 0.01f32
+
+    let sim = TornadoSim {
+        w,
+        pc,
+        c_vis,
+        c_aero,
+        c_rag,
+        body_ids,
+        joint_ids,
+        body_mass,
+        body_inv_i,
+        group_roof_gone,
+        cfg,
+        rng_state: if (seed == 0u64) { DEFAULT_SEED } else { seed },
+        sim_tick: 0u64,
+        playback_mode: PLAY_FORWARD,
+        time_scale: 1.0f32,
+        p_pos: zeros_f32(PARTICLE_COUNT * 3u64),
+        p_vel: zeros_f32(PARTICLE_COUNT * 3u64),
+        p_meta: zeros_f32(PARTICLE_COUNT * 4u64),
+        scour_pts: zeros_f32(SCOUR_MAX * 3u64),
+        scour_count: 0u64,
+        last_scour_x: init_px,
+        last_scour_z: init_pz,
+        destroyed_count: 0u32,
+        airborne_count: 0u32,
+        peak_gust_ms: init_gust,
+        core_dp_hpa: init_dp,
+        rewind_ring,
+        snap_buf,
+        snap_bytes,
+        hist_min: 0u64,
+        hist_max: 0u64,
+        hist_cursor: 0u64,
+        rewind_accum: 0.0f32,
+    }
+    init_particles(mut sim)
+    sim.record_scour(true)
+    sim.capture_snapshot(0u64)?
+    sim
+}
+
+pub fn TornadoSim.set_param(mut s: TornadoSim, param_id: u32, val: f32) {
+    match param_id {
+        PARAM_V_MAX => {
+            s.cfg.v_max = clamp_f32(val, 15.0f32, 130.0f32)
+            s.cfg.ef_rating = ef_from_wind(s.cfg.v_max)
+        },
+        PARAM_MOVE_SPEED => {
+            s.cfg.move_speed = clamp_f32(val, 0.0f32, 35.0f32)
+        },
+        PARAM_HEADING_DEG => {
+            s.cfg.heading_rad = val * DEG_TO_RAD
+            s.cfg.target_active = 0u32
+        },
+        PARAM_CORE_RADIUS => {
+            s.cfg.core_radius = clamp_f32(val, 5.0f32, 42.0f32)
+        },
+        PARAM_SWIRL_RATIO => {
+            s.cfg.swirl_ratio = clamp_f32(val, 0.10f32, 1.50f32)
+        },
+        PARAM_UPDRAFT_SCALE => {
+            s.cfg.updraft_scale = clamp_f32(val, 0.25f32, 2.0f32)
+        },
+        PARAM_SUB_VORTICES => {
+            let n = clamp_f32(val, 0.0f32, 4.0f32)
+            s.cfg.sub_vortex_count = n.to_u32()
+        },
+        PARAM_TIME_SCALE => {
+            s.time_scale = clamp_f32(val, 0.10f32, 2.5f32)
+        },
+        PARAM_FUNNEL_HEIGHT => {
+            s.cfg.funnel_height = clamp_f32(val, 60.0f32, 160.0f32)
+            s.cfg.lcl_height = s.cfg.funnel_height * 0.84f32
+        },
+        PARAM_SWAY_AMP => {
+            s.cfg.sway_amp = clamp_f32(val, 0.0f32, 2.2f32)
+        },
+        _ => {},
+    }
+}
+
+pub fn TornadoSim.set_ef_preset(mut s: TornadoSim, ef: u32) {
+    apply_ef_preset(mut s.cfg, ef)
+}
+
+pub fn TornadoSim.steer_target(mut s: TornadoSim, x: f32, z: f32) {
+    s.cfg.target_active = 1u32
+    s.cfg.target_x = clamp_f32(x, -140.0f32, 140.0f32)
+    s.cfg.target_z = clamp_f32(z, -140.0f32, 140.0f32)
+}
+
+pub fn TornadoSim.set_playback(mut s: TornadoSim, mode: u32) {
+    if (mode <= PLAY_REWIND) {
+        s.playback_mode = mode
+    }
+}
+
+priv fn TornadoSim.record_scour(mut s: TornadoSim, force: bool) {
+    let dx = s.cfg.pos_x - s.last_scour_x
+    let dz = s.cfg.pos_z - s.last_scour_z
+    let dist = std.f32.sqrt(dx * dx + dz * dz)
+    if (!force && dist < 5.5f32) {
+        return
+    }
+    let r = s.cfg.core_radius * 0.95f32
+    if (s.scour_count < SCOUR_MAX) {
+        let o = s.scour_count * 3u64
+        s.scour_pts[o] = s.cfg.pos_x
+        s.scour_pts[o + 1u64] = s.cfg.pos_z
+        s.scour_pts[o + 2u64] = r
+        s.scour_count += 1u64
+    } else {
+        for i in 0..(SCOUR_MAX - 1u64) {
+            let d = i * 3u64
+            let src = (i + 1u64) * 3u64
+            s.scour_pts[d] = s.scour_pts[src]
+            s.scour_pts[d + 1u64] = s.scour_pts[src + 1u64]
+            s.scour_pts[d + 2u64] = s.scour_pts[src + 2u64]
+        }
+        let last = (SCOUR_MAX - 1u64) * 3u64
+        s.scour_pts[last] = s.cfg.pos_x
+        s.scour_pts[last + 1u64] = s.cfg.pos_z
+        s.scour_pts[last + 2u64] = r
+    }
+    s.last_scour_x = s.cfg.pos_x
+    s.last_scour_z = s.cfg.pos_z
+}
+
+pub fn TornadoSim.capture_snapshot(mut s: TornadoSim, snap_idx: u64) fails { cells.Error } {
+    let at = 0u64
+    store_f32_seq(mut s.snap_buf, mut at, s.cfg.sim_time)
+    store_f32_seq(mut s.snap_buf, mut at, s.cfg.pos_x)
+    store_f32_seq(mut s.snap_buf, mut at, s.cfg.pos_z)
+    store_f32_seq(mut s.snap_buf, mut at, s.cfg.heading_rad)
+    store_f32_seq(mut s.snap_buf, mut at, s.cfg.move_speed)
+    store_f32_seq(mut s.snap_buf, mut at, s.cfg.v_max)
+    store_f32_seq(mut s.snap_buf, mut at, s.cfg.core_radius)
+    store_f32_seq(mut s.snap_buf, mut at, s.cfg.swirl_ratio)
+    store_f32_seq(mut s.snap_buf, mut at, s.cfg.updraft_scale)
+    store_f32_seq(mut s.snap_buf, mut at, s.cfg.sub_vortex_count.to_f32())
+    store_f32_seq(mut s.snap_buf, mut at, s.cfg.ef_rating.to_f32())
+    store_f32_seq(mut s.snap_buf, mut at, s.scour_count.to_f32())
+    store_f32_seq(mut s.snap_buf, mut at, s.destroyed_count.to_f32())
+    store_f32_seq(mut s.snap_buf, mut at, s.airborne_count.to_f32())
+    store_f32_seq(mut s.snap_buf, mut at, s.peak_gust_ms)
+    store_f32_seq(mut s.snap_buf, mut at, s.cfg.sway_amp)
+
+    let n_b = s.body_ids.len()
+    for i in 0..n_b {
+        let e = s.body_ids[i]
+        let tr = s.w.get_floats(e, s.pc.c_transform)?
+        let vel = s.w.get_floats(e, s.pc.c_velocity)?
+        let rb = s.w.get_floats(e, s.pc.c_rigid_body)?
+        let aero = s.w.get_floats(e, s.c_aero)?
+        store_f32_seq(mut s.snap_buf, mut at, tr[0])
+        store_f32_seq(mut s.snap_buf, mut at, tr[1])
+        store_f32_seq(mut s.snap_buf, mut at, tr[2])
+        store_f32_seq(mut s.snap_buf, mut at, tr[3])
+        store_f32_seq(mut s.snap_buf, mut at, tr[4])
+        store_f32_seq(mut s.snap_buf, mut at, tr[5])
+        store_f32_seq(mut s.snap_buf, mut at, tr[6])
+        store_f32_seq(mut s.snap_buf, mut at, vel[0])
+        store_f32_seq(mut s.snap_buf, mut at, vel[1])
+        store_f32_seq(mut s.snap_buf, mut at, vel[2])
+        store_f32_seq(mut s.snap_buf, mut at, vel[3])
+        store_f32_seq(mut s.snap_buf, mut at, vel[4])
+        store_f32_seq(mut s.snap_buf, mut at, vel[5])
+        store_f32_seq(mut s.snap_buf, mut at, rb[7])
+        store_f32_seq(mut s.snap_buf, mut at, aero[5])
+        store_f32_seq(mut s.snap_buf, mut at, rb[0])
+    }
+
+    for i in 0..(SCOUR_MAX * 3u64) {
+        store_f32_seq(mut s.snap_buf, mut at, s.scour_pts[i])
+    }
+    for i in 0..(PARTICLE_COUNT * 3u64) {
+        store_f32_seq(mut s.snap_buf, mut at, s.p_pos[i])
+    }
+
+    s.rewind_ring.capture_bytes(snap_idx, s.snap_buf.view_of())?
+    s.hist_max = snap_idx
+    s.hist_cursor = snap_idx
+    if (snap_idx >= REWIND_FRAMES) {
+        s.hist_min = snap_idx - REWIND_FRAMES + 1u64
+    }
+}
+
+pub fn TornadoSim.restore_snapshot(mut s: TornadoSim, snap_idx: u64) -> bool fails { cells.Error } {
+    if (snap_idx < s.hist_min || snap_idx > s.hist_max) {
+        return false
+    }
+    let _ = s.rewind_ring.restore_bytes(snap_idx, mut s.snap_buf)?
+    let view = s.snap_buf.view_of()
+    let at = 0u64
+
+    s.cfg.sim_time = load_f32_seq(view, mut at)
+    s.cfg.pos_x = load_f32_seq(view, mut at)
+    s.cfg.pos_z = load_f32_seq(view, mut at)
+    s.cfg.heading_rad = load_f32_seq(view, mut at)
+    s.cfg.move_speed = load_f32_seq(view, mut at)
+    s.cfg.v_max = load_f32_seq(view, mut at)
+    s.cfg.core_radius = load_f32_seq(view, mut at)
+    s.cfg.swirl_ratio = load_f32_seq(view, mut at)
+    s.cfg.updraft_scale = load_f32_seq(view, mut at)
+    s.cfg.sub_vortex_count = load_f32_seq(view, mut at).to_u32()
+    s.cfg.ef_rating = load_f32_seq(view, mut at).to_u32()
+    s.scour_count = load_f32_seq(view, mut at).to_u64()
+    s.destroyed_count = load_f32_seq(view, mut at).to_u32()
+    s.airborne_count = load_f32_seq(view, mut at).to_u32()
+    s.peak_gust_ms = load_f32_seq(view, mut at)
+    s.cfg.sway_amp = load_f32_seq(view, mut at)
+    s.last_scour_x = s.cfg.pos_x
+    s.last_scour_z = s.cfg.pos_z
+
+    for g in 0..16u64 {
+        s.group_roof_gone[g] = 0u8
+    }
+
+    let n_b = s.body_ids.len()
+    for i in 0..n_b {
+        let e = s.body_ids[i]
+        let px = load_f32_seq(view, mut at)
+        let py = load_f32_seq(view, mut at)
+        let pz = load_f32_seq(view, mut at)
+        let qx = load_f32_seq(view, mut at)
+        let qy = load_f32_seq(view, mut at)
+        let qz = load_f32_seq(view, mut at)
+        let qw = load_f32_seq(view, mut at)
+        let vx = load_f32_seq(view, mut at)
+        let vy = load_f32_seq(view, mut at)
+        let vz = load_f32_seq(view, mut at)
+        let wx = load_f32_seq(view, mut at)
+        let wy = load_f32_seq(view, mut at)
+        let wz = load_f32_seq(view, mut at)
+        let bkind = load_f32_seq(view, mut at)
+        let intact = load_f32_seq(view, mut at)
+        let inv_m = load_f32_seq(view, mut at)
+
+        let tr_old = s.w.get_floats(e, s.pc.c_transform)?
+        s.w.set_floats(e, s.pc.c_transform, [px, py, pz, qx, qy, qz, qw, tr_old[7]])?
+        s.w.set_floats(e, s.pc.c_velocity, [vx, vy, vz, wx, wy, wz])?
+
+        let rb = s.w.get_floats(e, s.pc.c_rigid_body)?
+        let ii_o = i * 3u64
+        let is_dyn = bkind == cells.physics.BODY_DYNAMIC
+        s.w.set_floats(e, s.pc.c_rigid_body, [
+            inv_m,
+            if (is_dyn) { s.body_inv_i[ii_o] } else { 0.0f32 },
+            if (is_dyn) { s.body_inv_i[ii_o + 1u64] } else { 0.0f32 },
+            if (is_dyn) { s.body_inv_i[ii_o + 2u64] } else { 0.0f32 },
+            rb[4], rb[5], rb[6], bkind,
+        ])?
+        s.w.set_floats(e, s.pc.c_force, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+
+        let aero = s.w.get_floats(e, s.c_aero)?
+        s.w.set_floats(e, s.c_aero, [aero[0], aero[1], aero[2], aero[3], aero[4], intact, aero[6], aero[7]])?
+        if (aero[0] == AERO_SHEET && intact < 0.5f32) {
+            let gid = aero[7].to_u64()
+            if (gid < 16u64) {
+                s.group_roof_gone[gid] = 1u8
+            }
+        }
+    }
+
+    for i in 0..(SCOUR_MAX * 3u64) {
+        s.scour_pts[i] = load_f32_seq(view, mut at)
+    }
+    for i in 0..(PARTICLE_COUNT * 3u64) {
+        s.p_pos[i] = load_f32_seq(view, mut at)
+    }
+
+    s.hist_cursor = snap_idx
+    s.sim_tick = snap_idx * REWIND_INTERVAL
+    true
+}
+
+pub fn TornadoSim.seek_history(mut s: TornadoSim, frame_idx: u64) -> bool fails { cells.Error } {
+    let target = if (frame_idx < s.hist_min) {
+        s.hist_min
+    } else if (frame_idx > s.hist_max) {
+        s.hist_max
+    } else {
+        frame_idx
+    }
+    s.restore_snapshot(target)?
+}
+
+pub fn TornadoSim.step(mut s: TornadoSim, dt_in: f32) fails { cells.Error } {
+    let dt = clamp_f32(dt_in, 0.001f32, 0.05f32) * s.time_scale
+    if (s.playback_mode == PLAY_PAUSE) {
+        return
+    }
+    if (s.playback_mode == PLAY_REWIND) {
+        s.rewind_accum += dt * 60.0f32
+        let step_n = REWIND_INTERVAL.to_f32()
+        while (s.rewind_accum >= step_n) {
+            s.rewind_accum -= step_n
+            if (s.hist_cursor > s.hist_min) {
+                let _ = s.restore_snapshot(s.hist_cursor - 1u64)?
+            } else {
+                s.playback_mode = PLAY_PAUSE
+                break
+            }
+        }
+        return
+    }
+
+    // If user rewound and resumed playing forward, branch cleanly from hist_cursor
+    if (s.hist_cursor < s.hist_max) {
+        s.hist_max = s.hist_cursor
+    }
+
+    advance_vortex(mut s.cfg, dt)
+    s.record_scour(false)
+
+    let peak_local = s.cfg.v_max + s.cfg.move_speed
+    let dp_peak = (AIR_RHO * s.cfg.v_max * s.cfg.v_max) * 0.01f32
+    let destroyed = 0u32
+    let airborne = 0u32
+
+    let n_b = s.body_ids.len()
+    for i in 0..n_b {
+        let e = s.body_ids[i]
+        let tr = s.w.get_floats(e, s.pc.c_transform)?
+        let vel = s.w.get_floats(e, s.pc.c_velocity)?
+        let rb = s.w.get_floats(e, s.pc.c_rigid_body)?
+        let aero = s.w.get_floats(e, s.c_aero)?
+
+        let pos = cells.physics.Vec3.new(tr[0], tr[1], tr[2])
+        let rot = cells.physics.Quat.norm(cells.physics.Quat.new(tr[3], tr[4], tr[5], tr[6]))
+        let bv = cells.physics.Vec3.new(vel[0], vel[1], vel[2])
+        let bw = cells.physics.Vec3.new(vel[3], vel[4], vel[5])
+        let bkind = rb[7]
+        let aero_class = aero[0]
+        let area = aero[1]
+        let chord = aero[2]
+        let vol = aero[3]
+        let cd = aero[4]
+        let intact = aero[5]
+        let fail_speed = aero[6]
+        let gid = aero[7].to_u64()
+
+        let wind = sample_wind(s.cfg, pos)
+        if (wind.speed > peak_local) {
+            peak_local = wind.speed
+        }
+        if (wind.pressure_deficit * 0.01f32 > dp_peak) {
+            dp_peak = wind.pressure_deficit * 0.01f32
+        }
+
+        // Check structural failure thresholds for intact houses/roofs/trees
+        if (intact > 0.5f32 && bkind == cells.physics.BODY_STATIC && aero_class != AERO_FOUNDATION) {
+            let roof_gone = gid < 16u64 && s.group_roof_gone[gid] != 0u8
+            if (check_breakup(aero_class, area, fail_speed, wind, roof_gone)) {
+                let m = max_f32(s.body_mass[i], 8.0f32)
+                let ii_o = i * 3u64
+                s.w.set_floats(e, s.pc.c_rigid_body, [
+                    1.0f32 / m,
+                    s.body_inv_i[ii_o],
+                    s.body_inv_i[ii_o + 1u64],
+                    s.body_inv_i[ii_o + 2u64],
+                    0.03f32, 0.06f32, rb[6], cells.physics.BODY_DYNAMIC,
+                ])?
+                s.w.set_floats(e, s.c_aero, [aero_class, area, chord, vol, cd, 0.0f32, fail_speed, aero[7]])?
+                if (aero_class == AERO_SHEET && gid < 16u64) {
+                    s.group_roof_gone[gid] = 1u8
+                }
+                // Give realistic breakup kick (uplift for roofs, outward shear for walls/trees)
+                let kick = cells.physics.Vec3.new(
+                    wind.vel.x * 0.14f32,
+                    if (aero_class == AERO_SHEET) { 5.2f32 } else { 2.4f32 },
+                    wind.vel.z * 0.14f32,
+                )
+                s.w.set_floats(e, s.pc.c_velocity, [kick.x, kick.y, kick.z, (rand_01(mut s) - 0.5f32) * 1.6f32, (rand_01(mut s) - 0.5f32) * 1.6f32, (rand_01(mut s) - 0.5f32) * 1.6f32])?
+                destroyed += 1u32
+            } else {
+                continue
+            }
+        } else if (aero_class != AERO_FOUNDATION && fail_speed > 0.0f32 && intact < 0.5f32) {
+            destroyed += 1u32
+        }
+
+        if (bkind == cells.physics.BODY_DYNAMIC) {
+            let m = max_f32(s.body_mass[i], 0.5f32)
+            let af = compute_aero_force(aero_class, area, chord, vol, cd, m, rot, bv, bw, wind, dt)
+            cells.physics.add_force(mut s.w, s.pc, e, af.force)?
+            cells.physics.add_torque(mut s.w, s.pc, e, af.torque)?
+
+            // Gentle standing balance for ragdoll torsos in calm air (< 24 m/s); limp flailing in storm!
+            if (aero_class == AERO_RAGDOLL && wind.speed < 24.0f32 && pos.y < 2.2f32) {
+                if (s.w.try_get_floats(e, s.c_rag) is .Some(rg)) {
+                    if (rg[1] == 0.0f32) {
+                        let up_w = cells.physics.Quat.rotate(rot, cells.physics.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+                        let corr = cells.physics.Vec3.cross(up_w, cells.physics.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+                        cells.physics.add_torque(mut s.w, s.pc, e, cells.physics.Vec3.scale(corr, 220.0f32))?
+                        cells.physics.add_force(mut s.w, s.pc, e, cells.physics.Vec3.new(0.0f32, (1.38f32 - pos.y) * 520.0f32 - bv.y * 85.0f32, 0.0f32))?
+                    }
+                }
+            }
+
+            if (pos.y > 4.2f32) {
+                airborne += 1u32
+            }
+            // Keep wild EF5 projectiles bounded inside arena ceiling & perimeter
+            if (pos.y > 110.0f32 || abs_f32(pos.x) > 195.0f32 || abs_f32(pos.z) > 195.0f32) {
+                let cx = clamp_f32(pos.x, -180.0f32, 180.0f32)
+                let cy = min_f32(pos.y, 108.0f32)
+                let cz = clamp_f32(pos.z, -180.0f32, 180.0f32)
+                s.w.set_floats(e, s.pc.c_transform, [cx, cy, cz, tr[3], tr[4], tr[5], tr[6], tr[7]])?
+                s.w.set_floats(e, s.pc.c_velocity, [bv.x * 0.55f32, min_f32(bv.y, 4.0f32), bv.z * 0.55f32, bw.x, bw.y, bw.z])?
+            }
+        }
+    }
+
+    s.destroyed_count = destroyed
+    s.airborne_count = airborne
+    s.peak_gust_ms = peak_local
+    s.core_dp_hpa = dp_peak
+
+    let phys_cfg = cells.physics.Config {
+        gravity_y: -GRAVITY,
+        floor_y: 0.0f32,
+        substeps: 4u32,
+        pos_compliance: 0.0002f32,
+        ang_compliance: 0.0004f32,
+    }
+    let _ = cells.physics.step_physics(mut s.w, s.pc, phys_cfg, dt)?
+
+    // Advect 1,600 swirling dust/leaf/straw/rain particles directly in vortex velocity field
+    s.step_particles(dt)
+
+    s.sim_tick += 1u64
+    let _ = s.w.advance_tick()
+
+    if ((s.sim_tick % REWIND_INTERVAL) == 0u64) {
+        s.capture_snapshot(s.sim_tick / REWIND_INTERVAL)?
+    }
+}
+
+priv fn TornadoSim.step_particles(mut s: TornadoSim, dt: f32) {
+    let cx = s.cfg.pos_x
+    let cz = s.cfg.pos_z
+    let h_top = s.cfg.funnel_height
+    for i in 0..PARTICLE_COUNT {
+        let k3 = i * 3u64
+        let k4 = i * 4u64
+        let px = s.p_pos[k3]
+        let py = s.p_pos[k3 + 1u64]
+        let pz = s.p_pos[k3 + 2u64]
+        let kind = s.p_meta[k4 + 1u64]
+        let age = s.p_meta[k4 + 3u64] + dt
+
+        let wind = sample_wind(s.cfg, cells.physics.Vec3.new(px, py, pz))
+        let target_vy = if (kind == 3.0f32) {
+            -26.0f32 + wind.vel.y * 0.25f32
+        } else if (kind == 0.0f32) {
+            wind.vel.y * 0.38f32 - 0.8f32
+        } else {
+            wind.vel.y * 0.62f32 - 1.4f32
+        }
+        let drag_rate = if (kind == 0.0f32) { 3.5f32 } else if (kind == 3.0f32) { 2.0f32 } else { 2.6f32 }
+        let blend = 1.0f32 - exp_neg(drag_rate * dt)
+        let vx = s.p_vel[k3] + (wind.vel.x - s.p_vel[k3]) * blend
+        let vy = s.p_vel[k3 + 1u64] + (target_vy - s.p_vel[k3 + 1u64]) * blend
+        let vz = s.p_vel[k3 + 2u64] + (wind.vel.z - s.p_vel[k3 + 2u64]) * blend
+
+        let nx = px + vx * dt
+        let ny = py + vy * dt
+        let nz = pz + vz * dt
+        let d_core = std.f32.sqrt((nx - cx) * (nx - cx) + (nz - cz) * (nz - cz))
+
+        let respawn = age > 9.0f32
+            || (kind == 3.0f32 && ny < 0.0f32)
+            || (kind != 3.0f32 && (ny > h_top * 0.92f32 || d_core > s.cfg.core_radius * 4.4f32))
+            || ny < -1.0f32
+
+        if (respawn) {
+            let ang = rand_01(mut s) * TWO_PI
+            let rad = if (kind == 3.0f32) {
+                20.0f32 + rand_01(mut s) * 98.0f32
+            } else if (kind == 0.0f32) {
+                s.cfg.core_radius * (0.45f32 + rand_01(mut s) * 1.95f32)
+            } else {
+                s.cfg.core_radius * (0.40f32 + rand_01(mut s) * 1.75f32)
+            }
+            s.p_pos[k3] = cx + std.f32.cos(ang) * rad
+            s.p_pos[k3 + 1u64] = if (kind == 3.0f32) { 78.0f32 + rand_01(mut s) * 20.0f32 } else { 0.2f32 + rand_01(mut s) * 6.5f32 }
+            s.p_pos[k3 + 2u64] = cz + std.f32.sin(ang) * rad
+            s.p_vel[k3] = 0.0f32
+            s.p_vel[k3 + 1u64] = 0.0f32
+            s.p_vel[k3 + 2u64] = 0.0f32
+            s.p_meta[k4 + 3u64] = 0.0f32
+        } else {
+            s.p_pos[k3] = nx
+            s.p_pos[k3 + 1u64] = max_f32(ny, 0.08f32)
+            s.p_pos[k3 + 2u64] = nz
+            s.p_vel[k3] = vx
+            s.p_vel[k3 + 1u64] = vy
+            s.p_vel[k3 + 2u64] = vz
+            s.p_meta[k4 + 2u64] = s.p_meta[k4 + 2u64] + (2.0f32 + kind * 1.6f32) * dt
+            s.p_meta[k4 + 3u64] = age
+        }
+    }
+}
+
+pub fn TornadoSim.pack_planes(s: TornadoSim, mut p: TornadoPlanes) fails { cells.Error } {
+    let n_b = s.body_ids.len()
+    for i in 0..n_b {
+        let e = s.body_ids[i]
+        let tr = s.w.get_floats(e, s.pc.c_transform)?
+        let vis = s.w.get_floats(e, s.c_vis)?
+        let aero = s.w.get_floats(e, s.c_aero)?
+        let o = i * BODY_PACK_STRIDE
+        p.bodies[o] = tr[0]
+        p.bodies[o + 1u64] = tr[1]
+        p.bodies[o + 2u64] = tr[2]
+        p.bodies[o + 3u64] = tr[3]
+        p.bodies[o + 4u64] = tr[4]
+        p.bodies[o + 5u64] = tr[5]
+        p.bodies[o + 6u64] = tr[6]
+        p.bodies[o + 7u64] = vis[0] // mesh_kind
+        p.bodies[o + 8u64] = vis[4] // sx
+        p.bodies[o + 9u64] = vis[5] // sy
+        p.bodies[o + 10u64] = vis[6] // sz
+        p.bodies[o + 11u64] = vis[1] // r
+        p.bodies[o + 12u64] = vis[2] // g
+        p.bodies[o + 13u64] = vis[3] // b
+        p.bodies[o + 14u64] = aero[5] // intact
+        p.bodies[o + 15u64] = vis[7] // flags
+    }
+
+    for i in 0..PARTICLE_COUNT {
+        let k3 = i * 3u64
+        let k4 = i * 4u64
+        let o = i * PARTICLE_STRIDE
+        p.particles[o] = s.p_pos[k3]
+        p.particles[o + 1u64] = s.p_pos[k3 + 1u64]
+        p.particles[o + 2u64] = s.p_pos[k3 + 2u64]
+        p.particles[o + 3u64] = s.p_vel[k3]
+        p.particles[o + 4u64] = s.p_vel[k3 + 1u64]
+        p.particles[o + 5u64] = s.p_vel[k3 + 2u64]
+        p.particles[o + 6u64] = s.p_meta[k4]
+        p.particles[o + 7u64] = s.p_meta[k4 + 1u64]
+        p.particles[o + 8u64] = s.p_meta[k4 + 2u64]
+        p.particles[o + 9u64] = s.p_meta[k4 + 3u64]
+    }
+
+    // Vortex parameters + 4 cubic Bezier spine control points (32 f32)
+    let c0 = spine_control_point(s.cfg, 0u32)
+    let c1 = spine_control_point(s.cfg, 1u32)
+    let c2 = spine_control_point(s.cfg, 2u32)
+    let c3 = spine_control_point(s.cfg, 3u32)
+    p.vortex[0] = c0.x; p.vortex[1] = c0.y; p.vortex[2] = c0.z; p.vortex[3] = s.cfg.core_radius
+    p.vortex[4] = c1.x; p.vortex[5] = c1.y; p.vortex[6] = c1.z; p.vortex[7] = s.cfg.funnel_height
+    p.vortex[8] = c2.x; p.vortex[9] = c2.y; p.vortex[10] = c2.z; p.vortex[11] = s.cfg.lcl_height
+    p.vortex[12] = c3.x; p.vortex[13] = c3.y; p.vortex[14] = c3.z; p.vortex[15] = s.cfg.swirl_ratio
+    p.vortex[16] = s.cfg.v_max
+    p.vortex[17] = s.cfg.move_speed
+    p.vortex[18] = s.cfg.heading_rad
+    p.vortex[19] = s.cfg.sub_vortex_count.to_f32()
+    p.vortex[20] = s.cfg.sim_time
+    p.vortex[21] = s.cfg.ef_rating.to_f32()
+    p.vortex[22] = s.cfg.updraft_scale
+    p.vortex[23] = s.scour_count.to_f32()
+    p.vortex[24] = s.cfg.target_active.to_f32()
+    p.vortex[25] = s.cfg.target_x
+    p.vortex[26] = s.cfg.target_z
+    p.vortex[27] = s.cfg.sway_amp
+    p.vortex[28] = 0.0f32
+    p.vortex[29] = 0.0f32
+    p.vortex[30] = 0.0f32
+    p.vortex[31] = 0.0f32
+
+    for i in 0..(SCOUR_MAX * 3u64) {
+        p.scour[i] = s.scour_pts[i]
+    }
+
+    p.telemetry[0] = s.w.live_count().to_f32()
+    p.telemetry[1] = n_b.to_f32()
+    p.telemetry[2] = s.joint_ids.len().to_f32()
+    p.telemetry[3] = PARTICLE_COUNT.to_f32()
+    p.telemetry[4] = s.cfg.ef_rating.to_f32()
+    p.telemetry[5] = s.peak_gust_ms
+    p.telemetry[6] = s.core_dp_hpa
+    p.telemetry[7] = s.destroyed_count.to_f32()
+    p.telemetry[8] = s.airborne_count.to_f32()
+    p.telemetry[9] = s.cfg.sim_time
+    p.telemetry[10] = s.sim_tick.to_f32()
+    p.telemetry[11] = s.playback_mode.to_f32()
+    p.telemetry[12] = s.hist_min.to_f32()
+    p.telemetry[13] = s.hist_max.to_f32()
+    p.telemetry[14] = s.hist_cursor.to_f32()
+    p.telemetry[15] = s.time_scale
+    p.telemetry[16] = s.cfg.pos_x
+    p.telemetry[17] = s.cfg.pos_z
+    p.telemetry[18] = s.cfg.v_max
+    p.telemetry[19] = s.cfg.move_speed
+    p.telemetry[20] = s.cfg.heading_rad * RAD_TO_DEG
+    p.telemetry[21] = s.cfg.core_radius
+    p.telemetry[22] = s.cfg.swirl_ratio
+    p.telemetry[23] = s.cfg.sub_vortex_count.to_f32()
+}
