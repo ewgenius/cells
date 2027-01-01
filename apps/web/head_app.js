@@ -231,11 +231,18 @@ async function boot() {
     return;
   }
 
-  // Interactive state
+  // Interactive state (optional ?view=...&preset=... query params for direct sharing/QA)
+  const params = new URLSearchParams(window.location.search);
+  const qView = params.get('view');
+  const initialView = qView && Object.prototype.hasOwnProperty.call(VIEW_PRESETS, qView) ? qView : 'ecorche';
+  const qPresetRaw = params.get('preset');
+  const qPreset = qPresetRaw !== null && /^\d+$/.test(qPresetRaw) ? Number(qPresetRaw) : NaN;
+  const initialPreset = Number.isInteger(qPreset) && qPreset >= 0 && qPreset < PRESET_DEFS.length ? qPreset : 1;
+
   const state = {
-    viewPreset: 'ecorche',
-    layers: { ...VIEW_PRESETS.ecorche, ghostAlpha: 0.30 },
-    preset: 1, // Start on Duchenne Smile for instant expressiveness!
+    viewPreset: initialView,
+    layers: { ...VIEW_PRESETS[initialView], ghostAlpha: 0.30 },
+    preset: initialPreset, // Default: Duchenne Smile for instant expressiveness!
     autoBlink: true,
     autoBreathe: true,
     gazeFollow: true,

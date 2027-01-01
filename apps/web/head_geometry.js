@@ -7,21 +7,23 @@
 import { BONE_STRIDE, MUSCLE_STRIDE, JOINT_STRIDE } from './head_constants.js';
 
 // Shared registration matching scripts/build_head_skull.mjs
+// Tuned so LeePerrySmith's real sculpted open eyelid loops center at (±0.0287, +0.0045, +0.070)
+// and open mouth loop centers at (0.0, -0.0597, +0.082), matching skull orbits & dental arch!
 export const HEAD_SCAN_ALIGN = {
   scale: 0.0465,
   yaw: 0.042,
-  offsetX: 0.0022,
-  offsetY: -0.0825,
+  offsetX: 0.0009,
+  offsetY: -0.0760,
   offsetZ: -0.008,
 };
 
 // Mandible rest pivot in head-space meters (matches BONE_MANDIBLE in anatomy.blood)
 const MANDIBLE_PIVOT_Y = -0.016;
 
-// Eye rest centers in head-space meters (aligned deep inside both skull orbits & scan eyelids)
-export const EYE_CENTER_X = 0.0295;
-export const EYE_CENTER_Y = 0.005;
-export const EYE_CENTER_Z = 0.061;
+// Eye rest centers in head-space meters (aligned with skull orbits & sculpted eyelids)
+export const EYE_CENTER_X = 0.0288;
+export const EYE_CENTER_Y = 0.0040;
+export const EYE_CENTER_Z = 0.0642;
 
 // Solid geometry vertex format: 10 floats
 // px, py, pz, nx, ny, nz, u, v, matId, boneIdx
@@ -112,23 +114,246 @@ export async function loadHeadScanGlb(url = '/head_scan.glb') {
   const binDv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
   const prim = gltf.meshes[0].primitives[0];
   const raw = readAccessorVec3(gltf, binDv, prim.attributes.POSITION);
-  const indices = readAccessorIndices(gltf, binDv, prim.indices);
-  const vertCount = raw.length / 3;
-  const positions = new Float32Array(raw.length);
+  const rawIdx = readAccessorIndices(gltf, binDv, prim.indices);
+  const rawVertCount = raw.length / 3;
+  const allPos = new Float32Array(raw.length);
 
   const { scale, yaw, offsetX, offsetY, offsetZ } = HEAD_SCAN_ALIGN;
   const cy = Math.cos(yaw);
   const sy = Math.sin(yaw);
-  for (let i = 0; i < vertCount; i++) {
+  for (let i = 0; i < rawVertCount; i++) {
     const rx = raw[i * 3];
     const ry = raw[i * 3 + 1];
     const rz = raw[i * 3 + 2];
-    positions[i * 3] = (rx * cy + rz * sy) * scale + offsetX;
-    positions[i * 3 + 1] = ry * scale + offsetY;
-    positions[i * 3 + 2] = (-rx * sy + rz * cy) * scale + offsetZ;
+    allPos[i * 3] = (rx * cy + rz * sy) * scale + offsetX;
+    allPos[i * 3 + 1] = ry * scale + offsetY;
+    allPos[i * 3 + 2] = (-rx * sy + rz * cy) * scale + offsetZ;
   }
 
-  return { positions, indices, vertCount, triCount: Math.floor(indices.length / 3) };
+  // Extract ONLY the main outer face/head/ears/neck UV island + lower shoulder caps.
+  // Drops all 10 internal eye-socket liner islands & internal mouth-pouch islands
+  // (which previously covered the sculpted open eyelids & poked grey strips out the chin!).
+  const parent = new Int32Array(rawVertCount);
+  for (let i = 0; i < rawVertCount; i++) parent[i] = i;
+  const find = (x) => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const union = (a, b) => {
+    const ra = find(a), rb = find(b);
+    if (ra !== rb) parent[ra] = rb;
+  };
+  for (let t = 0; t < rawIdx.length; t += 3) {
+    union(rawIdx[t], rawIdx[t + 1]);
+    union(rawIdx[t + 1], rawIdx[t + 2]);
+  }
+  const compStats = new Map();
+  for (let t = 0; t < rawIdx.length; t += 3) {
+    const c = find(rawIdx[t]);
+    let s = compStats.get(c);
+    if (!s) {
+      s = { tris: 0, maxY: -999 };
+      compStats.set(c, s);
+    }
+    s.tris++;
+    for (let k = 0; k < 3; k++) {
+      const py = allPos[rawIdx[t + k] * 3 + 1];
+      if (py > s.maxY) s.maxY = py;
+    }
+  }
+  let mainId = -1;
+  let mainTris = 0;
+  for (const [id, s] of compStats) {
+    if (s.tris > mainTris) {
+      mainTris = s.tris;
+      mainId = id;
+    }
+  }
+  const keepComps = new Set([mainId]);
+  for (const [id, s] of compStats) {
+    // Retain lower shoulder/chest bust caps (below neck)
+    if (s.tris >= 100 && s.maxY < -0.18) keepComps.add(id);
+  }
+
+  // Remap kept vertices densely
+  const remap = new Int32Array(rawVertCount).fill(-1);
+  const outPosArr = [];
+  const outIdxArr = [];
+  for (let t = 0; t < rawIdx.length; t += 3) {
+    if (!keepComps.has(find(rawIdx[t]))) continue;
+    for (let k = 0; k < 3; k++) {
+      const vi = rawIdx[t + k];
+      let ni = remap[vi];
+      if (ni < 0) {
+        ni = outPosArr.length / 3;
+        remap[vi] = ni;
+        outPosArr.push(allPos[vi * 3], allPos[vi * 3 + 1], allPos[vi * 3 + 2]);
+      }
+      outIdxArr.push(ni);
+    }
+  }
+
+  // ── 1) Open smooth almond-shaped palpebral fissures in LeePerrySmith's closed eyelids ──
+  // Drops ONLY the closed-lid cap triangles (z > 0.0725) inside a natural relaxed almond
+  // aperture, then projects the newly created eye-rim vertices cleanly onto the exact
+  // smooth almond curve flush over the eyeball sphere (ZERO jagged stair-step, ZERO bulging).
+  const EYE_RX = 0.0110;
+  const EYE_UP = 0.0038;
+  const EYE_LO = 0.0030;
+  const EYE_R = 0.0112;
+  const eyeArc = (u) => {
+    const uc = clamp(u, -1, 1);
+    const arch = Math.sqrt(Math.max(0, 1 - uc * uc));
+    const tilt = uc * 0.0009;
+    return [
+      EYE_CENTER_Y + tilt + EYE_UP * arch,
+      EYE_CENTER_Y + tilt - EYE_LO * Math.pow(arch, 0.85),
+      EYE_CENTER_Y + tilt,
+    ];
+  };
+
+  // Mark original boundary edges before cutting so we only smooth newly-cut eye rim verts
+  const origEdgeCnt = new Map();
+  const ek = (a, b) => (a < b ? `${a}_${b}` : `${b}_${a}`);
+  for (let t = 0; t < outIdxArr.length; t += 3) {
+    const a = outIdxArr[t], b = outIdxArr[t + 1], c = outIdxArr[t + 2];
+    for (const [u, v] of [[a, b], [b, c], [c, a]]) {
+      const key = ek(u, v);
+      origEdgeCnt.set(key, (origEdgeCnt.get(key) || 0) + 1);
+    }
+  }
+  const origBound = new Set();
+  for (const [key, cnt] of origEdgeCnt) {
+    if (cnt === 1) {
+      const sp = key.indexOf('_');
+      origBound.add(Number(key.slice(0, sp)));
+      origBound.add(Number(key.slice(sp + 1)));
+    }
+  }
+
+  const openIdx = [];
+  for (let t = 0; t < outIdxArr.length; t += 3) {
+    const a = outIdxArr[t], b = outIdxArr[t + 1], c = outIdxArr[t + 2];
+    const mx = (outPosArr[a * 3] + outPosArr[b * 3] + outPosArr[c * 3]) / 3;
+    const my = (outPosArr[a * 3 + 1] + outPosArr[b * 3 + 1] + outPosArr[c * 3 + 1]) / 3;
+    const mz = (outPosArr[a * 3 + 2] + outPosArr[b * 3 + 2] + outPosArr[c * 3 + 2]) / 3;
+    let drop = false;
+    if (mz > 0.0725) {
+      const ax = Math.abs(mx);
+      const u = (ax - EYE_CENTER_X) / EYE_RX;
+      if (Math.abs(u) < 1.0) {
+        const [yUp, yLo] = eyeArc(u);
+        if (my < yUp && my > yLo) drop = true;
+      }
+    }
+    if (!drop) openIdx.push(a, b, c);
+  }
+
+  // Smoothly project newly-created eye aperture boundary vertices onto the exact almond lid rim
+  const cutEdgeCnt = new Map();
+  for (let t = 0; t < openIdx.length; t += 3) {
+    const a = openIdx[t], b = openIdx[t + 1], c = openIdx[t + 2];
+    for (const [u, v] of [[a, b], [b, c], [c, a]]) {
+      const key = ek(u, v);
+      cutEdgeCnt.set(key, (cutEdgeCnt.get(key) || 0) + 1);
+    }
+  }
+  const newEyeRim = new Set();
+  for (const [key, cnt] of cutEdgeCnt) {
+    if (cnt === 1) {
+      const sp = key.indexOf('_');
+      for (const vi of [Number(key.slice(0, sp)), Number(key.slice(sp + 1))]) {
+        if (origBound.has(vi)) continue;
+        const vx = outPosArr[vi * 3], vy = outPosArr[vi * 3 + 1], vz = outPosArr[vi * 3 + 2];
+        if (vz > 0.072 && Math.abs(Math.abs(vx) - EYE_CENTER_X) < 0.0135 && Math.abs(vy - EYE_CENTER_Y) < 0.008) {
+          newEyeRim.add(vi);
+        }
+      }
+    }
+  }
+  for (const vi of newEyeRim) {
+    const vx = outPosArr[vi * 3];
+    const vy = outPosArr[vi * 3 + 1];
+    const s = vx >= 0 ? 1 : -1;
+    const ax = Math.abs(vx);
+    const u = clamp((ax - EYE_CENTER_X) / EYE_RX, -0.98, 0.98);
+    const [yUp, yLo, yMid] = eyeArc(u);
+    const targetY = vy >= yMid ? yUp : yLo;
+    const targetX = s * (EYE_CENTER_X + u * EYE_RX);
+    const dx = targetX - s * EYE_CENTER_X;
+    const dy = targetY - EYE_CENTER_Y;
+    const sphereFront = EYE_CENTER_Z + Math.sqrt(Math.max(0.00001, EYE_R * EYE_R - dx * dx - dy * dy));
+    // Tuck rim cleanly onto the curved eyeball surface with 1.0 mm eyelid thickness
+    outPosArr[vi * 3] = targetX;
+    outPosArr[vi * 3 + 1] = targetY;
+    outPosArr[vi * 3 + 2] = Math.min(outPosArr[vi * 3 + 2], sphereFront + 0.0014);
+  }
+
+  // ── 2) Cleanly unzip the welded anterior mouth seam so lips part smoothly ──
+  // Guarantees the strict invariant for every interior anterior mouth triangle (|mx| < 0.0225):
+  //   - every vertex of an UPPER triangle sits strictly ABOVE seamY(x) (rides Cranium)
+  //   - every vertex of a LOWER triangle sits strictly BELOW seamY(x) (rides Mandible)
+  // Zero triangles can straddle the fissure -> ZERO stretched vertical ribbons!
+  const seamYAt = (x) => -0.0554 - 0.0014 * Math.min(1, Math.pow(Math.abs(x) / 0.024, 2));
+  const origVertCount = outPosArr.length / 3;
+  const dupForLower = new Int32Array(origVertCount).fill(-1);
+  const usedByUpper = new Uint8Array(origVertCount);
+  const triClass = new Uint8Array(openIdx.length / 3); // 0=neutral, 1=upper, 2=lower
+
+  for (let t = 0; t < openIdx.length; t += 3) {
+    const a = openIdx[t], b = openIdx[t + 1], c = openIdx[t + 2];
+    const mx = (outPosArr[a * 3] + outPosArr[b * 3] + outPosArr[c * 3]) / 3;
+    const my = (outPosArr[a * 3 + 1] + outPosArr[b * 3 + 1] + outPosArr[c * 3 + 1]) / 3;
+    const mz = (outPosArr[a * 3 + 2] + outPosArr[b * 3 + 2] + outPosArr[c * 3 + 2]) / 3;
+    if (Math.abs(mx) < 0.0225 && mz > 0.079 && my > -0.069 && my < -0.045) {
+      const sy = seamYAt(mx);
+      if (my >= sy) {
+        triClass[t / 3] = 1;
+        usedByUpper[a] = 1; usedByUpper[b] = 1; usedByUpper[c] = 1;
+      } else {
+        triClass[t / 3] = 2;
+      }
+    }
+  }
+
+  // First duplicate shared seam verts used by LOWER triangles and clamp them strictly < seamY
+  for (let t = 0; t < openIdx.length; t += 3) {
+    if (triClass[t / 3] !== 2) continue;
+    for (let k = 0; k < 3; k++) {
+      const vi = openIdx[t + k];
+      const vx = outPosArr[vi * 3];
+      const sy = seamYAt(vx);
+      const eps = 0.00025 * Math.max(0.25, smoothstep(0.0230, 0.014, Math.abs(vx)));
+      if (usedByUpper[vi]) {
+        let di = dupForLower[vi];
+        if (di < 0) {
+          di = outPosArr.length / 3;
+          dupForLower[vi] = di;
+          outPosArr.push(vx, Math.min(outPosArr[vi * 3 + 1], sy - eps), outPosArr[vi * 3 + 2]);
+        }
+        openIdx[t + k] = di;
+      } else if (outPosArr[vi * 3 + 1] >= sy - eps) {
+        outPosArr[vi * 3 + 1] = sy - eps;
+      }
+    }
+  }
+  // Then clamp every UPPER seam vert strictly > seamY so ZERO upper verts grab mandible weight
+  for (let vi = 0; vi < origVertCount; vi++) {
+    if (!usedByUpper[vi]) continue;
+    const vx = outPosArr[vi * 3];
+    const sy = seamYAt(vx);
+    const eps = 0.00025 * Math.max(0.25, smoothstep(0.0230, 0.014, Math.abs(vx)));
+    if (outPosArr[vi * 3 + 1] <= sy + eps) {
+      outPosArr[vi * 3 + 1] = sy + eps;
+    }
+  }
+
+  const positions = new Float32Array(outPosArr);
+  const indices = new Uint32Array(openIdx);
+  return { positions, indices, vertCount: positions.length / 3, triCount: Math.floor(indices.length / 3) };
 }
 
 export async function loadHeadSkullGlb(url = '/head_skull.glb') {
@@ -437,7 +662,7 @@ export function buildStaticAnatomy(skullGlb = null) {
     skel.addRawMesh(skullGlb.mandible.positions, skullGlb.mandible.normals, skullGlb.mandible.indices, 0, 4, -MANDIBLE_PIVOT_Y);
     // Dark recessed interior backplates behind piriform nasal aperture & oral cavity for dramatic depth
     skel.addEllipsoid(0, -0.025, 0.056, 0.014, 0.018, 0.018, 12, 10, 5, 3);
-    skel.addEllipsoid(0, -0.062, 0.044, 0.025, 0.018, 0.018, 12, 10, 5, 3);
+    skel.addEllipsoid(0, -0.058, 0.044, 0.026, 0.019, 0.019, 12, 10, 5, 3);
     for (const s of [1, -1]) {
       skel.addEllipsoid(s * EYE_CENTER_X, EYE_CENTER_Y, EYE_CENTER_Z - 0.011, 0.015, 0.014, 0.014, 12, 10, 5, 3);
     }
@@ -494,9 +719,18 @@ export function buildStaticAnatomy(skullGlb = null) {
     skel.addEllipsoid(0, 0.015 - r * 0.0085, 0.026, 0.0075, 0.0026, 0.0065, 10, 5, 1, 0);
   }
 
-  // ── Eyes (and fallback teeth only when real skull GLB absent) ──
+  // ── Eyes & Crisp Enamel Teeth (visible in BOTH Écorché AND Surface open-mouth mode!) ──
   const eyesTeeth = new MeshBuilder();
-  if (!hasRealSkull) {
+  if (hasRealSkull && skullGlb.teeth_upper && skullGlb.teeth_lower) {
+    eyesTeeth.addRawMesh(skullGlb.teeth_upper.positions, skullGlb.teeth_upper.normals, skullGlb.teeth_upper.indices, 2, 3, 0);
+    eyesTeeth.addRawMesh(skullGlb.teeth_lower.positions, skullGlb.teeth_lower.normals, skullGlb.teeth_lower.indices, 2, 4, -MANDIBLE_PIVOT_Y);
+    // Dark oral cavity interior backdrop behind the dental arches (moves with cranium + mandible)
+    eyesTeeth.addEllipsoid(0, -0.058, 0.042, 0.025, 0.018, 0.020, 12, 10, 5, 3);
+    eyesTeeth.addEllipsoid(0, -0.068 - MANDIBLE_PIVOT_Y, 0.040, 0.020, 0.013, 0.016, 12, 10, 5, 4);
+    for (const s of [1, -1]) {
+      eyesTeeth.addEllipsoid(s * EYE_CENTER_X, EYE_CENTER_Y, EYE_CENTER_Z - 0.008, 0.0145, 0.0135, 0.012, 12, 10, 5, 3);
+    }
+  } else if (!hasRealSkull) {
     for (const isUpper of [true, false]) {
       const rx = isUpper ? 0.024 : 0.022;
       const rz = isUpper ? 0.032 : 0.030;
@@ -508,9 +742,9 @@ export function buildStaticAnatomy(skullGlb = null) {
       }
     }
   }
-  // Detailed eyeballs nestled naturally inside skull orbits & behind scan eyelids
+  // Detailed eyeballs nestled cleanly behind the real sculpted open eyelids
   for (const b of [6, 7]) {
-    eyesTeeth.addEllipsoid(0, 0, 0, 0.0110, 0.0110, 0.0110, 24, 18, 3, b);
+    eyesTeeth.addEllipsoid(0, 0, 0, 0.0112, 0.0112, 0.0112, 24, 18, 3, b);
   }
 
   // ── Joint TMJ eminence guide rails ──
@@ -704,10 +938,10 @@ function addOrbicularisOculi(v, idx, env, side, isOrbital, act, flags, shiftY, x
 function addOrbicularisOrisQuad(v, idx, env, side, isUpper, isMarginal, act, flags, xformPt, xformNrm) {
   const segsU = 14;
   const segsV = 6;
-  const mouthY = isUpper ? -0.0608 : -0.0620;
+  const mouthY = isUpper ? -0.0552 : -0.0570;
   const cxMod = side * 0.0295;
-  const yStart = isUpper ? (isMarginal ? -0.0550 : -0.0430) : (isMarginal ? -0.0685 : -0.0805);
-  const yEnd = isUpper ? (isMarginal ? -0.0616 : -0.0548) : (isMarginal ? -0.0618 : -0.0682);
+  const yStart = isUpper ? (isMarginal ? -0.0490 : -0.0380) : (isMarginal ? -0.0630 : -0.0745);
+  const yEnd = isUpper ? (isMarginal ? -0.0558 : -0.0488) : (isMarginal ? -0.0568 : -0.0628);
 
   pushPatch(v, idx, segsU, segsV, (u, vv) => {
     const x = cxMod * (1 - u);
@@ -963,11 +1197,11 @@ export function buildDynamicMuscles(muscles, bones, showSup, showDeep, hoveredMu
     if (i === 87 || i === 88) {
       addConformalBand(
         v, idx, env,
-        [side * 0.062, -0.156, -0.012],
-        [side * 0.048, -0.114, -0.030],
+        [side * 0.056, -0.145, -0.012],
+        [side * 0.046, -0.108, -0.030],
         [side * 0.028, -0.054, -0.066],
-        0.032, 0.030, 0.026,
-        0.0115, 0.0010, 10, 6, act, flags + 16.0, true, v2cPt, v2cNm,
+        0.028, 0.028, 0.024,
+        0.0130, 0.0009, 10, 6, act, flags + 16.0, true, v2cPt, v2cNm,
       );
       continue;
     }

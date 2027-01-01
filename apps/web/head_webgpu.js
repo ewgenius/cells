@@ -109,40 +109,44 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
   let noseW = exp(-0.5 * (pow(ax / 0.014, 2.0) + pow((i.wPos.y + 0.028) / 0.016, 2.0))) * front;
   base = mix(base, vec3<f32>(0.78, 0.44, 0.38), cheekW * 0.24 + noseW * 0.18);
 
-  // Smooth per-fragment Cupid's-bow vermilion lip mask (no jagged vertex triangles!)
-  let lipSpan = smoothstep(0.028, 0.015, ax);
-  let cupids = 0.0020 * exp(-0.5 * pow((ax - 0.0055) / 0.0040, 2.0)) - 0.0012 * exp(-0.5 * pow(ax / 0.0032, 2.0));
-  let uLip = exp(-0.5 * pow((i.wPos.y + 0.0565 - cupids) / 0.0044, 2.0)) * lipSpan * smoothstep(0.068, 0.088, i.wPos.z);
-  let lLip = exp(-0.5 * pow((i.wPos.y + 0.0685) / 0.0048, 2.0)) * lipSpan * smoothstep(0.068, 0.088, i.wPos.z);
-  let lipMask = clamp((uLip + lLip) * 1.15, 0.0, 1.0);
-  let lipLine = exp(-0.5 * pow((i.wPos.y + 0.0622) / 0.0012, 2.0)) * smoothstep(0.025, 0.012, ax) * smoothstep(0.072, 0.090, i.wPos.z);
-  base = mix(base, vec3<f32>(0.62, 0.25, 0.24), lipMask * 0.85);
-  base *= (1.0 - lipLine * 0.42);
+  // Smooth per-fragment Cupid's-bow vermilion lip mask synced to aligned scan lips (seam at y=-0.0554)
+  let lipSpan = smoothstep(0.026, 0.014, ax);
+  let cupids = 0.0018 * exp(-0.5 * pow((ax - 0.0052) / 0.0038, 2.0)) - 0.0010 * exp(-0.5 * pow(ax / 0.0030, 2.0));
+  let uLip = exp(-0.5 * pow((i.wPos.y + 0.0512 - cupids) / 0.0035, 2.0)) * lipSpan * smoothstep(0.072, 0.090, i.wPos.z);
+  let lLip = exp(-0.5 * pow((i.wPos.y + 0.0604) / 0.0040, 2.0)) * lipSpan * smoothstep(0.072, 0.090, i.wPos.z);
+  let lipMask = clamp((uLip + lLip) * 1.12, 0.0, 1.0);
+  base = mix(base, vec3<f32>(0.62, 0.25, 0.24), lipMask * 0.80);
   specPow = mix(specPow, 52.0, lipMask);
   specStr = mix(specStr, 0.34, lipMask);
 
   // Soft brow shadow along superciliary arch (no hard cutoffs)
-  let browY = 0.022 + 0.004 * exp(-0.5 * pow((ax - 0.030) / 0.014, 2.0));
+  let browY = 0.026 + 0.004 * exp(-0.5 * pow((ax - 0.029) / 0.014, 2.0));
   let browMask = exp(-0.5 * pow((i.wPos.y - browY) / 0.0042, 2.0))
                * smoothstep(0.008, 0.016, ax)
                * smoothstep(0.054, 0.042, ax)
                * smoothstep(0.058, 0.076, i.wPos.z);
-  base = mix(base, vec3<f32>(0.24, 0.16, 0.12), browMask * 0.58);
+  base = mix(base, vec3<f32>(0.24, 0.16, 0.12), browMask * 0.56);
 
-  // Soft eyelid shadow crease
-  let lidMask = exp(-0.5 * (pow((ax - 0.0295) / 0.014, 2.0) + pow((i.wPos.y - 0.005) / 0.0085, 2.0))) * front;
-  base = mix(base, vec3<f32>(0.64, 0.43, 0.37), lidMask * 0.28);
+  // Soft eyelid shadow crease + subtle upper lash-line darkening
+  let lidMask = exp(-0.5 * (pow((ax - 0.0288) / 0.014, 2.0) + pow((i.wPos.y - 0.0040) / 0.0085, 2.0))) * front;
+  base = mix(base, vec3<f32>(0.62, 0.42, 0.36), lidMask * 0.24);
+  let eu = (ax - 0.0288) / 0.0110;
+  let eArch = sqrt(max(0.0, 1.0 - eu * eu));
+  let lashY = 0.0040 + eu * 0.0009 + 0.0038 * eArch;
+  let lashMask = exp(-0.5 * pow((i.wPos.y - lashY) / 0.0013, 2.0)) * smoothstep(1.04, 0.72, abs(eu)) * smoothstep(0.068, 0.076, i.wPos.z);
+  base = mix(base, vec3<f32>(0.12, 0.08, 0.07), lashMask * 0.65);
 
-  // Smooth dynamic wrinkle crease shading driven by Blood ECS regional strain
+  // Soft, organic dynamic wrinkle crease shading driven by Blood ECS regional strain
   let comp = clamp(-strain, 0.0, 1.0);
-  let fhW = smoothstep(0.026, 0.038, i.wPos.y) * smoothstep(0.068, 0.054, i.wPos.y) * front;
-  let glW = exp(-0.5 * (pow(ax / 0.014, 2.0) + pow((i.wPos.y - 0.022) / 0.010, 2.0))) * front;
+  let fhEnv = smoothstep(0.048, 0.018, ax);
+  let fhW = smoothstep(0.028, 0.040, i.wPos.y) * smoothstep(0.068, 0.052, i.wPos.y) * fhEnv * front;
+  let glW = exp(-0.5 * (pow(ax / 0.012, 2.0) + pow((i.wPos.y - 0.022) / 0.009, 2.0))) * front;
   let foldD = abs((ax - 0.020) + (i.wPos.y + 0.036) * 0.45);
-  let nlW = exp(-0.5 * pow(foldD / 0.0042, 2.0)) * smoothstep(-0.072, -0.050, i.wPos.y) * smoothstep(-0.024, -0.038, i.wPos.y) * front;
-  var wCrease = pow(max(sin(i.wPos.y * 580.0), 0.0), 4.0) * fhW
-              + pow(max(cos(i.wPos.x * 760.0), 0.0), 4.0) * glW
-              + nlW * 1.1;
-  base *= (1.0 - clamp(wCrease * comp, 0.0, 1.0) * 0.28);
+  let nlW = exp(-0.5 * pow(foldD / 0.0046, 2.0)) * smoothstep(-0.072, -0.050, i.wPos.y) * smoothstep(-0.024, -0.038, i.wPos.y) * front;
+  var wCrease = pow(max(sin(i.wPos.y * 460.0 + ax * 18.0), 0.0), 2.0) * fhW * 0.65
+              + pow(max(cos(i.wPos.x * 620.0), 0.0), 2.0) * glW * 0.55
+              + nlW * 0.90;
+  base *= (1.0 - clamp(wCrease * comp, 0.0, 1.0) * 0.13);
 
   var col = studioLight(i.wPos, N, base, specPow, specStr, sss);
 
@@ -419,7 +423,7 @@ export class HeadWebGPURenderer {
       layout: pl,
       vertex: { module: skinMod, entryPoint: 'vs_main', buffers: skinLayout },
       fragment: { module: skinMod, entryPoint: 'fs_main', targets: [{ format: this.format }] },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      primitive: { topology: 'triangle-list', cullMode: 'back' },
       depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
     });
     this.pipeSkinGhost = dev.createRenderPipeline({

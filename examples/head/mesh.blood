@@ -508,53 +508,55 @@ pub fn SkinMesh.from_custom(positions: [f32], src_indices: [u32]) -> SkinMesh {
 
         let ax = abs_f32(p.x)
         let front_mask = smoothstep_f32(0.005f32, 0.048f32, p.z)
-        let odx = ax - 0.0295f32
-        let ody = p.y - 0.005f32
+        let odx = ax - 0.0288f32
+        let ody = p.y - 0.0040f32
 
-        let zone = if (p.y > 0.062f32 || (p.z < -0.015f32 && p.y > -0.075f32)) {
+        let zone = if (p.y > 0.066f32 || (p.z < -0.015f32 && p.y > -0.072f32)) {
             ZONE_SCALP
-        } else if (p.y < -0.108f32) {
+        } else if (p.y < -0.104f32) {
             ZONE_NECK
-        } else if (front_mask > 0.25f32 && ax < 0.019f32 && p.y > -0.044f32 && p.y < 0.014f32) {
+        } else if (front_mask > 0.25f32 && ax < 0.019f32 && p.y > -0.040f32 && p.y < 0.014f32) {
             ZONE_NOSE
         } else if (front_mask > 0.25f32 && ax < 0.016f32 && p.y >= 0.014f32 && p.y < 0.036f32) {
             ZONE_GLABELLA
-        } else if (front_mask > 0.25f32 && p.y >= 0.026f32 && p.y <= 0.064f32) {
+        } else if (front_mask > 0.25f32 && p.y >= 0.028f32 && p.y <= 0.068f32) {
             ZONE_FOREHEAD
         } else if (front_mask > 0.25f32 && odx * odx / 0.00030f32 + ody * ody / 0.00016f32 < 1.0f32) {
             ZONE_EYELID
         } else if (front_mask > 0.25f32 && odx * odx / 0.00072f32 + ody * ody / 0.00046f32 < 1.0f32) {
             ZONE_PERIORBITAL
-        } else if (front_mask > 0.25f32 && ax < 0.028f32 && p.y > -0.075f32 && p.y < -0.049f32) {
+        } else if (front_mask > 0.25f32 && ax < 0.028f32 && p.y > -0.070f32 && p.y < -0.044f32) {
             ZONE_VERMILION
-        } else if (front_mask > 0.25f32 && ax < 0.034f32 && p.y >= -0.052f32 && p.y <= -0.038f32) {
+        } else if (front_mask > 0.25f32 && ax < 0.034f32 && p.y >= -0.046f32 && p.y <= -0.034f32) {
             ZONE_UPPER_LIP
-        } else if (front_mask > 0.25f32 && ax < 0.034f32 && p.y >= -0.084f32 && p.y < -0.071f32) {
+        } else if (front_mask > 0.25f32 && ax < 0.034f32 && p.y >= -0.078f32 && p.y < -0.066f32) {
             ZONE_LOWER_LIP
-        } else if (front_mask > 0.25f32 && ax < 0.028f32 && p.y < -0.082f32 && p.y >= -0.116f32) {
+        } else if (front_mask > 0.25f32 && ax < 0.028f32 && p.y < -0.078f32 && p.y >= -0.110f32) {
             ZONE_CHIN
-        } else if (front_mask > 0.25f32 && ax > 0.018f32 && ax < 0.044f32 && p.y < -0.028f32 && p.y > -0.078f32) {
+        } else if (front_mask > 0.25f32 && ax > 0.018f32 && ax < 0.044f32 && p.y < -0.024f32 && p.y > -0.072f32) {
             ZONE_NASOLABIAL
-        } else if (p.y < -0.068f32 && p.y >= -0.108f32) {
+        } else if (p.y < -0.064f32 && p.y >= -0.104f32) {
             ZONE_JAW
         } else {
             ZONE_CHEEK
         }
         zones.push(zone)
 
-        let lip_k: u8 = if (front_mask > 0.35f32 && ax < 0.032f32 && p.y <= -0.047f32 && p.y >= -0.0615f32) {
+        // Split upper vs lower lip strictly along the real LeePerrySmith oral seam (y = -0.0554)
+        let seam_y = -0.0554f32 - 0.0014f32 * clamp_f32((ax / 0.024f32) * (ax / 0.024f32), 0.0f32, 1.0f32)
+        let lip_k: u8 = if (front_mask > 0.35f32 && ax < 0.032f32 && p.y <= -0.042f32 && p.y >= seam_y) {
             1u8
-        } else if (front_mask > 0.35f32 && ax < 0.032f32 && p.y < -0.0615f32 && p.y >= -0.078f32) {
+        } else if (front_mask > 0.35f32 && ax < 0.032f32 && p.y < seam_y && p.y >= -0.074f32) {
             2u8
         } else {
             0u8
         }
         lip_kind.push(lip_k)
 
-        let lid_s: u8 = if (front_mask > 0.35f32 && abs_f32(odx) < 0.016f32) {
-            if (p.y >= 0.004f32 && p.y < 0.020f32) {
+        let lid_s: u8 = if (front_mask > 0.35f32 && p.z > 0.058f32 && abs_f32(odx) < 0.0155f32) {
+            if (ody >= -0.0015f32 && ody < 0.014f32) {
                 if (p.x >= 0.0f32) { 1u8 } else { 2u8 }
-            } else if (p.y < 0.004f32 && p.y > -0.012f32) {
+            } else if (ody < -0.0015f32 && ody > -0.012f32) {
                 if (p.x >= 0.0f32) { 3u8 } else { 4u8 }
             } else {
                 0u8
@@ -564,41 +566,40 @@ pub fn SkinMesh.from_custom(positions: [f32], src_indices: [u32]) -> SkinMesh {
         }
         eyelid_side.push(lid_s)
 
-        // Smoothly recess inner corneal aperture vertices behind the live glossy 3D eyeballs
-        // instead of deleting coarse triangles (zero jagged sawtooth holes around the eyes!).
-        let ex = odx / 0.0115f32
-        let ey = ody / 0.0050f32
-        let er2 = ex * ex + ey * ey
-        let eye_recess = if (p.z > 0.062f32 && er2 < 1.25f32) {
-            1.0f32 - smoothstep_f32(0.22f32, 1.25f32, er2)
-        } else {
-            0.0f32
-        }
-        p.z -= eye_recess * 0.0145f32
+        // Keep LeePerrySmith's real sculpted open eye & mouth rims 100% pristine!
+        // (Zero artificial crater recess, zero jagged triangle deletions.)
         let in_eye: u8 = 0u8
         eye_hole.push(in_eye)
-
-        // Keep oral slit watertight (zero jagged sawtooth holes around the lips!)
         let in_mouth: u8 = 0u8
         mouth_hole.push(in_mouth)
 
-        // Update saved rest_pos after smooth corneal recess
-        rest_pos[k] = p.x
-        rest_pos[k + 1u64] = p.y
-        rest_pos[k + 2u64] = p.z
-
-        let is_medge: u8 = if (p.z > 0.062f32 && ax < 0.028f32 && abs_f32(p.y + 0.0615f32) < 0.0072f32) { 1u8 } else { 0u8 }
+        let is_medge: u8 = if (p.z > 0.062f32 && ax < 0.028f32 && abs_f32(p.y - seam_y) < 0.0072f32) { 1u8 } else { 0u8 }
         mouth_edge.push(is_medge)
 
-        // Sharp upper/lower lip separation at y = -0.0615 for clean jaw opening on scan
-        let mand_w_raw = smoothstep_f32(-0.059f32, -0.0645f32, p.y)
-            * smoothstep_f32(-0.010f32, 0.042f32, p.z)
-            * smoothstep_f32(-0.128f32, -0.102f32, p.y)
-        let jaw_side = smoothstep_f32(0.068f32, 0.042f32, ax)
-        let mand_w = clamp_f32(mand_w_raw * jaw_side, 0.0f32, 1.0f32)
-        let neck_w = clamp_f32(smoothstep_f32(-0.095f32, -0.145f32, p.y), 0.0f32, 1.0f32)
+        // Clean rounded-oval mandible skinning:
+        // At center (ax=0), upper lip stays 100% on Cranium (0.0) & lower lip 100% on Mandible (1.0).
+        // Toward oral commissures (ax -> 0.022), both smoothly converge to the corner hinge (~0.40)
+        // so Surprise opens into a natural rounded oval with ZERO box corners or torn ribbons!
+        let m_span = smoothstep_f32(0.0225f32, 0.004f32, ax)
+        let corner_y_fade = smoothstep_f32(0.018f32, 0.000f32, abs_f32(p.y - seam_y))
+        let mand_lip_cut = if (p.z > 0.048f32 && ax < 0.0235f32) {
+            if (p.y >= seam_y) {
+                0.38f32 * (1.0f32 - m_span) * corner_y_fade
+            } else {
+                let rim_w = 0.38f32 + 0.62f32 * m_span
+                let chin_blend = smoothstep_f32(-0.056f32, -0.072f32, p.y)
+                rim_w * (1.0f32 - chin_blend) + 1.0f32 * chin_blend
+            }
+        } else {
+            smoothstep_f32(seam_y + 0.012f32, seam_y - 0.016f32, p.y)
+        }
+        let mand_depth = smoothstep_f32(-0.008f32, 0.042f32, p.z)
+        let mand_bottom = smoothstep_f32(-0.128f32, -0.102f32, p.y)
+        let jaw_side = smoothstep_f32(0.068f32, 0.032f32, ax)
+        let mand_w = clamp_f32(mand_lip_cut * mand_depth * mand_bottom * jaw_side, 0.0f32, 1.0f32)
+        let neck_w = clamp_f32(smoothstep_f32(-0.102f32, -0.148f32, p.y), 0.0f32, 1.0f32)
 
-        if (lid_s != 0u8 && in_eye == 0u8) {
+        if (lid_s != 0u8) {
             let lid_b = if (lid_s == 1u8) {
                 BONE_LID_UP_L.to_u32()
             } else if (lid_s == 2u8) {
@@ -608,22 +609,23 @@ pub fn SkinMesh.from_custom(positions: [f32], src_indices: [u32]) -> SkinMesh {
             } else {
                 BONE_LID_LO_R.to_u32()
             }
-            let ey_dist = abs_f32(p.y - 0.004f32)
-            let lw = clamp_f32(1.0f32 - smoothstep_f32(0.004f32, 0.013f32, ey_dist), 0.0f32, 0.85f32) * smoothstep_f32(0.016f32, 0.008f32, abs_f32(odx))
+            let max_lw = if (lid_s <= 2u8) { 0.72f32 } else { 0.42f32 }
+            let ey_dist = abs_f32(ody)
+            let lw = clamp_f32(1.0f32 - smoothstep_f32(0.004f32, 0.0125f32, ey_dist), 0.0f32, max_lw) * smoothstep_f32(0.0155f32, 0.008f32, abs_f32(odx))
             bone_idx_a.push(BONE_CRANIUM.to_u32())
             bone_w_a.push(1.0f32 - lw)
             bone_idx_b.push(lid_b)
             bone_w_b.push(lw)
+        } else if (mand_w > 0.01f32 && p.y > -0.122f32) {
+            bone_idx_a.push(BONE_CRANIUM.to_u32())
+            bone_w_a.push(1.0f32 - mand_w)
+            bone_idx_b.push(BONE_MANDIBLE.to_u32())
+            bone_w_b.push(mand_w)
         } else if (neck_w > 0.02f32) {
             bone_idx_a.push(BONE_CRANIUM.to_u32())
             bone_w_a.push(1.0f32 - neck_w)
             bone_idx_b.push(BONE_CERVICAL.to_u32())
             bone_w_b.push(neck_w)
-        } else if (mand_w > 0.01f32) {
-            bone_idx_a.push(BONE_CRANIUM.to_u32())
-            bone_w_a.push(1.0f32 - mand_w)
-            bone_idx_b.push(BONE_MANDIBLE.to_u32())
-            bone_w_b.push(mand_w)
         } else {
             bone_idx_a.push(BONE_CRANIUM.to_u32())
             bone_w_a.push(1.0f32)

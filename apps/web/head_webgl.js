@@ -72,28 +72,32 @@ void main() {
   float cheekW = exp(-0.5 * (pow((ax - 0.036) / 0.022, 2.0) + pow((vPos.y + 0.024) / 0.020, 2.0))) * front;
   float noseW = exp(-0.5 * (pow(ax / 0.014, 2.0) + pow((vPos.y + 0.028) / 0.016, 2.0))) * front;
   base = mix(base, vec3(0.78, 0.44, 0.38), cheekW * 0.24 + noseW * 0.18);
-  float lipSpan = smoothstep(0.028, 0.015, ax);
-  float cupids = 0.0020 * exp(-0.5 * pow((ax - 0.0055) / 0.0040, 2.0)) - 0.0012 * exp(-0.5 * pow(ax / 0.0032, 2.0));
-  float uLip = exp(-0.5 * pow((vPos.y + 0.0565 - cupids) / 0.0044, 2.0)) * lipSpan * smoothstep(0.068, 0.088, vPos.z);
-  float lLip = exp(-0.5 * pow((vPos.y + 0.0685) / 0.0048, 2.0)) * lipSpan * smoothstep(0.068, 0.088, vPos.z);
-  float lipMask = clamp((uLip + lLip) * 1.15, 0.0, 1.0);
-  float lipLine = exp(-0.5 * pow((vPos.y + 0.0622) / 0.0012, 2.0)) * smoothstep(0.025, 0.012, ax) * smoothstep(0.072, 0.090, vPos.z);
-  base = mix(base, vec3(0.62, 0.25, 0.24), lipMask * 0.85);
-  base *= (1.0 - lipLine * 0.42);
+  float lipSpan = smoothstep(0.026, 0.014, ax);
+  float cupids = 0.0018 * exp(-0.5 * pow((ax - 0.0052) / 0.0038, 2.0)) - 0.0010 * exp(-0.5 * pow(ax / 0.0030, 2.0));
+  float uLip = exp(-0.5 * pow((vPos.y + 0.0512 - cupids) / 0.0035, 2.0)) * lipSpan * smoothstep(0.072, 0.090, vPos.z);
+  float lLip = exp(-0.5 * pow((vPos.y + 0.0604) / 0.0040, 2.0)) * lipSpan * smoothstep(0.072, 0.090, vPos.z);
+  float lipMask = clamp((uLip + lLip) * 1.12, 0.0, 1.0);
+  base = mix(base, vec3(0.62, 0.25, 0.24), lipMask * 0.80);
   specPow = mix(specPow, 52.0, lipMask);
   specStr = mix(specStr, 0.34, lipMask);
-  float browY = 0.022 + 0.004 * exp(-0.5 * pow((ax - 0.030) / 0.014, 2.0));
+  float browY = 0.026 + 0.004 * exp(-0.5 * pow((ax - 0.029) / 0.014, 2.0));
   float bm = exp(-0.5 * pow((vPos.y - browY) / 0.0042, 2.0)) * smoothstep(0.008, 0.016, ax) * smoothstep(0.054, 0.042, ax) * smoothstep(0.058, 0.076, vPos.z);
-  base = mix(base, vec3(0.24, 0.16, 0.12), bm * 0.58);
-  float lidMask = exp(-0.5 * (pow((ax - 0.0295) / 0.014, 2.0) + pow((vPos.y - 0.005) / 0.0085, 2.0))) * front;
-  base = mix(base, vec3(0.64, 0.43, 0.37), lidMask * 0.28);
+  base = mix(base, vec3(0.24, 0.16, 0.12), bm * 0.56);
+  float lidMask = exp(-0.5 * (pow((ax - 0.0288) / 0.014, 2.0) + pow((vPos.y - 0.0040) / 0.0085, 2.0))) * front;
+  base = mix(base, vec3(0.62, 0.42, 0.36), lidMask * 0.24);
+  float eu = (ax - 0.0288) / 0.0110;
+  float eArch = sqrt(max(0.0, 1.0 - eu * eu));
+  float lashY = 0.0040 + eu * 0.0009 + 0.0038 * eArch;
+  float lashMask = exp(-0.5 * pow((vPos.y - lashY) / 0.0013, 2.0)) * smoothstep(1.04, 0.72, abs(eu)) * smoothstep(0.068, 0.076, vPos.z);
+  base = mix(base, vec3(0.12, 0.08, 0.07), lashMask * 0.65);
   float comp = clamp(-vStrain, 0.0, 1.0);
-  float fhW = smoothstep(0.026, 0.038, vPos.y) * smoothstep(0.068, 0.054, vPos.y) * front;
-  float glW = exp(-0.5 * (pow(ax / 0.014, 2.0) + pow((vPos.y - 0.022) / 0.010, 2.0))) * front;
+  float fhEnv = smoothstep(0.048, 0.018, ax);
+  float fhW = smoothstep(0.028, 0.040, vPos.y) * smoothstep(0.068, 0.052, vPos.y) * fhEnv * front;
+  float glW = exp(-0.5 * (pow(ax / 0.012, 2.0) + pow((vPos.y - 0.022) / 0.009, 2.0))) * front;
   float foldD = abs((ax - 0.020) + (vPos.y + 0.036) * 0.45);
-  float nlW = exp(-0.5 * pow(foldD / 0.0042, 2.0)) * smoothstep(-0.072, -0.050, vPos.y) * smoothstep(-0.024, -0.038, vPos.y) * front;
-  float wc = pow(max(sin(vPos.y * 580.0), 0.0), 4.0) * fhW + pow(max(cos(vPos.x * 760.0), 0.0), 4.0) * glW + nlW * 1.1;
-  base *= (1.0 - clamp(wc * comp, 0.0, 1.0) * 0.28);
+  float nlW = exp(-0.5 * pow(foldD / 0.0046, 2.0)) * smoothstep(-0.072, -0.050, vPos.y) * smoothstep(-0.024, -0.038, vPos.y) * front;
+  float wc = pow(max(sin(vPos.y * 460.0 + ax * 18.0), 0.0), 2.0) * fhW * 0.65 + pow(max(cos(vPos.x * 620.0), 0.0), 2.0) * glW * 0.55 + nlW * 0.90;
+  base *= (1.0 - clamp(wc * comp, 0.0, 1.0) * 0.13);
   vec3 col = studioLight(vPos, N, base, specPow, specStr, sss);
   if (uParams.y > 0.5) {
     float st = clamp(vStrain, 0.0, 1.0);
@@ -326,11 +330,16 @@ export class HeadWebGLRenderer {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.skinVb);
       gl.bufferData(gl.ARRAY_BUFFER, skinVerts, gl.DYNAMIC_DRAW);
       if (layers.skinMode === 1) {
+        gl.disable(gl.CULL_FACE);
         gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+      } else {
+        gl.enable(gl.CULL_FACE);
       }
       gl.drawElements(gl.TRIANGLES, this.skinIdxCount, gl.UNSIGNED_INT, 0);
       if (layers.skinMode === 1) {
         gl.depthMask(true); gl.disable(gl.BLEND);
+      } else {
+        gl.disable(gl.CULL_FACE);
       }
     }
 
