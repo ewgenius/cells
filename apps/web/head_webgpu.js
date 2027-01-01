@@ -252,7 +252,7 @@ struct VSOut {
   @location(1) wNorm : vec3<f32>,
   @location(2) uv    : vec2<f32>,
   @location(3) act   : f32,
-  @location(4) meta  : f32,
+  @location(4) flags : f32,
 };
 
 @vertex
@@ -268,14 +268,14 @@ fn vs_main(
   o.wNorm = n;
   o.uv = uv;
   o.act = am.x;
-  o.meta = am.y;
+  o.flags = am.y;
   return o;
 }
 
 @fragment
 fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
-  let isSel = i.meta > 2.5;
-  let isDeep = (i.meta - select(0.0, 4.0, isSel)) > 0.5;
+  let isSel = i.flags > 2.5;
+  let isDeep = (i.flags - select(0.0, 4.0, isSel)) > 0.5;
   let a = clamp(i.act, 0.0, 1.0);
 
   // Longitudinal myofibril striations + pearlescent tendon ends
@@ -351,9 +351,19 @@ export class HeadWebGPURenderer {
     });
     const pl = dev.createPipelineLayout({ bindGroupLayouts: [this.bgl] });
 
-    const skinMod = dev.createShaderModule({ code: WGSL_SKIN });
-    const solidMod = dev.createShaderModule({ code: WGSL_SOLID });
-    const musMod = dev.createShaderModule({ code: WGSL_MUSCLE });
+    const skinMod = dev.createShaderModule({ label: 'head-skin', code: WGSL_SKIN });
+    const solidMod = dev.createShaderModule({ label: 'head-solid', code: WGSL_SOLID });
+    const musMod = dev.createShaderModule({ label: 'head-muscle', code: WGSL_MUSCLE });
+    for (const [label, mod] of [['skin', skinMod], ['solid', solidMod], ['muscle', musMod]]) {
+      if (typeof mod.getCompilationInfo === 'function') {
+        const info = await mod.getCompilationInfo();
+        const errs = info.messages.filter((m) => m.type === 'error');
+        if (errs.length > 0) {
+          console.warn(`[head/webgpu] WGSL error (${label}):`, errs.map((m) => `L${m.lineNum}:${m.linePos} ${m.message}`).join('\n'));
+          return false;
+        }
+      }
+    }
 
     const skinLayout = [{
       arrayStride: SKIN_VERT_STRIDE * 4,
