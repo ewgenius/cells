@@ -7,7 +7,7 @@ import { SwarmLab } from "./labs/SwarmLab.tsx";
 
 const TOC = [
   { id: "overview", label: "Overview" },
-  { id: "install", label: "Install (v0.0.5)" },
+  { id: "install", label: "Install (v0.0.6)" },
   { id: "core", label: "Core Model" },
   { id: "sonar", label: "Abyssal Sonar" },
   { id: "relations", label: "Leviathan & Brood" },
@@ -92,7 +92,7 @@ export function DocsApp() {
 
         <main className="docs-main">
           <section id="overview" className="doc-sec doc-hero">
-            <div className="hero-kicker">Interactive Guide · v0.0.5</div>
+            <div className="hero-kicker">Interactive Guide · v0.0.6</div>
             <h1>Cells ECS Documentation</h1>
             <p className="doc-lead">
               Cells is a modular Entity Component System framework written in Blood.
@@ -125,18 +125,18 @@ export function DocsApp() {
 
           <section id="install" className="doc-sec">
             <h2>Install &amp; Quickstart</h2>
-            <p>Add the core package to your Blood project (<code>v0.0.5</code>):</p>
+            <p>Add the core package to your Blood project (<code>v0.0.6</code>):</p>
             <CodeBlock
               lang="sh"
-              code={`blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells
+              code={`blood pkg add github:ewgenius/cells@v0.0.6 --path=pkg/cells
 blood pkg lock`}
             />
             <p>Add optional packages the same way:</p>
             <CodeBlock
               lang="sh"
-              code={`blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells-physics
-blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells-spatial
-blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells-sched --caps=Scheduler`}
+              code={`blood pkg add github:ewgenius/cells@v0.0.6 --path=pkg/cells-physics
+blood pkg add github:ewgenius/cells@v0.0.6 --path=pkg/cells-spatial
+blood pkg add github:ewgenius/cells@v0.0.6 --path=pkg/cells-sched --caps=Scheduler`}
             />
             <p>Run the full workspace verification suite:</p>
             <CodeBlock

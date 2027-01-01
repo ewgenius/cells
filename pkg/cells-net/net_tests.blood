@@ -12,7 +12,7 @@ priv fn column_ring_cycle_zero_alloc(
 }
 
 test "net package links core" {
-    assert core_version() == "0.0.5"
+    assert core_version() == "0.0.6"
 }
 
 test "net: selective rollback checksum and RollbackRing restore" {

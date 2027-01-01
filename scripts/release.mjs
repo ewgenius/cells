@@ -460,7 +460,7 @@ function cmdBump(targetArg, opts) {
     }
     if (!opts.skipOg) console.log(`  [would run] node ${OG_SCRIPT}`);
     if (!opts.skipCheck) {
-      console.log("  [would run] blood check && blood test --release && blood lint");
+      console.log("  [would run] blood check && blood test --release && blood lint pkg/");
       console.log("  [would run] pnpm --dir apps/web run typecheck && pnpm --dir apps/web exec cf build");
     }
     return next;
@@ -486,7 +486,7 @@ function cmdBump(targetArg, opts) {
     console.log("Running Blood verification...");
     runStream("blood", ["check"]);
     runStream("blood", ["test", "--release"]);
-    runStream("blood", ["lint"]);
+    runStream("blood", ["lint", "pkg/"]);
     console.log("Running web typecheck and build...");
     runStream("pnpm", ["--dir", "apps/web", "run", "typecheck"]);
     runStream("pnpm", ["--dir", "apps/web", "exec", "cf", "build"]);

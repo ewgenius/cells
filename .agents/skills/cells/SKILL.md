@@ -12,7 +12,7 @@ Pure-Blood, `caps: []` Entity Component System. Keep `pkg/cells` application-agn
 Add packages with:
 
 ```sh
-blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells
+blood pkg add github:ewgenius/cells@v0.0.6 --path=pkg/cells
 blood pkg lock
 ```
 

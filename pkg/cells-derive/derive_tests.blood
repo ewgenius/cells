@@ -1,7 +1,7 @@
 namespace cells.derive
 
 test "derive package links core" {
-    assert core_version() == "0.0.5"
+    assert core_version() == "0.0.6"
 }
 
 @derive(Copy, Eq, Show, cells.derive.Component)

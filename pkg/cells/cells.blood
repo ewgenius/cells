@@ -2,5 +2,5 @@ namespace cells
 
 /// Current package version of the `cells` ECS core.
 pub fn version() -> str {
-    "0.0.5"
+    "0.0.6"
 }

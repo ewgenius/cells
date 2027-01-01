@@ -215,16 +215,16 @@ async function onSpawn(ctx) {
 Add `cells` to your Blood project:
 
 ```sh
-blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells
+blood pkg add github:ewgenius/cells@v0.0.6 --path=pkg/cells
 blood pkg lock
 ```
 
 Add optional packages the same way:
 
 ```sh
-blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells-physics
-blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells-spatial
-blood pkg add github:ewgenius/cells@v0.0.5 --path=pkg/cells-sched --caps=Scheduler
+blood pkg add github:ewgenius/cells@v0.0.6 --path=pkg/cells-physics
+blood pkg add github:ewgenius/cells@v0.0.6 --path=pkg/cells-spatial
+blood pkg add github:ewgenius/cells@v0.0.6 --path=pkg/cells-sched --caps=Scheduler
 ```
 
 ## Quickstart

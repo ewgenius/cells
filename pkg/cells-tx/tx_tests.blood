@@ -10,7 +10,7 @@ priv fn block_actor_2(w: cells.World, actor: ActorId) -> Option<str> {
 }
 
 test "tx package links core" {
-    assert core_version() == "0.0.5"
+    assert core_version() == "0.0.6"
 }
 
 test "tx: strict Scope parsing and flag mapping" {

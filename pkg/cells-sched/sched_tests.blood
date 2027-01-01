@@ -41,7 +41,7 @@ priv fn reject_all_validator(w: cells.World, h: cells.CommandHeader, payload: [u
 }
 
 test "sched package links core" {
-    assert core_version() == "0.0.5"
+    assert core_version() == "0.0.6"
 }
 
 test "sched: pool chunk parallel mutation" {

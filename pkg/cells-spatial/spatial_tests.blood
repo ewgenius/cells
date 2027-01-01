@@ -6,7 +6,7 @@ test "spatial package links core and bitmap" {
     let inserted = set.insert(42u32)
     assert inserted
     assert set.contains(42u32)
-    assert cells.version() == "0.0.5"
+    assert cells.version() == "0.0.6"
 }
 
 test "spatial: Morton 2D and 3D round-trips including negative coords" {
