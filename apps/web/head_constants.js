@@ -5,7 +5,7 @@ export const BONE_STRIDE = 12;     // px, py, pz, qx, qy, qz, qw, sx, sy, sz, ki
 export const MUSCLE_STRIDE = 20;   // p0(3), mid(3), p1(3), width, thick, act, forceN, forceNorm, strain, group, layer, mtype, side, entIdx
 export const JOINT_STRIDE = 12;    // px, py, pz, pitch, yaw, roll, glideZ, latX, minX, maxX, kind, entIdx
 export const ANCHOR_STRIDE = 12;   // px, py, pz, rx, ry, rz, fx, fy, fz, radius, kind, entIdx
-export const TELEMETRY_LEN = 24;
+export const TELEMETRY_LEN = 32;
 
 export const BONE_NAMES = [
   'Cervical Base (C3-C7)',

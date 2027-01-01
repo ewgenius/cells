@@ -44,6 +44,14 @@ pub fn HeadPlanes.new(_index_count: u64) -> HeadPlanes {
     HeadPlanes { skin_verts, bones, muscles, joints, anchors, telemetry }
 }
 
+pub fn HeadPlanes.resize_skin(mut p: HeadPlanes, vert_count: u64) {
+    let need = vert_count * SKIN_VERT_STRIDE
+    p.skin_verts.clear()
+    for _ in 0..need {
+        p.skin_verts.push(0.0f32)
+    }
+}
+
 pub struct HeadSim {
     pub w: cells.World
     // ECS Component IDs
@@ -117,6 +125,18 @@ pub struct HeadSim {
     // Hyoid floating spring state (head-space relative to cervical)
     pub hyoid_pos: Vec3
     pub hyoid_vel: Vec3
+    // Real-time vocal-tract & mastication acoustic telemetry (purely ECS-driven)
+    pub phonate_manual: u32
+    pub base_pitch_hz: f32
+    pub voice_amp: f32
+    pub f0_hz: f32
+    pub f1_hz: f32
+    pub f2_hz: f32
+    pub f3_hz: f32
+    pub nasality: f32
+    pub aspiration: f32
+    pub bite_impulse: f32
+    pub prev_jaw_deg: f32
     // Skin mesh
     pub skin: SkinMesh
     // Reusable scratch buffer for ECS component writes
@@ -405,6 +425,17 @@ pub fn HeadSim.new(seed: u64) -> HeadSim fails { cells.Error } {
             rng_state: seed ^ 0xA5A5_1234_5678_9ABCu64,
             hyoid_pos: v3(0.0f32, -0.095f32, 0.030f32),
             hyoid_vel: v3(0.0f32, 0.0f32, 0.0f32),
+            phonate_manual: 0u32,
+            base_pitch_hz: 128.0f32,
+            voice_amp: 0.0f32,
+            f0_hz: 128.0f32,
+            f1_hz: 520.0f32,
+            f2_hz: 1380.0f32,
+            f3_hz: 2580.0f32,
+            nasality: 0.0f32,
+            aspiration: 0.0f32,
+            bite_impulse: 0.0f32,
+            prev_jaw_deg: 0.0f32,
             skin,
             scratch_f: zeros_f32(16u64),
         }
@@ -538,6 +569,19 @@ pub fn HeadSim.set_flags(mut s: HeadSim, auto_blink: u32, auto_breathe: u32, gaz
 pub fn HeadSim.trigger_blink(mut s: HeadSim) {
         s.blink_phase = 0.001f32
     }
+
+pub fn HeadSim.set_phonation(mut s: HeadSim, active: u32, pitch_hz: f32) {
+    s.phonate_manual = if (active != 0u32) { 1u32 } else { 0u32 }
+    s.base_pitch_hz = clamp_f32(pitch_hz, 75.0f32, 300.0f32)
+}
+
+pub fn HeadSim.load_custom_skin(mut s: HeadSim, positions: [f32], indices: [u32]) -> u32 {
+    if (positions.len() < 9u64 || indices.len() < 3u64) {
+        return 0u32
+    }
+    s.skin = SkinMesh.from_custom(positions, indices)
+    s.skin.vert_count.to_u32()
+}
 
 pub fn HeadSim.poke(mut s: HeadSim, px: f32, py: f32, pz: f32, fx: f32, fy: f32, fz: f32) {
         let hit = v3(px, py, pz)
@@ -743,6 +787,64 @@ pub fn HeadSim.step(mut s: HeadSim, raw_dt: f32) fails { cells.Error } {
 
         // 6. Update world muscle endpoints & fiber lengths
         s.update_muscle_geometry()
+
+        // 6b. Compute real-time glottal + 3-formant vocal-tract & mastication acoustic telemetry
+        let cur_jaw_deg = jp * RAD_TO_DEG
+        let jaw_norm = clamp_f32(cur_jaw_deg / 30.0f32, 0.0f32, 1.0f32)
+        let spread = clamp_f32(
+            0.5f32 * (s.muscle_a[M_RISORIUS_L] + s.muscle_a[M_RISORIUS_R])
+            + 0.6f32 * 0.5f32 * (s.muscle_a[M_ZMJ_L] + s.muscle_a[M_ZMJ_R]),
+            0.0f32,
+            1.0f32,
+        )
+        let round = clamp_f32(0.5f32 * (s.muscle_a[M_OOR_MARG_U_L] + s.muscle_a[M_OOR_MARG_U_R]), 0.0f32, 1.0f32)
+        let seal = clamp_f32(0.5f32 * (s.muscle_a[M_OOR_PER_U_L] + s.muscle_a[M_OOR_PER_U_R]), 0.0f32, 1.0f32)
+
+        s.f1_hz = clamp_f32(290.0f32 + jaw_norm * 540.0f32 - round * 80.0f32, 260.0f32, 860.0f32)
+        s.f2_hz = clamp_f32(1350.0f32 + spread * 980.0f32 - round * 580.0f32 - jaw_norm * 140.0f32, 720.0f32, 2480.0f32)
+        s.f3_hz = clamp_f32(2580.0f32 + spread * 340.0f32 - round * 320.0f32, 2100.0f32, 3150.0f32)
+        s.nasality = clamp_f32(seal * (1.0f32 - jaw_norm * 0.8f32), 0.0f32, 1.0f32)
+
+        let arousal = if (s.preset_id == PRESET_SURPRISE || s.preset_id == PRESET_FEAR) {
+            0.9f32
+        } else if (s.preset_id == PRESET_ANGER) {
+            0.6f32
+        } else {
+            0.0f32
+        }
+        let hyoid_shift = (s.hyoid_pos.y - (-0.095f32)) * 1000.0f32
+        s.f0_hz = clamp_f32(
+            s.base_pitch_hz * (1.0f32 + hyoid_shift * 0.014f32 + arousal * 0.12f32) + 4.0f32 * std.f32.sin(s.sim_time * 3.1f32),
+            75.0f32,
+            320.0f32,
+        )
+
+        let speak_env = std.f32.sin(s.sim_time * 6.8f32)
+        let amp_tgt = if (s.phonate_manual != 0u32) {
+            0.78f32
+        } else if (s.preset_id == PRESET_SPEAKING) {
+            0.72f32 * (0.45f32 + 0.55f32 * speak_env * speak_env)
+        } else if (s.preset_id == PRESET_SURPRISE) {
+            0.22f32
+        } else if (s.preset_id == PRESET_ANGER) {
+            0.26f32
+        } else if (s.preset_id == PRESET_FEAR) {
+            0.18f32
+        } else {
+            0.0f32
+        }
+        s.voice_amp = s.voice_amp + (amp_tgt - s.voice_amp) * clamp_f32(dt * 12.0f32, 0.0f32, 1.0f32)
+
+        let breath_env = 0.5f32 + 0.5f32 * std.f32.sin(s.sim_time * 1.45f32)
+        let alar = 0.5f32 * (s.muscle_a[M_NASALIS_ALAR_L] + s.muscle_a[M_NASALIS_ALAR_R])
+        s.aspiration = clamp_f32(0.08f32 * breath_env + 0.16f32 * alar + 0.12f32 * jaw_norm, 0.0f32, 0.45f32)
+
+        if (s.prev_jaw_deg > 1.8f32 && cur_jaw_deg <= 1.8f32 && f_close > 80.0f32) {
+            s.bite_impulse = clamp_f32(f_close / 400.0f32, 0.25f32, 1.0f32)
+        } else {
+            s.bite_impulse *= 0.65f32
+        }
+        s.prev_jaw_deg = cur_jaw_deg
 
         // 7. Sync updated ECS component state into cells.World
         s.sync_world()?
@@ -1153,4 +1255,12 @@ pub fn HeadSim.pack_planes(mut s: HeadSim, mut out: HeadPlanes) {
         out.telemetry[16] = s.auto_breathe.to_f32()
         out.telemetry[17] = s.gaze_follow.to_f32()
     out.telemetry[18] = s.skin.indices.len().to_f32() / 3.0f32
+    out.telemetry[19] = s.voice_amp
+    out.telemetry[20] = s.f0_hz
+    out.telemetry[21] = s.f1_hz
+    out.telemetry[22] = s.f2_hz
+    out.telemetry[23] = s.f3_hz
+    out.telemetry[24] = s.nasality
+    out.telemetry[25] = s.aspiration
+    out.telemetry[26] = s.bite_impulse
 }

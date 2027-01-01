@@ -156,6 +156,26 @@ pub fn head_trigger_blink(handle: u64) {
     app.sim.trigger_blink()
 }
 
+@export("head_set_phonation")
+pub fn head_set_phonation(handle: u64, active: u32, pitch_hz: f32) {
+    if (handle == 0u64) { return }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    app.sim.set_phonation(active, pitch_hz)
+}
+
+@export("head_load_skin_mesh")
+pub fn head_load_skin_mesh(handle: u64, positions: [f32], indices: [u32]) -> u32 {
+    if (handle == 0u64) { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<WasmHeadApp>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
+    let vc = app.sim.load_custom_skin(positions, indices)
+    if (vc == 0u32) { return 0u32 }
+    app.planes.resize_skin(vc.to_u64())
+    app.sim.pack_planes(mut app.planes)
+    vc
+}
+
 @export("head_poke")
 pub fn head_poke(handle: u64, px: f32, py: f32, pz: f32, fx: f32, fy: f32, fz: f32) {
     if (handle == 0u64) { return }
@@ -173,7 +193,7 @@ pub fn head_counts(handle: u64, mut out: [u32]) -> u32 {
         return 0u32
     }
     defer { std.hot.box_put<WasmHeadApp>(handle, move app) }
-    out[0] = SKIN_VERT_COUNT.to_u32()
+    out[0] = app.sim.skin.vert_count.to_u32()
     out[1] = app.sim.skin.indices.len().to_u32()
     out[2] = BONE_COUNT.to_u32()
     out[3] = MUSCLE_COUNT.to_u32()

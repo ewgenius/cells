@@ -179,23 +179,88 @@ class MeshBuilder {
 }
 
 function buildToothArch(mb, isUpper, boneIdx) {
-  const numTeeth = 14;
-  const rx = isUpper ? 0.025 : 0.0232;
-  const rz = isUpper ? 0.036 : 0.034;
+  // Full 16-tooth adult arch (32 total: incisors, canines, premolars, molars)
+  const numTeeth = 16;
+  const rx = isUpper ? 0.0265 : 0.0245;
+  const rz = isUpper ? 0.0375 : 0.0355;
   const yBase = isUpper ? -0.056 : (-0.064 - (-0.016)); // relative to bone rest pivot
-  const zBack = isUpper ? 0.044 : 0.043;
-  const h = isUpper ? 0.0092 : 0.0086;
+  const zBack = isUpper ? 0.043 : 0.042;
+  const h = isUpper ? 0.0094 : 0.0086;
 
   for (let i = 0; i < numTeeth; i++) {
     const t = (i / (numTeeth - 1)) * 2 - 1; // -1..1
-    const ang = t * 1.42;
+    const absT = Math.abs(t);
+    const ang = t * 1.48;
     const cx = Math.sin(ang) * rx;
     const cz = zBack + Math.cos(ang) * rz;
-    const isFront = Math.abs(t) < 0.35;
-    const sx = isFront ? 0.0034 : 0.0038;
-    const sz = isFront ? 0.0022 : 0.0036;
-    mb.addEllipsoid(cx, yBase, cz, sx, h * 0.55, sz, 7, 5, 2, boneIdx);
+    // Distinct tooth anatomy sizing: central incisor / canine / premolar / molar
+    let sx = 0.0034, sz = 0.0022, hh = h * 0.56;
+    if (absT < 0.14) { sx = 0.0037; sz = 0.0022; hh = h * 0.60; }      // central incisor
+    else if (absT < 0.28) { sx = 0.0030; sz = 0.0022; hh = h * 0.55; } // lateral incisor
+    else if (absT < 0.42) { sx = 0.0032; sz = 0.0028; hh = h * 0.64; } // canine
+    else if (absT < 0.68) { sx = 0.0035; sz = 0.0034; hh = h * 0.52; } // premolars
+    else { sx = 0.0042; sz = 0.0041; hh = h * 0.48; }                  // molars
+    mb.addEllipsoid(cx, yBase, cz, sx, hh, sz, 7, 5, 2, boneIdx);
   }
+}
+
+export async function loadHeadScanGlb(url = '/head_scan.glb') {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
+  const buf = await res.arrayBuffer();
+  const dv = new DataView(buf);
+  const magic = dv.getUint32(0, true);
+  if (magic !== 0x46546C67) throw new Error('Invalid GLB header');
+
+  let off = 12;
+  let gltf = null;
+  let bin = null;
+  while (off + 8 <= buf.byteLength) {
+    const chunkLen = dv.getUint32(off, true);
+    const chunkType = dv.getUint32(off + 4, true);
+    off += 8;
+    if (chunkType === 0x4E4F534A) {
+      const txt = new TextDecoder().decode(new Uint8Array(buf, off, chunkLen));
+      gltf = JSON.parse(txt);
+    } else if (chunkType === 0x004E4942) {
+      bin = new Uint8Array(buf, off, chunkLen);
+    }
+    off += chunkLen;
+  }
+  if (!gltf || !bin) throw new Error('Incomplete GLB chunks');
+
+  const prim = gltf.meshes[0].primitives[0];
+  const posAcc = gltf.accessors[prim.attributes.POSITION];
+  const posBv = gltf.bufferViews[posAcc.bufferView];
+  const posOff = (posBv.byteOffset || 0) + (posAcc.byteOffset || 0);
+  const posStride = posBv.byteStride || 12;
+  const vertCount = posAcc.count;
+  const positions = new Float32Array(vertCount * 3);
+  const binDv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+
+  // Align LeePerrySmith scan to Blood ECS head-centered meter frame:
+  // Crown ~+0.102m, eyes ~y=+0.004 z=+0.068, nose ~z=+0.112, mouth ~y=-0.062, chin ~y=-0.108
+  const scale = 0.046;
+  const yOff = -0.0806;
+  const zOff = -0.007;
+  for (let i = 0; i < vertCount; i++) {
+    const r = posOff + i * posStride;
+    positions[i * 3] = binDv.getFloat32(r, true) * scale;
+    positions[i * 3 + 1] = binDv.getFloat32(r + 4, true) * scale + yOff;
+    positions[i * 3 + 2] = binDv.getFloat32(r + 8, true) * scale + zOff;
+  }
+
+  const idxAcc = gltf.accessors[prim.indices];
+  const idxBv = gltf.bufferViews[idxAcc.bufferView];
+  const idxOff = (idxBv.byteOffset || 0) + (idxAcc.byteOffset || 0);
+  const indices = new Uint32Array(idxAcc.count);
+  for (let i = 0; i < idxAcc.count; i++) {
+    if (idxAcc.componentType === 5125) indices[i] = binDv.getUint32(idxOff + i * 4, true);
+    else if (idxAcc.componentType === 5123) indices[i] = binDv.getUint16(idxOff + i * 2, true);
+    else indices[i] = binDv.getUint8(idxOff + i);
+  }
+
+  return { positions, indices, vertCount, triCount: Math.floor(indices.length / 3) };
 }
 
 export function buildStaticAnatomy() {
@@ -215,19 +280,29 @@ export function buildStaticAnatomy() {
       pz - orbit * 0.020 + brow * 0.006,
     ];
   });
-  // Maxilla & upper face block
+  // Maxilla & upper face block + dark piriform nasal aperture
   skel.addEllipsoid(0, -0.034, 0.056, 0.038, 0.024, 0.026, 16, 12, 0, 3);
+  skel.addEllipsoid(0, -0.028, 0.080, 0.010, 0.014, 0.009, 10, 8, 5, 3);
   // Dark oral cavity interior backplate (visible when mouth opens!)
   skel.addEllipsoid(0, -0.058, 0.048, 0.028, 0.022, 0.022, 12, 10, 5, 3);
-  // Left & Right orbital socket dark cavities
+  // Left & Right orbital socket dark cavities + sculpted supra/infraorbital rims
   for (const s of [1, -1]) {
     skel.addEllipsoid(s * 0.032, 0.004, 0.056, 0.0175, 0.0155, 0.016, 14, 10, 5, 3);
-    // Zygomatic bone & arch
-    skel.addEllipsoid(s * 0.046, -0.018, 0.056, 0.015, 0.016, 0.014, 12, 10, 0, 3);
+    // Supraorbital & infraorbital bony rim rings
+    const rim = [];
+    const rimR = [];
+    for (let k = 0; k <= 12; k++) {
+      const a = (k / 12) * Math.PI * 2;
+      rim.push([s * 0.032 + Math.cos(a) * 0.019, 0.004 + Math.sin(a) * 0.0165, 0.068 - Math.abs(Math.cos(a)) * 0.006]);
+      rimR.push(0.0034);
+    }
+    skel.addTube(rim, rimR, rimR, 6, 0, 3, false);
+    // Zygomatic bone, malar buttress & arch
+    skel.addEllipsoid(s * 0.046, -0.018, 0.056, 0.016, 0.017, 0.015, 12, 10, 0, 3);
     skel.addTube(
       [[s * 0.052, -0.016, 0.052], [s * 0.064, -0.014, 0.030], [s * 0.060, -0.013, 0.002]],
-      [0.0055, 0.0050, 0.0055],
-      [0.0085, 0.0070, 0.0080],
+      [0.0055, 0.0052, 0.0055],
+      [0.0085, 0.0072, 0.0080],
       8, 0, 3,
     );
     // Mastoid process behind ear

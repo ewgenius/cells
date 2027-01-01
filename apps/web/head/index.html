@@ -74,7 +74,7 @@
       padding: 5px 9px; cursor: pointer; backdrop-filter: blur(8px);
     }
     .pill-btn:hover, .util-btn:hover { color: var(--ink); border-color: var(--border-hi); }
-    .pill-btn.active { background: rgba(255, 53, 71, 0.24); color: var(--ink); border-color: var(--crimson); }
+    .pill-btn.active, .util-btn.active { background: rgba(255, 53, 71, 0.24); color: var(--ink); border-color: var(--crimson); }
 
     #inspector-card {
       display: none; position: fixed; z-index: 19; width: 212px; pointer-events: none;
@@ -183,6 +183,7 @@
         <a href="/head" class="active">Head 3D</a>
       </nav>
       <span id="renderer-badge" class="badge">Booting</span>
+      <button type="button" id="btn-sound" class="util-btn">Sound</button>
       <button type="button" id="btn-ecs" class="util-btn">ECS Tree</button>
     </div>
   </header>
@@ -213,6 +214,12 @@
         <button type="button" id="btn-reset" class="util-btn">Reset</button>
       </div>
 
+      <div class="sec-title">Head Mesh</div>
+      <select id="sel-mesh" aria-label="Head mesh source">
+        <option value="scan">3D Head Scan (9.3k verts)</option>
+        <option value="proc">Procedural Bust (3.1k verts)</option>
+      </select>
+
       <div class="sec-title">Anatomical Layers</div>
       <select id="sel-skin" aria-label="Skin mode">
         <option value="0">Skin: Opaque SSS</option>
@@ -238,6 +245,19 @@
         <label><input type="checkbox" id="chk-blink" checked>Auto Blink</label>
         <label><input type="checkbox" id="chk-breathe" checked>Breathing</label>
         <label><input type="checkbox" id="chk-gaze" checked>Cursor Gaze</label>
+      </div>
+
+      <div class="sec-title">Vocal Tract Synth</div>
+      <div class="row-actions">
+        <button type="button" id="btn-phonate" class="util-btn">Phonate</button>
+      </div>
+      <div class="slider-row">
+        <div class="sr-top"><span class="sr-name">Pitch (F0)</span><span id="pitch-v">128 Hz</span></div>
+        <input id="rng-pitch" type="range" min="80" max="260" step="1" value="128">
+      </div>
+      <div id="formant-readout" style="font-size:9px; color:rgba(255,214,218,0.62);">F0 128 · F1 520 · F2 1380 · F3 2580 Hz</div>
+      <div style="font-size:8px; color:rgba(255,200,205,0.40); margin-top:auto; padding-top:6px;">
+        Head scan: Lee Perry-Smith (CC-BY 3.0)
       </div>
     </div>
 

@@ -16,7 +16,7 @@ pub const BONE_STRIDE: u64 = 12u64       // px, py, pz, qx, qy, qz, qw, sx, sy, 
 pub const MUSCLE_STRIDE: u64 = 20u64     // p0(3), mid(3), p1(3), width, thickness, act, force_n, force_norm, strain, group, layer, mtype, side, ent_idx
 pub const JOINT_STRIDE: u64 = 12u64      // px, py, pz, pitch, yaw, roll, glide_z, lat_x, min_x, max_x, kind, ent_idx
 pub const ANCHOR_STRIDE: u64 = 12u64     // px, py, pz, rx, ry, rz, fx, fy, fz, radius, kind, ent_idx
-pub const TELEMETRY_LEN: u64 = 24u64
+pub const TELEMETRY_LEN: u64 = 32u64
 
 // Skin mesh grid dimensions
 pub const SKIN_COLS: u64 = 64u64

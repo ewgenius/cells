@@ -15,9 +15,10 @@ import {
   ANCHOR_NAMES,
   JOINT_NAMES,
 } from './head_constants.js';
-import { buildStaticAnatomy } from './head_geometry.js';
+import { buildStaticAnatomy, loadHeadScanGlb } from './head_geometry.js';
 import { HeadWebGPURenderer } from './head_webgpu.js';
 import { HeadWebGLRenderer } from './head_webgl.js';
+import { HeadAudioEngine } from './head_audio.js';
 import { createWasmEcsBridge, EcsWorldExplorer } from './ecs_explorer.js';
 
 const DEFAULT_SEED = 0x484541442027n;
@@ -115,10 +116,46 @@ class HeadWasm {
 
     ex.head_read_skin_indices(this.handle, this.scratchPtr, this.nSkinIdx);
     this.skinIndices.set(new Uint32Array(this.mem.buffer, this.scratchPtr, this.nSkinIdx));
+    // Cache procedural fallback mesh bytes for instant switching
+    this.procCounts = [this.nSkinVerts, this.nSkinIdx];
     this.pullAll();
   }
 
+  _ensureScratch(bytes) {
+    if (bytes <= this.scratchBytes) return;
+    if (this.scratchPtr) this.ex.blood_free(this.scratchPtr, this.scratchBytes);
+    this.scratchBytes = Math.ceil(bytes * 1.25);
+    this.scratchPtr = this.ex.blood_alloc(this.scratchBytes, 16) >>> 0;
+  }
+
+  loadCustomSkinMesh(positions, indices) {
+    const posBytes = positions.byteLength;
+    const idxBytes = indices.byteLength;
+    const posPtr = this.ex.blood_alloc(posBytes, 16) >>> 0;
+    const idxPtr = this.ex.blood_alloc(idxBytes, 16) >>> 0;
+    new Float32Array(this.mem.buffer, posPtr, positions.length).set(positions);
+    new Uint32Array(this.mem.buffer, idxPtr, indices.length).set(indices);
+    const vc = this.ex.head_load_skin_mesh(this.handle, posPtr, positions.length, idxPtr, indices.length) >>> 0;
+    this.ex.blood_free(posPtr, posBytes);
+    this.ex.blood_free(idxPtr, idxBytes);
+    if (!vc) return false;
+
+    this._ensureScratch(28);
+    this.ex.head_counts(this.handle, this.scratchPtr, 7);
+    const counts = Array.from(new Uint32Array(this.mem.buffer, this.scratchPtr, 7));
+    this.nSkinVerts = counts[0];
+    this.nSkinIdx = counts[1];
+    this.skinIndices = new Uint32Array(this.nSkinIdx);
+    this.skinVerts = new Float32Array(this.nSkinVerts * SKIN_VERT_STRIDE);
+    this._ensureScratch(Math.max(this.skinVerts.byteLength, this.skinIndices.byteLength));
+    this.ex.head_read_skin_indices(this.handle, this.scratchPtr, this.nSkinIdx);
+    this.skinIndices.set(new Uint32Array(this.mem.buffer, this.scratchPtr, this.nSkinIdx));
+    this.pullAll();
+    return true;
+  }
+
   _readF32(fnName, dst) {
+    this._ensureScratch(dst.byteLength);
     this.ex[fnName](this.handle, this.scratchPtr, dst.length);
     dst.set(new Float32Array(this.mem.buffer, this.scratchPtr, dst.length));
   }
@@ -148,9 +185,21 @@ async function boot() {
 
   let sim;
   let renderer = null;
+  let staticGeo = null;
+  let scanData = null;
+  const audio = new HeadAudioEngine();
   try {
     sim = await HeadWasm.load('/head.wasm');
-    const staticGeo = buildStaticAnatomy();
+    staticGeo = buildStaticAnatomy();
+    try {
+      scanData = await loadHeadScanGlb('/head_scan.glb');
+      if (scanData && scanData.positions && scanData.indices) {
+        sim.loadCustomSkinMesh(scanData.positions, scanData.indices);
+      }
+    } catch (scanErr) {
+      console.warn('[head/scan] falling back to procedural mesh:', scanErr);
+      scanData = null;
+    }
     try {
       const gpu = new HeadWebGPURenderer(canvas);
       if (await gpu.init()) renderer = gpu;
@@ -179,6 +228,10 @@ async function boot() {
     autoBlink: true,
     autoBreathe: true,
     gazeFollow: true,
+    soundOn: false,
+    phonating: false,
+    pitchHz: 128,
+    meshMode: scanData ? 'scan' : 'proc',
     sideMask: 3, // 3=both, 1=L, 2=R
     paused: false,
     camYaw: 0.36,
@@ -303,7 +356,70 @@ async function boot() {
     sim.pullAll();
     state.camYaw = 0.36; state.camPitch = 0.08; state.camDist = 0.44;
     state.selectedMuscle = -1;
+    state.phonating = false;
+    sim.ex.head_set_phonation(sim.handle, 0, state.pitchHz);
+    $('btn-phonate').textContent = 'Phonate';
+    $('btn-phonate').classList.remove('active');
     setActivePreset(0);
+  });
+
+  // Sound, Phonate & Pitch controls
+  $('btn-sound').addEventListener('click', async (e) => {
+    state.soundOn = !state.soundOn;
+    await audio.setEnabled(state.soundOn);
+    e.target.textContent = state.soundOn ? 'Sound: On' : 'Sound';
+    e.target.classList.toggle('active', state.soundOn);
+  });
+  $('btn-phonate').addEventListener('click', async (e) => {
+    state.phonating = !state.phonating;
+    if (state.phonating && !state.soundOn) {
+      state.soundOn = true;
+      await audio.setEnabled(true);
+      $('btn-sound').textContent = 'Sound: On';
+      $('btn-sound').classList.add('active');
+    }
+    sim.ex.head_set_phonation(sim.handle, state.phonating ? 1 : 0, state.pitchHz);
+    e.target.textContent = state.phonating ? 'Phonate: On' : 'Phonate';
+    e.target.classList.toggle('active', state.phonating);
+  });
+  $('rng-pitch').addEventListener('input', (e) => {
+    state.pitchHz = Number(e.target.value);
+    $('pitch-v').textContent = `${state.pitchHz} Hz`;
+    sim.ex.head_set_phonation(sim.handle, state.phonating ? 1 : 0, state.pitchHz);
+  });
+  const selMesh = $('sel-mesh');
+  if (scanData) {
+    selMesh.value = 'scan';
+  } else {
+    selMesh.value = 'proc';
+    selMesh.querySelector('option[value="scan"]').disabled = true;
+  }
+  selMesh.addEventListener('change', async (e) => {
+    const mode = e.target.value;
+    if (mode === 'scan' && scanData) {
+      sim.loadCustomSkinMesh(scanData.positions, scanData.indices);
+      renderer.setStaticGeometry(sim.skinIndices, staticGeo);
+      state.meshMode = 'scan';
+    } else if (mode === 'proc') {
+      // Rebuild fresh procedural WASM instance retaining current preset
+      const curPreset = state.preset;
+      sim.ex.head_destroy(sim.handle);
+      sim.handle = sim.ex.head_init(DEFAULT_SEED);
+      sim.ex.head_set_preset(sim.handle, curPreset);
+      const cPtr = sim.ex.blood_alloc(28, 16) >>> 0;
+      sim.ex.head_counts(sim.handle, cPtr, 7);
+      const counts = Array.from(new Uint32Array(sim.mem.buffer, cPtr, 7));
+      sim.ex.blood_free(cPtr, 28);
+      sim.nSkinVerts = counts[0]; sim.nSkinIdx = counts[1];
+      sim.skinIndices = new Uint32Array(sim.nSkinIdx);
+      sim.skinVerts = new Float32Array(sim.nSkinVerts * SKIN_VERT_STRIDE);
+      sim._ensureScratch(Math.max(sim.skinVerts.byteLength, sim.skinIndices.byteLength));
+      sim.ex.head_read_skin_indices(sim.handle, sim.scratchPtr, sim.nSkinIdx);
+      sim.skinIndices.set(new Uint32Array(sim.mem.buffer, sim.scratchPtr, sim.nSkinIdx));
+      sim.pullAll();
+      renderer.setStaticGeometry(sim.skinIndices, staticGeo);
+      state.meshMode = 'proc';
+    }
   });
 
   // Side mask buttons (Both / L / R)
@@ -547,6 +663,7 @@ async function boot() {
     lastT = now;
 
     if (!state.paused) sim.step(dt);
+    audio.update(sim.telemetry);
 
     const cp = Math.cos(state.camPitch);
     const eye = [
@@ -578,6 +695,9 @@ async function boot() {
     if (++uiTick % 4 === 0) {
       const tel = sim.telemetry;
       $('hud-stats').textContent = `${Math.round(tel[3])} entities · 93 muscles · ${tel[4].toFixed(0)} N · jaw ${tel[7].toFixed(1)}deg · glide ${tel[8].toFixed(1)}mm`;
+      if (tel.length >= 27) {
+        $('formant-readout').textContent = `F0 ${Math.round(tel[20])} · F1 ${Math.round(tel[21])} · F2 ${Math.round(tel[22])} · F3 ${Math.round(tel[23])} Hz`;
+      }
       if ($('pane-muscles').classList.contains('active')) {
         for (const r of muscleRows) {
           if (r.row.style.display === 'none') continue;

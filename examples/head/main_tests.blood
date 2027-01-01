@@ -111,3 +111,74 @@ test "deterministic simulation replay" {
     assert a.anchor_pos[0] == b.anchor_pos[0]
     assert a.anchor_pos[1] == b.anchor_pos[1]
 }
+
+test "custom skin mesh loads, classifies zones, and preserves unit normals" {
+    let pos: Vec<f32> = [
+        -0.02f32, -0.02f32, 0.08f32,
+         0.02f32, -0.02f32, 0.08f32,
+         0.00f32,  0.03f32, 0.085f32,
+        -0.02f32, -0.08f32, 0.075f32,
+         0.02f32, -0.08f32, 0.075f32,
+         0.00f32, -0.055f32, 0.09f32,
+    ]
+    let idx: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
+    let sim = HeadSim.new(DEFAULT_SEED)?
+    let vc = sim.load_custom_skin(pos.view_of(), idx.view_of())
+    assert vc == 6u32
+    let planes = HeadPlanes.new(sim.skin.indices.len())
+    planes.resize_skin(vc.to_u64())
+    sim.set_preset(PRESET_SURPRISE)
+    for _ in 0..30u32 {
+        sim.step(1.0f32 / 60.0f32)?
+    }
+    sim.pack_planes(mut planes)
+    assert planes.skin_verts.len() == 6u64 * SKIN_VERT_STRIDE
+    for i in 0..6u64 {
+        let o = i * SKIN_VERT_STRIDE
+        let nx = planes.skin_verts[o + 3u64]
+        let ny = planes.skin_verts[o + 4u64]
+        let nz = planes.skin_verts[o + 5u64]
+        let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        assert len > 0.95f32 && len < 1.05f32
+    }
+}
+
+test "vocal-tract formant and bite impulse telemetry respond physically" {
+    let sim = HeadSim.new(DEFAULT_SEED)?
+    let planes = HeadPlanes.new(sim.skin.indices.len())
+    sim.set_preset(PRESET_SPEAKING)
+    for _ in 0..20u32 {
+        sim.step(1.0f32 / 60.0f32)?
+    }
+    sim.pack_planes(mut planes)
+    let amp = planes.telemetry[19]
+    let f0 = planes.telemetry[20]
+    let f1 = planes.telemetry[21]
+    let f2 = planes.telemetry[22]
+    let f3 = planes.telemetry[23]
+    assert amp > 0.1f32
+    assert f0 >= 75.0f32 && f0 <= 320.0f32
+    assert f1 >= 260.0f32 && f1 <= 860.0f32
+    assert f2 >= 720.0f32 && f2 <= 2480.0f32
+    assert f3 >= 2100.0f32 && f3 <= 3150.0f32
+
+    // Verify manual phonation drives voice_amp even in Neutral
+    sim.set_preset(PRESET_NEUTRAL)
+    sim.set_phonation(1u32, 160.0f32)
+    for _ in 0..15u32 {
+        sim.step(1.0f32 / 60.0f32)?
+    }
+    sim.pack_planes(mut planes)
+    assert planes.telemetry[19] > 0.5f32
+    assert planes.telemetry[20] > 140.0f32
+
+    // Verify Chewing triggers a positive bite impulse across occlusion
+    sim.set_phonation(0u32, 128.0f32)
+    sim.set_preset(PRESET_CHEWING)
+    let max_bite = 0.0f32
+    for _ in 0..120u32 {
+        sim.step(1.0f32 / 60.0f32)?
+        if (sim.bite_impulse > max_bite) { max_bite = sim.bite_impulse }
+    }
+    assert max_bite > 0.15f32
+}
