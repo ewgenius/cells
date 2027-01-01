@@ -5,22 +5,20 @@ Package {
         Dep { name: "bloodstream-game", source: .Path { path: "../bloodstream" } }
         Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
     ]
     ffi: .Some { value: Ffi {
         symbols: ["bgame_arena_*"]
-        macos: Link {
-            c_sources: ["native/metal_arena.m"]
-            include_dirs: ["native"]
-            c_flags: ["-std=c23", "-fobjc-arc"]
-            frameworks: ["Metal", "Foundation"]
-        }
-        linux: Link {
-            c_sources: ["native/stub_arena.c"]
-            c_flags: ["-std=c23"]
-        }
-        windows: Link {
-            c_sources: ["native/stub_arena.c"]
-            c_flags: ["-std=c23"]
-        }
+        links: [
+            Link {
+                target: "macos"
+                c_sources: ["native/metal_arena.m"]
+                include_dirs: ["native"]
+                c_flags: ["-std=c23", "-fobjc-arc"]
+                frameworks: ["Metal", "Foundation"]
+            }
+            Link { target: "linux", c_sources: ["native/stub_arena.c"], c_flags: ["-std=c23"] }
+            Link { target: "windows", c_sources: ["native/stub_arena.c"], c_flags: ["-std=c23"] }
+        ]
     } }
 }

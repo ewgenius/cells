@@ -1,6 +1,5 @@
 Package {
     name: "bloodstream-game"
-    entry: "games.bloodstream.main"
     deps: [
         Dep { name: "cells", source: .Path { path: "../../pkg/cells" } }
         Dep { name: "cells.spatial", source: .Path { path: "../../pkg/cells-spatial" } }

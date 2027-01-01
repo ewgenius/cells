@@ -9,10 +9,13 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["blood_rts_gpu_*"]
-        linux: Link {
-            c_sources: ["host_gl.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
-            libs: ["X11", "EGL", "GLESv2", "m"]
-        }
+        links: [
+            Link {
+                target: "linux"
+                c_sources: ["host_gl.c"]
+                c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+                libs: ["X11", "EGL", "GLESv2", "m"]
+            }
+        ]
     }
 }
